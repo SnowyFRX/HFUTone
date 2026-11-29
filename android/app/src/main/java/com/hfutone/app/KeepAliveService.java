@@ -276,14 +276,21 @@ public class KeepAliveService extends Service {
             long id = e.optLong("id", 0);
             if (id <= lastEventId) { continue; }
             lastEventId = id;
-            if ("signed".equals(e.optString("status"))) {
-                alertSigned(e);
+            String status = e.optString("status");
+            if ("signed".equals(status)) {
+                alertEvent("已自动签到", e);
+            } else if ("need_action".equals(status)) {
+                // 验证码/手势/签到码/二维码/位置：要让用户知道现在必须自己点一下
+                alertEvent("需要手动处理", e);
             }
         }
     }
 
-    /** 签到成功的横幅（heads-up）。点它回到 App。 */
-    private void alertSigned(JSONObject e) {
+    /**
+     * 事件横幅（heads-up）：签到成功、需要人工处理都走这里，只是标题不同。
+     * 点它回到 App。
+     */
+    private void alertEvent(String title, JSONObject e) {
         if (nm == null) { return; }
         String name = e.optString("name", "签到");
         String detail = e.optString("detail", "");
@@ -291,7 +298,7 @@ public class KeepAliveService extends Service {
 
         // 先试悬浮窗：它不受「悬浮通知」开关影响，能真的从屏幕上方弹出来。
         // 弹成了就不再发通知横幅，免得同一件事提示两次。
-        if (OverlayAlert.show(this, who)) {
+        if (OverlayAlert.show(this, title + "：" + who)) {
             return;
         }
 
@@ -314,7 +321,7 @@ public class KeepAliveService extends Service {
 
         //noinspection deprecation
         b.setSmallIcon(android.R.drawable.stat_notify_sync)
-                .setContentTitle("已自动签到")
+                .setContentTitle(title)
                 .setContentText(who)
                 .setContentIntent(pi)
                 .setAutoCancel(true)
@@ -324,6 +331,7 @@ public class KeepAliveService extends Service {
         // 横幅也用自定义布局，和常驻胶囊同一套视觉：深底、粗标题、灰副行、等宽时间
         try {
             RemoteViews v = new RemoteViews(getPackageName(), R.layout.notify_alert);
+            v.setTextViewText(R.id.alert_title, title);
             v.setTextViewText(R.id.alert_name, who);
             v.setTextViewText(R.id.alert_time, e.optString("time", ""));
             v.setOnClickPendingIntent(R.id.alert_name, pi);

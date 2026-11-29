@@ -1,0 +1,34 @@
+name: tests
+
+# 自检闸。tests/ 下是 print + fails 列表的老式脚本，不依赖 pytest，
+# 以前只活在本地——test_updater 里一条恒假断言就这么烂了两个版本。
+# 用 windows-latest 而不是 ubuntu：这些脚本的路径、DPAPI、行尾都按 Windows 写。
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  selfcheck:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 逐个跑 tests/test_*.py
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tools/check_all.py
+
+      - name: 路由表别过期
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tools/dump_routes.py --check

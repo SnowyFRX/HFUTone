@@ -10,11 +10,19 @@ App 客户端"。工小湖能签，是因为它用相机扫了码；而我们在
     鉴权过不了码校验。所以别再往"伪装 App 头"上使力。
   * 二维码里就是一个 URL，服务器（/api/v3/app/scan）负责解析出 lessonId。
 
-解码只用 OpenCV（cv2 >= 4.5 自带 QRCodeDetector），不引 pyzbar/zbar 原生库，
-打包时少一个 dll 依赖。小码/低对比度用放大 + 灰度 + 自适应阈值再试一轮。
+解码有两条路，谁在用谁：
+  * 桌面：OpenCV（cv2 >= 4.5 自带 QRCodeDetector），识别率最高。不引
+    pyzbar/zbar 原生库，打包时少一个 dll 依赖。小码/低对比度用放大 + 灰度 +
+    自适应阈值再试一轮。
+  * 安卓：APK 里既没有 cv2 也没有 numpy（Chaquopy 只装标准库），所以走
+    app 自带的 Java 解码器 android/app/src/main/java/.../QrDecode.java
+    （ZXing core）。Python 与 Java 同进程，jclass(...).decode(buf) 即可。
+    两条都失败才返回空，由上层给"没有解码器"的提示。
 """
 from __future__ import annotations
 
+import os
+import sys
 from typing import Iterable
 
 # 只认雨课堂自己的域，避免把画面里无关的二维码（公众号、支付码）当成动态码
@@ -22,18 +30,112 @@ YKT_HOSTS = ('yuketang.cn', 'yuketang.com', 'changjiang.yuketang')
 
 # 学习通的签到码也长在老师屏幕/课件里，形态是
 #   https://mobilelearn.chaoxing.com/widget/sign/e?id=<activeId>&c=<code>&enc=<enc>
-# 解码器（OpenCV）本来就能读任何二维码，之前只是被上面那张雨课堂白名单挡在外面。
+# 解码器（OpenCV / ZXing）本来就能读任何二维码，之前只是被上面那张雨课堂白名单挡在外面。
 CX_HOSTS = ('mobilelearn.chaoxing.com',)
+
+# 安卓端 app 自带的 Java 解码器（android/app/src/main/java/com/hfutone/app/QrDecode.java）
+_JAVA_QR_CLASS = 'com.hfutone.app.QrDecode'
+
+_cv2_ok = None                 # 三态：None 没探测过，True/False 探过了
+_java_cls = None               # 取到的 Java 解码器类；取不到就一直 None
+_java_probed = False           # 只探测一次，别每个请求都 jclass
+
+
+def _looks_android() -> bool:
+    """当前是不是安卓（Chaquopy）进程。
+
+    仓库里现成的判法是 diag.is_android()：`sys.platform == 'win32'` 认 Windows，
+    而安卓上 Chaquopy 报的是 'linux'，光看 sys.platform 分不出来 —— 靠
+    ANDROID_ROOT / ANDROID_DATA / sys.getandroidapilevel() 这几条系统注入的信号。
+    这里不 import diag（它比这个模块重得多），只抄那几条廉价信号。
+
+    Windows / macOS 上直接 False：探测必须在桌面上快且无副作用，
+    连 `java` 这个模块都不去 import（那边的 Chaquopy 根本不存在）。
+    """
+    if sys.platform in ('win32', 'darwin', 'cygwin'):
+        return False
+    if sys.platform == 'android':
+        return True
+    if hasattr(sys, 'getandroidapilevel'):
+        return True
+    return bool(os.environ.get('ANDROID_ROOT') or os.environ.get('ANDROID_DATA')
+                or os.environ.get('ANDROID_STORAGE'))
+
+
+def _cv2_available() -> bool:
+    """OpenCV + NumPy 是否可用（桌面版；安卓的 APK 里没有）。"""
+    global _cv2_ok
+    if _cv2_ok is None:
+        try:
+            import cv2                             # noqa: F401
+            import numpy                           # noqa: F401
+            _cv2_ok = True
+        except Exception:                          # noqa: BLE001  还可能是坏 dll
+            _cv2_ok = False
+    return _cv2_ok
+
+
+def _java_decoder():
+    """安卓端取 app 自带的 Java 解码器类；拿不到返回 None。
+
+    非安卓、Chaquopy 没把类打进包、类名被改，全都算拿不到，绝不抛。
+    """
+    global _java_cls, _java_probed
+    if _java_probed:
+        return _java_cls
+    _java_probed = True
+    if not _looks_android():
+        return None
+    try:
+        from java import jclass
+        _java_cls = jclass(_JAVA_QR_CLASS)
+    except Exception:                              # noqa: BLE001
+        _java_cls = None
+    return _java_cls
+
+
+def _java_texts(raw) -> list[str]:
+    """Java String[] → list[str]，保序去重。"""
+    if raw is None:
+        return []
+    try:
+        items = list(raw)                          # Chaquopy 通常直接给成 list
+    except Exception:                              # noqa: BLE001
+        items = []
+        try:
+            n = len(raw)                           # 退一步：按 Java 数组下标取
+            items = [raw[i] for i in range(n)]
+        except Exception:                          # noqa: BLE001
+            return []
+    out: list[str] = []
+    for item in items:
+        try:
+            text = '' if item is None else str(item).strip()
+        except Exception:                          # noqa: BLE001
+            continue
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _decode_android(buf: bytes) -> list[str]:
+    """安卓端：把图片字节交给 app 自带的 Java（ZXing）解码器。
+
+    没 java、类不存在、Java 侧抛异常、返回 null —— 一律 []，
+    绝不让异常漏给上层（这条路在签到流程正中间）。
+    """
+    try:
+        cls = _java_decoder()
+        if cls is None:
+            return []
+        return _java_texts(cls.decode(buf))
+    except Exception:                              # noqa: BLE001
+        return []
 
 
 def decoder_available() -> bool:
-    """本机是否具备二维码图片解码能力（OpenCV + NumPy）。"""
-    try:
-        import cv2                             # noqa: F401
-        import numpy                           # noqa: F401
-        return True
-    except ImportError:
-        return False
+    """本机是否具备二维码图片解码能力：桌面 OpenCV，或安卓 Java/ZXing。"""
+    return _cv2_available() or _java_decoder() is not None
 
 
 def _decode(img) -> list[str]:
@@ -55,65 +157,80 @@ def _decode(img) -> list[str]:
         return []
 
 
-def decode_bytes(buf: bytes, scale: float = 1.0) -> list[str]:
-    """从一张 JPEG/PNG 字节流里解出所有二维码文本。
-
-    OpenCV 不是硬依赖：打包时没有 cv2 就返回空，由上层给出"没有解码器"的
-    提示，绝不能让取码这一步把签到流程整个打断。
-    """
-    if not buf:
-        return []
+def _decode_cv2(buf: bytes, scale: float = 1.0) -> list[str]:
+    """桌面这条路：OpenCV。没有 cv2 / 解不出 / cv2 自己炸了，都返回 []。"""
     try:
         import cv2
         import numpy as np
-    except ImportError:
+    except Exception:                              # noqa: BLE001
         return []
-    arr = np.frombuffer(buf, dtype=np.uint8)
-    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if img is None:
-        return []
-    if scale and scale != 1.0:
-        img = cv2.resize(img, None, fx=scale, fy=scale,
-                         interpolation=cv2.INTER_CUBIC)
-
-    # 截图经常紧贴二维码边缘裁剪，缺少白色静区（quiet zone）会导致 OpenCV 解不出；
-    # 先补一圈白边，再按原图/多尺度/灰度二值化逐层尝试。
-    h, w = img.shape[:2]
-    pad = max(16, min(48, min(h, w) // 10))
-    padded = cv2.copyMakeBorder(img, pad, pad, pad, pad,
-                                cv2.BORDER_CONSTANT, value=(255, 255, 255))
-
-    candidates = [padded, img]
-    max_dim = max(h, w)
-    if max_dim > 1200:
-        f = 900.0 / max_dim
-        candidates.append(cv2.resize(padded, None, fx=f, fy=f,
-                                     interpolation=cv2.INTER_AREA))
-    elif max_dim < 500:
-        candidates.append(cv2.resize(padded, None, fx=1.8, fy=1.8,
-                                     interpolation=cv2.INTER_CUBIC))
-
-    for cand in candidates:
-        found = _decode(cand)
-        if found:
-            return found
-
-    # 再来一轮：灰度 + Otsu / 自适应阈值，屏幕反光/低对比度/暗色主题截图更容易出码
     try:
-        gray = cv2.cvtColor(padded, cv2.COLOR_BGR2GRAY)
-        _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        found = _decode(otsu)
-        if found:
-            return found
-        for block in (31, 51):
-            th = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-                                       cv2.THRESH_BINARY, block, 7)
-            found = _decode(th)
+        arr = np.frombuffer(buf, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return []
+        if scale and scale != 1.0:
+            img = cv2.resize(img, None, fx=scale, fy=scale,
+                             interpolation=cv2.INTER_CUBIC)
+
+        # 截图经常紧贴二维码边缘裁剪，缺少白色静区（quiet zone）会导致 OpenCV 解不出；
+        # 先补一圈白边，再按原图/多尺度/灰度二值化逐层尝试。
+        h, w = img.shape[:2]
+        pad = max(16, min(48, min(h, w) // 10))
+        padded = cv2.copyMakeBorder(img, pad, pad, pad, pad,
+                                    cv2.BORDER_CONSTANT, value=(255, 255, 255))
+
+        candidates = [padded, img]
+        max_dim = max(h, w)
+        if max_dim > 1200:
+            f = 900.0 / max_dim
+            candidates.append(cv2.resize(padded, None, fx=f, fy=f,
+                                         interpolation=cv2.INTER_AREA))
+        elif max_dim < 500:
+            candidates.append(cv2.resize(padded, None, fx=1.8, fy=1.8,
+                                         interpolation=cv2.INTER_CUBIC))
+
+        for cand in candidates:
+            found = _decode(cand)
             if found:
                 return found
-    except Exception:                      # noqa: BLE001
-        pass
+
+        # 再来一轮：灰度 + Otsu / 自适应阈值，屏幕反光/低对比度/暗色主题截图更容易出码
+        try:
+            gray = cv2.cvtColor(padded, cv2.COLOR_BGR2GRAY)
+            _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            found = _decode(otsu)
+            if found:
+                return found
+            for block in (31, 51):
+                th = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                           cv2.THRESH_BINARY, block, 7)
+                found = _decode(th)
+                if found:
+                    return found
+        except Exception:                  # noqa: BLE001
+            pass
+    except Exception:                      # noqa: BLE001  cv2 自己炸了也不能往上传
+        return []
     return []
+
+
+def decode_bytes(buf: bytes, scale: float = 1.0) -> list[str]:
+    """从一张 JPEG/PNG 字节流里解出所有二维码文本。
+
+    先走 OpenCV（桌面，识别率最高）；没有 cv2 或者 cv2 解不出，再交给安卓端
+    的 Java/ZXing。两条都不行返回空，由上层给"没有解码器"的提示 —— 绝不能让
+    取码这一步把签到流程整个打断。
+    """
+    if not buf:
+        return []
+    found = _decode_cv2(buf, scale)
+    if found:
+        return found
+    try:
+        return _decode_android(buf)            # 非安卓上直接 []，不做任何 import
+    except Exception:                          # noqa: BLE001  兜底：绝不许往上抛
+        return []
 
 
 def _pick(codes: Iterable[str], hosts: tuple) -> list[str]:

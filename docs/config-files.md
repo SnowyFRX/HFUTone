@@ -1,0 +1,76 @@
+# `.config/` 里有什么
+
+程序自己生成的运行目录，默认在安装目录旁的 `.config/`（安卓在应用私有目录）。
+**这里全是使用者本人的东西，发布物里绝不许出现。**
+
+| 文件 | 谁在写 | 内容 | 敏感度 | 删了会怎样 |
+|---|---|---|---|---|
+| `ykt.json` | `yktcore.Store` | 登录态 + 用户 + 签到标记（见下） | 高 | 相当于退出登录，要重新登 |
+| `ykt-cookie.txt` | `Store.save_cookie` | web 身份的 `sessionid` 明文（旧版兼容读取） | **最高** | `ykt.json` 里同一份还在；两个都删才真退出 |
+| `cx.json` | `cxapi` | 学习通 cookie 与用户标识，DPAPI 加密 | 高 | 学习通要重登 |
+| `session.json` | `hfutlive` | 校园直播会话缓存 | 中 | 下次看直播重新握手 |
+| `courses.json` | `server` | 课表缓存 | 中（含课程名、教师） | 重新拉一次 |
+| `settings.json` | `server.read/write_settings` | 界面设置（见下） | 低（含坐标，会暴露位置） | 回默认值 |
+| `update.json` | `updater` | 上次检查更新的时间与结果（TTL 30 分钟） | 低 | 下次重新查 |
+| `logs/ykt-YYYYMMDD.log` | `yktcore.log` | 每天一个文件，接口路径与截断后的响应 | 中 | 7 天后自动清理 |
+| `bin/` | `yktcore` | 解压出来的 curl | 低 | 自动重建 |
+| `.do-not-ship` | `yktcore` | 打包守卫的标记文件 | — | **别删**：`release_check.py` 见到它直接判非法 |
+
+## `ykt.json` 字段
+
+| 键 | 类型 | 说明 |
+|---|---|---|
+| `cookie` | string | **web 身份**凭据；`enc:` 前缀 = DPAPI 加密后的 base64 |
+| `app_cookie` | string | **App 身份**凭据，同样 `enc:` |
+| `app_identity` | bool | 是否按 App 身份发请求（决定 `x-client` 头） |
+| `user` | object | `{userId, name, school, avatar}`，明文，只用于界面显示 |
+| `checked` | object | 手动标记的已签到：`{lessonId: "MM-DD HH:MM"}` |
+
+两套凭据分开存是硬规则：早先 App 登录覆盖了 web 身份，`on-lesson` 连浏览器头都回 `50000`。
+**合并这两个键会复现已修过的 bug。**
+
+## `settings.json` 字段
+
+结构由 `web/server.py` 的 `DEFAULT_SETTINGS` 决定；前端没给的键一律回默认。
+
+```
+autoPlay: bool                         打开就播
+streams: {teacher, student, ppt}       三路直播各开不开（安卓端忽略）
+ppt: {fps: 20, quality: 4}             课件推流参数
+ykt: {signMode: app|scan|both,         app = 只走 App 头（主形态）
+      autoSign: bool}                  scan = 交给 /api/v3/app/scan 解析二维码
+cx: {location: {address, lat, lng},    位置签到的「当前地点」（旧字段，仍双写）
+     locations: [{id, name, address, lat, lng}],  地点档案，最多 20 条
+     locationId: '...',                 当前默认地点 id（指向 locations）
+     locationMemory: {courseId: {...}}, 课程记忆，最多 200 条，签到成功自动积累
+     probeWarnKm: 5,                   三角定位提示线（公里）：超过只提醒，不禁止探测
+     mapKey: '',                       腾讯地图 WebService key（用户自配）
+     mapCity: '合肥',                  地名搜索的城市（腾讯 boundary 必填）
+     primaryId: '',                    主地点（指向 locations 的 id）
+     secondaryId: '',                  次地点；定位点离主地点超过 placeSwitchKm 才用
+     placeSwitchKm: 10,                切次地点的距离阈值（公里）
+     extraCourses: [{courseId, classId, cpi, name}],
+     autoScan: bool,                  开着时定时刷新签到列表
+     autoSign: bool}                  后端守护自动提交（默认关）
+autoSign: {pollIntervalSec, webhookUrl} 兜底轮询间隔与推送地址
+```
+
+契约提醒：
+- `cx.location.address` 是**老师看到的那行字**，写什么就显示什么。
+- `pollIntervalSec` 最小 60，IM 离线时会被压到 45（`autosign.IM_OFFLINE_FALLBACK_SEC`）。
+- 加字段时同步三处：`DEFAULT_SETTINGS`、`read_settings` 的校验、前端 `web/ppt.js` 的读写。
+
+## 备份与迁移
+
+只迁 `settings.json` 与 `ykt.json`/`cx.json`（换机要重新登录，DPAPI 绑机器）。
+`logs/`、`bin/`、`update.json` 都不用带。
+
+## 检查有没有把这些带进发布物
+
+```bash
+python tools/release_check.py --dir dist/HFUTone      # 打包前预检
+python tools/release_check.py --zip HFUTone-*.zip     # 产物层复检
+```
+
+判据是三层：路径（`.config/`、`logs/`、`*.log`）、标记（`.do-not-ship`）、
+内容（`sessionid=`、`app_cookie`、`"token": "..."`）。命中即退出码 1，别赌。

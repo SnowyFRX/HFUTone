@@ -13,6 +13,7 @@ import sys
 import subprocess
 import threading
 import time
+import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -39,6 +40,7 @@ import yktapplogin                                                  # noqa: E402
 import yktqr                                                        # noqa: E402
 import autosign                                                     # noqa: E402
 import updater                                                      # noqa: E402
+import diag                                                         # noqa: E402
 
 PPT_RELAY = hfutplay.RELAY                       # PPT 抽帧转发（一路）
 
@@ -112,6 +114,24 @@ DEFAULT_SETTINGS = {
     # 所以 App 身份就是主形态，"先扫码再 App 头对照"除了多一次失败请求没意义。
     'ykt': {'signMode': 'app', 'autoSign': False},
     'cx': {'location': {'address': '', 'lat': 0.0, 'lng': 0.0},
+            # 多地点：每条形如 {id, name, address, lat, lng}。location 是「当前默认」
+            # 的镜像，保留它是为了旧版前端与 cxsign 只认一组坐标的读取路径不炸。
+            'locations': [],
+            'locationId': '',
+            # 课程记忆：{courseId: {address, lat, lng, at}}。第一次签成功就记住，
+            # 之后同一门课直接命中，不再问人。
+            'locationMemory': {},
+            # 三角定位的距离提示线（公里）：超过只提醒「可能跨校区」，不禁止探测
+            'probeWarnKm': 5.0,
+            # 腾讯地图 WebService key（用户自配）：地名搜索 + 坐标逆解析
+            'mapKey': '',
+            # 地名搜索必须带城市（腾讯 boundary 必填）
+            'mapCity': '合肥',
+            # 主 / 次两个主要地点（指向 locations 的 id）
+            'primaryId': '',
+            'secondaryId': '',
+            # 定位点离主地点超过多少公里就切次地点
+            'placeSwitchKm': 10.0,
             'extraCourses': [],
             # 自动刷新签到信息：程序开着时定时扫一遍（两端都支持）
             'autoScan': True,
@@ -163,6 +183,57 @@ def _clean_extra_courses(items) -> list:
             'cpi': str(it.get('cpi') or '').strip(),
             'name': str(it.get('name') or '').strip(),
         })
+    return out
+
+
+def _clean_locations(items) -> list:
+    """地点档案：[{id, name, address, lat, lng}]，最多 20 条，id 去重。
+
+    这是「校园地点库」：用户把常去的教学楼都录进来，签到失败时逐个试，
+    比让程序盲猜坐标稳得多。
+    """
+    out, seen = [], set()
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        address = str(it.get('address') or '').strip()[:120]
+        lat = _clamp(it.get('lat'), -90, 90)
+        lng = _clamp(it.get('lng'), -180, 180)
+        if not address and not lat and not lng:
+            continue
+        lid = str(it.get('id') or '').strip()[:40] or ('p%d' % (len(out) + 1))
+        if lid in seen:
+            continue
+        seen.add(lid)
+        out.append({
+            'id': lid,
+            'name': str(it.get('name') or '').strip()[:40] or '未命名地点',
+            'address': address, 'lat': lat, 'lng': lng,
+        })
+        if len(out) >= 20:
+            break
+    return out
+
+
+def _clean_location_memory(raw) -> dict:
+    """课程记忆：{courseId: {address, lat, lng, at}}，最多 200 条。"""
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for key, val in raw.items():
+        if not isinstance(val, dict):
+            continue
+        k = str(key or '').strip()[:48]
+        if not k:
+            continue
+        out[k] = {
+            'address': str(val.get('address') or '').strip()[:120],
+            'lat': _clamp(val.get('lat'), -90, 90),
+            'lng': _clamp(val.get('lng'), -180, 180),
+            'at': str(val.get('at') or '').strip()[:20],
+        }
+        if len(out) >= 200:
+            break
     return out
 
 
@@ -227,6 +298,33 @@ def read_settings() -> dict:
                 blob['cx']['autoScan'] = cx['autoScan']
             if isinstance(cx.get('autoSign'), bool):
                 blob['cx']['autoSign'] = cx['autoSign']
+            blob['cx']['locations'] = _clean_locations(cx.get('locations'))
+            blob['cx']['locationMemory'] = _clean_location_memory(cx.get('locationMemory'))
+            lid = str(cx.get('locationId') or '').strip()
+            if lid:
+                blob['cx']['locationId'] = lid
+            if cx.get('probeWarnKm') is not None:
+                blob['cx']['probeWarnKm'] = _clamp(cx.get('probeWarnKm'), 1, 100)
+            for k in ('mapKey', 'mapCity', 'primaryId', 'secondaryId'):
+                if isinstance(cx.get(k), str):
+                    blob['cx'][k] = cx[k].strip()[:120]
+            if cx.get('placeSwitchKm') is not None:
+                blob['cx']['placeSwitchKm'] = _clamp(cx.get('placeSwitchKm'), 1, 200)
+    # 旧配置只有一组 location：迁移成一条地点档案，多地点从第一版起就有内容
+    cx_blob = blob['cx']
+    if not cx_blob['locations']:
+        loc0 = cx_blob['location']
+        if loc0.get('address') or loc0.get('lat') or loc0.get('lng'):
+            cx_blob['locations'] = [{
+                'id': 'default', 'name': '默认地点',
+                'address': loc0.get('address') or '',
+                'lat': loc0.get('lat') or 0.0,
+                'lng': loc0.get('lng') or 0.0,
+            }]
+            cx_blob['locationId'] = 'default'
+    ids = [x['id'] for x in cx_blob['locations']]
+    if ids and cx_blob['locationId'] not in ids:
+        cx_blob['locationId'] = ids[0]
     return blob
 
 
@@ -342,6 +440,44 @@ def write_settings(patch: dict) -> dict:
             cfg['cx']['autoScan'] = cx['autoScan']
         if isinstance(cx.get('autoSign'), bool):
             cfg['cx']['autoSign'] = cx['autoSign']
+        if isinstance(cx.get('locations'), list):
+            cfg['cx']['locations'] = _clean_locations(cx['locations'])
+        lid = str(cx.get('locationId') or '').strip()
+        if lid:
+            ids = [x['id'] for x in cfg['cx']['locations']]
+            if lid in ids:
+                cfg['cx']['locationId'] = lid
+        if cx.get('probeWarnKm') is not None:
+            cfg['cx']['probeWarnKm'] = _clamp(cx.get('probeWarnKm'), 1, 100)
+        for k in ('mapKey', 'mapCity', 'primaryId', 'secondaryId'):
+            if isinstance(cx.get(k), str):
+                cfg['cx'][k] = cx[k].strip()[:120]
+        if cx.get('placeSwitchKm') is not None:
+            cfg['cx']['placeSwitchKm'] = _clamp(cx.get('placeSwitchKm'), 1, 200)
+        mem = cx.get('locationMemory')
+        if isinstance(mem, dict):
+            cur = cfg['cx']['locationMemory']
+            cur.update(_clean_location_memory(mem))
+            if len(cur) > 200:
+                for k in list(cur.keys())[:-200]:
+                    cur.pop(k, None)
+        # 让 location 始终等于当前默认地点：旧 UI 改 location、新 UI 改
+        # locations/locationId，两条路最后都落到同一个状态。
+        if cfg['cx']['locations']:
+            if isinstance(loc, dict):
+                for it in cfg['cx']['locations']:
+                    if it['id'] == cfg['cx']['locationId']:
+                        it['address'] = cfg['cx']['location']['address']
+                        it['lat'] = cfg['cx']['location']['lat']
+                        it['lng'] = cfg['cx']['location']['lng']
+                        break
+            else:
+                for it in cfg['cx']['locations']:
+                    if it['id'] == cfg['cx']['locationId']:
+                        cfg['cx']['location'] = {'address': it['address'],
+                                                 'lat': it['lat'],
+                                                 'lng': it['lng']}
+                        break
     try:
         CRED_DIR.mkdir(parents=True, exist_ok=True)
         SETTINGS_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), 'utf-8')
@@ -978,8 +1114,14 @@ class CxState:
 
         每次扫描/签到前调一次，这样在设置里改完坐标不用重启就生效。
         """
-        loc = read_settings()['cx']['location']
-        self.signer.default_location = dict(loc or {})
+        cx_cfg = read_settings()['cx']
+        self.signer.default_location = dict(cx_cfg['location'] or {})
+        self.signer.probe_warn_km = float(cx_cfg.get('probeWarnKm') or 5.0)
+        self.signer.map_key = str(cx_cfg.get('mapKey') or '')
+        self.signer.place_switch_km = float(cx_cfg.get('placeSwitchKm') or 10.0)
+        by_id = {x['id']: x for x in (cx_cfg.get('locations') or [])}
+        self.signer.primary_location = dict(by_id.get(cx_cfg.get('primaryId')) or {})
+        self.signer.secondary_location = dict(by_id.get(cx_cfg.get('secondaryId')) or {})
 
     def sync_extra_courses(self) -> None:
         """把设置里的手动加课灌给签到器（课程中心没收录的课，如商益学）。"""
@@ -1228,6 +1370,44 @@ class Handler(BaseHTTPRequestHandler):
                         'profile': CX.signer.profile() if CX.logged_in else {}})
             return
 
+        if path == '/api/cx/place/search':
+            # 设置页「输入地名找坐标」：腾讯 WebService 搜索，key 用用户自己配的
+            kw = one('kw').strip()
+            if not kw:
+                self._json({'ok': False, 'error': '要关键词'})
+                return
+            key = str(read_settings()['cx'].get('mapKey') or '')
+            if not key:
+                self._json({'ok': False, 'error': '先到设置里填腾讯地图 key'})
+                return
+            try:
+                import cxgeo
+                items, err = cxgeo.search(kw, key, region=city)
+            except Exception as e:                   # noqa: BLE001
+                self._json({'ok': False, 'error': friendly_error(e)})
+                return
+            self._json({'ok': False, 'error': err} if err
+                       else {'ok': True, 'places': items})
+            return
+
+        if path == '/api/cx/place/suggest':
+            # 设置页输入框的联想：边打字边给候选，走腾讯 suggestion 接口
+            kw = one('kw').strip()
+            key = str(read_settings()['cx'].get('mapKey') or '')
+            city = one('city') or str(read_settings()['cx'].get('mapCity') or '')
+            if not kw:
+                self._json({'ok': True, 'places': []})
+                return
+            try:
+                import cxgeo
+                items, err = cxgeo.suggest(kw, key, region=one('city'), limit=6)
+            except Exception as e:                   # noqa: BLE001
+                self._json({'ok': False, 'error': friendly_error(e), 'places': []})
+                return
+            self._json({'ok': False, 'error': err, 'places': []} if err
+                       else {'ok': True, 'places': items})
+            return
+
         if path == '/api/cx/scan':
             # 只读地扫一遍课程活动。放 GET 是因为它不改服务端状态。
             self._json(CX.scan(force=(one('force') != '0')))
@@ -1328,6 +1508,15 @@ class Handler(BaseHTTPRequestHandler):
                             qr_note = 'ok'
                 else:
                     qr_note = grab.get('note') or '画面里没找到二维码'
+            # 第一层：这门课签过的坐标直接用（前端不必每次传）
+            mem = {}
+            try:
+                mem = (read_settings()['cx'].get('locationMemory') or {}).get(
+                    str(item.get('courseId') or '')) or {}
+            except Exception:                        # noqa: BLE001
+                mem = {}
+            body_lat = _num(body.get('lat'))
+            body_lng = _num(body.get('lng'))
             try:
                 CX.sync_location()
                 res = CX.signer.sign(
@@ -1335,15 +1524,27 @@ class Handler(BaseHTTPRequestHandler):
                     pattern=str(body.get('pattern') or ''),
                     code=code_arg,
                     enc=enc_arg,
-                    address=str(body.get('address') or ''),
-                    lat=_num(body.get('lat')), lng=_num(body.get('lng')),
+                    address=str(body.get('address') or mem.get('address') or ''),
+                    lat=body_lat if body_lat is not None else mem.get('lat'),
+                    lng=body_lng if body_lng is not None else mem.get('lng'),
                     validate=str(body.get('validate') or ''),
                     photo_path=str(body.get('photo') or ''),
                     with_face=bool(body.get('face')),
+                    # 三角定位会连发好几条签到记录，默认关；用户点「自动定位」才传 true
+                    probe=body.get('probe') is not False,   # 没传就是自动探测
                 )
             except Exception as e:                   # noqa: BLE001
                 self._json({'ok': False, 'error': friendly_error(e)})
                 return
+            # 签成功就把这次用的坐标记到课程名下，下次第一层直接命中
+            if res.get('ok') and res.get('usedLocation'):
+                key = str(item.get('courseId') or '')
+                if key:
+                    try:
+                        write_settings({'cx': {'locationMemory': {
+                            key: dict(res['usedLocation'])}}})
+                    except Exception:                # noqa: BLE001
+                        pass
             if qr_note:
                 res['qrNote'] = qr_note
                 res['autoQr'] = (qr_note == 'ok')
@@ -1457,7 +1658,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'ok': False, 'error': '没有图片'})
                 return
             if not yktqr.decoder_available():
-                self._json({'ok': False, 'error': '本机缺少图片二维码解码库（请安装 opencv-python-headless）'})
+                self._json({'ok': False,
+                            'error': '这台设备上没有可用的二维码解码器'
+                                     '（桌面需要 opencv-python-headless，安卓随包自带）'})
                 return
             codes = yktqr.decode_bytes(raw)
             cx_codes = yktqr.pick_cx(codes)
@@ -1958,9 +2161,34 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'ok': True, 'settings': read_settings()})
             return
         if path == '/api/update/check':
-            # force=1 是用户手动点「检查更新」，否则走 6 小时缓存
+            # force=1 是用户手动点「检查更新」，否则走 30 分钟缓存
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             self._json(updater.check(HERE, force='1' in (qs.get('force') or [])))
+            return
+        if path == '/api/diag/text':
+            # 不落盘，直接把报告给页面：安卓上 Android/data 不好找，
+            # 显示出来让用户复制更实际。
+            try:
+                text = diag.build_report(HERE)
+                self._json({'ok': True, 'text': text,
+                            'bytes': len(text.encode('utf-8'))})
+            except Exception as e:                   # noqa: BLE001
+                self._json({'ok': False, 'error': friendly_error(e)})
+            return
+
+        if path == '/api/diag/export':
+            # 诊断包：版本、平台、守护状态、最近日志落成一个文本文件，内容已
+            # 脱敏。出问题时让用户自己导出、自己发，不用再靠复述「点一下就崩了」。
+            try:
+                out = diag.export(HERE)
+                size = 0
+                try:
+                    size = out.stat().st_size
+                except OSError:
+                    pass
+                self._json({'ok': True, 'path': str(out), 'bytes': size})
+            except Exception as exc:                 # noqa: BLE001
+                self._json({'ok': False, 'error': str(exc)[:200] or '导出失败'})
             return
         if path == '/api/autosign/state':
             self._json(AUTOSIGN.status_payload())
@@ -2259,6 +2487,58 @@ class Handler(BaseHTTPRequestHandler):
         self._json({'error': 'unknown endpoint'}, 404)
 
 
+def _install_crash_hooks() -> None:
+    """未捕获异常落进日志。
+
+    安卓上进程被系统杀掉什么都留不下，桌面窗口版又没有控制台；没有这段，一次
+    崩溃在日志里就是零记录（CrashHandler 只管 Java 那一半）。
+    """
+    if getattr(_install_crash_hooks, 'done', False):
+        return
+    _install_crash_hooks.done = True
+
+    def _write(tag: str, exc_type, exc, tb) -> None:
+        try:
+            text = ''.join(traceback.format_exception(exc_type, exc, tb)).rstrip()
+            yktcore.log('[崩溃] %s\n%s' % (tag, text))
+        except Exception:                            # noqa: BLE001
+            pass
+
+    def _hook(exc_type, exc, tb):
+        _write('未捕获异常（主线程）pid=%d' % os.getpid(), exc_type, exc, tb)
+
+    def _thread_hook(args):
+        name = getattr(getattr(args, 'thread', None), 'name', '?')
+        _write('未捕获异常（线程 %s）pid=%d' % (name, os.getpid()),
+               args.exc_type, args.exc_value, args.exc_traceback)
+
+    try:
+        sys.excepthook = _hook
+    except Exception:                                # noqa: BLE001
+        pass
+    try:
+        threading.excepthook = _thread_hook
+    except Exception:                                # noqa: BLE001
+        pass
+
+
+def startup_housekeeping() -> None:
+    """真正进入服务进程时跑一次：装崩溃钩子 + 清过期日志。
+
+    这段以前挂在模块加载处，于是 `import server` 也会删日志 —— 测试里那几次
+    import 把 .config/logs 下 7 天前的真实文件清掉了。钩子自身没有副作用，
+    留在模块级；清理由三个入口各自调：桌面 main()、app_qt.pyw、安卓 boot()。
+    """
+    if getattr(startup_housekeeping, 'done', False):
+        return
+    startup_housekeeping.done = True
+    _install_crash_hooks()
+    try:
+        yktcore.prune_logs()
+    except Exception:                                # noqa: BLE001
+        pass
+
+
 class LocalServer(ThreadingHTTPServer):
     """本地服务：端口必须独占。
 
@@ -2288,6 +2568,7 @@ def pick_port(preferred: int) -> int:
 
 
 def main():
+    startup_housekeeping()
     port = int(os.environ.get('HFUT_PORT') or 0) or pick_port(DEFAULT_PORT)
     srv = LocalServer(('127.0.0.1', port), Handler)
     YKT.start_monitor()
@@ -2307,6 +2588,9 @@ def main():
         pass
     finally:
         srv.server_close()
+
+
+_install_crash_hooks()
 
 
 if __name__ == '__main__':

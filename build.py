@@ -59,6 +59,19 @@ def _stamp_version() -> None:
     except (OSError, ValueError):
         pass
     now = datetime.datetime.now()
+    # 前端资源指纹：内容变了必须换 URL，否则安卓 WebView 会继续用缓存里的旧
+    # css/js —— 表现就是「新结构配旧样式」：设置页错位、列表点不动。
+    stamp = f'{now.year}.{now.month:02d}.{now.day:02d}.{now.hour:02d}{now.minute:02d}'
+    try:
+        idx = HERE / 'web' / 'index.html'
+        html = idx.read_text('utf-8')
+        fresh = re.sub(r'(\.(?:css|js))\?v=[^"]*',
+                       lambda m: m.group(1) + '?v=' + stamp, html)
+        if fresh != html:
+            idx.write_text(fresh, 'utf-8')
+            print(f'[指纹] index.html -> {stamp}')
+    except OSError:
+        pass
     quad = f'{now.year}, {now.month}, {now.day}, 1'
     dotted = f'{now.year}.{now.month:02d}.{now.day:02d}.1'
     VER_RC.parent.mkdir(parents=True, exist_ok=True)

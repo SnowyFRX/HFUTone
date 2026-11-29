@@ -37,6 +37,7 @@ def boot(config_dir: str, web_dir: str = '', port: int = 0) -> int:
             pass
 
     import server                                   # noqa: E402  必须在环境变量之后
+    server.startup_housekeeping()                   # 崩溃钩子 + 日志清理
 
     # 端口可能还被上一次进程的 socket 占着：Android 的 force-stop 不走 onDestroy，
     # 监听 socket 直到内核回收才释放，而桌面版的 LocalServer 又刻意不允许复用地址。

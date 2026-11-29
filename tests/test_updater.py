@@ -1,7 +1,10 @@
-"""updater 的自检：版本比较、三路降级、缓存命中。
+"""updater 的自检：版本比较、三路降级、缓存命中、不误报。
 
 不联网：所有请求都替换成假响应。真实可达性靠 build 后的手动检查，
 这里只保证逻辑正确。
+
+远端版本一律从本地 web/version.json 推出来（patch+1 / patch-1），不写死：
+以前写死过 1.5.0，本地升到 1.5.2 之后这条断言就恒假，而没人跑，烂了两版。
 """
 import json
 import sys
@@ -22,11 +25,56 @@ def check(cond, msg):
         print('  [FAIL]', msg)
 
 
+def bump(ver, delta=1):
+    """只动 patch 一位：1.5.2 +1 -> 1.5.3。不足三位补 0。"""
+    t = list(updater.ver_tuple(ver))
+    while len(t) < 3:
+        t.append(0)
+    t[2] = max(0, t[2] + delta)
+    return '.'.join(str(x) for x in t)
+
+
+def older_of(ver):
+    """造一个确定比 ver 小的版本，用来测 cdn 缓存滞后。"""
+    t = list(updater.ver_tuple(ver))
+    while len(t) < 3:
+        t.append(0)
+    if t[2] > 0:
+        t[2] -= 1
+    elif t[1] > 0:
+        t[1] -= 1
+        t[2] = 9
+    elif t[0] > 0:
+        t[0] -= 1
+        t[1] = 9
+        t[2] = 9
+    else:
+        return '0.0.0'
+    return '.'.join(str(x) for x in t)
+
+
 class Resp:
     def __init__(self, status=200, body=''):
         self.status = status
         self.body = body
 
+
+WEB = Path('web')
+version_file = WEB / 'version.json'
+LOCAL = ''
+try:
+    LOCAL = str(json.loads(version_file.read_text('utf-8')).get('version') or '')
+except (OSError, ValueError):
+    pass
+NEXT = bump(LOCAL, +1)
+OLDER = older_of(LOCAL)
+
+print('--- 0. 本地版本可读，且能造出上下两个版本 ---')
+check(bool(LOCAL), 'web/version.json 里有版本号（%s）' % (LOCAL or '空'))
+check(updater.ver_tuple(NEXT) > updater.ver_tuple(LOCAL),
+      '构造的下一版 %s 比本地新' % NEXT)
+check(updater.ver_tuple(OLDER) < updater.ver_tuple(LOCAL),
+      '构造的旧版 %s 比本地旧' % OLDER)
 
 print('--- 1. 版本比较按数字段，不按字符串 ---')
 check(updater.ver_tuple('v1.4.10') > updater.ver_tuple('1.4.4'), '1.4.10 > 1.4.4')
@@ -34,10 +82,9 @@ check(updater.ver_tuple('1.4.4') == updater.ver_tuple('v1.4.4'), 'v 前缀只剥
 check(updater.ver_tuple('1.4') < updater.ver_tuple('1.4.1'), '缺位补 0')
 check(updater.ver_tuple('') == (0,), '空串不炸')
 
-print('--- 2. 降级：jsdelivr 挂了走后面几路 ---')
+print('--- 2. 降级：jsdelivr 挂了走 atom ---')
 tmp = Path(tempfile.mkdtemp())
 updater.core.CONFIG_DIR = tmp
-(Path('web') / 'version.json').exists() or print('  [警告] 缺 web/version.json')
 
 calls = []
 
@@ -48,29 +95,69 @@ def fake(method, url, **kw):
         return Resp(0, '')                      # 主路挂掉
     if 'releases.atom' in url:                  # 备用路：atom feed
         return Resp(200, '<feed><entry><link href="https://github.com/SnowyFRX/'
-                         'HFUTone/releases/tag/v1.5.0"/></entry></feed>')
+                         'HFUTone/releases/tag/v%s"/></entry></feed>' % NEXT)
     return Resp(0, '')
 
 
 updater.core.request = fake
-out = updater.check(Path('web'), force=True)
+out = updater.check(WEB, force=True)
 check(out.get('ok') is True, '整体 ok')
 check(out.get('source') == 'atom', '降级到 atom（实际 %s）' % out.get('source'))
-check(out.get('hasNew') is True, '1.5.0 比本地新')
+check(out.get('hasNew') is True, '远端 %s 比本地 %s 新' % (NEXT, LOCAL))
+check(out.get('latest') == NEXT, 'latest 报的是远端那个版本')
 check('jsdelivr' in calls[0] and any('atom' in c for c in calls), '按顺序尝试')
 
-print('--- 3. 缓存：6 小时内不再请求 ---')
+print('--- 2b. 远端与本地同版本：不提示更新 ---')
+
+
+def same(*a, **k):
+    return Resp(200, '<feed><entry><link href="https://github.com/SnowyFRX/'
+                     'HFUTone/releases/tag/v%s"/></entry></feed>' % LOCAL)
+
+
+updater.core.request = same
+out = updater.check(WEB, force=True)
+check(out.get('ok') is True, '仍然 ok')
+check(out.get('hasNew') is False, '同版本不提示更新')
+check(out.get('latest') == LOCAL, 'latest 与本地一致')
+check(out.get('stale') is False, '不算 stale')
+
+print('--- 2c. 远端比本地旧（cdn 滞后）：不提示、也不倒退 ---')
+
+
+def older_src(*a, **k):
+    return Resp(200, json.dumps({'version': OLDER, 'release': 'https://x'}))
+
+
+updater.core.request = older_src
+out = updater.check(WEB, force=True)
+check(out.get('ok') is True, '仍然 ok')
+check(out.get('hasNew') is False, '旧版本不提示更新')
+check(out.get('latest') == LOCAL, 'latest 回落到本地 %s' % LOCAL)
+check(out.get('stale') is True, '标了 stale')
+
+print('--- 2d. 本地版本文件缺失：不误报 ---')
+empty = Path(tempfile.mkdtemp())
+out = updater.check(empty, force=True)
+check(out.get('ok') is False, '不给 ok')
+check(out.get('error') == '本地版本缺失', '错误文案可展示')
+check(out.get('hasNew') is not True, '不会报「有新版本」')
+
+print('--- 3. 缓存：TTL 内不再请求 ---')
 calls.clear()
-again = updater.check(Path('web'), force=False)
+updater.core.request = fake
+updater.check(WEB, force=True)                  # 先写一份缓存
+calls.clear()
+again = updater.check(WEB, force=False)
 check(again.get('cached') is True, '第二次命中缓存')
 check(not calls, '缓存命中时没有发请求')
-forced = updater.check(Path('web'), force=True)
+forced = updater.check(WEB, force=True)
 check(forced.get('cached') is False, 'force=True 绕过缓存')
 
 print('--- 3b. 装上新版后，旧缓存必须失效 ---')
-import tempfile as _tf
-fake = Path(_tf.mkdtemp())
-(fake / 'version.json').write_text(json.dumps({'version': '1.4.4', 'code': 0}), 'utf-8')
+fake_dir = Path(tempfile.mkdtemp())
+(fake_dir / 'version.json').write_text(
+    json.dumps({'version': '1.4.4', 'code': 0}), 'utf-8')
 
 
 def _src(*a, **k):
@@ -78,12 +165,14 @@ def _src(*a, **k):
 
 
 updater.core.request = _src
-old = updater.check(fake, force=False)
+old = updater.check(fake_dir, force=False)
 check(old.get('hasNew') is True, '本地 1.4.4 时判定有新版本')
-(fake / 'version.json').write_text(json.dumps({'version': '1.4.6', 'code': 0}), 'utf-8')
-newer = updater.check(fake, force=False)
+(fake_dir / 'version.json').write_text(
+    json.dumps({'version': '1.4.6', 'code': 0}), 'utf-8')
+newer = updater.check(fake_dir, force=False)
 check(newer.get('cached') is False, '当前版本变了，缓存不命中')
 check(newer.get('hasNew') is False, '本地 1.4.6 不再提示 1.4.5')
+check(newer.get('latest') == '1.4.6', 'latest 不倒退到 1.4.5')
 
 print('--- 4. 三路全挂：返回 ok=False 而不是抛异常 ---')
 updater.core.request = lambda *a, **k: Resp(0, '')
@@ -94,7 +183,7 @@ def boom(*a, **k):
 
 
 updater.core.request = boom
-bad = updater.check(Path('web'), force=True)
+bad = updater.check(WEB, force=True)
 check(bad.get('ok') is False, '全挂时 ok=False')
 check(bad.get('error') == '检查失败', '给出可展示的错误文案')
 

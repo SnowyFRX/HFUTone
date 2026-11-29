@@ -22,6 +22,7 @@ cxapi 只管「怎么发一个请求」，这里管「什么时候发、发哪�
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 import threading
@@ -173,6 +174,19 @@ class CxSigner:
         # 位置签到的默认坐标，由 server 从设置里灌进来。
         # 放在这里而不是让前端每次传：5 秒窗口里没人来得及输坐标。
         self.default_location: dict = {}
+        # 三角定位的提示线（公里）：超过只提示「可能跨校区」，不禁止探测
+        self.probe_warn_km = 5.0
+        # 腾讯地图 key（用户自己配）：地名搜索 + 坐标逆解析
+        self.map_key = ''
+        # 主/次两个主要地点，由 server 从设置灌入
+        self.primary_location: dict = {}
+        self.secondary_location: dict = {}
+        # 定位点离主地点超过这个距离，判定「老师不在主地点」，切次地点
+        self.place_switch_km = 10.0
+        # 本地已签记录：activeId -> 时间戳。attend_info 有时回 0（接口延迟、
+        # 换头），不能因此把刚签上的显示成「未签 / 已结束」。
+        self._local_signed: dict = {}
+        self._load_local_signed()
         # 手动加课：课程中心没收录但老师在上课的课（如商益学）。
         # 由 server 从设置灌进来，scan 时和 backclazzdata 的课合并。
         self.extra_courses: list[dict] = []
@@ -182,6 +196,57 @@ class CxSigner:
         self._dead_chat_ids: set[str] = set()
 
     # -- 账号 --------------------------------------------------------------
+
+    def _signed_file(self):
+        return core.CONFIG_DIR / 'cx-signed.json'
+
+    def _load_local_signed(self) -> None:
+        try:
+            raw = json.loads(self._signed_file().read_text('utf-8'))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        cutoff = time.time() - 30 * 86400
+        for k, v in raw.items():
+            try:
+                ts = float(v)
+            except (TypeError, ValueError):
+                continue
+            if ts >= cutoff:
+                self._local_signed[str(k)] = ts
+
+    def _save_local_signed(self) -> None:
+        try:
+            cutoff = time.time() - 30 * 86400
+            keep = {k: v for k, v in self._local_signed.items() if v >= cutoff}
+            if len(keep) > 200:
+                keep = dict(sorted(keep.items(), key=lambda kv: kv[1])[-200:])
+            self._local_signed = keep
+            self._signed_file().write_text(
+                json.dumps(keep, ensure_ascii=False), 'utf-8')
+        except OSError:
+            pass
+
+    def _mark_local_signed(self, aid: str) -> None:
+        if not aid:
+            return
+        self._local_signed[aid] = time.time()
+        self._save_local_signed()
+
+    def is_local_signed(self, aid: str) -> bool:
+        return bool(aid) and aid in self._local_signed
+
+    def _note_probe(self, notes: dict, meters: float, probe: bool) -> None:
+        """给前端留纸条：能不能探测、距离要不要提醒。
+
+        第三层（三角定位）不该被距离一刀切掉 —— 手动点的人自己承担代价，
+        超过提示线只是提醒「可能不是这个校区」。
+        """
+        if probe:
+            return
+        notes['probeAvailable'] = True
+        notes['probeHint'] = '自动定位没成功；换个地点，或直接填坐标'
 
     @property
     def ready(self) -> bool:
@@ -477,6 +542,14 @@ class CxSigner:
         if sign_type == 'location' and not has_loc and status == 0 and '位置' not in missing:
             missing.append('位置')
 
+        # attend_info 回 0 但本地刚签成功：只在「活动已结束」或「状态没拿到」
+        # 这两种情况下用本地记录兜底。进行中且服务端明确回 0 时仍然信服务端，
+        # 免得把一次真失败说成已签。
+        local_signed = self.is_local_signed(aid)
+        attend_missing = not attend
+        eff_status = 1 if (status == 0 and local_signed
+                           and (expired or attend_missing)) else status
+
         return {
             'activeId': aid,
             'courseId': course['courseId'],
@@ -489,9 +562,10 @@ class CxSigner:
             'startTime': act['startTime'],
             'endTime': end_ts,
             'signType': sign_type,
-            'status': status,
-            'statusText': cx.STATUS_TEXT.get(status, '未签到' if status == 0 else ''),
-            'signed': status != 0,
+            'status': eff_status,
+            'statusText': cx.STATUS_TEXT.get(
+                eff_status, '未签到' if eff_status == 0 else ''),
+            'signed': eff_status != 0,
             # 要验证码的不算「能自动」：验证码是人机环节，一键自动签不了，
             # 放进 canAuto 只会让一键签到每次多一条必然失败，没意义。
             'canAuto': can_auto,
@@ -509,7 +583,8 @@ class CxSigner:
     def sign(self, item: dict, *, pattern: str = '', code: str = '',
              enc: str = '', address: str = '', lat: float | None = None,
              lng: float | None = None, validate: str = '',
-             photo_path: str = '', with_face: bool = False) -> dict:
+             photo_path: str = '', with_face: bool = False,
+             probe: bool = True) -> dict:
         """签一个。item 是 scan() 里那一项，缺什么就传什么。
 
         返回 {ok, status, detail, needs}：
@@ -531,7 +606,8 @@ class CxSigner:
             self._signing.add(aid)
         try:
             return self._do_sign(item, st, aid, cid, url, pattern, code, enc,
-                                 address, lat, lng, validate, photo_path, with_face)
+                                 address, lat, lng, validate, photo_path, with_face,
+                                 probe)
         finally:
             with self._lock:
                 self._signing.discard(aid)
@@ -613,9 +689,113 @@ class CxSigner:
             base_d = d2
         return ok, msg
 
+    @staticmethod
+    def _haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+        r = 6371.0
+        p1, p2 = math.radians(lat1), math.radians(lat2)
+        dp = p2 - p1
+        dl = math.radians(lng2 - lng1)
+        a = (math.sin(dp / 2) ** 2
+             + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2)
+        return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+
+    def _locate_only(self, la: float, ln: float, d0: float, submit_fn,
+                     offset: float = 0.01):
+        """只定位，不顺带把「探测点命中」当成功。
+
+        和 _calibrate_by_distance 的差别：那个一旦探测点进了范围就返回成功，
+        地址已经固定成旧的了；这里拿到坐标就返回，由调用方逆地理出新地址
+        再提交一次。
+        """
+        obs = [(la, ln, d0)]
+        hit = None
+        for plat, plng in ((la + offset, ln), (la, ln + offset)):
+            try:
+                pok, pmsg = submit_fn(plat, plng)
+            except Exception as exc:                     # noqa: BLE001
+                core.log(f'[学习通] 坐标探测失败：{exc}')
+                continue
+            if pok or '已签到' in str(pmsg or ''):
+                core.log(f'[学习通] 探测点直接命中：{plat:.6f},{plng:.6f}')
+                hit = (plat, plng)
+                break
+            d = _parse_meters(pmsg)
+            if d is None:
+                core.log('[学习通] 探测点没回距离，停止定位')
+                break
+            obs.append((plat, plng, d))
+        if hit:
+            return hit
+        pt = _solve_point(obs)
+        return (pt[0], pt[1]) if pt else None
+
+    def _reverse_addr(self, lat: float, lng: float) -> str:
+        """坐标 → 地址描述。没配 key 或地图服务挂了就沿用旧地址。"""
+        key = str(getattr(self, 'map_key', '') or '')
+        if not key:
+            return ''
+        try:
+            import cxgeo
+            info, err = cxgeo.reverse(lat, lng, key)
+        except Exception as exc:                         # noqa: BLE001
+            core.log(f'[学习通] 逆地理不可用：{exc}')
+            return ''
+        if err or not info:
+            if err:
+                core.log(f'[学习通] 逆地理失败：{err}')
+            return ''
+        return str(info.get('address') or info.get('short') or '').strip()
+
+    def _sign_location_auto(self, cid, aid, url, addr, la, ln, d0, item, submit,
+                            face_id: str = '', face_enc: str = '',
+                            validate: str = '', depth: int = 0):
+        """两层：主地点附近定位 → 逆地理 → 用新地址提交；离主地点太远才切次地点。
+
+        submit(lat, lng, addr) 由调用方闭包提供（带 validate / face）。
+        """
+        if depth > 1:
+            return False, f'两个主要地点都没命中（距签到点 {d0:.0f} 米）'
+
+        target = self._locate_only(la, ln, d0, lambda a, b: submit(a, b, addr))
+        if not target:
+            return False, f'坐标探测失败（距签到点 {d0:.0f} 米）'
+        t_lat, t_lng = target
+        new_addr = self._reverse_addr(t_lat, t_lng) or addr
+        item['_calibrated'] = {'lat': t_lat, 'lng': t_lng, 'address': new_addr}
+        ok, msg = submit(t_lat, t_lng, new_addr)
+        if ok or '已签到' in str(msg or ''):
+            return True, msg or '签到成功（坐标已自动校准）'
+
+        primary = self.primary_location or {}
+        sec = self.secondary_location or {}
+        switch_km = float(getattr(self, 'place_switch_km', 10.0) or 10.0)
+        far_from_primary = (
+            primary.get('lat') is not None
+            and self._haversine_km(t_lat, t_lng, float(primary['lat']),
+                                   float(primary['lng'])) > switch_km
+        )
+        if far_from_primary and sec.get('lat') is not None and sec.get('lng') is not None:
+            core.log('[学习通] 定位点不在主地点附近，切次地点重试')
+            s_addr = str(sec.get('address') or addr)
+            s_lat, s_lng = float(sec['lat']), float(sec['lng'])
+            ok2, msg2 = submit(s_lat, s_lng, s_addr)
+            if ok2 or '已签到' in str(msg2 or ''):
+                item['_calibrated'] = {'lat': s_lat, 'lng': s_lng, 'address': s_addr}
+                return True, msg2 or '签到成功（次地点）'
+            d2 = _parse_meters(msg2)
+            if d2 is not None and d2 > 0:
+                return self._sign_location_auto(
+                    cid, aid, url, s_addr, s_lat, s_lng, d2, item, submit,
+                    face_id=face_id, face_enc=face_enc, validate=validate,
+                    depth=depth + 1)
+        return False, msg
+
     def _do_sign(self, item, st, aid, cid, url, pattern, code, enc,
-                 address, lat, lng, validate, photo_path, with_face) -> dict:
+                 address, lat, lng, validate, photo_path, with_face,
+                 probe=False) -> dict:
         api = self.api
+        # 给前端的小纸条：能不能自动定位、为什么不行。不参与签到本身
+        notes: dict = {}
 
         # 人脸：needFace（openCheckFaceFlag=1）的活动不带就签不上。只对
         # location / qrcode 两类带，course_helper 的 normal.dart 也不带。
@@ -637,15 +817,21 @@ class CxSigner:
             except Exception as exc:                       # noqa: BLE001
                 core.log(f'[学习通] 人脸流程异常：{exc}')
 
-        # 位置：优先用调用方给的，其次用设置里配好的默认坐标
-        addr = address or ''
+        # 坐标来源：调用方传的（课程记忆/弹窗）> 主地点 > 次地点 > 默认地点（旧）。
+        # 地址跟着坐标来源走；都没有才用老师填的 locationText。
+        addr = (address or '').strip()
         la, ln = lat, lng
-        if not addr or la is None or ln is None:
-            d = self.default_location or {}
-            d_addr = str(d.get('address') or '')
-            d_lat, d_lng = d.get('lat'), d.get('lng')
-            if d_addr and d_lat is not None and d_lng is not None:
-                addr, la, ln = d_addr, float(d_lat), float(d_lng)
+        if la is None or ln is None:
+            for cand in (self.primary_location, self.secondary_location,
+                         self.default_location):
+                if (cand and cand.get('lat') is not None
+                        and cand.get('lng') is not None):
+                    la, ln = float(cand['lat']), float(cand['lng'])
+                    if not addr:
+                        addr = str(cand.get('address') or '')
+                    break
+        if not addr:
+            addr = str(item.get('place') or '').strip()
 
         try:
             if st == 'normal':
@@ -670,9 +856,11 @@ class CxSigner:
                 if not ok and la is not None and ln is not None:
                     d0 = _parse_meters(msg)
                     if d0 is not None and d0 > 0:
-                        ok, msg = self._calibrate_by_distance(
-                            cid, aid, url, addr or '校区', la, ln, d0, item,
-                            submit_fn=_sub_pat, validate=validate)
+                        self._note_probe(notes, d0, probe)
+                        if probe:
+                            ok, msg = self._calibrate_by_distance(
+                                cid, aid, url, addr or '校区', la, ln, d0, item,
+                                submit_fn=_sub_pat, validate=validate)
             elif st == 'code':
                 if not code:
                     return {'ok': False, 'status': 'need', 'detail': '要签到码',
@@ -687,26 +875,31 @@ class CxSigner:
                 if not ok and la is not None and ln is not None:
                     d0 = _parse_meters(msg)
                     if d0 is not None and d0 > 0:
-                        ok, msg = self._calibrate_by_distance(
-                            cid, aid, url, addr or '校区', la, ln, d0, item,
-                            submit_fn=_sub_code, validate=validate)
+                        self._note_probe(notes, d0, probe)
+                        if probe:
+                            ok, msg = self._calibrate_by_distance(
+                                cid, aid, url, addr or '校区', la, ln, d0, item,
+                                submit_fn=_sub_code, validate=validate)
             elif st == 'location':
                 if not addr or la is None or ln is None:
                     return {'ok': False, 'status': 'need',
                             'detail': '要位置', 'needs': ['位置']}
-                def _sub_loc(plat, plng):
-                    return api.sign_location(cid, aid, addr, plat, plng, url,
+
+                def _sub_loc(plat, plng, paddr=None):
+                    return api.sign_location(cid, aid, paddr or addr, plat, plng, url,
                                              validate=validate, face_id=face_id,
                                              face_enc=face_enc)
+
                 ok, msg = _sub_loc(la, ln)
-                # 失败且服务端给了距离：说明坐标只是不够准，用三次提交反推老师设的点。
                 if not ok:
                     d0 = _parse_meters(msg)
                     if d0 is not None and d0 > 0:
-                        ok, msg = self._calibrate_by_distance(
-                            cid, aid, url, addr, la, ln, d0, item,
-                            submit_fn=_sub_loc, validate=validate,
-                            face_id=face_id, face_enc=face_enc)
+                        self._note_probe(notes, d0, probe)
+                        if probe:
+                            ok, msg = self._sign_location_auto(
+                                cid, aid, url, addr, la, ln, d0, item, _sub_loc,
+                                face_id=face_id, face_enc=face_enc,
+                                validate=validate)
             elif st == 'qrcode':
                 if not enc:
                     return {'ok': False, 'status': 'need', 'detail': '要扫二维码',
@@ -738,7 +931,19 @@ class CxSigner:
 
         if ok:
             self._refresh_one(item)
-            return {'ok': True, 'status': 'signed', 'detail': '签到成功', 'needs': []}
+            self._mark_local_signed(aid)
+            out = {'ok': True, 'status': 'signed', 'detail': '签到成功', 'needs': []}
+            # 探测出来的坐标也要回给前端：按课程记下来，下次直接用
+            cal = item.get('_calibrated')
+            if cal:
+                out['calibrated'] = cal
+                la = cal.get('lat', la)
+                ln = cal.get('lng', ln)
+                addr = cal.get('address') or addr
+            if addr and la is not None and ln is not None:
+                out['usedLocation'] = {'address': addr, 'lat': la, 'lng': ln}
+            out.update(notes)
+            return out
 
         # 要验证码：回执是 validate_<enc2>
         if msg.startswith('validate'):
@@ -749,6 +954,7 @@ class CxSigner:
             cal = item.get('_calibrated')
             if cal:
                 out['calibrated'] = cal
+            out.update(notes)
             return out
         if 'errorlocation' in str(msg or '').lower():
             if la is None or ln is None:
@@ -757,7 +963,12 @@ class CxSigner:
             dm = _parse_meters(msg)
             if dm is not None:
                 msg = f'位置不在签到范围内（距教师指定点 {dm:.1f} 米）'
-        return {'ok': False, 'status': 'failed', 'detail': msg, 'needs': []}
+                self._note_probe(notes, dm, probe)
+        out = {'ok': False, 'status': 'failed', 'detail': msg, 'needs': [], **notes}
+        cal = item.get('_calibrated')
+        if cal:
+            out['calibrated'] = cal
+        return out
 
     def _refresh_one(self, item: dict) -> None:
         """签完把这一条的状态就地更新，前端不用等下一轮扫描。"""
@@ -830,11 +1041,41 @@ class CxSigner:
             return {}, '签到码缺 id 或 enc'
 
         expired = False
+        fresh_enc = ''
+        detail: dict = {}
         try:
             detail = self.api.sign_detail(aid, code)
+            # 只记字段名，不记值：用来判断服务端有没有回「当前有效 enc」
+            core.log(f'[学习通] signDetail 字段 {sorted(detail.keys())}')
+            cfg = detail.get('configJson')
+            cfg_keys: list = []
+            if isinstance(cfg, dict):
+                cfg_keys = sorted(cfg.keys())
+            elif isinstance(cfg, str) and cfg.strip():
+                try:
+                    obj = json.loads(cfg)
+                    if isinstance(obj, dict):
+                        cfg_keys = sorted(obj.keys())
+                except ValueError:
+                    pass
+            if cfg_keys:
+                core.log(f'[学习通] configJson 字段 {cfg_keys}')
+            core.log('[学习通] signDetail ifRefreshEwm=%s'
+                     % detail.get('ifRefreshEwm'))
+            # signDetail 没有 enc 字段，但 url 往往就是「当前」的签到链接，
+            # 里面带 enc。拿它去提交，过期的图也能签。
+            raw_url = str(detail.get('url') or '')
+            if raw_url:
+                q2 = urllib.parse.parse_qs(urllib.parse.urlparse(raw_url).query)
+                fresh_enc = str((q2.get('enc') or [''])[0] or '')
+                core.log('[学习通] signDetail.url %s enc'
+                         % ('带' if fresh_enc else '没带'))
+            else:
+                core.log('[学习通] signDetail 没有 url')
             server_code = str(detail.get('signCode') or '')
             expired = bool(server_code and code and code != server_code)
         except Exception as exc:                           # noqa: BLE001
             core.log(f'[学习通] 签到码复核失败（不影响提交）：{exc}')
-        return {'activeId': aid, 'enc': enc, 'code': code,
-                'expired': expired}, ''
+        # 优先用服务端给的当前 enc；拿不到才退回图里的
+        return {'activeId': aid, 'enc': fresh_enc or enc, 'code': code,
+                'expired': expired, 'fresh': bool(fresh_enc)}, ''

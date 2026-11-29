@@ -46,3 +46,6 @@ assets/user-path-backup.txt
 .tmp-*
 *.token
 *.tmp
+
+# 本地导出的诊断包，别提交
+hfutone-diag-*.txt

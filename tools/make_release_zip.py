@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -121,7 +122,20 @@ def main() -> int:
     ap.add_argument('--src', default=str(HERE / 'dist' / 'HFUTone'))
     ap.add_argument('--out', default=str(HERE / f'HFUTone-{version()}-win64.zip'))
     ap.add_argument('--root', default=None, help='zip 内的顶层目录名，默认取源目录名')
+    ap.add_argument('--skip-checks', action='store_true',
+                    help='跳过发布前自检（只在本机试包时用，发版别加）')
     args = ap.parse_args()
+    # 闸门：自检没过就不许打包。1.5.1 那次「装上就崩」是发完才知道的，
+    # 这类回归应该死在打包这一步，而不是死在用户手机上。
+    if not args.skip_checks:
+        gate = subprocess.call(
+            [sys.executable, str(HERE / 'tools' / 'check_all.py'), '--quiet'],
+            cwd=str(HERE),
+        )
+        if gate != 0:
+            print('[闸门] tests/ 自检没过，停止打包。确需跳过加 --skip-checks',
+                  file=sys.stderr)
+            return gate
     return build(Path(args.src), Path(args.out), args.root)
 
 

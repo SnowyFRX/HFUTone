@@ -1354,3 +1354,163 @@ button.play {
   opacity: 1;
 }
 .row.live-now .name { color: var(--ink); font-weight: 550; }
+
+/* 学习通手势签到：九宫格画板（Chromium 87 不认 aspect-ratio，高度由 gesture.js 顶） */
+.gesture-board{position:relative;width:min(74vw,292px);height:292px;margin:6px auto 2px;touch-action:none;-webkit-user-select:none;user-select:none}
+.gesture-lines{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}
+.gesture-lines polyline{fill:none;stroke:var(--accent);stroke-width:4.5;stroke-linecap:round;stroke-linejoin:round}
+.gesture-dots{position:absolute;left:0;top:0;width:100%;height:100%}
+.gesture-dot{position:absolute;width:15%;height:15%;transform:translate(-50%,-50%);border-radius:50%;border:2px solid var(--hairline-strong);background:var(--canvas);transition:background .12s,border-color .12s,transform .12s}
+.gesture-dot.is-on{background:var(--accent);border-color:var(--accent);transform:translate(-50%,-50%) scale(1.12)}
+.gesture-seq{text-align:center;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;letter-spacing:.14em;color:var(--muted);margin:var(--s2) 0 0}
+@media (max-width:380px){.gesture-board{width:220px;height:220px}}
+
+/* 学习通位置签到弹层：三字段一排两格 + 地点下拉 */
+#cxLocBackdrop .cx-field { padding: 0 0 var(--s2); }
+.cx-loc-row { display: flex; gap: var(--s3); }
+.cx-loc-row .cx-field { flex: 1 1 0; min-width: 0; }
+.cx-field select {
+  appearance: none;
+  font: inherit;
+  font-size: 14px;
+  padding: 10px 12px;
+  width: 100%;
+  border-radius: var(--r-md);
+  border: 1px solid var(--hairline-strong);
+  background: var(--canvas);
+  color: var(--ink);
+}
+
+/* 设置页：地点档案（下拉 + 删除 / 命名 + 存为地点） */
+.cx-loc-manage { display: flex; gap: var(--s2); align-items: center; padding: 0 var(--s3) var(--s2); }
+.cx-loc-manage select,
+.cx-loc-manage input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font: inherit;
+  font-size: 14px;
+  padding: 9px 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--hairline-strong);
+  background: var(--canvas);
+  color: var(--ink);
+}
+.cx-loc-manage button { flex: 0 0 auto; }
+
+/* 二维码弹层：拍照 / 选文件（手机端拿不到剪贴板图片，只能靠这条） */
+.cx-qr-pick { display: flex; align-items: center; gap: 10px; padding: 0 0 var(--s3); }
+.cx-qr-pick[hidden] { display: none; }
+.cx-qr-btn {
+  flex: 0 0 auto;
+  padding: 8px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--hairline-strong);
+  background: var(--canvas);
+  font-size: 13px;
+  cursor: pointer;
+}
+.cx-qr-file { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; }
+.cx-qr-link { font-size: 12px; color: var(--muted); text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 3px; }
+
+/* 位置设置页：单列布局，输入框不许撑出弹层 */
+.set-pane-loc { grid-template-columns: minmax(0, 1fr); }
+.set-pane-loc .set-group { grid-column: 1 / -1; }
+.set-pane-loc .cx-field { padding: 0 var(--s3) var(--s2); }
+.set-pane-loc input,
+.set-pane-loc select {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.cx-key-label { display: flex; align-items: baseline; gap: 6px; }
+.cx-help {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 11px;
+  color: var(--muted);
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.cx-help:hover { color: var(--accent); }
+.cx-help-box {
+  margin: 0 var(--s3) var(--s2);
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: var(--tint-4);
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--body);
+}
+.cx-help-box p { margin: 0; }
+
+/* 地名搜索结果：自绘列表，别用原生 select（长地址会撑破弹层、还没法展开） */
+.cx-place-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0 var(--s3) var(--s2);
+  max-height: 220px;
+  overflow-y: auto;
+}
+.cx-place-item {
+  display: block;
+  width: 100%;
+  touch-action: manipulation;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--hairline);
+  background: var(--canvas);
+  text-align: left;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+.cx-place-item b {
+  display: block;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cx-place-item em {
+  display: block;
+  font-style: normal;
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cx-place-item.is-on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.cx-help-box a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+#diagBackdrop { z-index: 70; }
+.diag-text {
+  margin: 0 0 var(--s4);
+  padding: 10px 12px;
+  max-height: 52vh;
+  overflow: auto;
+  border-radius: var(--r-md);
+  border: 1px solid var(--hairline);
+  background: var(--tint-4);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
+  -webkit-user-select: text;
+}

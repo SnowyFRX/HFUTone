@@ -94,9 +94,13 @@
     // 切过去的那块先滚到顶，别让人接着上一块的滚动位置
     var box = $('sidePanels');
     if (box) { box.scrollTop = 0; }
-    // 学习通面板第一次露出来时让它自己刷一下状态
-    if (want === 'cx' && window.HFUTCx && window.HFUTCx.refresh) {
-      window.HFUTCx.refresh();
+    // 切到哪一块就把哪一块刷一遍：学习通要真的扫（不是只读缓存），
+    // 雨课堂走 lessons 缓存，开销小
+    if (want === 'cx' && window.HFUTCx) {
+      if (window.HFUTCx.activate) { window.HFUTCx.activate(); }
+      else if (window.HFUTCx.refresh) { window.HFUTCx.refresh(); }
+    } else if (want === 'ykt') {
+      refresh(false);
     }
   }
 

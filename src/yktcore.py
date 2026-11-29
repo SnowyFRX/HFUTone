@@ -199,6 +199,30 @@ def log(message: str) -> None:
         pass
 
 
+def prune_logs(days: int = 7) -> int:
+    """删掉 LOG_DIR 里 mtime 超过 days 天的 ykt-*.log，返回删了几个。
+
+    日志只增不删，一学期下来几百兆，而真正要看的永远是最近几天。只在启动时走
+    一次；删不掉（正被占用、权限不足、只读卡）就跳过，绝不抛出去影响主流程。
+    """
+    cutoff = time.time() - max(1, days) * 86400
+    gone = 0
+    try:
+        files = list(LOG_DIR.glob('ykt-*.log'))
+    except OSError:
+        return 0
+    for path in files:
+        try:
+            if path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink()
+                gone += 1
+        except OSError:
+            continue
+    if gone:
+        log(f'[日志] 清理 {gone} 个超过 {days} 天的旧日志')
+    return gone
+
+
 def head(text: str, n: int = 160) -> str:
     if not text:
         return ''

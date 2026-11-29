@@ -15,6 +15,8 @@ import android.os.PowerManager;
 import android.provider.Settings;
 import android.util.Log;
 import android.webkit.WebSettings;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
@@ -31,6 +33,10 @@ import android.webkit.WebViewClient;
 public class MainActivity extends Activity {
     private static final String TAG = "HFUTone";
     private WebView web;
+
+    /** 二维码弹层「选图片」的回调：WebView 不会自己拉文件选择器，得在这儿接住。 */
+    private ValueCallback<Uri[]> filePathCallback;
+    private static final int REQ_PICK_IMAGE = 0x51;
 
     /**
      * 电池白名单。
@@ -105,6 +111,30 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_PICK_IMAGE) {
+            Uri[] picked = null;
+            if (resultCode == RESULT_OK && data != null) {
+                if (data.getData() != null) {
+                    picked = new Uri[]{data.getData()};
+                } else if (data.getClipData() != null) {
+                    int n = data.getClipData().getItemCount();
+                    picked = new Uri[n];
+                    for (int i = 0; i < n; i++) {
+                        picked[i] = data.getClipData().getItemAt(i).getUri();
+                    }
+                }
+            }
+            if (filePathCallback != null) {
+                filePathCallback.onReceiveValue(picked);
+                filePathCallback = null;
+            }
+            return;
+        }
+        super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
@@ -124,6 +154,33 @@ public class MainActivity extends Activity {
         // WebView 默认白底：Python 起服务的那几百毫秒会先闪一屏纯白。
         // 设成页面自己的米色，冷启动看起来是一体的。
         web.setBackgroundColor(Color.parseColor("#F7F4ED"));
+        web.setWebChromeClient(new WebChromeClient() {
+            /**
+             * 二维码弹层里的「选图片」：不实现这个回调，<input type=file> 点了
+             * 一点反应都没有（安卓 WebView 的默认行为）。
+             */
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
+                                             WebChromeClient.FileChooserParams params) {
+                if (filePathCallback != null) {
+                    filePathCallback.onReceiveValue(null);
+                }
+                filePathCallback = callback;
+                try {
+                    Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("image/*");
+                    startActivityForResult(Intent.createChooser(intent, "选择二维码图片"),
+                                           REQ_PICK_IMAGE);
+                    return true;
+                } catch (Exception e) {
+                    Log.w(TAG, "拉起图片选择器失败：" + e);
+                    filePathCallback = null;
+                    return false;
+                }
+            }
+        });
+
         web.setWebViewClient(new WebViewClient() {
             /**
              * 页面里的 http(s) 链接（比如设置里的「腾讯坐标拾取器」）一律交给系统浏览器。

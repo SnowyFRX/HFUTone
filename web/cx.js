@@ -447,11 +447,13 @@
       if (!S.cfg || S.cfg.autoScan === false) { schedule(); return; }
       doScan().then(schedule, schedule);
     }
-    function schedule() {
+    function schedule(delay) {
       if (AUTO.timer) { return; }
-      AUTO.timer = setTimeout(tick, AUTO_GAP_MS);
+      var wait = (delay === undefined) ? AUTO_GAP_MS : delay;
+      AUTO.timer = setTimeout(tick, wait);
     }
-    schedule();
+    // 刚启动/刚登录：3 秒后先跑一轮，别让人对着旧列表干等满 60 秒
+    schedule(S.loaded ? undefined : 3000);
   }
 
   /* 用户正在手动操作（签到/取验证码）时，把自动扫描按住，
@@ -680,6 +682,34 @@
     });
   }
 
+  /* 手机原图五六 MB，直接 POST 会卡；长边压到 1600 再转 JPEG。
+     二维码解码只需要像素，不需要原始分辨率。 */
+  function compressImage(file, maxSide, quality) {
+    return new Promise(function (resolve, reject) {
+      var fr = new FileReader();
+      fr.onload = function () {
+        var img = new Image();
+        img.onload = function () {
+          var w = img.width, h = img.height;
+          var s = Math.min(1, maxSide / Math.max(w, h));
+          var canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(w * s));
+          canvas.height = Math.max(1, Math.round(h * s));
+          canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+          try {
+            resolve(canvas.toDataURL('image/jpeg', quality));
+          } catch (e) {
+            reject(e);
+          }
+        };
+        img.onerror = reject;
+        img.src = String(fr.result || '');
+      };
+      fr.onerror = reject;
+      fr.readAsDataURL(file);
+    });
+  }
+
   function askInput(kind, lead, placeholder, onOk, onImage) {
     if (!$('cxInputBackdrop')) { return; }
     $('cxInputTitle').textContent = '补充' + kind;
@@ -733,6 +763,24 @@
         if (files.length) { takeImage(files[0]); }
       };
     }
+
+    // 手机端 paste 事件通常只给文本，剪贴板里的图拿不到 —— 补一条拍照/选文件。
+    var pickWrap = $('cxQrPickWrap');
+    var fileInput = $('cxQrFile');
+    if (pickWrap) { pickWrap.hidden = kind !== '二维码' || !onImage; }
+    if (fileInput) {
+      fileInput.onchange = function () {
+        var f = fileInput.files && fileInput.files[0];
+        if (!f || !onImage) { return; }
+        compressImage(f, 1600, 0.85).then(function (dataUrl) {
+          $('cxInputBackdrop').classList.remove('open');
+          onImage(dataUrl);
+        }, function () {
+          var msg = $('cxInputMsg');
+          if (msg) { msg.textContent = '这张图读不出来，换一张试试'; }
+        });
+      };
+    }
   }
 
   function mergeExtra(base, patch) {
@@ -746,6 +794,90 @@
     return out;
   }
 
+  function locationKey(item) {
+    return String((item && (item.courseId || item.courseName)) || '').slice(0, 48);
+  }
+
+  function stamp() {
+    var d = new Date();
+    return ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2)
+      + ' ' + ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
+  }
+
+  function rememberLocation(item, loc) {
+    var key = locationKey(item);
+    if (!key || !loc) { return; }
+    var one = {};
+    one[key] = { address: loc.address || '', lat: loc.lat, lng: loc.lng, at: stamp() };
+    api('/api/settings', { cx: { locationMemory: one } })
+      .catch(function () { /* 记不住不影响这次签到 */ });
+  }
+
+  function openLocation(item, ex, d) {
+    if (!window.CxLocation) { return; }
+    var open = function (s) {
+      var cx = (s && s.cx) || {};
+      var key = locationKey(item);
+      var mem = (cx.locationMemory || {})[key] || null;
+      // 地址优先级：这次已填的 > 课程记忆 > 老师填的地址（item.place）> 默认地点。
+      // 三角定位只改坐标，地址跟着老师那条走，页面才不会「地址工大、地图安大」。
+      var place = (item && item.place) || '';
+      var loc0 = cx.location || {};
+      var cal = (d && d.calibrated) || null;
+      var defaults;
+      if (cal && cal.lat !== undefined && cal.lng !== undefined) {
+        defaults = { address: cal.address || place || '', lat: cal.lat, lng: cal.lng };
+      } else if (ex && ex.address) {
+        defaults = { address: ex.address, lat: ex.lat, lng: ex.lng };
+      } else {
+        defaults = {
+          address: (mem && mem.address) || place || loc0.address || '',
+          lat: (mem && mem.lat) || loc0.lat || 0,
+          lng: (mem && mem.lng) || loc0.lng || 0
+        };
+      }
+      CxLocation.ask({
+        mode: d ? 'retry' : 'need',
+        item: item,
+        locations: cx.locations || [],
+        currentId: cx.locationId || '',
+        memory: mem,
+        defaults: defaults,
+        reason: (d && d.detail) || '',
+        probeAvailable: !!(d && d.probeAvailable),
+        probeHint: (d && d.probeHint) || '',
+        onOk: function (v) {
+          if (v.remember) { rememberLocation(item, v); }
+          signOne(item, mergeExtra(ex, {
+            address: v.address, lat: v.lat, lng: v.lng, probe: !!v.probe
+          }));
+        }
+      });
+    };
+    api('/api/settings').then(open, function () { open({}); });
+  }
+
+  function openGesture(item, ex) {
+    var label = [(item && item.courseName) || '', (item && item.name) || '']
+      .filter(Boolean).join(' · ');
+    var done = function (v) { signOne(item, mergeExtra(ex, { pattern: v })); };
+    var manual = function () {
+      askInput('手势',
+        (label ? '「' + label + '」' : '') + '按九宫格顺序填数字，左上角是 1，右下角是 9。',
+        '例如 12369', done);
+    };
+    if (window.CxGesture) {
+      window.CxGesture.ask({
+        name: label,
+        lead: '按老师给的手势，在九宫格上依次划过；画完点提交。',
+        onOk: done,
+        onManual: manual
+      });
+    } else {
+      manual();
+    }
+  }
+
   function signOne(item, extra) {
     pauseAuto();
     var ex = extra || {};
@@ -753,9 +885,7 @@
     // 一来避免填码期间 validate 过期，二来通过 mergeExtra 保留已填参数不再死循环。
     if (item && item.signType === 'pattern' && !ex.pattern) {
       paintState();
-      askInput('手势', '按九宫格顺序填数字，左上角是 1，右下角是 9。', '例如 12369', function (v) {
-        signOne(item, mergeExtra(ex, { pattern: v }));
-      });
+      openGesture(item, ex);
       return Promise.resolve({ ok: false, status: 'need' });
     }
     if (item && item.signType === 'code' && !ex.code) {
@@ -796,6 +926,8 @@
         paintState();
         paintList();
         toast((item.courseName || '') + ' ' + (item.name || '') + ' 签到成功', 'ok');
+        // 这次用的坐标记到这门课名下：下次同一门课直接命中，不再问人
+        if (d.usedLocation) { rememberLocation(item, d.usedLocation); }
         if (window.refreshAutoSignState) { window.refreshAutoSignState(); }
         resumeAuto();
         // 后端 _refresh_one 已同步更新快照，用轻量的 refresh() 代替耗时十几秒的 doScan()
@@ -805,9 +937,7 @@
       var needs = (d && d.needs) || [];
       if (needs.indexOf('手势') >= 0) {
         paintState();
-        askInput('手势', '按九宫格顺序填数字，左上角是 1，右下角是 9。', '例如 12369', function (v) {
-          signOne(item, mergeExtra(ex, { pattern: v }));
-        });
+        openGesture(item, ex);
         return;
       }
       if (needs.indexOf('签到码') >= 0) {
@@ -825,16 +955,18 @@
         //   2) 截图/图片粘进来（走 /api/cx/qr_image，OpenCV 解码）
         //   3) 手机扫码后把链接粘进来（走 /api/cx/qr_parse）
         askInput('二维码',
-          '把二维码图片粘贴/拖进这个框，或粘链接。手里只有截图、又不想在这里粘图片？'
-          + '可以先到 https://cli.im/deqr 把图解析成链接再粘进来。'
-          + '学习通只认链接里的 enc，展示码过期了也能签。',
-          'Ctrl+V 粘截图，或 https://mobilelearn.chaoxing.com/widget/sign/e?id=...',
+          '拍老师屏幕上的码，或粘链接；展示码过期也能签。',
+          '粘二维码链接…',
           function (v) {
             if (/^https?:\/\//i.test(v)) {
               api('/api/cx/qr_parse', { text: v }).then(function (p) {
                 if (p && p.ok && p.data) {
+                  if (p.data.activeId && String(p.data.activeId) !== String(item.activeId)) {
+                    toast('这张码属于另一场签到（' + p.data.activeId + '），没有提交', 'warn');
+                    return;
+                  }
                   if (p.data.expired) {
-                    toast('展示码已过期，但链接里的 enc 仍有效，照常提交', 'warn');
+                    toast('这张码已被老师刷新，旧 enc 多半失效；先试一次，失败就重拍', 'warn');
                   }
                   signOne(item, mergeExtra(ex, { enc: p.data.enc, code: p.data.code || '' }));
                 } else {
@@ -848,6 +980,10 @@
           function (imageDataUrl) {
             api('/api/cx/qr_image', { image: imageDataUrl }).then(function (p) {
               if (p && p.ok && p.data) {
+                if (p.data.activeId && String(p.data.activeId) !== String(item.activeId)) {
+                  toast('这张码属于另一场签到（' + p.data.activeId + '），没有提交', 'warn');
+                  return;
+                }
                 toast('已从图片里读到签到码', 'ok');
                 signOne(item, mergeExtra(ex, { enc: p.data.enc, code: p.data.code || '' }));
               } else {
@@ -885,24 +1021,27 @@
       }
       if (needs.indexOf('位置') >= 0) {
         paintState();
-        askInput('位置', '位置签到要地址和坐标。按「地址,纬度,经度」填，例如 屯溪路校区,31.86,117.28。',
-          '地址,纬度,经度', function (v) {
-            var parts = v.split(',');
-            if (parts.length < 3) { toast('格式不对', 'warn'); return; }
-            signOne(item, mergeExtra(ex, {
-              address: parts[0].trim(),
-              lat: parseFloat(parts[1]),
-              lng: parseFloat(parts[2])
-            }));
-          });
+        openLocation(item, ex, null);
         return;
       }
       paintState();
+      // 位置类失败：与其只弹一条 toast，不如把「改坐标 / 换地点 / 自动定位」
+      // 直接摆出来，这一次就能签完。
+      // 只有「根本没坐标」才弹窗让人填；配了主次地点后探测失败就只 toast，
+      // 别在自动签到路径上突然打断。
+      if (d && (d.needs || []).indexOf('位置') >= 0) {
+        openLocation(item, ex, d);
+        return;
+      }
       var why = (d && d.detail) || (d && d.error) || '签到失败';
       // 「距教师指定签到地点 7820504.0 米」这种一眼就是坐标填错了，别只甩原文
       var m = /距教师指定签到地点\s*([\d.]+)\s*米/.exec(why);
       if (m && parseFloat(m[1]) > 50000) {
-        why += '。这个距离明显不对，先去设置里检查位置签到坐标（经纬度别填成同一个）';
+        why += '。这个距离明显不对，先换个地点再试（设置 → 位置签到坐标）';
+      }
+      // 二维码的 enc 被服务端轮换后，过期图里的码就是死码，换个现场的再拍
+      if (/重新扫描|二维码过期/.test(why)) {
+        why += '（这张图的 enc 已失效，拍现场屏幕上的码再试）';
       }
       toast(why, 'warn');
     });
@@ -1058,8 +1197,21 @@
     signOne(target, { _manualCap: true });
   }
 
+  var lastActivate = 0;
+
+  /* 切到「学习通」面板时用：立刻扫一轮，但 15 秒内只认一次，
+     免得来回点 tab 把 15 秒的扫描堆起来。 */
+  function activate() {
+    if (!S.loggedIn || S.busy) { return; }
+    var now = Date.now();
+    if (now - lastActivate < 15000) { return; }
+    lastActivate = now;
+    doScan();
+  }
+
   window.HFUTCx = {
     refresh: refresh,
+    activate: activate,
     scan: doScan,
     signById: signById,
     state: function () { return S; }

@@ -35,6 +35,8 @@
   /* ------------------------------------------------------------ 设置 */
   var backdrop = $('settingsBackdrop');
 
+  var cxLocations = [];
+
   function fillSettings(cfg) {
     S.cfg = cfg || {};
     var s = S.cfg;
@@ -63,16 +65,44 @@
     if ($('setAutoPollSec')) { $('setAutoPollSec').value = String(acfg.pollIntervalSec || 180); }
     if ($('setAutoWebhook')) { $('setAutoWebhook').value = acfg.webhookUrl || ''; }
 
-    // 学习通位置签到的默认坐标
-    var loc = ((s.cx || {}).location || {});
-    if ($('setCxAddress')) { $('setCxAddress').value = loc.address || ''; }
-    // 回填固定 6 位小数：学习通/腾讯拾取器给的坐标都是 6 位，少位会让人
-    // 以为精度被截掉了（之前直接赋 number，31.860000 会显示成 31.86）
-    function fmt6(v) {
-      return (v === 0 || v == null) ? '' : Number(v).toFixed(6);
+    // 腾讯地图：key / 搜索城市 / 主次地点
+    cxLocations = (s.cx || {}).locations || [];
+    if ($('setCxMapKey')) { $('setCxMapKey').value = cxcfg.mapKey || ''; }
+    updatePlaceDist(cxcfg);
+  }
+
+  function placeById(cx, id) {
+    var locs = (cx && cx.locations) || [];
+    for (var i = 0; i < locs.length; i++) {
+      if (locs[i].id === id) { return locs[i]; }
     }
-    if ($('setCxLat')) { $('setCxLat').value = fmt6(loc.lat); }
-    if ($('setCxLng')) { $('setCxLng').value = fmt6(loc.lng); }
+    return null;
+  }
+
+  function havKm(a, b) {
+    if (!a || !b) { return null; }
+    var r = 6371;
+    var dLat = (Number(b.lat) - Number(a.lat)) * Math.PI / 180;
+    var dLng = (Number(b.lng) - Number(a.lng)) * Math.PI / 180;
+    var la1 = Number(a.lat) * Math.PI / 180;
+    var la2 = Number(b.lat) * Math.PI / 180;
+    var h = Math.sin(dLat / 2) * Math.sin(dLat / 2)
+          + Math.cos(la1) * Math.cos(la2) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+    return 2 * r * Math.asin(Math.min(1, Math.sqrt(h)));
+  }
+
+  function updatePlaceDist(cx) {
+    var el = $('setCxPlaceDist');
+    if (!el) { return; }
+    var a = placeById(cx, cx.primaryId);
+    var b = placeById(cx, cx.secondaryId);
+    var bits = ['主地点：' + (a ? a.name : '—'), '次地点：' + (b ? b.name : '—')];
+    if (a && b) {
+      var km = havKm(a, b);
+      bits.push('相距 ' + km.toFixed(1) + ' 公里'
+        + (km < 10 ? '（太近了，建议换一个更远的）' : ''));
+    }
+    el.textContent = bits.join(' · ');
   }
 
   function loadSettings() {
@@ -155,6 +185,66 @@
             line.textContent = '检查失败，稍后再试';
           });
       });
+    })();
+
+    // 诊断导出：一点就把报告落到 Downloads（安卓落到应用外部私有目录），
+    // 路径直接显示出来——用户把这条路径的文件发过来就够了。
+    (function wireDiag() {
+      if (wireDiag.done) { return; }
+      wireDiag.done = true;
+      var btn = $('btnExportDiag');
+      var line = $('diagLine');
+      var bd = $('diagBackdrop');
+      var pre = $('diagText');
+      if (!btn || !bd || !pre) { return; }
+
+      btn.addEventListener('click', function () {
+        btn.disabled = true;
+        if (line) { line.className = 'update-line'; line.textContent = '生成中…'; }
+        fetch('/api/diag/text').then(function (r) { return r.json(); })
+          .then(function (d) {
+            btn.disabled = false;
+            if (!d || !d.ok) {
+              if (line) { line.textContent = (d && d.error) || '生成失败'; }
+              toast((d && d.error) || '生成失败');
+              return;
+            }
+            pre.textContent = d.text || '';
+            if (line) { line.textContent = ''; }
+            bd.classList.add('open');
+          }, function () {
+            btn.disabled = false;
+            if (line) { line.textContent = '生成失败（本地服务没响应）'; }
+          });
+      });
+
+      if ($('diagClose')) {
+        $('diagClose').onclick = function () { bd.classList.remove('open'); };
+      }
+      if ($('diagCopy')) {
+        $('diagCopy').onclick = function () {
+          var text = pre.textContent || '';
+          var done = function () { toast('已复制'); };
+          var fallback = function () {
+            try {
+              var range = document.createRange();
+              range.selectNodeContents(pre);
+              var sel = window.getSelection();
+              sel.removeAllRanges();
+              sel.addRange(range);
+              document.execCommand('copy');
+              done();
+            } catch (e) {
+              toast('复制失败：长按选中后手动复制');
+            }
+          };
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(done, fallback);
+          } else {
+            fallback();
+          }
+        };
+      }
     })();
 
     // 设置分档：直播 / 签到 / 其他。安卓没有直播那档，按钮由 CSS 隐藏。
@@ -280,44 +370,151 @@
     /* 坐标防呆。真实踩过的坑：纬度和经度被填成同一个值（31.847218 / 31.847218），
        签到提交后才从上距里看到「距教师指定签到地点 7820504.0 米」——那是 7800 公里。
        填错时宁可当场拒绝写盘，也别让它悄悄生效。 */
-    function checkLatLng(lat, lng) {
-      if (!isFinite(lat) || !isFinite(lng)) { return '经纬度都要填数字'; }
-      if (lat < -90 || lat > 90) { return '纬度要在 -90 ~ 90 之间'; }
-      if (lng < -180 || lng > 180) { return '经度要在 -180 ~ 180 之间'; }
-      if (Math.abs(lat - lng) < 1e-9) { return '纬度和经度填成同一个值了，检查一下'; }
-      // 国内常见范围：纬度 3~54、经度 73~136。两个都落在「像纬度」的区间 = 大概率填反
-      if (lat > 3 && lat < 54 && lng > 3 && lng < 73) {
-        return '经度看起来不像国内坐标（应在 73~136），是不是填反了';
-      }
-      return '';
+
+    /* 安卓 WebView 里，手指在可滚动容器上抬起时浏览器经常不派发 click
+       （判定成滚动），表现就是「按钮点不动、长按却有反应」。这里统一挂
+       touchstart/move/end：位移小于 10px 就当点击，并阻止随后的合成 click。 */
+    function attachTap(el, fn) {
+      if (!el) { return; }
+      var sx = 0, sy = 0, moved = false;
+      el.addEventListener('touchstart', function (e) {
+        var t = e.touches[0];
+        if (!t) { return; }
+        sx = t.clientX; sy = t.clientY; moved = false;
+      }, { passive: true });
+      el.addEventListener('touchmove', function (e) {
+        var t = e.touches[0];
+        if (!t) { return; }
+        if (Math.abs(t.clientX - sx) > 10 || Math.abs(t.clientY - sy) > 10) {
+          moved = true;
+        }
+      }, { passive: true });
+      el.addEventListener('touchend', function (e) {
+        if (moved) { return; }
+        e.preventDefault();
+        e.stopPropagation();
+        fn();
+      }, { passive: false });
+      el.addEventListener('click', function () { fn(); });
     }
 
-    function saveLoc() {
-      var addr = $('setCxAddress') ? $('setCxAddress').value.trim() : '';
-      // 统一到 6 位小数（1e-6 度约 0.1 米，再多一位没有意义）
-      var lat = $('setCxLat') ? parseFloat(Number($('setCxLat').value).toFixed(6)) : NaN;
-      var lng = $('setCxLng') ? parseFloat(Number($('setCxLng').value).toFixed(6)) : NaN;
-      var why = checkLatLng(lat, lng);
-      if (why) {
-        var msg = $('settingsMsg');
-        if (msg) { msg.textContent = why + '（没有保存）'; msg.className = 'err-line is-err'; }
-        return;
-      }
-      var patch = { cx: { location: { address: addr } } };
-      patch.cx.location.lat = lat;
-      patch.cx.location.lng = lng;
-      saveSettings(patch, '位置坐标已保存');
+    var pickedPlace = null;
+
+    function fillPlaceResults(places) {
+      var box = $('setCxPlaceResults');
+      if (!box || !places) { return; }
+      box.innerHTML = '';
+      pickedPlace = null;
+      places.forEach(function (p, i) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'cx-place-item';
+        var title = document.createElement('b');
+        title.textContent = p.title || '(无名地点)';
+        b.appendChild(title);
+        if (p.address) {
+          var addr = document.createElement('em');
+          addr.textContent = p.address;
+          b.appendChild(addr);
+        }
+        attachTap(b, function () {
+          // 点选后把名字写回搜索框，并主动 blur —— 否则安卓会把握焦的
+          // 输入框重新拉起来，键盘挡住列表
+          var kwEl = $('setCxPlaceKw');
+          if (kwEl) {
+            kwEl.value = p.title || '';
+            try { kwEl.blur(); } catch (e) { /* 老 WebView 没有也正常 */ }
+          }
+          pickedPlace = { name: p.title || '', address: p.address || '',
+                          lat: p.lat, lng: p.lng };
+          var items = box.getElementsByClassName('cx-place-item');
+          for (var k = 0; k < items.length; k++) {
+            items[k].classList.toggle('is-on', items[k] === b);
+          }
+        });
+        box.appendChild(b);
+        if (i === 0) {
+          // 第一条通常最匹配：默认选中，省一次点击
+          pickedPlace = { name: p.title || '', address: p.address || '',
+                          lat: p.lat, lng: p.lng };
+          b.classList.add('is-on');
+        }
+      });
+      box.hidden = false;
+      if ($('setCxPlacePrimary')) { $('setCxPlacePrimary').hidden = false; }
+      if ($('setCxPlaceSecondary')) { $('setCxPlaceSecondary').hidden = false; }
     }
-    function queueSaveLoc() {
-      if (locTimer) { clearTimeout(locTimer); }
-      locTimer = setTimeout(saveLoc, 500);
+
+    function savePickedPlace(role) {
+      if (!pickedPlace) { toast('先搜索并选一个结果', 'warn'); return; }
+      var lat = parseFloat(pickedPlace.lat);
+      var lng = parseFloat(pickedPlace.lng);
+      if (!isFinite(lat) || !isFinite(lng)) { toast('这个结果没有坐标', 'warn'); return; }
+      var list = cxLocations.slice();
+      var id = 'p' + Date.now().toString(36);
+      list.push({ id: id, name: pickedPlace.name || '未命名地点',
+                  address: pickedPlace.address || '', lat: lat, lng: lng });
+      var patch = { locations: list };
+      if (role === 'primary') { patch.primaryId = id; } else { patch.secondaryId = id; }
+      saveSettings({ cx: patch },
+                   '已存为' + (role === 'primary' ? '主' : '次') + '地点：'
+                   + (pickedPlace.name || ''));
     }
-    ['setCxAddress', 'setCxLat', 'setCxLng'].forEach(function (id) {
-      var el = $(id);
-      if (!el) { return; }
-      el.addEventListener('input', queueSaveLoc);
-      el.addEventListener('change', queueSaveLoc);
-    });
+
+    var placeSearch = $('setCxPlaceSearch');
+    if (placeSearch) {
+      attachTap(placeSearch, function () {
+        var kw = ($('setCxPlaceKw') && $('setCxPlaceKw').value.trim()) || '';
+        if (!kw) { toast('先输入地名', 'warn'); return; }
+        placeSearch.disabled = true;
+        api('/api/cx/place/suggest?kw=' + encodeURIComponent(kw)).then(function (d) {
+          placeSearch.disabled = false;
+          if (!d || !d.ok) { toast((d && d.error) || '搜索失败', 'warn'); return; }
+          if (!d.places || !d.places.length) { toast('没搜到，换个关键词', 'warn'); return; }
+          fillPlaceResults(d.places);
+        }, function () {
+          placeSearch.disabled = false;
+          toast('搜索失败（本地服务没响应）', 'warn');
+        });
+      });
+    }
+    var placeKw = $('setCxPlaceKw');
+    if (placeKw) {
+      var kwTimer = null;
+      placeKw.addEventListener('input', function () {
+        if (kwTimer) { clearTimeout(kwTimer); }
+        kwTimer = setTimeout(function () {
+          var kw = placeKw.value.trim();
+          var keyEl = $('setCxMapKey');
+          if (kw.length < 2 || !keyEl || !keyEl.value.trim()) { return; }
+          api('/api/cx/place/suggest?kw=' + encodeURIComponent(kw)).then(function (d) {
+            if (!d || !d.ok || !d.places || !d.places.length) { return; }
+            fillPlaceResults(d.places);
+          }, function () { /* 联想失败不打扰 */ });
+        }, 350);
+      });
+    }
+
+    attachTap($('setCxPlacePrimary'), function () { savePickedPlace('primary'); });
+    attachTap($('setCxPlaceSecondary'), function () { savePickedPlace('secondary'); });
+
+    var keySave = $('setCxKeySave');
+    if (keySave) {
+      attachTap(keySave, function () {
+        var key = ($('setCxMapKey') && $('setCxMapKey').value.trim()) || '';
+        if (!key) { toast('先把 key 填上', 'warn'); return; }
+        saveSettings({ cx: { mapKey: key } }, '地图 key 已保存');
+      });
+    }
+
+    var keyHelp = $('setCxKeyHelp');
+    var keyHelpBox = $('setCxKeyHelpBox');
+    if (keyHelp && keyHelpBox) {
+      keyHelp.addEventListener('click', function () {
+        keyHelpBox.hidden = !keyHelpBox.hidden;
+      });
+    }
+
   }
 
   var btnSettings = $('btnSettings');

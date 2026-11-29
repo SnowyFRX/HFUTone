@@ -81,7 +81,8 @@ class FakeCxSigner:
         aid = act['activeId']
         return dict(self.described[aid])
 
-    def sign(self, item):
+    def sign(self, item, **kw):
+        # autosign 会带着课程记忆里的地址/坐标调用；fake 只要接住就行
         aid = item['activeId']
         self.sign_calls.append(aid)
         return dict(self.sign_results.get(aid, {'ok': True, 'status': 'signed', 'detail': '签到成功', 'needs': []}))

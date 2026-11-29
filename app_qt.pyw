@@ -53,6 +53,7 @@ import server as sv                             # noqa: E402  复用 web/server.
 
 def start_server() -> int:
     """在后台线程起 HTTP 服务，返回实际端口。"""
+    sv.startup_housekeeping()                  # 崩溃钩子 + 清理 7 天前的日志
     port = sv.pick_port(sv.DEFAULT_PORT)
     srv = sv.LocalServer(('127.0.0.1', port), sv.Handler)
     srv.daemon_threads = True

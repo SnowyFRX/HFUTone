@@ -267,9 +267,20 @@ class AutoSignEngine:
             except Exception:                            # noqa: BLE001
                 st = 0
             if st != 0:
-                self.mark_resolved('cx', aid, detail='已完成签到（已同步）', count_signed=False)
+                self.mark_resolved('cx', aid, detail='已完成签到（已同步）', count_signed=True)
             else:
-                self.mark_resolved('cx', aid, detail='签到已结束', count_signed=False)
+                # 服务端 attend_info 有时回 0（接口延迟、换头），但本地刚签成功过。
+                # 这种时候判「签到已结束」就是在打自己的脸，以本地记录为准。
+                local = False
+                try:
+                    local = bool(getattr(signer, 'is_local_signed', lambda _a: False)(aid))
+                except Exception:                    # noqa: BLE001
+                    local = False
+                if local:
+                    self.mark_resolved('cx', aid, detail='已完成签到（本地记录）',
+                                       count_signed=True)
+                else:
+                    self.mark_resolved('cx', aid, detail='签到已结束', count_signed=False)
 
     # ------------------------------------------------------------ 配置与通知
 
@@ -486,7 +497,7 @@ class AutoSignEngine:
         label = (f"{item.get('courseName') or '学习通'} · {item.get('name') or '签到'}").strip(' ·')
 
         if item.get('signed'):
-            self.mark_resolved('cx', aid, detail='已签到（状态已同步）', count_signed=False)
+            self.mark_resolved('cx', aid, detail='已签到（状态已同步）', count_signed=True)
             return {'status': 'already', 'activeId': aid}
 
         if self._cx_expired(item):
@@ -525,8 +536,18 @@ class AutoSignEngine:
         # 全自动类型（普通 / 已配坐标的位置签到，且无验证码）
         cx_state = self._get_cx()
         cx_state.sync_location()
+        # 第一层：这门课签过的坐标直接用
+        one = {}
         try:
-            res = cx_state.signer.sign(item)
+            mem = ((self._get_settings() or {}).get('cx') or {}).get('locationMemory') or {}
+            one = mem.get(str(item.get('courseId') or '')) or {}
+        except Exception:                                # noqa: BLE001
+            one = {}
+        try:
+            res = cx_state.signer.sign(
+                item,
+                address=str(one.get('address') or ''),
+                lat=one.get('lat'), lng=one.get('lng'))
         except Exception as exc:                         # noqa: BLE001
             res = {'ok': False, 'status': 'failed', 'detail': str(exc)[:120], 'needs': []}
 

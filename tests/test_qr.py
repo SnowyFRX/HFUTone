@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src'))
 import cxsign
+import yktqr
 
 fails = []
 
@@ -57,6 +58,56 @@ check(e == '', '复核失败不阻断提交')
 print('--- 5. 非学习通链接：拒绝 ---')
 d, e = parse('https://example.com/x')
 check(e != '', '返回错误')
+
+print('--- 6. 安卓：没有 cv2 时改走 Java/ZXing 解码器 ---')
+# 安卓端的 APK 里没有 cv2/numpy，图片解码靠 app 自带的 QrDecode.java（ZXing）。
+# 这里只替换 yktqr 里那两个内部函数来模拟两条路，不依赖真机、也不依赖 zxing。
+CX_URL = 'https://mobilelearn.chaoxing.com/widget/sign/e?id=1&c=NEW&enc=ENC'
+_orig_cv2 = yktqr._decode_cv2
+_orig_android = yktqr._decode_android
+
+yktqr._decode_cv2 = lambda buf, scale=1.0: []          # cv2 不可用/解不出
+yktqr._decode_android = lambda buf: [CX_URL]           # 假 Java 解码器交出一条码
+got = yktqr.decode_bytes(b'fake-jpeg-bytes')
+check(got == [CX_URL], 'cv2 解不出时由 Java 解码器兜住')
+check(yktqr.pick_cx(got) == [CX_URL], 'Java 给的码能过学习通白名单')
+
+print('--- 7. 两边都不可用：返回空，且不抛 ---')
+yktqr._decode_cv2 = lambda buf, scale=1.0: []
+yktqr._decode_android = lambda buf: []
+try:
+    got, crashed = yktqr.decode_bytes(b'not-an-image'), False
+except Exception:                                      # noqa: BLE001
+    got, crashed = None, True
+check(not crashed and got == [], '两条路都空时返回空列表')
+
+print('--- 8. Java 侧自己抛异常：decode_bytes 不能跟着炸 ---')
+def _boom(buf):
+    raise RuntimeError('Java 侧炸了')
+
+yktqr._decode_cv2 = lambda buf, scale=1.0: []
+yktqr._decode_android = _boom
+try:
+    got, crashed = yktqr.decode_bytes(b'xxx'), False
+except Exception:                                      # noqa: BLE001
+    got, crashed = None, True
+check(not crashed and got == [], 'Java 抛出的异常被吞掉')
+
+yktqr._decode_cv2 = _orig_cv2
+yktqr._decode_android = _orig_android
+
+print('--- 9. 桌面上探测 Java 解码器：不误报、不 import java ---')
+if yktqr._looks_android():
+    print('  [跳过] 本机是安卓，这条桌面断言不适用')
+else:
+    sys.modules.pop('java', None)
+    try:
+        probe = yktqr._java_decoder()
+        crashed = False
+    except Exception:                                  # noqa: BLE001
+        probe, crashed = 'boom', True
+    check(not crashed and probe is None, '桌面上拿不到 Java 解码器（不误报）')
+    check('java' not in sys.modules, '探测过程没有 import java')
 
 print()
 if fails:

@@ -8,7 +8,7 @@
   jsdelivr  仓库里的 web/version.json，公共 CDN，国内可达
   atom      GitHub Releases 的 atom feed，走 github.com 的 CDN，拿 tag
 
-结果缓存 6 小时，写 .config/update.json。检查失败一律静默返回，
+结果缓存 30 分钟，写 .config/update.json。检查失败一律静默返回，
 不抛异常、不阻断任何功能。
 """
 from __future__ import annotations
@@ -96,6 +96,11 @@ def _fetch(name: str, url: str) -> dict | None:
 def check(web_dir: Path, force: bool = False) -> dict:
     """查一次版本。force=True 忽略缓存（用户手动点的那一下）。"""
     cur = local_version(web_dir)
+    # 本地版本读不到就别比了：空串会被 ver_tuple 当成 (0,)，于是每个远端版本
+    # 都「更新」，装的就是最新版也会提示升级，点进去还是一样的东西。
+    if not cur['version']:
+        return {'ok': False, 'current': '', 'error': '本地版本缺失',
+                'detail': 'web/version.json 不存在或读不出来', 'cached': False}
     cache = core.CONFIG_DIR / 'update.json'
     now = time.time()
 
@@ -138,12 +143,17 @@ def check(web_dir: Path, force: bool = False) -> dict:
     # 取最高版本而不是「第一路成功的」：jsDelivr 的 @main 有 12 小时缓存，
     # 发版后一段时间它还返回旧版本，直接信它就会误报「已是最新」。
     name, got = max(seen, key=lambda x: ver_tuple(x[1]['version']))
+    remote_t = ver_tuple(got['version'])
+    # 远端比本地旧：cdn 缓存滞后就会这样。latest 一律回落到本地版本，
+    # 免得接口对外报一个比已装版本还低的「最新版」。
+    stale = remote_t < cur_t
 
     out = {
         'ok': True,
         'current': cur['version'],
-        'latest': got['version'],
-        'hasNew': ver_tuple(got['version']) > cur_t,
+        'latest': cur['version'] if stale else got['version'],
+        'hasNew': remote_t > cur_t,
+        'stale': stale,
         'release': got.get('release') or f'{REPO}/releases',
         'notes': got.get('notes') or '',
         'source': name,

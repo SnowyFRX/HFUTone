@@ -57,6 +57,19 @@ git config core.hooksPath .githooks     # 指向仓库里的 .githooks/pre-commi
 误报的处理方式：把那个词加进 `tools/release_check.py` 的 `PLACEHOLDER_HINTS`
 （`replay`、`{token}`、`<32HEX>` 这些已经在里面了），而不是给提交加 `--no-verify`。
 
+## 发版前的闸
+
+发布包只能由脚本产出，别手工压。打包前先过一遍自检：
+
+```bash
+python tools/check_all.py            # tests/ 下全部自检，任一红就停
+python tools/dump_routes.py --check  # 路由表是否跟 server.py 对得上
+python tools/namecheck.py
+```
+
+`tools/make_release_zip.py` 会自己跑第一条，红了直接退出——绕过去要显式加
+`--skip-checks`，发版时别加。人的部分（真机四个动作）见 `docs/release-checklist.md`。
+
 ## 发布节奏
 
 - `1.x`（x 升级）：**新建**一个 Release。

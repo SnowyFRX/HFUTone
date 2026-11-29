@@ -43,9 +43,9 @@
   window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
 })();
 </script>
-<link rel="stylesheet" href="app.css?v=2026.11.25.7">
-<link rel="stylesheet" href="ykt.css?v=2026.11.26.1">
-<link rel="stylesheet" href="mobile.css?v=2026.11.25.14">
+<link rel="stylesheet" href="app.css?v=2026.11.30.0326">
+<link rel="stylesheet" href="ykt.css?v=2026.11.30.0326">
+<link rel="stylesheet" href="mobile.css?v=2026.11.30.0326">
 </head>
 <body>
 
@@ -421,10 +421,95 @@
     <h2 id="cxInputTitle">补充签到信息</h2>
     <p class="lead" id="cxInputLead"></p>
     <input type="text" id="cxInputValue" spellcheck="false" autocomplete="off" placeholder="">
+    <div class="cx-qr-pick" id="cxQrPickWrap" hidden>
+      <label class="cx-qr-btn" for="cxQrFile">选图片</label>
+      <input type="file" id="cxQrFile" accept="image/*" class="cx-qr-file">
+      <a class="cx-qr-link" href="https://cli.im/deqr" target="_blank" rel="noopener">链接解析</a>
+    </div>
     <p class="err-line" id="cxInputMsg" role="status"></p>
     <div class="sheet-actions">
       <button type="button" id="cxInputCancel">取消</button>
       <button type="button" class="primary" id="cxInputSubmit">提交</button>
+    </div>
+  </div>
+</div>
+
+<!-- 学习通 · 手势签到（九宫格画板） -->
+<div class="backdrop" id="cxGestureBackdrop" role="dialog" aria-modal="true" aria-labelledby="cxGestureTitle">
+  <div class="sheet">
+    <h2 id="cxGestureTitle">手势签到</h2>
+    <p class="lead" id="cxGestureLead">按住圆点，按老师给的手势依次划过。</p>
+    <div class="gesture-board" id="cxGestureBoard">
+      <svg class="gesture-lines" id="cxGestureLines" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"></svg>
+      <div class="gesture-dots" id="cxGestureDots"></div>
+    </div>
+    <p class="gesture-seq" id="cxGestureSeq" role="status">已选：—</p>
+    <p class="err-line" id="cxGestureMsg" role="status"></p>
+    <div class="sheet-actions">
+      <button type="button" id="cxGestureManual">改用数字</button>
+      <button type="button" id="cxGestureClear">重画</button>
+      <button type="button" class="primary" id="cxGestureSubmit">提交</button>
+    </div>
+  </div>
+</div>
+
+<!-- 学习通 · 位置签到（多地点 / 三字段 / 粘贴拆解） -->
+<div class="backdrop" id="cxLocBackdrop" role="dialog" aria-modal="true" aria-labelledby="cxLocTitle">
+  <div class="sheet">
+    <h2 id="cxLocTitle">位置签到</h2>
+    <p class="lead" id="cxLocLead">老师看到的是「地点描述」那一行，坐标只影响判定。</p>
+
+    <div id="cxLocPickWrap" hidden>
+      <label class="cx-field">
+        <span>已存地点</span>
+        <select id="cxLocPick"></select>
+      </label>
+    </div>
+
+    <label class="cx-field">
+      <span>地点描述</span>
+      <input type="text" id="cxLocAddr" maxlength="120" placeholder="例如 屯溪路校区主楼 301">
+    </label>
+    <div class="cx-loc-row">
+      <label class="cx-field">
+        <span>纬度</span>
+        <input type="text" id="cxLocLat" inputmode="decimal" placeholder="31.860123">
+      </label>
+      <label class="cx-field">
+        <span>经度</span>
+        <input type="text" id="cxLocLng" inputmode="decimal" placeholder="117.280456">
+      </label>
+    </div>
+
+    <label class="cx-field">
+      <span>粘贴一段也行</span>
+      <input type="text" id="cxLocPaste" spellcheck="false" placeholder="31.860123,117.280456 屯溪路校区主楼">
+    </label>
+
+    <p class="err-line" id="cxLocMsg" role="status"></p>
+
+    <label class="set-row" id="cxLocRememberWrap">
+      <input type="checkbox" id="cxLocRemember">
+      <span><b>记住这门课</b><em>下次直接用它，不再问</em></span>
+    </label>
+
+    <div class="sheet-actions">
+      <button type="button" id="cxLocCancel">取消</button>
+      <button type="button" id="cxLocProbe" hidden>自动定位</button>
+      <button type="button" class="primary" id="cxLocSubmit">提交</button>
+    </div>
+  </div>
+</div>
+
+<!-- 诊断报告 -->
+<div class="backdrop" id="diagBackdrop" role="dialog" aria-modal="true" aria-labelledby="diagTitle">
+  <div class="sheet sheet-wide">
+    <h2 id="diagTitle">诊断报告</h2>
+    <p class="lead">已脱敏，点「复制」后直接发过来就行。</p>
+    <pre class="diag-text" id="diagText"></pre>
+    <div class="sheet-actions">
+      <button type="button" id="diagCopy">复制</button>
+      <button type="button" class="primary" id="diagClose">关闭</button>
     </div>
   </div>
 </div>
@@ -438,6 +523,7 @@
     <div class="set-nav" role="tablist" aria-label="设置分类">
       <button type="button" role="tab" class="set-tab" data-pane="live">直播</button>
       <button type="button" role="tab" class="set-tab is-on" data-pane="sign">签到</button>
+      <button type="button" role="tab" class="set-tab" data-pane="loc">位置</button>
       <button type="button" role="tab" class="set-tab" data-pane="misc">其他</button>
     </div>
 
@@ -469,30 +555,6 @@
       </div>
 
       <div class="set-pane" data-pane="sign">
-      <div class="set-group">
-        <p class="set-title">学习通位置签到坐标</p>
-        <p class="set-hint">
-          打开<b>腾讯坐标拾取器</b>点一下地图复制经纬度，保留到小数点后 6 位。
-          桌面版直接复制下面那行地址到浏览器打开：
-        </p>
-        <p class="set-url"><code>https://lbs.qq.com/getPoint/</code></p>
-        <p class="set-hint set-url-android" hidden>手机上可直接点：<a href="https://lbs.qq.com/getPoint/" id="setCxPick" target="_blank" rel="noopener">在浏览器打开</a></p>
-        <label class="cx-field">
-          <span>地点描述</span>
-          <input type="text" id="setCxAddress" spellcheck="false" placeholder="屯溪路校区 · 西二302">
-        </label>
-        <div class="cx-row2">
-          <label class="cx-field">
-            <span>纬度</span>
-            <input type="text" id="setCxLat" inputmode="decimal" step="0.000001" min="-90" max="90" placeholder="31.860123">
-          </label>
-          <label class="cx-field">
-            <span>经度</span>
-            <input type="text" id="setCxLng" inputmode="decimal" step="0.000001" min="-180" max="180" placeholder="117.280456">
-          </label>
-        </div>
-      </div>
-
       <div class="set-group">
         <p class="set-title">雨课堂签到</p>
         <p class="set-hint">固定走 App 身份（App 登录拿的凭据 + App 头）。动态码考勤按这条路不需要再扫码。</p>
@@ -531,6 +593,40 @@
       </div>
       </div>
 
+      <div class="set-pane set-pane-loc" data-pane="loc" hidden>
+      <div class="set-group">
+        <p class="set-title">腾讯地图</p>
+        <p class="set-hint cx-key-label">腾讯地图 key
+          <button type="button" class="cx-help" id="setCxKeyHelp">怎么获取</button>
+        </p>
+        <div class="cx-loc-manage">
+          <input type="text" id="setCxMapKey" spellcheck="false" placeholder="lbs.qq.com 申请，勾选 WebServiceAPI">
+          <button type="button" id="setCxKeySave">保存</button>
+        </div>
+        <div class="cx-help-box" id="setCxKeyHelpBox" hidden>
+          <p>1. 注册并登录 <a href="https://lbs.qq.com/dev/console/home" target="_blank" rel="noopener">lbs.qq.com/dev/console/home</a></p>
+          <p>2. 控制台 → 应用管理 → 我的应用：建应用、加 key</p>
+          <p>3. 配额管理 → 账号额度：把「坐标转换 / 地点搜索 / 关键词输入提示 / 逆地址解析」都分配给这个应用</p>
+          <p>4. 把 key 填到上面，点保存</p>
+        </div>
+      </div>
+
+      <div class="set-group">
+        <p class="set-title">主要地点</p>
+        <p class="set-hint">输入地名搜一次，选中结果后设为主地点或次地点。两地建议相距 10 公里以上。</p>
+        <div class="cx-loc-manage">
+          <input type="text" id="setCxPlaceKw" placeholder="例如 合肥工业大学屯溪路校区">
+          <button type="button" id="setCxPlaceSearch">搜索</button>
+        </div>
+        <div class="cx-place-list" id="setCxPlaceResults" hidden></div>
+        <div class="cx-loc-manage">
+          <button type="button" id="setCxPlacePrimary" hidden>设为主地点</button>
+          <button type="button" id="setCxPlaceSecondary" hidden>设为次地点</button>
+        </div>
+        <p class="set-hint" id="setCxPlaceDist">主地点：— · 次地点：—</p>
+      </div>
+      </div>
+
       <div class="set-pane" data-pane="misc" hidden>
       <div class="set-group set-android-only">
         <p class="set-title">后台保活</p>
@@ -543,6 +639,13 @@
         <p class="set-hint">签到成功要从屏幕上方弹一条横幅，得先允许「显示在其他应用上层」。这个和通知设置里的「悬浮通知」无关，开着它就不受厂家默认关闭的影响。</p>
         <a class="btn-link" href="hfutone://overlay">允许悬浮提醒</a>
         <a class="btn-link" href="hfutone://notify">打开通知设置</a>
+      </div>
+
+      <div class="set-group">
+        <p class="set-title">诊断</p>
+        <p class="set-hint">出问题时先点这里：把版本、平台、后台守护状态和最近 200 行日志写成一份文本，直接发给维护者就能定位，不用再靠复述。token / cookie / 手机号 / 姓名 / 经纬度都换成了 &lt;redacted&gt;，不带登录态。</p>
+        <button type="button" id="btnExportDiag">生成诊断</button>
+        <p class="update-line" id="diagLine" role="status"></p>
       </div>
 
       <div class="set-group">
@@ -572,18 +675,17 @@
     <div class="set-group">
       <p class="set-title">和桌面版的差异</p>
       <ul class="about-list">
-        <li>没有 HFUT 直播画面和课表：这要 HFUT 校园网加统一身份认证，且只在桌面端有，因此没有设置内置播放器。桌面版带 mpv。</li>
+        <li>没有 HFUT 直播画面和课表。这要 HFUT 校园网加统一身份认证，且只在桌面端有，因此没有设置内置播放器。桌面版带 mpv。</li>
         <li>自动化跑在进程里，靠常驻通知维持；进程后台被杀，就做不到自动签到。</li>
       </ul>
     </div>
 
     <div class="set-group">
-      <p class="set-title">必须知道的五件事</p>
+      <p class="set-title">必须知道的事</p>
       <ul class="about-list">
         <li><b>电池优化</b>：国产 ROM 的省电策略会连前台服务一起清掉。去「设置 → 关闭电池优化」，或者系统设置里给本应用「不限制耗电 / 允许后台活动」。</li>
-        <li><b>通知</b>：系统设置里要允许本应用通知；签到成功要弹横幅的话，还得把「悬浮通知」打开——不少 ROM 默认是关的，关着就只有状态栏，不会弹出来。</li>
         <li><b>自动签到默认是关的</b>：要在设置里手动打开。</li>
-        <li><b>人工环节不绕过</b>：学习通的人机验证码、手势、签到码、没配坐标的位置签到，记「需人工」。<b>二维码签到例外</b>——无论是否动态，只要给出二维码（过期的也可以）或它解析后的链接，提交即可完成签到。手里只有图片时，可先到 <a href="https://cli.im/deqr" target="_blank" rel="noopener">cli.im/deqr</a> 解成链接。</li>
+        <li><b>人工环节不绕过</b>：学习通的人机验证码、手势、签到码、二维码、没配坐标的位置签到，记「需人工」。二维码签到（无论是否动态）只需提供二维码（过期的也可以）或其解析后的链接，提交即可完成签到；但注意，偶尔在经历较长时间后会发生教师端 enc 刷新轮换，导致过期的二维码无法签到，因此尽量早点用该过期二维码签到。</li>
         <li><b>地址描述</b>：坐标配置中的地址描述需要注意——你怎么描述，老师查看时看到的就是什么。</li>
       </ul>
     </div>
@@ -592,7 +694,7 @@
       <p class="set-title">其他</p>
       <ul class="about-list">
         <li>群聊签到靠后端的环信长连接，无论页面在不在前台；掉线时轮询自动降到 45 秒。</li>
-        <li>雨课堂的动态码兜底在手机上没课件画面可截，只能落到「需人工扫码」；这是免扫码逻辑失败时才会用到，也只有 HFUTers 在桌面端才能享受。</li>
+        <li>雨课堂的动态码兜底在手机上没有课件画面可截，只能落到「需人工扫码」（这是在免扫码签到逻辑失败时才会用到，也只有桌面端才能享受）。</li>
         <li>凭据只存在本机私有目录，不上传任何第三方服务器。</li>
       </ul>
     </div>
@@ -634,13 +736,15 @@
 
 <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 
-<script src="ascii-sharks.bundle.js?v=2026.11.16.7"></script>
-<script src="app.js?v=2026.11.25.1"></script>
-<script src="ykt.js?v=2026.11.25.5"></script>
-<script src="cxgap.js?v=2026.11.25.22"></script>
-<script src="cx.js?v=2026.11.26.1"></script>
-<script src="im.js?v=2026.11.26.1"></script>
-<script src="ppt.js?v=2026.11.26.1"></script>
+<script src="ascii-sharks.bundle.js?v=2026.11.30.0326"></script>
+<script src="app.js?v=2026.11.30.0326"></script>
+<script src="ykt.js?v=2026.11.30.0326"></script>
+<script src="cxgap.js?v=2026.11.30.0326"></script>
+<script src="gesture.js?v=2026.11.30.0326"></script>
+<script src="location.js?v=2026.11.30.0326"></script>
+<script src="cx.js?v=2026.11.30.0326"></script>
+<script src="im.js?v=2026.11.30.0326"></script>
+<script src="ppt.js?v=2026.11.30.0326"></script>
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
@@ -657,7 +761,7 @@
   }
 })();
 </script>
-<script src="mobile.js?v=2026.11.27.1"></script>
-<script src="update.js?v=2026.11.27.1"></script>
+<script src="mobile.js?v=2026.11.30.0326"></script>
+<script src="update.js?v=2026.11.30.0326"></script>
 </body>
 </html>
