@@ -129,6 +129,8 @@ def main() -> int:
     ap.add_argument('--tag', default='')
     ap.add_argument('--notes', default='')
     ap.add_argument('--asset', action='append', default=[])
+    ap.add_argument('--replace', default='',
+                    help='y 升级时替换上一页：传旧 tag，例如 v1.6.1')
     ap.add_argument('--dry-run', action='store_true')
     ap.add_argument('--skip-purge', action='store_true')
     args = ap.parse_args()
@@ -164,6 +166,14 @@ def main() -> int:
     if args.dry_run:
         print('(dry-run，没动远端)')
         return 0
+
+    if args.replace:
+        old = find_release(args.replace, tok)
+        if old and old.get('id'):
+            print(f"替换：删掉旧 release {args.replace}（id={old['id']}，tag 保留）")
+            call('DELETE', f'/repos/{REPO}/releases/{old["id"]}', token_=tok)
+        else:
+            print(f'替换：{args.replace} 没有对应的 release，跳过')
 
     rel = find_release(tag, tok)
     if rel and rel.get('id'):
