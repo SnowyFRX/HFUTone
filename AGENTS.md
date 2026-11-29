@@ -72,6 +72,11 @@ python tools/namecheck.py
 
 ## 发布节奏
 
+- 发版一条命令：`python tools/release.py`。它按 `versionName` 建/更新 Release、
+  传 `HFUTone-<版本>.apk` 与 `-win64.zip`、purge 两条 jsDelivr、再回读验证。
+  token 不在仓库里，读 `D:/hfutone-secret/hfutone-gh-token`（或环境变量
+  `HFUTONE_GH_TOKEN`），别把这个目录同步到任何公开位置。`--dry-run` 先看要做什么。
+
 - `1.x`（x 升级）：**新建**一个 Release。
 - `1.x.y`（y 升级）：**替换**上一个 Release——沿用同一个页面，改它的 tag、标题和
   说明，附件换成新版本，不要另开一页。
