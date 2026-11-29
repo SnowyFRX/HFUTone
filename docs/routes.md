@@ -3,10 +3,10 @@
 > 由 `python tools/dump_routes.py` 从 `web/server.py` 扫出来，别手改。
 > 改完接口重跑一次；`--check` 会在表过期时退出 1。
 
-共 69 条：GET 31 / POST 38；
+共 70 条：GET 32 / POST 38；
 顶层是 `do_GET` / `do_POST`，另两组是转发到 `_ykt_*` / `_cx_*` 的子路由。
 
-## 顶层（26 条）
+## 顶层（27 条）
 
 | 方法 | 路径 | 匹配 | server.py 行号 |
 |---|---|---|---|
@@ -15,27 +15,28 @@
 | GET | `/api/cx/*` | 前缀 | 2157 |
 | GET | `/api/settings` | 精确 | 2160 |
 | GET | `/api/update/check` | 精确 | 2163 |
-| GET | `/api/diag/export` | 精确 | 2168 |
-| GET | `/api/autosign/state` | 精确 | 2182 |
-| GET | `/api/live/state` | 精确 | 2185 |
-| GET | `/api/live/ppt/ws` | 精确 | 2194 |
-| GET | `/api/*` | 前缀 | 2197 |
-| POST | `/api/ykt/*` | 前缀 | 2242 |
-| POST | `/api/cx/*` | 前缀 | 2245 |
-| POST | `/api/settings` | 精确 | 2250 |
-| POST | `/api/autosign/trigger` | 精确 | 2255 |
-| POST | `/api/autosign/test_webhook` | 精确 | 2261 |
-| POST | `/api/autosign/clear` | 精确 | 2267 |
-| POST | `/api/live/ppt/stop` | 精确 | 2272 |
-| POST | `/api/live/ppt/start` | 精确 | 2279 |
-| POST | `/api/client_log` | 精确 | 2317 |
-| POST | `/api/diagnose` | 精确 | 2325 |
-| POST | `/api/refresh` | 精确 | 2336 |
-| POST | `/api/relogin` | 精确 | 2343 |
-| POST | `/api/login` | 精确 | 2348 |
-| POST | `/api/streams` | 精确 | 2377 |
-| POST | `/api/play` | 精确 | 2386 |
-| POST | `/api/close_players` | 精确 | 2460 |
+| GET | `/api/diag/text` | 精确 | 2168 |
+| GET | `/api/diag/export` | 精确 | 2179 |
+| GET | `/api/autosign/state` | 精确 | 2193 |
+| GET | `/api/live/state` | 精确 | 2196 |
+| GET | `/api/live/ppt/ws` | 精确 | 2205 |
+| GET | `/api/*` | 前缀 | 2208 |
+| POST | `/api/ykt/*` | 前缀 | 2253 |
+| POST | `/api/cx/*` | 前缀 | 2256 |
+| POST | `/api/settings` | 精确 | 2261 |
+| POST | `/api/autosign/trigger` | 精确 | 2266 |
+| POST | `/api/autosign/test_webhook` | 精确 | 2272 |
+| POST | `/api/autosign/clear` | 精确 | 2278 |
+| POST | `/api/live/ppt/stop` | 精确 | 2283 |
+| POST | `/api/live/ppt/start` | 精确 | 2290 |
+| POST | `/api/client_log` | 精确 | 2328 |
+| POST | `/api/diagnose` | 精确 | 2336 |
+| POST | `/api/refresh` | 精确 | 2347 |
+| POST | `/api/relogin` | 精确 | 2354 |
+| POST | `/api/login` | 精确 | 2359 |
+| POST | `/api/streams` | 精确 | 2388 |
+| POST | `/api/play` | 精确 | 2397 |
+| POST | `/api/close_players` | 精确 | 2471 |
 
 ## 雨课堂（21 条）
 
