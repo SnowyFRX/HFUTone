@@ -564,20 +564,49 @@ def open_players(api, streams: list, cfg: dict,
 
 
 # ------------------------------------------------------------- 自动推流
+_AUTOPILOT_LOCK = threading.Lock()
+_AUTOPILOT_STARTED = False
+_AUTOPILOT_WAKE = threading.Event()
+_AUTOPILOT_LAST_REFRESH = 0.0
+_AUTOPILOT_REFRESH_WAIT_SEC = 30.0     # 待播时每 30 秒重拉课表感知开播
+_AUTOPILOT_REFRESH_LIVE_SEC = 60.0     # 在播时每 60 秒重拉课表感知下播
+
+
+def start_autopilot(seconds: float = 12.0) -> None:
+    """幂等启动桌面端自动推流守护线程（app_qt.pyw 与 server.py 共用）。"""
+    global _AUTOPILOT_STARTED
+    with _AUTOPILOT_LOCK:
+        if _AUTOPILOT_STARTED:
+            return
+        _AUTOPILOT_STARTED = True
+    threading.Thread(target=autopilot_loop, args=(seconds,),
+                     name='hfut-autopilot', daemon=True).start()
+
+
+def wake_autopilot() -> None:
+    """设置改动（如打开 autoPlay / 勾选流）时立刻唤醒一轮检查，不必干等 12 秒。"""
+    _AUTOPILOT_WAKE.set()
+
+
 def autopilot_loop(seconds: float = 12.0) -> None:
     """课程一开播就把 PPT 流接上来。
 
-    设置里的「课程直播开始时自动推流」控制这里：默认开着，每 12 秒看一眼
-    有没有新开播的课；有就把 PPT 流转码接进侧栏，并按设置顺手拉起
-    老师/学生流的播放器。课全部结束就自动收掉。
+    设置里的「课程开播时自动接画面」控制这里：默认开着，每 12 秒看一眼
+    有没有新开播的课；待播期每 30 秒自动刷新课表状态，确保课前打开软件
+    到了开播时间也能自动接上 PPT 内嵌流与老师/学生播放器。课结束自动收掉。
     """
+    # 启动后稍等 2.5 秒等 STATE.load 跑完再做首轮检查
+    _AUTOPILOT_WAKE.wait(timeout=2.5)
     while True:
-        time.sleep(seconds)
+        _AUTOPILOT_WAKE.clear()
         autopilot_tick()
+        _AUTOPILOT_WAKE.wait(timeout=seconds)
 
 
-def autopilot_tick() -> None:
+def autopilot_tick(now: float | None = None) -> None:
     """自动推流跑一轮。抽成函数是为了能单独跑一次做验证。"""
+    global _AUTOPILOT_LAST_REFRESH
+    ts = time.time() if now is None else float(now)
     cfg = read_settings()
     if not cfg['autoPlay']:
         # 只收自动接的那一路。手动拉的画面（PPT_RELAY.manual）是用户自己点
@@ -595,12 +624,26 @@ def autopilot_tick() -> None:
                 STATE.auto.update(phase='off', message='自动推流已关闭')
         return
     try:
-        api = STATE.ensure_api()
-        rows = STATE.courses
-        if not rows:
-            rows = api.list_lives()
+        u, p = read_creds()
+        if not u or not p:
             with STATE.lock:
-                STATE.courses = rows
+                STATE.auto.update(phase='waiting', message='请先点右上角「账号」登录以启用自动接画面')
+            return
+        api = STATE.ensure_api()
+        with STATE.lock:
+            rows = list(STATE.courses or [])
+            auto_phase = str(STATE.auto.get('phase') or '')
+        refresh_gap = (_AUTOPILOT_REFRESH_LIVE_SEC
+                       if auto_phase in ('playing', 'external')
+                       else _AUTOPILOT_REFRESH_WAIT_SEC)
+        if (not rows) or (ts - _AUTOPILOT_LAST_REFRESH >= refresh_gap):
+            fresh_rows = api.list_lives()
+            _AUTOPILOT_LAST_REFRESH = ts
+            if fresh_rows is not None:
+                rows = fresh_rows
+                with STATE.lock:
+                    STATE.courses = rows
+                    STATE.loaded = True
         lives = live_courses(rows)
         if not lives:
             # 手动拉的画面不归自动推流管，别把用户刚接上的画面关掉
@@ -2394,6 +2437,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == '/api/settings':
             cfg = write_settings(body or {})
+            if isinstance(body, dict) and ('autoPlay' in body or 'streams' in body):
+                wake_autopilot()
             self._json({'ok': True, 'settings': cfg})
             return
 
@@ -2708,7 +2753,7 @@ def main():
     YKT.start_monitor()
     CX_IM.start()
     AUTOSIGN.start()
-    threading.Thread(target=autopilot_loop, daemon=True).start()
+    start_autopilot()
     srv.daemon_threads = True
     url = f'http://127.0.0.1:{port}/'
     print(json.dumps({'port': port, 'url': url}), flush=True)

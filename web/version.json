@@ -1,6 +1,6 @@
 {
-  "version": "1.6.2",
-  "code": 37,
-  "notes": "刷脸签到现场捕获+设置页底图管理、多条件正交叠加与三点定位、残影清理",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v1.6.2"
+  "version": "1.6.3",
+  "code": 38,
+  "notes": "修复桌面端课程开播自动接画面、刷脸签到现场捕获+底图管理、多条件正交叠加签到与后台提醒优化",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v1.6.3"
 }

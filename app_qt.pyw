@@ -63,6 +63,7 @@ def start_server() -> int:
     sv.YKT.start_monitor()
     sv.CX_IM.start()
     sv.AUTOSIGN.start()
+    sv.start_autopilot()
     return port
 
 
