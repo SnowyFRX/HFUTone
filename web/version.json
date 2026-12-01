@@ -1,6 +1,6 @@
 {
-  "version": "1.6.1",
-  "code": 33,
-  "notes": "位置签到两层+腾讯地图、二维码拍照、需人工横幅",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v1.6.1"
+  "version": "1.6.2",
+  "code": 37,
+  "notes": "刷脸签到现场捕获+设置页底图管理、多条件正交叠加与三点定位、残影清理",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v1.6.2"
 }

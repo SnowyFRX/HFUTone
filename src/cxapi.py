@@ -639,6 +639,33 @@ class Cx:
             out.append(row)
         return out
 
+    def live_active_ids(self, course_id: str, class_id: str) -> set[str] | None:
+        """查询某班级当前仍在进行中的签到活动 ID 集合（无需 cpi）。请求异常时返回 None。"""
+        if not course_id or not class_id:
+            return None
+        r = self._get(MOBILE + '/v2/apis/active/student/activelist', {
+            'fid': '0', 'courseId': course_id, 'classId': class_id,
+            'showNotStartedActive': '0',
+            '_': str(int(time.time() * 1000)),
+        })
+        d = self._json(r)
+        data = d.get('data') if isinstance(d, dict) else None
+        if not isinstance(data, dict) or 'activeList' not in data:
+            return None
+        now = time.time() * 1000
+        live: set[str] = set()
+        for a in (data.get('activeList') or []):
+            if not isinstance(a, dict):
+                continue
+            aid = str(a.get('id') or '').strip()
+            if not aid:
+                continue
+            st = _int(a.get('status'), 0)
+            end = _int(a.get('endTime'), 0)
+            if st == 1 and (not end or now <= end):
+                live.add(aid)
+        return live
+
     # -- 签到详情 ----------------------------------------------------------
 
     def sign_detail(self, active_id: str, code: str = '') -> dict:
@@ -784,42 +811,72 @@ def _submit(self, form: dict, referer: str, method: str = 'GET') -> tuple[bool, 
     return _judge(r, str(form.get('activeId') or ''))
 
 
-def sign_normal(self, course_id: str, active_id: str, referer: str,
-                object_id: str = '', validate: str = '') -> tuple[bool, str]:
-    """普通签到（可带照片）。有 objectId 走 POST，没有走 GET——原项目如此。"""
-    form = _base_sign_form(self, course_id, active_id)
+def _apply_sign_extras(self, form: dict, *, address: str = '',
+                       lat: float | None = None, lng: float | None = None,
+                       validate: str = '', enc2: str = '',
+                       face_id: str = '', face_enc: str = '',
+                       object_id: str = '', sign_code: str = '',
+                       loc_json: bool = True, top_loc: bool = True) -> None:
+    """把可任意叠加的正交签到字段（位置 / 验证码 / 人脸 / 照片 / 签到码）统一注入表单。"""
+    if sign_code and 'signCode' not in form:
+        form['signCode'] = sign_code
     if validate:
         form['validate'] = validate
+    if enc2:
+        form['enc2'] = enc2
     if object_id:
         form['objectId'] = object_id
-        return _submit(self, form, referer)
-    url = SIGN_URL + '?' + urllib.parse.urlencode(form)
-    r = core.request('GET', url, cookie=self.cookie, extra_headers=self.headers,
-                     referer=referer, timeout=25, tag='cx-sign')
-    return _judge(r, active_id)
+    if face_id:
+        form['currentFaceId'] = face_id
+        form['ifCFP'] = '1'
+    if face_enc:
+        form['faceEnc'] = face_enc
+    if address and lat is not None and lng is not None:
+        if top_loc:
+            form['address'] = address
+            form['latitude'] = f'{lat:.6f}'
+            form['longitude'] = f'{lng:.6f}'
+        loc, result = self.location_payload(address, lat, lng)
+        if loc_json:
+            form['location'] = loc
+        form['locationResult'] = result
+
+
+def sign_normal(self, course_id: str, active_id: str, referer: str,
+                object_id: str = '', validate: str = '', *,
+                address: str = '', lat: float | None = None,
+                lng: float | None = None, enc2: str = '',
+                face_id: str = '', face_enc: str = '',
+                sign_code: str = '') -> tuple[bool, str]:
+    """普通签到（支持叠加照片 / 位置 / 验证码 / 人脸）。"""
+    form = _base_sign_form(self, course_id, active_id)
+    _apply_sign_extras(self, form, address=address, lat=lat, lng=lng,
+                       validate=validate, enc2=enc2, face_id=face_id,
+                       face_enc=face_enc, object_id=object_id,
+                       sign_code=sign_code)
+    return _submit(self, form, referer)
 
 
 def sign_code(self, course_id: str, active_id: str, sign_code: str, referer: str,
               validate: str = '', address: str = '', lat: float | None = None,
-              lng: float | None = None) -> tuple[bool, str]:
-    """手势签到和签到码签到共用这个接口，区别只在 signCode 的内容。"""
+              lng: float | None = None, *, enc2: str = '',
+              face_id: str = '', face_enc: str = '',
+              object_id: str = '') -> tuple[bool, str]:
+    """手势签到和签到码签到共用接口（支持叠加位置 / 验证码 / 人脸 / 照片）。"""
     form = _base_sign_form(self, course_id, active_id)
     form['signCode'] = sign_code
-    if validate:
-        form['validate'] = validate
-    if address and lat is not None and lng is not None:
-        form['latitude'] = f'{lat:.6f}'
-        form['longitude'] = f'{lng:.6f}'
-        loc, result = self.location_payload(address, lat, lng)
-        form['location'] = loc
-        form['locationResult'] = result
+    _apply_sign_extras(self, form, address=address, lat=lat, lng=lng,
+                       validate=validate, enc2=enc2, face_id=face_id,
+                       face_enc=face_enc, object_id=object_id)
     return _submit(self, form, referer)
 
 
 def sign_location(self, course_id: str, active_id: str, address: str,
                   lat: float, lng: float, referer: str, validate: str = '',
-                  face_id: str = '', face_enc: str = '') -> tuple[bool, str]:
-    """位置签到。防作弊字段留空是原项目的做法，服务端不校验空值。"""
+                  face_id: str = '', face_enc: str = '', *,
+                  enc2: str = '', object_id: str = '',
+                  sign_code: str = '') -> tuple[bool, str]:
+    """位置签到（支持叠加验证码 / 人脸 / 照片 / 手势码）。"""
     form = _base_sign_form(self, course_id, active_id)
     form.update({
         'address': address,
@@ -832,15 +889,10 @@ def sign_location(self, course_id: str, active_id: str, address: str,
         'ifCFP': '0',
         'faceEnc': '',
     })
-    if validate:
-        form['validate'] = validate
-    if face_id:
-        form['currentFaceId'] = face_id
-        form['ifCFP'] = '1'
-    if face_enc:
-        form['faceEnc'] = face_enc
-    _, result = self.location_payload(address, lat, lng)
-    form['locationResult'] = result
+    _apply_sign_extras(self, form, address=address, lat=lat, lng=lng,
+                       validate=validate, enc2=enc2, face_id=face_id,
+                       face_enc=face_enc, object_id=object_id,
+                       sign_code=sign_code, loc_json=False)
     # _submit 默认 GET——位置签到 POST 会被打 500，见 _submit 的实测记录
     return _submit(self, form, referer)
 
@@ -848,8 +900,14 @@ def sign_location(self, course_id: str, active_id: str, address: str,
 def sign_qrcode(self, course_id: str, active_id: str, enc: str, referer: str,
                 address: str = '', lat: float | None = None,
                 lng: float | None = None, enc2: str = '', validate: str = '',
-                face_id: str = '', face_enc: str = '') -> tuple[bool, str]:
-    """二维码签到。enc 从二维码 URL 里取，enc2/validate 是验证码那轮才有的。"""
+                face_id: str = '', face_enc: str = '', *,
+                object_id: str = '', sign_code: str = '') -> tuple[bool, str]:
+    """二维码签到（支持叠加位置 / 验证码 / 人脸 / 照片 / 手势或展示码）。
+
+    注意超星二维码签到的验证码铁律：第一发尚未拿到服务端颁发的 enc2 时，不能裸带
+    validate（否则服务端因缺 enc2 直接判失败并消耗原 enc）；只有拿到 validate_<enc2>
+    后重交第二发时，才同时带上 enc + enc2 + validate。
+    """
     form = _base_sign_form(self, course_id, active_id)
     form.update({
         'enc': enc,
@@ -860,18 +918,12 @@ def sign_qrcode(self, course_id: str, active_id: str, enc: str, referer: str,
         'ifCFP': '0',
         'faceEnc': '',
     })
-    if address and lat is not None and lng is not None:
-        loc, result = self.location_payload(address, lat, lng)
-        form['location'] = loc
-        form['locationResult'] = result
-    if enc2 and validate:
-        form['enc2'] = enc2
-        form['validate'] = validate
-    if face_id:
-        form['currentFaceId'] = face_id
-        form['ifCFP'] = '1'
-    if face_enc:
-        form['faceEnc'] = face_enc
+    qr_val = validate if enc2 else ''
+    qr_enc2 = enc2 if validate else ''
+    _apply_sign_extras(self, form, address=address, lat=lat, lng=lng,
+                       validate=qr_val, enc2=qr_enc2, face_id=face_id,
+                       face_enc=face_enc, object_id=object_id,
+                       sign_code=sign_code, top_loc=False)
     return _submit(self, form, referer)
 
 
@@ -1019,17 +1071,63 @@ class CxCaptcha:
             return {}
 
 
-class CxFace:
-    """人脸凭据。用账号里已有的历史人脸，不采集。
+def local_face_path() -> str:
+    """本机保存的人脸底图路径（落在 .config/，绝不进发布包）。"""
+    return str(core.CONFIG_DIR / 'cx-face.jpg')
 
-    getUserFaceid 取那张图 -> 改字节重传换新 objectId -> check-face-result
-    换 faceEnc。流程允许失败，上层会退回不带人脸提交。
+
+def has_local_face() -> bool:
+    p = local_face_path()
+    try:
+        return os.path.isfile(p) and os.path.getsize(p) > 0
+    except OSError:
+        return False
+
+
+def save_local_face(data: bytes) -> str:
+    """保存现场捕获的人脸照片到本机 .config/cx-face.jpg，供后续复用。"""
+    p = local_face_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, 'wb') as f:
+        f.write(data)
+    return p
+
+
+def clear_local_face() -> bool:
+    p = local_face_path()
+    try:
+        if os.path.exists(p):
+            os.remove(p)
+            return True
+    except OSError:
+        pass
+    return False
+
+
+class CxFace:
+    """人脸凭据：优先用现场捕获的照片，其次本机已存底图，最后尝试历史人脸。
+
+    选定底图 -> 改字节重传换新 objectId -> check-face-result 换 faceEnc。
     """
 
     def __init__(self, cx: Cx):
         self.cx = cx
 
-    def face_id(self) -> tuple[str, str]:
+    def face_id(self, image_path: str = '') -> tuple[str, str]:
+        # 1) 现场捕获 / 本次显式提供的照片
+        if image_path:
+            new_id, err = upload_image(self.cx, image_path, tag='face', vary=True)
+            return new_id, ('' if new_id else (err or '上传现场人脸失败'))
+
+        # 2) 本机保存的人脸底图（上次现场捕获并勾选保存的）
+        saved = local_face_path()
+        if has_local_face():
+            new_id, err = upload_image(self.cx, saved, tag='face', vary=True)
+            if new_id:
+                return new_id, ''
+            core.log(f'[学习通] 本机人脸底图上传失败，尝试历史人脸：{err}')
+
+        # 3) 服务端历史人脸（部分账号/新接口已取不到，仅作兜底）
         enc = cc.md5(self.cx.uid + SALT_FACE)
         r = self.cx._get(f'{PASSPORT_API}/api/getUserFaceid?enc={enc}')
         d = self.cx._json(r)
@@ -1097,6 +1195,13 @@ def upload_image(cx: Cx, url_or_path: str, tag: str = 'img',
                 return '', '图片文件不存在'
 
         if vary:
+            # 传入的是本地原文件时，先拷到临时文件再追加字节，避免污染原文件越写越大
+            if not tmp_path:
+                fd, tmp_path = tempfile.mkstemp(suffix='.jpg')
+                os.close(fd)
+                with open(src, 'rb') as rf, open(tmp_path, 'wb') as wf:
+                    wf.write(rf.read())
+                src = tmp_path
             with open(src, 'ab') as f:
                 f.write(b'\x00' + str(int(time.time() * 1000)).encode())
 

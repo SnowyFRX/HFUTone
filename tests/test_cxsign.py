@@ -193,11 +193,192 @@ skipped_ids = {x['activeId'] for x in res['skipped']}
 check({'A-pattern', 'A-code', 'A-qr', 'A-normal'} <= skipped_ids,
       f'待输入的应被跳过: {skipped_ids}')
 
-print('--- 7. 二维码解析 ---')
-ok, err = s.parse_qr('https://mobilelearn.chaoxing.com/widget/sign/e?id=A1&c=123&enc=E1')
-check(ok.get('activeId') == 'A1' and ok.get('enc') == 'E1', f'解析不对: {ok} {err}')
-bad, err = s.parse_qr('https://example.com/x')
-check(not bad and '不是学习通' in err, f'非签到码应拒绝: {bad} {err}')
+print('--- 7. 二维码纯离线解析（不触碰服务端 sign_detail） ---')
+sd_called = [0]
+orig_sd = api.sign_detail
+api.sign_detail = lambda *a, **kw: (sd_called.__setitem__(0, sd_called[0] + 1) or {})
+try:
+    ok, err = s.parse_qr('https://mobilelearn.chaoxing.com/widget/sign/e?id=A1&c=123&enc=E1')
+    check(ok.get('activeId') == 'A1' and ok.get('enc') == 'E1', f'解析不对: {ok} {err}')
+    check(sd_called[0] == 0, 'parse_qr 不应请求服务端 sign_detail（避免触发过期码 enc 刷新）')
+    bad, err = s.parse_qr('https://example.com/x')
+    check(not bad and '不是学习通' in err, f'非签到码应拒绝: {bad} {err}')
+finally:
+    api.sign_detail = orig_sd
+
+print('--- 7b. 已结束活动检测与群聊去重 ---')
+cxsign._CHAT_SIGNS.clear()
+n_add = cxsign.set_chat_signs([
+    {'activeId': ' 9001 ', 'title': '乐'},
+    {'activeId': '9001', 'title': '乐'},
+])
+check(n_add == 1 and len(cxsign._CHAT_SIGNS) == 1, 'set_chat_signs 应对空白/重复 activeId 严格去重')
+cxsign._CHAT_SIGNS.clear()
+
+orig_ai = api.active_info
+api.active_info = lambda aid: {'otherId': 2, 'status': 2, 'starttime': 1700000000000}
+try:
+    ended_item = s._describe(
+        {'courseId': 'C1', 'classId': 'K1', 'cpi': '', 'name': '乐'},
+        {'activeId': 'A-ended', 'name': '二维码签到', 'desc': '', 'url': '',
+         'startTime': 0, 'endTime': 0, 'signType': 'qrcode', 'status': 0},
+    )
+    check(ended_item.get('ended') is True, 'active_info.status == 2 应判定为已结束')
+    check(ended_item.get('startTime') == 1700000000000, '应从 active_info 回填 startTime')
+finally:
+    api.active_info = orig_ai
+
+# 课程中心已包含 C1 时，哪怕群聊消息本身缺失 courseId（靠 sign_detail 补齐或课名匹配），
+# 只要不在实时 activities() 中也应被立即识别为残影淘汰
+cxsign._CHAT_SIGNS.clear()
+cxsign.set_chat_signs([
+    {'activeId': 'A-stale-chat-1', 'courseId': 'C1', 'classId': 'K1', 'courseName': '高等数学', 'title': '乐'},
+    {'activeId': 'A-stale-chat-2', 'courseId': '', 'classId': '', 'courseName': '高等数学', 'title': '乐'},
+])
+scan_fresh = s.scan(force=True)
+fresh_ids = {x['activeId'] for x in scan_fresh['signs']}
+check('A-stale-chat-1' not in fresh_ids and 'A-stale-chat-2' not in fresh_ids,
+      f'已知课程中已结束的群聊旧活动（含缺 courseId 的消息）不应残留在列表中: {fresh_ids}')
+cxsign._CHAT_SIGNS.clear()
+
+# 带范围限制的二维码签到返回距离时，自动触发三点定位校准
+import math
+target_lat, target_lng = 31.8650, 117.2850
+qr_calls = []
+orig_sqr = api.sign_qrcode
+def fake_sign_qr_dist(cid, aid, enc, url, address='', lat=None, lng=None, **kw):
+    qr_calls.append((lat, lng, enc, kw.get('enc2', ''), kw.get('validate', '')))
+    if lat is None or lng is None:
+        return False, 'errorLocation'
+    # 近似欧氏米数用于三点反解
+    dy = (lat - target_lat) * 111320.0
+    dx = (lng - target_lng) * 111320.0 * math.cos(math.radians(target_lat))
+    dist = math.hypot(dx, dy)
+    if dist <= 120.0:
+        return True, ''
+    return False, f'距教师指定签到地点{dist:.1f}米'
+
+api.sign_qrcode = fake_sign_qr_dist
+try:
+    qr_loc_item = dict(by['A-qr'], activeId='A-qr-loc', place='教学楼')
+    res_qrloc = s.sign(qr_loc_item, enc='ENC_OK', enc2='ENC2_OK', address='教学楼',
+                       lat=31.8580, lng=117.2780, validate='VAL_PRE', probe=True)
+    check(res_qrloc['ok'], f'二维码签到遇距离超限应自动三点定位成功: {res_qrloc}')
+    check(len(qr_calls) >= 3 and qr_calls[-1][2] == 'ENC_OK'
+          and qr_calls[-1][3] == 'ENC2_OK' and qr_calls[-1][4] == 'VAL_PRE',
+          f'二维码三点定位应全程分离携带 enc + enc2 + validate: {qr_calls}')
+finally:
+    api.sign_qrcode = orig_sqr
+
+print('--- 8. 人脸现场捕获回环 ---')
+import tempfile, os
+orig_face_cls = cx.CxFace
+orig_has_local = cx.has_local_face
+try:
+    face_calls = []
+
+    class FakeFace:
+        def __init__(self, _api):
+            pass
+
+        def face_id(self, image_path=''):
+            face_calls.append(image_path)
+            if image_path:
+                return 'OID_LIVE', ''
+            return '', '取历史人脸失败'
+
+        def face_enc(self, aid, fid):
+            return f'ENC_{fid}', ''
+
+    cx.CxFace = FakeFace
+    cx.has_local_face = lambda: False
+    face_item = dict(by['A-loc'], activeId='A-face', needFace=True)
+    # 1) 缺历史人脸且没传现场照片 -> 返回 need=['人脸'] 引导现场捕获
+    r = s.sign(face_item, address='翡翠湖校区', lat=31.86, lng=117.28)
+    check(r['status'] == 'need' and '人脸' in r['needs'],
+          f'拿不到人脸时应返回 need=[人脸]: {r}')
+    # 2) 传入现场捕获照片 -> 拿到 OID_LIVE + ENC_OID_LIVE 并签到成功
+    fd, tmp_jpg = tempfile.mkstemp(suffix='.jpg')
+    os.close(fd)
+    try:
+        r2 = s.sign(face_item, address='翡翠湖校区', lat=31.86, lng=117.28,
+                    face_path=tmp_jpg)
+        check(r2['ok'], f'带现场人脸照片应签到成功: {r2}')
+        check(tmp_jpg in face_calls, 'face_id 应收到现场照片路径')
+    finally:
+        if os.path.exists(tmp_jpg):
+            os.remove(tmp_jpg)
+finally:
+    cx.CxFace = orig_face_cls
+    cx.has_local_face = orig_has_local
+
+# 3) 真路径校验本机底图读写（不 mock local_face_path / core.CONFIG_DIR）
+orig_cfg_dir = cx.core.CONFIG_DIR
+tmp_cfg = Path(tempfile.mkdtemp(prefix='hfutone-face-test-'))
+try:
+    cx.core.CONFIG_DIR = tmp_cfg
+    check(cx.has_local_face() is False, '初始不应有本机人脸底图')
+    saved_p = cx.save_local_face(b'\xff\xd8\xff\xe0FACE\xff\xd9')
+    check(os.path.isfile(saved_p) and cx.has_local_face() is True, 'save_local_face 应成功落盘')
+    check(cx.clear_local_face() is True and cx.has_local_face() is False, 'clear_local_face 应清理底图')
+finally:
+    cx.core.CONFIG_DIR = orig_cfg_dir
+    try:
+        for p in tmp_cfg.iterdir():
+            p.unlink()
+        tmp_cfg.rmdir()
+    except OSError:
+        pass
+
+print('--- 9. 多重条件全堆叠（手势 + 位置三点定位 + 验证码 enc2/validate + 人脸） ---')
+orig_sc = api.sign_code
+orig_face_cls2 = cx.CxFace
+stack_calls = []
+
+
+class StackFace:
+    def __init__(self, _api):
+        pass
+
+    def face_id(self, image_path=''):
+        return 'FACE_STACK', ''
+
+    def face_enc(self, aid, fid):
+        return f'FENC_{fid}', ''
+
+
+def fake_sign_code_stacked(cid, aid, code, url, validate='', address='', lat=None, lng=None, **kw):
+    stack_calls.append({
+        'code': code, 'validate': validate, 'enc2': kw.get('enc2', ''),
+        'face_id': kw.get('face_id', ''), 'face_enc': kw.get('face_enc', ''),
+        'lat': lat, 'lng': lng, 'addr': address,
+    })
+    dy = (lat - target_lat) * 111320.0
+    dx = (lng - target_lng) * 111320.0 * math.cos(math.radians(target_lat))
+    dist = math.hypot(dx, dy)
+    if dist <= 120.0:
+        return True, ''
+    return False, f'errorLocation2_{dist:.1f}'
+
+
+api.sign_code = fake_sign_code_stacked
+cx.CxFace = StackFace
+try:
+    stacked_item = dict(by['A-pattern'], activeId='A-stacked',
+                        needFace=True, needLocation=True, needCaptcha=True,
+                        place='西二教学楼')
+    res_st = s.sign(stacked_item, pattern='14789', address='西二教学楼',
+                    lat=31.8580, lng=117.2780, validate='V_STACK',
+                    enc2='E2_STACK', probe=True)
+    check(res_st['ok'], f'手势+位置+验证码+人脸四重堆叠应自动三点定位并签到成功: {res_st}')
+    last_c = stack_calls[-1]
+    check(last_c['code'] == '14789' and last_c['validate'] == 'V_STACK'
+          and last_c['enc2'] == 'E2_STACK' and last_c['face_id'] == 'FACE_STACK'
+          and last_c['face_enc'] == 'FENC_FACE_STACK',
+          f'堆叠字段未完整送达底层接口: {last_c}')
+finally:
+    api.sign_code = orig_sc
+    cx.CxFace = orig_face_cls2
 
 if fails:
     print(f'\n共 {len(fails)} 项失败')

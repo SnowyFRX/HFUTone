@@ -8,6 +8,7 @@
 | `ykt.json` | `yktcore.Store` | 登录态 + 用户 + 签到标记（见下） | 高 | 相当于退出登录，要重新登 |
 | `ykt-cookie.txt` | `Store.save_cookie` | web 身份的 `sessionid` 明文（旧版兼容读取） | **最高** | `ykt.json` 里同一份还在；两个都删才真退出 |
 | `cx.json` | `cxapi` | 学习通 cookie 与用户标识，DPAPI 加密 | 高 | 学习通要重登 |
+| `cx-face.jpg` | `cxapi.save_local_face` | 用户现场捕获并勾选保存的本机人脸底图 | 高 | 下次人脸签到重新现场拍一张 |
 | `session.json` | `hfutlive` | 校园直播会话缓存 | 中 | 下次看直播重新握手 |
 | `courses.json` | `server` | 课表缓存 | 中（含课程名、教师） | 重新拉一次 |
 | `settings.json` | `server.read/write_settings` | 界面设置（见下） | 低（含坐标，会暴露位置） | 回默认值 |

@@ -37,7 +37,7 @@
 
 | 路径 | 职责 | 改动风险 |
 |---|---|---|
-| `web/server.py` | HTTP 路由 + 全局状态（2300 多行的分发层，67 条路由） | 高：所有接口都从这里进，见 [routes.md](routes.md) |
+| `web/server.py` | HTTP 路由 + 全局状态（2400 多行的分发层，72 条路由） | 高：所有接口都从这里进，见 [routes.md](routes.md) |
 | `web/*.js` | 前端视图；`ppt.js` 管直播与设置，`app.js`/`cx.js`/`ykt.js` 各管一摊 | 中：无构建、无类型，改完只能靠手测 |
 | `src/yktapi.py` | 雨课堂接口（登录、课表、课件、答题、签到） | 中 |
 | `src/yktcore.py` | 基础设施：`.config` 目录、日志、curl 封装、`Store`（ykt.json） | 高：所有模块都依赖它 |

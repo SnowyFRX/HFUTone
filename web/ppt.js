@@ -125,8 +125,64 @@
     });
   }
 
+  var faceMetaCache = '';
+
+  function refreshFaceSetting() {
+    fetch('/api/cx/face')
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        var saved = !!(d && d.saved);
+        var img = $('setCxFaceImg');
+        var none = $('setCxFaceNone');
+        var viewBtn = $('setCxFaceView');
+        var statusEl = $('setCxFaceStatus');
+        var metaEl = $('setCxFaceMeta');
+        var zoomBtn = $('setCxFaceZoom');
+        var clearBtn = $('setCxFaceClear');
+        if (window.HFUTCx && window.HFUTCx.setLocalFace) {
+          window.HFUTCx.setLocalFace(saved);
+        }
+        if (saved) {
+          var kb = Math.max(1, Math.round((d.size || 0) / 1024));
+          faceMetaCache = '本机私有目录 .config/cx-face.jpg · ' + kb + ' KB'
+            + (d.updatedAt ? (' · ' + d.updatedAt + ' 更新') : '');
+          var srcUrl = '/api/cx/face?img=1&t=' + Date.now();
+          if (img) { img.src = srcUrl; img.hidden = false; }
+          if (none) { none.hidden = true; }
+          if (viewBtn) { viewBtn.classList.add('has-img'); }
+          if (statusEl) { statusEl.textContent = '已保存本机人脸底图'; }
+          if (metaEl) { metaEl.textContent = faceMetaCache; }
+          if (zoomBtn) { zoomBtn.hidden = false; }
+          if (clearBtn) { clearBtn.hidden = false; }
+        } else {
+          faceMetaCache = '';
+          if (img) { img.removeAttribute('src'); img.hidden = true; }
+          if (none) { none.hidden = false; }
+          if (viewBtn) { viewBtn.classList.remove('has-img'); }
+          if (statusEl) { statusEl.textContent = '未保存本机人脸底图'; }
+          if (metaEl) { metaEl.textContent = '刷脸签到时勾选「存为本机底图」，或直接点下方按钮上传/拍照保存'; }
+          if (zoomBtn) { zoomBtn.hidden = true; }
+          if (clearBtn) { clearBtn.hidden = true; }
+        }
+      })
+      .catch(function () {});
+  }
+
+  function openFaceZoom() {
+    var img = $('setCxFaceImg');
+    if (!img || img.hidden || !img.src) { return; }
+    var zb = $('cxFaceZoomBackdrop');
+    var zi = $('cxFaceZoomImg');
+    var zm = $('cxFaceZoomMeta');
+    if (!zb || !zi) { return; }
+    zi.src = '/api/cx/face?img=1&t=' + Date.now();
+    if (zm) { zm.textContent = faceMetaCache || '仅保存在本机 .config/cx-face.jpg'; }
+    zb.classList.add('open');
+  }
+
   function openSettings() {
     loadSettings();
+    refreshFaceSetting();
     backdrop.classList.add('open');
     // 有未装的新版就落到「其他」档——「关于」在那儿，别让人自己翻
     if (window.__updatePending) {
@@ -515,6 +571,67 @@
       });
     }
 
+    var faceView = $('setCxFaceView');
+    var faceZoom = $('setCxFaceZoom');
+    var faceClear = $('setCxFaceClear');
+    var faceInput = $('setCxFaceInput');
+    var zoomBd = $('cxFaceZoomBackdrop');
+    var zoomClose = $('cxFaceZoomClose');
+    if (faceView) { faceView.addEventListener('click', openFaceZoom); }
+    if (faceZoom) { faceZoom.addEventListener('click', openFaceZoom); }
+    if (zoomClose && zoomBd) {
+      zoomClose.addEventListener('click', function () { zoomBd.classList.remove('open'); });
+      zoomBd.addEventListener('click', function (e) {
+        if (e.target === zoomBd) { zoomBd.classList.remove('open'); }
+      });
+    }
+    if (faceClear) {
+      faceClear.addEventListener('click', function () {
+        fetch('/api/cx/face', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'clear' })
+        }).then(function () {
+          toast('已清除本机人脸底图', 'ok');
+          refreshFaceSetting();
+        }).catch(function () { toast('清除失败', 'warn'); });
+      });
+    }
+    if (faceInput) {
+      faceInput.addEventListener('change', function () {
+        var f = faceInput.files && faceInput.files[0];
+        if (!f) { return; }
+        var fr = new FileReader();
+        fr.onload = function () {
+          var im = new Image();
+          im.onload = function () {
+            var w = im.width, h = im.height;
+            var sc = Math.min(1, 720 / Math.max(w, h));
+            var cv = document.createElement('canvas');
+            cv.width = Math.max(1, Math.round(w * sc));
+            cv.height = Math.max(1, Math.round(h * sc));
+            cv.getContext('2d').drawImage(im, 0, 0, cv.width, cv.height);
+            var dataUrl = cv.toDataURL('image/jpeg', 0.88);
+            fetch('/api/cx/face', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ image: dataUrl })
+            }).then(function (r) { return r.json(); }).then(function (d) {
+              faceInput.value = '';
+              if (d && d.ok) {
+                toast('人脸底图已保存到本机', 'ok');
+                refreshFaceSetting();
+              } else {
+                toast((d && d.error) || '保存失败', 'warn');
+              }
+            }).catch(function () { toast('保存失败', 'warn'); });
+          };
+          im.onerror = function () { toast('无法读取该图片', 'warn'); };
+          im.src = String(fr.result || '');
+        };
+        fr.readAsDataURL(f);
+      });
+    }
   }
 
   var btnSettings = $('btnSettings');

@@ -43,9 +43,9 @@
   window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
 })();
 </script>
-<link rel="stylesheet" href="app.css?v=2026.11.30.0326">
-<link rel="stylesheet" href="ykt.css?v=2026.11.30.0326">
-<link rel="stylesheet" href="mobile.css?v=2026.11.30.0326">
+<link rel="stylesheet" href="app.css?v=2026.12.02.0149">
+<link rel="stylesheet" href="ykt.css?v=2026.12.02.0149">
+<link rel="stylesheet" href="mobile.css?v=2026.12.02.0149">
 </head>
 <body>
 
@@ -434,6 +434,66 @@
   </div>
 </div>
 
+<!-- 学习通 · 人脸现场捕获（圆形光学取景框 + 精密刻度环 + 自动刷脸） -->
+<div class="backdrop" id="cxFaceBackdrop" role="dialog" aria-modal="true" aria-labelledby="cxFaceTitle">
+  <div class="sheet face-sheet">
+    <div class="cx-face-head">
+      <div class="cx-face-head-text">
+        <span class="cx-face-kicker">FACE CHECK-IN</span>
+        <h2 id="cxFaceTitle">刷脸核验</h2>
+      </div>
+      <button type="button" class="cx-face-x" id="cxFaceCancel" aria-label="关闭">×</button>
+    </div>
+
+    <div class="cx-face-pill" id="cxFacePill" role="status">
+      <span class="cx-face-dot" aria-hidden="true"></span>
+      <span id="cxFaceLead">请将正脸置于圆框中央</span>
+    </div>
+
+    <div class="cx-face-ring-wrap" id="cxFaceStage">
+      <svg class="cx-face-ticks" viewBox="0 0 264 264" aria-hidden="true">
+        <circle cx="132" cy="132" r="129" stroke-dasharray="1.5 11.009"></circle>
+      </svg>
+      <div class="cx-face-circle">
+        <video id="cxFaceVideo" autoplay playsinline muted></video>
+        <img id="cxFacePreview" alt="人脸预览" hidden>
+        <svg class="cx-face-guide" id="cxFaceGuide" viewBox="0 0 232 232" aria-hidden="true">
+          <ellipse cx="116" cy="112" rx="58" ry="74"></ellipse>
+        </svg>
+        <div class="cx-face-scan" id="cxFaceScan" aria-hidden="true"></div>
+        <div class="cx-face-flash" id="cxFaceFlash"></div>
+        <div class="cx-face-ok" id="cxFaceOk" aria-hidden="true">
+          <svg viewBox="0 0 48 48"><path d="M13 25.5 L20.5 33 L35 16.5"></path></svg>
+        </div>
+        <p class="cx-face-empty" id="cxFaceEmpty" hidden>未检测到可用摄像头<br>可从相册选图或 Ctrl+V 粘贴</p>
+      </div>
+      <svg class="cx-face-ring" viewBox="0 0 264 264" aria-hidden="true">
+        <circle class="cx-face-ring-bg" cx="132" cy="132" r="122"></circle>
+        <circle class="cx-face-ring-fg" id="cxFaceRingFg" cx="132" cy="132" r="122"></circle>
+      </svg>
+    </div>
+
+    <p class="cx-face-sub" id="cxFaceMsg" role="status"></p>
+
+    <div class="cx-face-actions">
+      <button type="button" class="cx-face-chip" id="cxFaceSnap">手动抓拍</button>
+      <button type="button" class="cx-face-chip" id="cxFaceRetake" hidden>重新识别</button>
+      <label class="cx-face-chip" for="cxFaceFile">相册 / 相机</label>
+      <input type="file" id="cxFaceFile" accept="image/*" capture="user" class="cx-qr-file">
+      <button type="button" class="cx-face-chip is-primary" id="cxFaceSubmit" hidden>确认提交</button>
+    </div>
+
+    <div class="cx-face-foot">
+      <label class="cx-face-toggle">
+        <input type="checkbox" id="cxFaceSave" checked>
+        <span class="cx-face-switch" aria-hidden="true"></span>
+        <span class="cx-face-save-txt">存为本机底图<em>仅存 .config，下次免拍</em></span>
+      </label>
+      <button type="button" class="cx-face-clear" id="cxFaceClear" hidden>清除底图</button>
+    </div>
+  </div>
+</div>
+
 <!-- 学习通 · 手势签到（九宫格画板） -->
 <div class="backdrop" id="cxGestureBackdrop" role="dialog" aria-modal="true" aria-labelledby="cxGestureTitle">
   <div class="sheet">
@@ -574,6 +634,27 @@
           <input type="checkbox" id="setCxAutoSign">
           <span><b>学习通自动签到（IM 秒签 + 低频兜底）</b><em>由后端守护线程执行，桌面与安卓均支持；遇验证码/手势/签到码自动通知人工处理</em></span>
         </label>
+      </div>
+
+      <div class="set-group" id="setCxFaceGroup">
+        <p class="set-title">学习通人脸底图</p>
+        <p class="set-hint">仅保存在本机私有目录（.config/cx-face.jpg），绝不上传任何第三方；开启后，遇到强制人脸的签到可自动换算新凭据免重复开摄像头。</p>
+        <div class="set-face-card">
+          <button type="button" class="set-face-thumb" id="setCxFaceView" title="点击查看原图" aria-label="查看本机人脸底图">
+            <img id="setCxFaceImg" alt="本机人脸底图" hidden>
+            <span class="set-face-none" id="setCxFaceNone">未存</span>
+          </button>
+          <div class="set-face-info">
+            <b id="setCxFaceStatus">未保存本机人脸底图</b>
+            <em id="setCxFaceMeta">刷脸签到时勾选「存为本机底图」，或直接点下方按钮上传/拍照保存</em>
+            <div class="set-face-btns">
+              <button type="button" id="setCxFaceZoom" hidden>查看大图</button>
+              <label class="cx-qr-btn" for="setCxFaceInput">上传 / 拍照</label>
+              <input type="file" id="setCxFaceInput" accept="image/*" class="cx-qr-file">
+              <button type="button" id="setCxFaceClear" hidden>清除底图</button>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div class="set-group">
@@ -729,6 +810,23 @@
   </div>
 </div>
 
+<!-- 本机人脸底图原图查看弹层 -->
+<div class="backdrop" id="cxFaceZoomBackdrop" role="dialog" aria-modal="true" aria-label="本机人脸底图预览">
+  <div class="sheet set-face-zoom-sheet">
+    <div class="cx-face-head">
+      <div class="cx-face-head-text">
+        <span class="cx-face-kicker">LOCAL BASE IMAGE</span>
+        <h2>本机已存人脸底图</h2>
+      </div>
+      <button type="button" class="cx-face-x" id="cxFaceZoomClose" aria-label="关闭">×</button>
+    </div>
+    <div class="set-face-zoom-box">
+      <img id="cxFaceZoomImg" alt="本机人脸底图大图">
+    </div>
+    <p class="set-hint" id="cxFaceZoomMeta" style="text-align:center;margin:10px 0 0;"></p>
+  </div>
+</div>
+
 <!-- 画面放大层：挂在 body 下，fixed 才真正相对视口（侧栏里的 .side 有 overflow/transform） -->
 <div class="live-zoom" id="liveZoom" hidden>
   <canvas id="liveZoomCanvas" aria-label="直播画面（放大）"></canvas>
@@ -736,15 +834,15 @@
 
 <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 
-<script src="ascii-sharks.bundle.js?v=2026.11.30.0326"></script>
-<script src="app.js?v=2026.11.30.0326"></script>
-<script src="ykt.js?v=2026.11.30.0326"></script>
-<script src="cxgap.js?v=2026.11.30.0326"></script>
-<script src="gesture.js?v=2026.11.30.0326"></script>
-<script src="location.js?v=2026.11.30.0326"></script>
-<script src="cx.js?v=2026.11.30.0326"></script>
-<script src="im.js?v=2026.11.30.0326"></script>
-<script src="ppt.js?v=2026.11.30.0326"></script>
+<script src="ascii-sharks.bundle.js?v=2026.12.02.0149"></script>
+<script src="app.js?v=2026.12.02.0149"></script>
+<script src="ykt.js?v=2026.12.02.0149"></script>
+<script src="cxgap.js?v=2026.12.02.0149"></script>
+<script src="gesture.js?v=2026.12.02.0149"></script>
+<script src="location.js?v=2026.12.02.0149"></script>
+<script src="cx.js?v=2026.12.02.0149"></script>
+<script src="im.js?v=2026.12.02.0149"></script>
+<script src="ppt.js?v=2026.12.02.0149"></script>
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
@@ -761,7 +859,7 @@
   }
 })();
 </script>
-<script src="mobile.js?v=2026.11.30.0326"></script>
-<script src="update.js?v=2026.11.30.0326"></script>
+<script src="mobile.js?v=2026.12.02.0149"></script>
+<script src="update.js?v=2026.12.02.0149"></script>
 </body>
 </html>

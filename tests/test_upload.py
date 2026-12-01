@@ -91,6 +91,46 @@ captured.clear()
 yktcore.fetch_bytes('http://p.ananas.chaoxing.com/star3/origin/x.jpg', timeout=5)
 check('-L' not in captured[-1], '默认不乱跟随（下载别的资源时行为不变）')
 
+print('--- 4. upload_image(vary=True) 不应原地修改本地原文件 ---')
+import os, tempfile
+import cxapi
+
+
+class FakeCx:
+    uid = '100'
+    cookie = 'k=v'
+    headers = APP_HEAD
+
+    def _get(self, url):
+        if 'uservalid' in url:
+            return type('R', (), {'body': '{"_token":"tok1"}'})()
+        return type('R', (), {'body': '{"result":false}'})()
+
+    def _json(self, r):
+        import json
+        return json.loads(r.body) if getattr(r, 'body', '') else {}
+
+
+fd, local_jpg = tempfile.mkstemp(suffix='.jpg')
+os.close(fd)
+try:
+    raw_bytes = b'\xff\xd8\xff\xe0TEST_JPEG_BYTES\xff\xd9'
+    with open(local_jpg, 'wb') as f:
+        f.write(raw_bytes)
+    orig_req = cxapi.core.request
+    cxapi.core.request = lambda *a, **kw: type('R', (), {'body': '{"data":{"objectId":"OID_NEW"}}'})()
+    try:
+        oid, err = cxapi.upload_image(FakeCx(), local_jpg, tag='face', vary=True)
+    finally:
+        cxapi.core.request = orig_req
+    check(oid == 'OID_NEW' and not err, f'upload_image 应返回新 objectId: {oid} {err}')
+    with open(local_jpg, 'rb') as f:
+        after = f.read()
+    check(after == raw_bytes, 'vary=True 不得原地追加修改本地原文件')
+finally:
+    if os.path.exists(local_jpg):
+        os.remove(local_jpg)
+
 print()
 if fails:
     print(f'{[len(fails)]} 条不通过')

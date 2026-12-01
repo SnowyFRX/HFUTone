@@ -470,3 +470,83 @@ body.is-android .set-live-only {
 
 /* 自动签到只在桌面版实现（安卓没有常驻后台与前台服务那套），手机上藏掉这一项 */
 body.is-android .set-desktop-only { display: none; }
+
+/* ============================================================================
+   安卓 / 窄屏：沉浸式全屏刷脸核验页
+   手机上漂浮小弹窗显得局促且摄像头圆框偏小；改成满屏暖纸画布 + 大圆取景框 +
+   安全区留白 + 加大触控热区，贴近原生 App 刷脸体验。
+   ========================================================================== */
+@media (max-width: 820px) {
+  #cxFaceBackdrop {
+    padding: 0;
+    align-items: stretch;
+    justify-content: stretch;
+  }
+
+  #cxFaceBackdrop .face-sheet {
+    width: 100%;
+    max-width: none;
+    height: 100%;
+    max-height: none;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    display: flex;
+    flex-direction: column;
+    padding:
+      calc(20px + env(safe-area-inset-top, 0px))
+      22px
+      calc(22px + env(safe-area-inset-bottom, 0px));
+    transform: translateY(16px);
+  }
+
+  #cxFaceBackdrop.open .face-sheet { transform: none; }
+
+  #cxFaceBackdrop .cx-face-head {
+    margin-bottom: 18px;
+  }
+
+  #cxFaceBackdrop .cx-face-x {
+    width: 36px;
+    height: 36px;
+    font-size: 20px;
+  }
+
+  #cxFaceBackdrop .cx-face-pill {
+    padding: 8px 16px;
+    font-size: 14px;
+    margin-bottom: 24px;
+  }
+
+  #cxFaceBackdrop .cx-face-ring-wrap {
+    width: min(74vw, 290px);
+    height: min(74vw, 290px);
+    margin: auto auto 18px;
+  }
+
+  #cxFaceBackdrop .cx-face-circle {
+    width: 86%;
+    height: 86%;
+  }
+
+  #cxFaceBackdrop .cx-face-sub {
+    font-size: 13px;
+    margin-bottom: 18px;
+  }
+
+  #cxFaceBackdrop .cx-face-actions {
+    gap: 10px;
+    margin-bottom: 20px;
+  }
+
+  #cxFaceBackdrop .cx-face-chip {
+    height: 40px;
+    padding: 0 18px;
+    font-size: 13.5px;
+  }
+
+  #cxFaceBackdrop .cx-face-foot {
+    margin-top: auto;
+    padding-top: 16px;
+  }
+}

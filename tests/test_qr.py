@@ -37,11 +37,15 @@ def parse(url, server_code='NEW'):
 
 BASE = 'https://mobilelearn.chaoxing.com/widget/sign/e?id=1&enc=ENC'
 
-print('--- 1. 展示码过期：放行并标记 ---')
-d, e = parse(BASE + '&c=OLD', 'NEW')
+print('--- 1. 纯离线解析：放行且不向服务端发 sign_detail 请求 ---')
+s_chk = cxsign.CxSigner.__new__(cxsign.CxSigner)
+s_chk.api = FakeApi('NEW')
+called = [0]
+s_chk.api.sign_detail = lambda *a, **kw: (called.__setitem__(0, called[0] + 1) or {'signCode': 'NEW'})
+d, e = s_chk.parse_qr(BASE + '&c=OLD')
 check(e == '', '不返回错误')
-check(d.get('expired') is True, '标记 expired')
-check(d.get('enc') == 'ENC', 'enc 正常带出')
+check(called[0] == 0, '不请求服务端 sign_detail，避免刷新过期码 enc')
+check(d.get('enc') == 'ENC', 'enc 原样带出')
 
 print('--- 2. 展示码当前：不标记 ---')
 d, e = parse(BASE + '&c=NEW', 'NEW')

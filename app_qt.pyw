@@ -46,7 +46,8 @@ from PyQt5.QtCore import Qt, QUrl, QEvent       # noqa: E402
 from PyQt5.QtGui import QKeySequence, QIcon     # noqa: E402
 from PyQt5.QtWidgets import QShortcut           # noqa: E402
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QMessageBox)  # noqa: E402
-from PyQt5.QtWebEngineWidgets import QWebEngineView, QWebEngineProfile  # noqa: E402
+from PyQt5.QtWebEngineWidgets import (QWebEngineView, QWebEngineProfile,
+                                      QWebEnginePage)  # noqa: E402
 
 import server as sv                             # noqa: E402  复用 web/server.py
 
@@ -77,6 +78,7 @@ class MainWindow(QMainWindow):
 
         self.view = QWebEngineView(self)
         self.view.setContextMenuPolicy(Qt.NoContextMenu)   # 去掉浏览器右键菜单
+        self.view.page().featurePermissionRequested.connect(self._on_feature_permission)
         self.view.setUrl(QUrl(url))
         self.setCentralWidget(self.view)
         # 自检：确认页面真正渲染（不只是窗口标题），结果打到 stderr
@@ -94,6 +96,15 @@ class MainWindow(QMainWindow):
                 print(msg, file=sys.stderr, flush=True)
         except Exception:                      # noqa: BLE001
             pass
+
+    def _on_feature_permission(self, origin: QUrl, feature) -> None:
+        # 仅放行本机页面的摄像头请求（人脸签到现场捕获），其它来源一律拒绝
+        if (feature == QWebEnginePage.MediaVideoCapture
+                and origin.host() in ('127.0.0.1', 'localhost')):
+            policy = QWebEnginePage.PermissionGrantedByUser
+        else:
+            policy = QWebEnginePage.PermissionDeniedByUser
+        self.view.page().setFeaturePermission(origin, feature, policy)
 
     def _on_load(self, ok: bool) -> None:
         self._log(f'[qt] loadFinished={ok}')

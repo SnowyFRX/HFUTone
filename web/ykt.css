@@ -1519,6 +1519,565 @@ body.is-side-drag .side > .side-shell { transition: none; }
   vertical-align: 1px;
 }
 
+/* 学习通 · 人脸现场捕获弹层（Lovable 暖纸质感 × 精密光学圆环） */
+.face-sheet {
+  width: min(392px, 94vw);
+  padding: 26px 26px 22px;
+  text-align: center;
+  background:
+    radial-gradient(circle at 50% 0%, rgba(204, 120, 92, 0.065), transparent 58%),
+    var(--canvas);
+  border: 1px solid rgba(28, 28, 28, 0.08);
+  box-shadow:
+    0 28px 72px rgba(20, 18, 14, 0.24),
+    0 1px 0 rgba(255, 255, 255, 0.7) inset;
+}
+
+.cx-face-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  text-align: left;
+  margin-bottom: 14px;
+}
+
+.cx-face-kicker {
+  display: block;
+  font: 500 10px/1.2 var(--font-mono);
+  letter-spacing: 0.14em;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+
+.face-sheet .cx-face-head h2 {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -0.35px;
+  color: var(--ink);
+}
+
+.cx-face-x {
+  width: 30px;
+  height: 30px;
+  border: 1px solid transparent;
+  border-radius: var(--r-full);
+  background: var(--tint-4);
+  color: var(--body);
+  font-size: 18px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
+}
+
+.cx-face-x:hover {
+  background: var(--tint-8);
+  color: var(--ink);
+}
+
+/* 顶部状态胶囊 */
+.cx-face-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 6px 14px;
+  margin: 0 auto 20px;
+  border-radius: var(--r-full);
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid var(--hairline);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: -0.1px;
+  box-shadow: 0 1px 2px rgba(20, 18, 14, 0.04);
+  transition: background var(--base) var(--ease), border-color var(--base) var(--ease), color var(--base) var(--ease);
+}
+
+.cx-face-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--live);
+  flex: 0 0 auto;
+  animation: cxFacePulse 2s ease-in-out infinite;
+}
+
+.cx-face-pill.is-warn {
+  background: var(--accent-soft);
+  border-color: rgba(204, 120, 92, 0.25);
+  color: var(--accent-deep);
+}
+.cx-face-pill.is-warn .cx-face-dot { background: var(--accent); }
+
+.cx-face-pill.is-busy {
+  background: var(--soon-soft);
+  border-color: rgba(74, 106, 138, 0.24);
+  color: var(--soon);
+}
+.cx-face-pill.is-busy .cx-face-dot { background: var(--soon); }
+
+.cx-face-pill.is-ok {
+  background: var(--live-soft);
+  border-color: rgba(74, 124, 89, 0.28);
+  color: var(--live);
+}
+.cx-face-pill.is-ok .cx-face-dot { background: var(--live); animation: none; }
+
+@keyframes cxFacePulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.82); }
+}
+
+/* 圆形光学取景框 + 刻度 + 进度环 */
+.cx-face-ring-wrap {
+  position: relative;
+  width: 264px;
+  height: 264px;
+  margin: 0 auto 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform var(--base) var(--ease);
+}
+
+.cx-face-ring-wrap.is-snap { transform: scale(0.982); }
+
+.cx-face-ticks {
+  position: absolute;
+  top: 0; right: 0; bottom: 0; left: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  opacity: 0.45;
+}
+
+.cx-face-ticks circle {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 2;
+}
+
+.cx-face-circle {
+  position: relative;
+  width: 228px;
+  height: 228px;
+  border-radius: 50%;
+  overflow: hidden;
+  background: #ebe6dc;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow:
+    0 12px 32px rgba(28, 28, 28, 0.12),
+    0 0 0 1px rgba(255, 255, 255, 0.85),
+    inset 0 2px 8px rgba(28, 28, 28, 0.10);
+}
+
+.cx-face-circle video,
+.cx-face-circle img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.cx-face-circle video { transform: scaleX(-1); }
+
+/* 极淡椭圆人脸引导线 */
+.cx-face-guide {
+  position: absolute;
+  top: 0; right: 0; bottom: 0; left: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  opacity: 0.42;
+  transition: opacity var(--base) var(--ease);
+}
+
+.cx-face-guide ellipse {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.88);
+  stroke-width: 1.4;
+  stroke-dasharray: 5 5;
+}
+
+.cx-face-ring-wrap.is-locked .cx-face-guide,
+.cx-face-ring-wrap.is-busy .cx-face-guide,
+.cx-face-ring-wrap.is-ok .cx-face-guide {
+  opacity: 0;
+}
+
+/* 柔和扫描光束（找脸/验证时缓慢扫过） */
+.cx-face-scan {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -32%;
+  height: 36%;
+  background: linear-gradient(
+    to bottom,
+    rgba(255, 255, 255, 0),
+    rgba(255, 255, 255, 0.24) 85%,
+    rgba(255, 255, 255, 0.45)
+  );
+  pointer-events: none;
+  opacity: 0;
+}
+
+.cx-face-ring-wrap.is-scanning .cx-face-scan {
+  opacity: 1;
+  animation: cxFaceSweep 2.6s var(--ease) infinite;
+}
+
+@keyframes cxFaceSweep {
+  0%   { transform: translateY(0%); opacity: 0; }
+  15%  { opacity: 0.85; }
+  85%  { opacity: 0.85; }
+  100% { transform: translateY(380%); opacity: 0; }
+}
+
+.cx-face-flash {
+  position: absolute;
+  top: 0; right: 0; bottom: 0; left: 0;
+  background: #fcfbf8;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 240ms var(--ease);
+}
+
+.cx-face-flash.is-flash { opacity: 0.58; }
+
+/* 识别成功极简对勾 */
+.cx-face-ok {
+  position: absolute;
+  top: 0; right: 0; bottom: 0; left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(74, 124, 89, 0.32);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--base) var(--ease);
+}
+
+.cx-face-ok svg {
+  width: 56px;
+  height: 56px;
+  fill: none;
+  stroke: #fcfbf8;
+  stroke-width: 3.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transform: scale(0.8);
+  transition: transform 280ms var(--ease-out);
+}
+
+.cx-face-ring-wrap.is-ok .cx-face-ok { opacity: 1; }
+.cx-face-ring-wrap.is-ok .cx-face-ok svg { transform: scale(1); }
+
+/* SVG 进度圆环 */
+.cx-face-ring {
+  position: absolute;
+  top: 0; right: 0; bottom: 0; left: 0;
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+  pointer-events: none;
+}
+
+.cx-face-ring-bg {
+  fill: none;
+  stroke: rgba(28, 28, 28, 0.08);
+  stroke-width: 3.5;
+}
+
+.cx-face-ring-fg {
+  fill: none;
+  stroke: var(--live);
+  stroke-width: 4;
+  stroke-linecap: round;
+  stroke-dasharray: 766.55;
+  stroke-dashoffset: 766.55;
+  transition: stroke-dashoffset 130ms linear, stroke var(--base) var(--ease);
+}
+
+.cx-face-ring-wrap.is-warn .cx-face-ring-fg { stroke: var(--accent); }
+.cx-face-ring-wrap.is-busy .cx-face-ring-fg {
+  stroke: var(--soon);
+  stroke-dasharray: 180 587;
+  stroke-dashoffset: 0;
+  transform-origin: 132px 132px;
+  animation: cxFaceSpin 1.15s linear infinite;
+}
+.cx-face-ring-wrap.is-ok .cx-face-ring-fg {
+  stroke: var(--live);
+  stroke-dasharray: 766.55;
+  stroke-dashoffset: 0;
+  animation: none;
+}
+
+@keyframes cxFaceSpin {
+  to { transform: rotate(360deg); }
+}
+
+.cx-face-empty {
+  padding: 0 24px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.cx-face-sub {
+  min-height: 18px;
+  margin: 0 0 14px;
+  font-size: 12px;
+  color: var(--accent-deep);
+  line-height: 1.45;
+}
+
+/* 次要操作胶囊栏 */
+.cx-face-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.cx-face-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--hairline);
+  background: rgba(255, 255, 255, 0.7);
+  color: var(--body-strong);
+  font: 500 12.5px/1 var(--font-sans);
+  cursor: pointer;
+  transition: background var(--fast) var(--ease), border-color var(--fast) var(--ease), color var(--fast) var(--ease);
+}
+
+.cx-face-chip:hover {
+  background: #fff;
+  border-color: rgba(28, 28, 28, 0.18);
+  color: var(--ink);
+}
+
+.cx-face-chip.is-primary {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--on-dark);
+  box-shadow: var(--inset-dark);
+}
+
+.cx-face-chip.is-primary:hover {
+  background: #2c2c2a;
+  color: var(--on-dark);
+}
+
+/* 底部开关条 */
+.cx-face-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 14px;
+  border-top: 1px solid var(--hairline);
+  text-align: left;
+}
+
+.cx-face-toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  user-select: none;
+  flex: 1;
+  min-width: 0;
+}
+
+.cx-face-toggle input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.cx-face-switch {
+  position: relative;
+  width: 34px;
+  height: 20px;
+  border-radius: var(--r-full);
+  background: rgba(28, 28, 28, 0.14);
+  flex: 0 0 auto;
+  transition: background var(--base) var(--ease);
+}
+
+.cx-face-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fcfbf8;
+  box-shadow: 0 1px 3px rgba(20, 18, 14, 0.22);
+  transition: transform var(--base) var(--ease);
+}
+
+.cx-face-toggle input:checked + .cx-face-switch {
+  background: var(--live);
+}
+
+.cx-face-toggle input:checked + .cx-face-switch::after {
+  transform: translateX(14px);
+}
+
+.cx-face-save-txt {
+  display: flex;
+  flex-direction: column;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+  line-height: 1.3;
+}
+
+.cx-face-save-txt em {
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
+  margin-top: 1px;
+}
+
+.cx-face-clear {
+  border: 0;
+  background: none;
+  padding: 4px 6px;
+  font: 500 12px/1 var(--font-sans);
+  color: var(--muted);
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: color var(--fast) var(--ease);
+}
+
+.cx-face-clear:hover { color: var(--accent-deep); }
+
+/* 设置页 · 本机人脸底图卡片与大图查看 */
+.set-face-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 12px;
+  margin: 4px 8px 6px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-md);
+  background: rgba(255, 255, 255, 0.55);
+}
+
+.set-face-thumb {
+  position: relative;
+  width: 60px;
+  height: 60px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px dashed rgba(28, 28, 28, 0.2);
+  background: var(--tint-4);
+  overflow: hidden;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.set-face-thumb.has-img {
+  border: 1.5px solid var(--live);
+  box-shadow: 0 2px 8px rgba(20, 18, 14, 0.10);
+}
+
+.set-face-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.set-face-none {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.set-face-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.set-face-info b {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.set-face-info em {
+  font-style: normal;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.set-face-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 6px;
+}
+
+.set-face-btns button,
+.set-face-btns .cx-qr-btn {
+  height: 30px;
+  padding: 0 12px;
+  font-size: 12px;
+  border-radius: var(--r-sm);
+}
+
+.set-face-zoom-sheet {
+  width: min(380px, 92vw);
+  padding: 22px;
+}
+
+.set-face-zoom-box {
+  width: 100%;
+  max-height: 62vh;
+  border-radius: var(--r-lg);
+  overflow: hidden;
+  border: 1px solid var(--hairline);
+  background: var(--tint-4);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.set-face-zoom-box img {
+  max-width: 100%;
+  max-height: 62vh;
+  object-fit: contain;
+  display: block;
+}
+
 .cx-form { display: flex; flex-direction: column; gap: var(--s3); }
 
 /* 学习通登录：扫码 / 账号密码 两种方式 */

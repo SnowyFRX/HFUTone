@@ -11,6 +11,7 @@ import os
 import socket
 import sys
 import subprocess
+import tempfile
 import threading
 import time
 import traceback
@@ -683,50 +684,71 @@ def autopilot_tick() -> None:
 
 
 # --------------------------------------------------------------------- 凭据
+def _enc_secret(plain: str) -> str:
+    if not plain:
+        return ''
+    enc = yktcore._dpapi(plain.encode('utf-8'), False)
+    if enc:
+        return 'enc:' + base64.b64encode(enc).decode('ascii')
+    return plain
+
+
+def _dec_secret(raw: str) -> str:
+    if not raw:
+        return ''
+    if isinstance(raw, str) and raw.startswith('enc:'):
+        try:
+            plain = yktcore._dpapi(base64.b64decode(raw[4:]), True)
+            return plain.decode('utf-8', 'replace') if plain else ''
+        except (ValueError, OSError):
+            return ''
+    return str(raw)
+
+
 def read_creds() -> tuple[str, str]:
-    """读取凭据：先看自己的配置文件，再回落到原程序的注册表项。"""
+    """读取凭据：先看自己的配置文件（兼容 enc: 密文与旧版明文），再回落到原程序的注册表项。"""
     try:
         if CRED_FILE.exists():
             blob = json.loads(CRED_FILE.read_text('utf-8'))
-            u, p = blob.get('username') or '', blob.get('password') or ''
+            u = str(blob.get('username') or '')
+            p = _dec_secret(blob.get('password') or '')
             if u and p:
-                return str(u), str(p)
+                return u, p
     except (OSError, ValueError):
         pass
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_PATH) as k:
             u = winreg.QueryValueEx(k, 'Username')[0]
-            p = winreg.QueryValueEx(k, 'Password')[0]
+            p = _dec_secret(winreg.QueryValueEx(k, 'Password')[0])
             return str(u), str(p)
     except Exception:
         return os.environ.get('HFUT_USER', ''), os.environ.get('HFUT_PASS', '')
 
 
 def write_creds(username: str, password: str) -> str:
-    """保存凭据：优先写自己的配置文件（原注册表项可能无写权限）。
+    """保存凭据：使用 DPAPI 加密密码写入配置文件，不再把明文同步进注册表。
 
     返回实际使用的存储位置，便于前端提示。
     """
+    enc_pw = _enc_secret(password)
     try:
         CRED_DIR.mkdir(parents=True, exist_ok=True)
         CRED_FILE.write_text(json.dumps({
-            'username': username, 'password': password,
+            'username': username, 'password': enc_pw,
         }, ensure_ascii=False), 'utf-8')
-        saved = 'file'
+        return 'file'
     except OSError:
-        saved = ''
-    # 尽力同步到注册表（原程序也读这里），失败不影响保存
+        pass
+    # 配置文件不可写时才退回注册表（同样写密文）
     try:
         import winreg
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, REG_PATH, 0, winreg.KEY_WRITE) as k:
             winreg.SetValueEx(k, 'Username', 0, winreg.REG_SZ, username)
-            winreg.SetValueEx(k, 'Password', 0, winreg.REG_SZ, password)
-        if not saved:
-            saved = 'registry'
+            winreg.SetValueEx(k, 'Password', 0, winreg.REG_SZ, enc_pw)
+        return 'registry'
     except Exception:
-        pass
-    return saved or 'none'
+        return 'none'
 
 
 # --------------------------------------------------------------------- 状态
@@ -1370,6 +1392,30 @@ class Handler(BaseHTTPRequestHandler):
                         'profile': CX.signer.profile() if CX.logged_in else {}})
             return
 
+        if path == '/api/cx/face':
+            fp = Path(cxapi.local_face_path())
+            saved = cxapi.has_local_face()
+            if one('img') == '1':
+                if not saved:
+                    self._send(404, b'no local face', 'text/plain; charset=utf-8')
+                    return
+                try:
+                    self._send(200, fp.read_bytes(), 'image/jpeg')
+                except OSError:
+                    self._send(500, b'read error', 'text/plain; charset=utf-8')
+                return
+            size = 0
+            updated = ''
+            if saved:
+                try:
+                    st = fp.stat()
+                    size = int(st.st_size)
+                    updated = time.strftime('%m-%d %H:%M', time.localtime(st.st_mtime))
+                except OSError:
+                    pass
+            self._json({'ok': True, 'saved': saved, 'size': size, 'updatedAt': updated})
+            return
+
         if path == '/api/cx/place/search':
             # 设置页「输入地名找坐标」：腾讯 WebService 搜索，key 用用户自己配的
             kw = one('kw').strip()
@@ -1517,6 +1563,51 @@ class Handler(BaseHTTPRequestHandler):
                 mem = {}
             body_lat = _num(body.get('lat'))
             body_lng = _num(body.get('lng'))
+            # 现场捕获的人脸图（dataURL / base64）：落临时文件交给 signer，签完删掉；
+            # 若用户勾选了 saveFace，同时存为 .config/cx-face.jpg 供后续复用。
+            face_tmp = ''
+            face_b64 = str(body.get('faceImage') or '').strip()
+            if face_b64:
+                try:
+                    raw_b64 = face_b64.split(',', 1)[1] if ',' in face_b64 else face_b64
+                    face_raw = base64.b64decode(raw_b64)
+                    if not face_raw:
+                        raise ValueError('空的图片数据')
+                    fd, face_tmp = tempfile.mkstemp(prefix='cx-face-', suffix='.jpg')
+                    os.close(fd)
+                    with open(face_tmp, 'wb') as ff:
+                        ff.write(face_raw)
+                    if body.get('saveFace'):
+                        cxapi.save_local_face(face_raw)
+                except Exception as e:               # noqa: BLE001
+                    if face_tmp:
+                        try:
+                            os.remove(face_tmp)
+                        except OSError:
+                            pass
+                    self._json({'ok': False, 'error': f'人脸图片解析失败：{friendly_error(e)}'})
+                    return
+            # 现场拍摄/选择的普通照片（photoImage base64）
+            photo_tmp = ''
+            photo_b64 = str(body.get('photoImage') or '').strip()
+            if photo_b64:
+                try:
+                    raw_pb64 = photo_b64.split(',', 1)[1] if ',' in photo_b64 else photo_b64
+                    photo_raw = base64.b64decode(raw_pb64)
+                    if not photo_raw:
+                        raise ValueError('空的照片数据')
+                    fd, photo_tmp = tempfile.mkstemp(prefix='cx-photo-', suffix='.jpg')
+                    os.close(fd)
+                    with open(photo_tmp, 'wb') as pf:
+                        pf.write(photo_raw)
+                except Exception as e:               # noqa: BLE001
+                    if photo_tmp:
+                        try:
+                            os.remove(photo_tmp)
+                        except OSError:
+                            pass
+                    self._json({'ok': False, 'error': f'照片解析失败：{friendly_error(e)}'})
+                    return
             try:
                 CX.sync_location()
                 res = CX.signer.sign(
@@ -1524,18 +1615,27 @@ class Handler(BaseHTTPRequestHandler):
                     pattern=str(body.get('pattern') or ''),
                     code=code_arg,
                     enc=enc_arg,
+                    enc2=str(body.get('enc2') or ''),
                     address=str(body.get('address') or mem.get('address') or ''),
                     lat=body_lat if body_lat is not None else mem.get('lat'),
                     lng=body_lng if body_lng is not None else mem.get('lng'),
                     validate=str(body.get('validate') or ''),
-                    photo_path=str(body.get('photo') or ''),
-                    with_face=bool(body.get('face')),
+                    photo_path=photo_tmp or str(body.get('photo') or ''),
+                    face_path=face_tmp,
+                    with_face=bool(body.get('face') or face_tmp),
                     # 三角定位会连发好几条签到记录，默认关；用户点「自动定位」才传 true
                     probe=body.get('probe') is not False,   # 没传就是自动探测
                 )
             except Exception as e:                   # noqa: BLE001
                 self._json({'ok': False, 'error': friendly_error(e)})
                 return
+            finally:
+                for tmp_f in (face_tmp, photo_tmp):
+                    if tmp_f:
+                        try:
+                            os.remove(tmp_f)
+                        except OSError:
+                            pass
             # 签成功就把这次用的坐标记到课程名下，下次第一层直接命中
             if res.get('ok') and res.get('usedLocation'):
                 key = str(item.get('courseId') or '')
@@ -1558,6 +1658,28 @@ class Handler(BaseHTTPRequestHandler):
                     count_signed=False,
                 )
             self._json(res)
+            return
+
+        if path == '/api/cx/face':
+            action = str(body.get('action') or '').strip()
+            if action == 'clear':
+                removed = cxapi.clear_local_face()
+                self._json({'ok': True, 'saved': False, 'removed': removed})
+                return
+            b64 = str(body.get('image') or '').strip()
+            if not b64:
+                self._json({'ok': False, 'error': '缺少图片数据'})
+                return
+            try:
+                raw_b64 = b64.split(',', 1)[1] if ',' in b64 else b64
+                raw = base64.b64decode(raw_b64)
+                if not raw:
+                    raise ValueError('空的图片数据')
+                cxapi.save_local_face(raw)
+            except Exception as e:                   # noqa: BLE001
+                self._json({'ok': False, 'error': friendly_error(e)})
+                return
+            self._json({'ok': True, 'saved': True})
             return
 
         if path == '/api/cx/sign_all':
@@ -2248,7 +2370,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):                               # noqa: N802
         self.do_GET()
 
+    def _origin_ok(self) -> bool:
+        """拦截来自第三方网页的跨站 POST（防本地服务 CSRF）。无 Origin 的本机调用放行。"""
+        origin = (self.headers.get('Origin') or '').strip()
+        if not origin or origin == 'null':
+            return True
+        parsed = urllib.parse.urlsplit(origin)
+        return (parsed.scheme in ('http', 'https')
+                and (parsed.hostname or '').lower() in ('127.0.0.1', 'localhost'))
+
     def do_POST(self):                               # noqa: N802
+        if not self._origin_ok():
+            self._json({'ok': False, 'error': '拒绝跨站请求'}, status=403)
+            return
         path = urllib.parse.urlsplit(self.path).path
         if path.startswith('/api/ykt/'):
             self._ykt_post(path)

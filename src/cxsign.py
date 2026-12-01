@@ -46,6 +46,7 @@ NEEDS_TEXT = {
 
 
 # 群聊里收到的签到活动（由前端环信 Web SDK 推送上来，server 调用 set_chat_signs）
+_CHAT_LOCK = threading.Lock()
 _CHAT_SIGNS: list[dict] = []
 
 
@@ -55,25 +56,26 @@ def set_chat_signs(items: list[dict]) -> int:
     环信的消息只能由客户端 SDK 收（REST 拿不到历史消息），所以「群聊签到」
     的数据来源是前端那条 WebSocket，不是后端。存最近 200 条，按 activeId 去重。
     """
-    seen = {str(x.get('activeId') or '') for x in _CHAT_SIGNS}
     added = 0
-    for it in items or []:
-        aid = str(it.get('activeId') or it.get('aid') or '')
-        if not aid or aid in seen:
-            continue
-        item = {
-            'activeId': aid,
-            'courseId': str(it.get('courseId') or ''),
-            'classId': str(it.get('classId') or ''),
-            'courseName': str(it.get('courseName') or ''),
-            'title': str(it.get('title') or it.get('atypeName') or '签到'),
-            'desc': str(it.get('atypeName') or ''),
-            'url': str(it.get('url') or ''),
-        }
-        _CHAT_SIGNS.append(item)
-        seen.add(aid)
-        added += 1
-    del _CHAT_SIGNS[:-200]
+    with _CHAT_LOCK:
+        seen = {str(x.get('activeId') or '').strip() for x in _CHAT_SIGNS}
+        for it in items or []:
+            aid = str(it.get('activeId') or it.get('aid') or '').strip()
+            if not aid or aid in seen:
+                continue
+            item = {
+                'activeId': aid,
+                'courseId': str(it.get('courseId') or '').strip(),
+                'classId': str(it.get('classId') or '').strip(),
+                'courseName': str(it.get('courseName') or '').strip(),
+                'title': str(it.get('title') or it.get('atypeName') or '签到'),
+                'desc': str(it.get('atypeName') or ''),
+                'url': str(it.get('url') or ''),
+            }
+            _CHAT_SIGNS.append(item)
+            seen.add(aid)
+            added += 1
+        del _CHAT_SIGNS[:-200]
     return added
 
 
@@ -319,10 +321,10 @@ class CxSigner:
             try:
                 return course, self.api.activities(course['courseId'],
                                                    course['classId'],
-                                                   course['cpi'])
+                                                   course['cpi']), True
             except Exception as exc:                       # noqa: BLE001
                 core.log(f'[学习通] 取活动失败 {course.get("name")}: {exc}')
-                return course, []
+                return course, [], False
 
         try:
             from concurrent.futures import ThreadPoolExecutor
@@ -331,20 +333,47 @@ class CxSigner:
         except ImportError:                                # 极老环境兜底
             results = [_one(c) for c in courses]
 
-        for course, acts in results:
+        have: set[str] = set()
+        ok_course_ids: set[str] = set()
+        ok_course_names: set[str] = set()
+        name_counts: dict[str, int] = {}
+        for c in courses:
+            nm = str(c.get('name') or '').strip()
+            if nm:
+                name_counts[nm] = name_counts.get(nm, 0) + 1
+        for course, acts, ok_flag in results:
+            if ok_flag:
+                cid0 = str(course.get('courseId') or '').strip()
+                nm0 = str(course.get('name') or '').strip()
+                if cid0:
+                    ok_course_ids.add(cid0)
+                if nm0 and name_counts.get(nm0) == 1:
+                    ok_course_names.add(nm0)
             for a in acts or []:
                 if a['type'] not in SIGN_ACTIVE_TYPES or not a['status']:
                     continue
-                signs.append(self._describe(course, a))
+                aid = str(a.get('activeId') or '').strip()
+                if not aid or aid in have:
+                    continue
+                item = self._describe(course, a)
+                if item.get('ended') or item.get('signed'):
+                    continue
+                have.add(aid)
+                signs.append(item)
 
-        # 群聊里的签到通知并进同一份列表：普通签到、群聊签到对用户是同一件事，
-        # 分成两个列表只会让人不知道该点哪个。去重按 activeId。
-        have = {s['activeId'] for s in signs}
-        for item in self._chat_signs():
-            if item['activeId'] in have:
+        # 群聊里的签到通知并进同一份列表：只补「课程中心没收录的班」或「本次未扫到的进行中活动」，
+        # 已经在 ok_course_ids 扫过但不在 have 里的旧群聊通知说明早已结束或已签，直接淘汰。
+        for item in self._chat_signs(ok_course_ids=ok_course_ids,
+                                     ok_course_names=ok_course_names,
+                                     known_live_ids=have):
+            aid = str(item.get('activeId') or '').strip()
+            if not aid or aid in have:
                 continue
-            have.add(item['activeId'])
+            have.add(aid)
             signs.append(item)
+
+        # 最新发起的签到排在最前面，避免同名多场时误点老签到
+        signs.sort(key=lambda x: cx._int(x.get('startTime'), 0), reverse=True)
 
         with self._lock:
             self._cache = {c['courseId']: c for c in courses}
@@ -379,7 +408,10 @@ class CxSigner:
         self._cpi_cache[key] = cpi
         return cpi
 
-    def _chat_signs(self, max_groups: int = 10, max_msgs: int = 15) -> list[dict]:
+    def _chat_signs(self, max_groups: int = 10, max_msgs: int = 15,
+                    ok_course_ids: set[str] | None = None,
+                    ok_course_names: set[str] | None = None,
+                    known_live_ids: set[str] | None = None) -> list[dict]:
         """从班级群里捞签到通知。
 
         课程中心不收的班（教务后台直接排的）在活动列表里查不到，但群里会收到
@@ -390,12 +422,74 @@ class CxSigner:
         只额外带一个 fromChat，用来在行上标一下"群聊"。
         """
         out: list[dict] = []
-        # 前端 Web SDK 推上来的活动（唯一能拿到群消息的途径）
-        chat_items = list(_CHAT_SIGNS)
+        ok_cids = ok_course_ids or set()
+        ok_names = ok_course_names or set()
+        live_aids = known_live_ids or set()
+        # 前端/后端 IM 推上来的活动
+        with _CHAT_LOCK:
+            chat_items = list(_CHAT_SIGNS)
         if chat_items:
+            early_dead: list[str] = []
+            candidates: list[dict] = []
             with self._lock:
-                pending = [it for it in chat_items
-                           if str(it.get('activeId') or '') not in self._dead_chat_ids]
+                dead_snapshot = set(self._dead_chat_ids)
+            now_ms0 = time.time() * 1000
+            for it in chat_items:
+                aid0 = str(it.get('activeId') or '').strip()
+                if not aid0 or aid0 in dead_snapshot or self.is_local_signed(aid0):
+                    continue
+                cid0 = str(it.get('courseId') or '').strip()
+                klid0 = str(it.get('classId') or '').strip()
+                nm0 = str(it.get('courseName') or '').strip()
+                # 环信群聊消息有时不带 courseId/classId，从 sign_detail 补齐并直接检查活动生死
+                if (not cid0 or cid0 not in ok_cids) and hasattr(self.api, 'sign_detail'):
+                    try:
+                        sd = self.api.sign_detail(aid0) or {}
+                        if isinstance(sd, dict) and sd:
+                            cid0 = cid0 or str(sd.get('courseId') or '').strip()
+                            klid0 = klid0 or str(sd.get('clazzId') or sd.get('classId') or '').strip()
+                            it['courseId'] = cid0
+                            it['classId'] = klid0
+                            sd_st = sd.get('status') if sd.get('status') is not None else sd.get('activeStatus')
+                            sd_end = cx._int(sd.get('endTime') or sd.get('endtime'), 0)
+                            if ((sd_st is not None and cx._int(sd_st, 1) == 2)
+                                    or (sd_end > 0 and now_ms0 > sd_end)):
+                                early_dead.append(aid0)
+                                continue
+                    except Exception:                      # noqa: BLE001
+                        pass
+                # 如果这门课刚刚在课程中心成功扫过（按 ID 或唯一课名匹配），而不在存活列表里 -> 必然已结束或已签
+                if ((cid0 and cid0 in ok_cids) or (not cid0 and nm0 and nm0 in ok_names)) and aid0 not in live_aids:
+                    early_dead.append(aid0)
+                    continue
+                candidates.append(it)
+
+            # 对课程中心未收录的群聊班级，按 (courseId, classId) 查一次 student/activelist 判存活
+            live_by_cls: dict[tuple[str, str], set[str] | None] = {}
+            if hasattr(self.api, 'live_active_ids'):
+                for it in candidates:
+                    cid0 = str(it.get('courseId') or '').strip()
+                    klid0 = str(it.get('classId') or '').strip()
+                    if cid0 and klid0 and cid0 not in ok_cids and (cid0, klid0) not in live_by_cls:
+                        try:
+                            live_by_cls[(cid0, klid0)] = self.api.live_active_ids(cid0, klid0)
+                        except Exception:                  # noqa: BLE001
+                            live_by_cls[(cid0, klid0)] = None
+
+            pending: list[dict] = []
+            for it in candidates:
+                aid0 = str(it.get('activeId') or '').strip()
+                cid0 = str(it.get('courseId') or '').strip()
+                klid0 = str(it.get('classId') or '').strip()
+                cls_live = live_by_cls.get((cid0, klid0))
+                if cls_live is not None and aid0 not in cls_live:
+                    early_dead.append(aid0)
+                    continue
+                pending.append(it)
+
+            if early_dead:
+                with self._lock:
+                    self._dead_chat_ids.update(early_dead)
 
             def _one_chat(it: dict):
                 course = {'courseId': it.get('courseId') or '',
@@ -427,7 +521,7 @@ class CxSigner:
                         continue
                     end_ts = cx._int(item.get('endTime'), 0)
                     is_expired = bool(end_ts) and now_ms > end_ts
-                    if is_expired or item.get('signed'):
+                    if item.get('ended') or is_expired or item.get('signed'):
                         dead.append(str(item.get('activeId') or ''))
                         continue
                     out.append(item)
@@ -506,9 +600,10 @@ class CxSigner:
         need_captcha = cx._int(info.get('showVCode')) == 1
         need_face = cx._int(info.get('openCheckFaceFlag')) == 1
         need_photo = cx._int(info.get('ifphoto')) == 1
-        # 只有位置签到会给这两个
+        # 位置限制不限于 location 类型：二维码/手势/签到码/普通都可能叠加范围限制
         place = str(info.get('locationText') or '')
         rng = str(info.get('locationRange') or '')
+        need_location = (sign_type == 'location') or bool(place) or (cx._int(rng, 0) > 0)
 
         missing = []
         if status == 1:
@@ -519,27 +614,41 @@ class CxSigner:
             missing.append('验证码')
         if need_face and status != 1:
             missing.append('人脸')
+        if need_photo and status != 1:
+            missing.append('照片')
 
-        # 截止时间：活动列表没给 endTime 的（实测商益学老位置签到是 0），
-# 用 active_info 的 starttime + createPageTimeLong 推出来。推出来了
-# 前端才能把已截止的剔掉，canAuto 也不会把过期签到算进去。
-        end_ts = cx._int(act.get('endTime'), 0)
-        if not end_ts:
-            st0 = cx._int(info.get('starttime'), 0)
-            dur = cx._int(info.get('createPageTimeLong'), 0)
-            if st0 and dur:
-                end_ts = st0 + dur
-        expired = bool(end_ts) and time.time() * 1000 > end_ts
+        # 发起时间与截止时间：群聊通知的 act 里 startTime/endTime 都是 0，
+        # 必须从 active_info 补齐，同时检查 getPPTActiveInfo.status == 2（教师已手动结束）。
+        start_ts = cx._int(act.get('startTime'), 0) or cx._int(info.get('starttime'), 0)
+        end_ts = (cx._int(act.get('endTime'), 0)
+                  or cx._int(info.get('endtime'), 0)
+                  or cx._int(info.get('endTime'), 0))
+        if not end_ts and start_ts:
+            dur = (cx._int(info.get('createPageTimeLong'), 0)
+                   or cx._int(info.get('timeLong'), 0))
+            if dur > 0:
+                end_ts = start_ts + dur
+        active_ended = (
+            (info.get('status') is not None and cx._int(info.get('status'), 1) == 2)
+            or (info.get('activeStatus') is not None and cx._int(info.get('activeStatus'), 1) == 2)
+            or status in (5, 11)
+        )
+        expired = active_ended or (bool(end_ts) and time.time() * 1000 > end_ts)
 
         # 位置签到只有在设置里配了坐标才算能自动——没坐标的话
         # 一键签到跑到它那儿必然停在「缺位置」，不如老实标成要输入。
-        loc = self.default_location or {}
-        has_loc = bool(str(loc.get('address') or '') and loc.get('lat') is not None
-                       and loc.get('lng') is not None)
+        def _valid_loc(d: dict | None) -> bool:
+            return bool(d and str(d.get('address') or '')
+                        and d.get('lat') is not None and d.get('lng') is not None)
+
+        has_loc = (_valid_loc(self.primary_location)
+                   or _valid_loc(self.secondary_location)
+                   or _valid_loc(self.default_location))
         can_auto = (status == 0 and sign_type in AUTO_TYPES
-                    and not need_captcha and not expired
-                    and (sign_type != 'location' or has_loc))
-        if sign_type == 'location' and not has_loc and status == 0 and '位置' not in missing:
+                    and not need_captcha and not need_photo and not expired
+                    and (not need_face or cx.has_local_face())
+                    and (not need_location or has_loc))
+        if need_location and not has_loc and status == 0 and '位置' not in missing:
             missing.append('位置')
 
         # attend_info 回 0 但本地刚签成功：只在「活动已结束」或「状态没拿到」
@@ -559,8 +668,9 @@ class CxSigner:
             'name': act['name'],
             'desc': act['desc'],
             'url': act['url'],
-            'startTime': act['startTime'],
+            'startTime': start_ts,
             'endTime': end_ts,
+            'ended': bool(expired),
             'signType': sign_type,
             'status': eff_status,
             'statusText': cx.STATUS_TEXT.get(
@@ -573,6 +683,7 @@ class CxSigner:
             'needCaptcha': need_captcha,
             'needFace': need_face,
             'needPhoto': need_photo,
+            'needLocation': need_location,
             'numberCount': cx._int(info.get('numberCount')),
             'place': place,
             'range': rng,
@@ -581,11 +692,11 @@ class CxSigner:
     # -- 签到 --------------------------------------------------------------
 
     def sign(self, item: dict, *, pattern: str = '', code: str = '',
-             enc: str = '', address: str = '', lat: float | None = None,
-             lng: float | None = None, validate: str = '',
-             photo_path: str = '', with_face: bool = False,
-             probe: bool = True) -> dict:
-        """签一个。item 是 scan() 里那一项，缺什么就传什么。
+             enc: str = '', enc2: str = '', address: str = '',
+             lat: float | None = None, lng: float | None = None,
+             validate: str = '', photo_path: str = '', face_path: str = '',
+             with_face: bool = False, probe: bool = True) -> dict:
+        """签一个。item 是 scan() 里那一项，支持多种签到条件正交堆叠。
 
         返回 {ok, status, detail, needs}：
           needs 非空表示还差东西，前端拿它决定弹什么框。
@@ -606,8 +717,8 @@ class CxSigner:
             self._signing.add(aid)
         try:
             return self._do_sign(item, st, aid, cid, url, pattern, code, enc,
-                                 address, lat, lng, validate, photo_path, with_face,
-                                 probe)
+                                 address, lat, lng, validate, photo_path,
+                                 face_path, with_face, probe, enc2=enc2)
         finally:
             with self._lock:
                 self._signing.discard(aid)
@@ -791,31 +902,14 @@ class CxSigner:
         return False, msg
 
     def _do_sign(self, item, st, aid, cid, url, pattern, code, enc,
-                 address, lat, lng, validate, photo_path, with_face,
-                 probe=False) -> dict:
+                 address, lat, lng, validate, photo_path, face_path,
+                 with_face, probe=False, enc2: str = '') -> dict:
         api = self.api
-        # 给前端的小纸条：能不能自动定位、为什么不行。不参与签到本身
         notes: dict = {}
 
-        # 人脸：needFace（openCheckFaceFlag=1）的活动不带就签不上。只对
-        # location / qrcode 两类带，course_helper 的 normal.dart 也不带。
-        # 之前默认不带，是因为带上去会被判「环境异常」。查下来是三个 bug 让上传
-        # 从未生效（faceId 始终是历史那个）：图床 301 没跟随、multipart 的
-        # content-type 被 App 头盖掉、文件字节没变导致 CRC 命中复用。修完后已实测
-        # 能换到新 objectId。真撞上环境异常时去掉人脸重交一次。
-        want_face = bool(with_face or item.get('needFace')) and st in ('location', 'qrcode')
-        face_id = face_enc = ''
-        if want_face:
-            try:
-                face_id, ferr = cx.CxFace(api).face_id()
-                if face_id:
-                    face_enc, ferr2 = cx.CxFace(api).face_enc(aid, face_id)
-                    if not face_enc:
-                        core.log(f'[学习通] 人脸凭据不可用：{ferr2}')
-                elif ferr:
-                    core.log(f'[学习通] 人脸不可用：{ferr}')
-            except Exception as exc:                       # noqa: BLE001
-                core.log(f'[学习通] 人脸流程异常：{exc}')
+        if st not in ('normal', 'pattern', 'code', 'location', 'qrcode'):
+            return {'ok': False, 'status': 'failed',
+                    'detail': f'不认识的签到类型 {st}', 'needs': []}
 
         # 坐标来源：调用方传的（课程记忆/弹窗）> 主地点 > 次地点 > 默认地点（旧）。
         # 地址跟着坐标来源走；都没有才用老师填的 locationText。
@@ -833,99 +927,145 @@ class CxSigner:
         if not addr:
             addr = str(item.get('place') or '').strip()
 
-        try:
+        # 1) 统一前置检查所有可堆叠条件（未齐时绝不白打提交请求消耗 enc / validate）
+        if st == 'pattern' and not pattern:
+            return {'ok': False, 'status': 'need', 'detail': '要手势', 'needs': ['手势']}
+        if st == 'code' and not code:
+            return {'ok': False, 'status': 'need', 'detail': '要签到码', 'needs': ['签到码']}
+        need_loc = (st == 'location') or bool(item.get('needLocation'))
+        if need_loc and (not addr or la is None or ln is None):
+            return {'ok': False, 'status': 'need', 'detail': '要位置', 'needs': ['位置']}
+        if st == 'qrcode' and not enc:
+            return {'ok': False, 'status': 'need', 'detail': '要扫二维码', 'needs': ['二维码']}
+
+        # 2) 人脸核验对所有签到类型均生效（支持手势+人脸、二维码+人脸、位置+人脸等任意组合）
+        want_face = bool(with_face or item.get('needFace') or face_path)
+        face_id = face_enc = ''
+        face_err = ''
+        if want_face:
+            try:
+                face_id, ferr = cx.CxFace(api).face_id(image_path=face_path)
+                if face_id:
+                    face_enc, ferr2 = cx.CxFace(api).face_enc(aid, face_id)
+                    if not face_enc:
+                        face_err = ferr2 or '人脸校验不通过'
+                        core.log(f'[学习通] 人脸凭据不可用：{face_err}')
+                elif ferr:
+                    face_err = ferr
+                    core.log(f'[学习通] 人脸不可用：{ferr}')
+            except Exception as exc:                       # noqa: BLE001
+                face_err = str(exc)
+                core.log(f'[学习通] 人脸流程异常：{exc}')
+
+            if item.get('needFace') and (not face_id or not face_enc):
+                detail = (f'{face_err}，请重新现场拍照或选图'
+                          if face_path and face_err
+                          else '要人脸（请现场拍照或选择照片）')
+                return {'ok': False, 'status': 'need',
+                        'detail': detail, 'needs': ['人脸']}
+
+        # 3) 拍照条件（ifphoto=1）对所有签到类型统一处理
+        object_id = ''
+        if item.get('needPhoto'):
+            src_photo = photo_path or face_path
+            if not src_photo:
+                return {'ok': False, 'status': 'need', 'detail': '要现场照片', 'needs': ['照片']}
+            object_id, perr = cx.upload_image(api, src_photo, tag='photo')
+            if perr or not object_id:
+                core.log(f'[学习通] 照片上传失败：{perr}')
+                return {'ok': False, 'status': 'need',
+                        'detail': perr or '照片上传失败，请重选照片', 'needs': ['照片']}
+
+        # 4) 统一提交闭包：任意签到类型均可叠加位置、验证码(validate/enc2)、人脸、照片、手势/签到码
+        cur_enc = [enc]
+        cur_face = [face_id, face_enc]
+        extra_code = pattern or code
+
+        def _submit_any(plat, plng, paddr=None):
+            use_addr = paddr if paddr is not None else addr
+            fid, fenc = cur_face[0], cur_face[1]
+            kw_opt: dict = {}
+            if enc2:
+                kw_opt['enc2'] = enc2
+            if object_id:
+                kw_opt['object_id'] = object_id
+
             if st == 'normal':
-                object_id = ''
-                if item.get('needPhoto') and photo_path:
-                    object_id, perr = cx.upload_image(api, photo_path, tag='photo')
-                    if perr:
-                        core.log(f'[学习通] 照片上传失败：{perr}')
-                ok, msg = api.sign_normal(cid, aid, url, object_id=object_id,
-                                          validate=validate)
-            elif st == 'pattern':
-                if not pattern:
-                    return {'ok': False, 'status': 'need', 'detail': '要手势',
-                            'needs': ['手势']}
-                def _sub_pat(plat, plng):
-                    return api.sign_code(cid, aid, pattern, url, validate=validate,
-                                         address=addr or '校区', lat=plat, lng=plng)
-                ok, msg = api.sign_code(cid, aid, pattern, url, validate=validate,
-                                        address=addr,
-                                        lat=la if addr else None,
-                                        lng=ln if addr else None)
-                if not ok and la is not None and ln is not None:
-                    d0 = _parse_meters(msg)
-                    if d0 is not None and d0 > 0:
-                        self._note_probe(notes, d0, probe)
-                        if probe:
-                            ok, msg = self._calibrate_by_distance(
-                                cid, aid, url, addr or '校区', la, ln, d0, item,
-                                submit_fn=_sub_pat, validate=validate)
-            elif st == 'code':
-                if not code:
-                    return {'ok': False, 'status': 'need', 'detail': '要签到码',
-                            'needs': ['签到码']}
-                def _sub_code(plat, plng):
-                    return api.sign_code(cid, aid, code, url, validate=validate,
-                                         address=addr or '校区', lat=plat, lng=plng)
-                ok, msg = api.sign_code(cid, aid, code, url, validate=validate,
-                                        address=addr,
-                                        lat=la if addr else None,
-                                        lng=ln if addr else None)
-                if not ok and la is not None and ln is not None:
-                    d0 = _parse_meters(msg)
-                    if d0 is not None and d0 > 0:
-                        self._note_probe(notes, d0, probe)
-                        if probe:
-                            ok, msg = self._calibrate_by_distance(
-                                cid, aid, url, addr or '校区', la, ln, d0, item,
-                                submit_fn=_sub_code, validate=validate)
-            elif st == 'location':
-                if not addr or la is None or ln is None:
-                    return {'ok': False, 'status': 'need',
-                            'detail': '要位置', 'needs': ['位置']}
+                if use_addr and plat is not None and plng is not None:
+                    kw_opt.update(address=use_addr, lat=plat, lng=plng)
+                if fid:
+                    kw_opt.update(face_id=fid, face_enc=fenc)
+                if extra_code:
+                    kw_opt['sign_code'] = extra_code
+                kw_norm = {k: v for k, v in kw_opt.items() if k != 'object_id'}
+                return api.sign_normal(cid, aid, url, object_id=object_id,
+                                       validate=validate, **kw_norm)
+            if st in ('pattern', 'code'):
+                sc = pattern if st == 'pattern' else code
+                if fid:
+                    kw_opt.update(face_id=fid, face_enc=fenc)
+                return api.sign_code(
+                    cid, aid, sc, url, validate=validate,
+                    address=use_addr,
+                    lat=plat if use_addr else None,
+                    lng=plng if use_addr else None,
+                    **kw_opt,
+                )
+            if st == 'location':
+                if extra_code:
+                    kw_opt['sign_code'] = extra_code
+                return api.sign_location(
+                    cid, aid, use_addr or '校区', plat, plng, url,
+                    validate=validate, face_id=fid, face_enc=fenc, **kw_opt,
+                )
+            # st == 'qrcode'
+            if extra_code and extra_code != code:
+                kw_opt['sign_code'] = extra_code
+            return api.sign_qrcode(
+                cid, aid, cur_enc[0], url,
+                address=use_addr, lat=plat, lng=plng,
+                enc2=enc2, validate=validate,
+                face_id=fid, face_enc=fenc,
+                **{k: v for k, v in kw_opt.items() if k != 'enc2'},
+            )
 
-                def _sub_loc(plat, plng, paddr=None):
-                    return api.sign_location(cid, aid, paddr or addr, plat, plng, url,
-                                             validate=validate, face_id=face_id,
-                                             face_enc=face_enc)
+        try:
+            ok, msg = _submit_any(la, ln)
+            # 二维码 enc 已被轮换时，按需查一次 signDetail 尝试换取最新 enc 重交
+            if (not ok) and st == 'qrcode' and any(
+                    k in str(msg or '') for k in ('重新扫描', '二维码过期')):
+                fresh = self._try_fresh_qr_enc(aid, code)
+                if fresh and fresh != cur_enc[0]:
+                    core.log('[学习通] 原二维码 enc 已轮换，用 signDetail 最新 enc 重试')
+                    cur_enc[0] = fresh
+                    ok, msg = _submit_any(la, ln)
 
-                ok, msg = _sub_loc(la, ln)
-                if not ok:
-                    d0 = _parse_meters(msg)
-                    if d0 is not None and d0 > 0:
-                        self._note_probe(notes, d0, probe)
-                        if probe:
-                            ok, msg = self._sign_location_auto(
-                                cid, aid, url, addr, la, ln, d0, item, _sub_loc,
-                                face_id=face_id, face_enc=face_enc,
-                                validate=validate)
-            elif st == 'qrcode':
-                if not enc:
-                    return {'ok': False, 'status': 'need', 'detail': '要扫二维码',
-                            'needs': ['二维码']}
-                ok, msg = api.sign_qrcode(cid, aid, enc, url, address=addr,
-                                          lat=la, lng=ln, validate=validate,
-                                          face_id=face_id, face_enc=face_enc)
-            else:
-                return {'ok': False, 'status': 'failed',
-                        'detail': f'不认识的签到类型 {st}', 'needs': []}
+            # 任意签到类型遇到范围距离偏差（距教师指定点 xxx 米 / errorLocation2_xxx）：
+            # 统一走两层主次地点 + 三点定位反解 + 逆地理自动校准！
+            if (not ok) and la is not None and ln is not None:
+                d0 = _parse_meters(msg)
+                if d0 is not None and d0 > 0:
+                    self._note_probe(notes, d0, probe)
+                    if probe:
+                        ok, msg = self._sign_location_auto(
+                            cid, aid, url, addr or '校区', la, ln, d0, item,
+                            _submit_any, face_id=cur_face[0], face_enc=cur_face[1],
+                            validate=validate)
+                        cal_now = item.get('_calibrated')
+                        if cal_now:
+                            la = cal_now.get('lat', la)
+                            ln = cal_now.get('lng', ln)
+                            addr = cal_now.get('address') or addr
         except Exception as exc:                           # noqa: BLE001
             return {'ok': False, 'status': 'failed',
                     'detail': core.head(str(exc), 120), 'needs': []}
 
-        # 带了人脸仍被判「环境异常」：去掉人脸重交一次。强制人脸的活动不带也签不上，
-        # 但不至于因为一张脸把整次提交弄废 —— 这是旧行为的兜底，不是退回到默认。
-        if (not ok) and face_id and '环境异常' in str(msg or ''):
+        # 带了人脸仍被判「环境异常」：去掉人脸重交一次兜底（所有类型通用）
+        if (not ok) and cur_face[0] and '环境异常' in str(msg or ''):
             core.log('[学习通] 带人脸被判环境异常，去掉人脸重交一次')
-            face_id = face_enc = ''
+            cur_face[0] = cur_face[1] = ''
             try:
-                if st == 'location':
-                    ok, msg = api.sign_location(cid, aid, addr, la, ln, url,
-                                                validate=validate)
-                elif st == 'qrcode':
-                    ok, msg = api.sign_qrcode(cid, aid, enc, url, address=addr,
-                                              lat=la, lng=ln, validate=validate)
+                ok, msg = _submit_any(la, ln)
             except Exception as exc:                       # noqa: BLE001
                 core.log(f'[学习通] 去人脸重交失败：{exc}')
 
@@ -964,6 +1104,15 @@ class CxSigner:
             if dm is not None:
                 msg = f'位置不在签到范围内（距教师指定点 {dm:.1f} 米）'
                 self._note_probe(notes, dm, probe)
+        msg_str = str(msg or '')
+        if any(k in msg_str for k in ('已结束', '已过截止时间', '已关闭', '活动不存在')):
+            with self._lock:
+                self._dead_chat_ids.add(aid)
+                for row in getattr(self, '_last_signs', []):
+                    if str(row.get('activeId') or '') == aid:
+                        row['ended'] = True
+            return {'ok': False, 'status': 'ended', 'ended': True,
+                    'detail': msg_str or '该签到已结束', 'needs': [], **notes}
         out = {'ok': False, 'status': 'failed', 'detail': msg, 'needs': [], **notes}
         cal = item.get('_calibrated')
         if cal:
@@ -1014,15 +1163,32 @@ class CxSigner:
 
     # -- 二维码 ------------------------------------------------------------
 
+    def _try_fresh_qr_enc(self, aid: str, code: str = '') -> str:
+        """仅在旧 enc 被判过期时按需查一次 signDetail，尝试从返回 url 中提取最新 enc。"""
+        import urllib.parse
+        try:
+            detail = self.api.sign_detail(aid, code)
+            if not isinstance(detail, dict):
+                return ''
+            direct = str(detail.get('enc') or '').strip()
+            if direct:
+                return direct
+            raw_url = str(detail.get('url') or '').strip()
+            if raw_url:
+                q2 = urllib.parse.parse_qs(urllib.parse.urlparse(raw_url).query)
+                return str((q2.get('enc') or [''])[0] or '').strip()
+        except Exception as exc:                           # noqa: BLE001
+            core.log(f'[学习通] 尝试获取最新二维码 enc 失败：{exc}')
+        return ''
+
     def parse_qr(self, text: str) -> tuple[dict, str]:
-        """解析扫到的二维码，返回 (参数, 错误)。
+        """纯本地离线解析学习通签到二维码 URL，返回 (参数, 错误)。
 
         学习通签到码的 URL 长这样：
           https://mobilelearn.chaoxing.com/widget/sign/e?id=<activeId>&c=<code>&enc=<enc>
 
-        签到接口只认 enc，c（signCode）只是老师那边的展示码。所以 c 过期
-        不影响提交——原来这里 c 对不上就直接拦，等于把本来能签的路堵死了。
-        现在只把过期标出来，让上层决定提不提交。
+        严禁在解析阶段向服务端发 sign_detail 等任何请求：部分动态二维码活动
+        在解析期向服务端发请求会触发 enc 刷新/轮换，导致原本还能提交的过期码失效。
         """
         import urllib.parse
 
@@ -1034,48 +1200,11 @@ class CxSigner:
         if base != 'https://mobilelearn.chaoxing.com/widget/sign/e':
             return {}, '不是学习通签到码'
         q = urllib.parse.parse_qs(u.query)
-        aid = (q.get('id') or [''])[0]
-        enc = (q.get('enc') or [''])[0]
-        code = (q.get('c') or [''])[0]
+        aid = (q.get('id') or [''])[0].strip()
+        enc = (q.get('enc') or [''])[0].strip()
+        code = (q.get('c') or [''])[0].strip()
         if not aid or not enc:
             return {}, '签到码缺 id 或 enc'
 
-        expired = False
-        fresh_enc = ''
-        detail: dict = {}
-        try:
-            detail = self.api.sign_detail(aid, code)
-            # 只记字段名，不记值：用来判断服务端有没有回「当前有效 enc」
-            core.log(f'[学习通] signDetail 字段 {sorted(detail.keys())}')
-            cfg = detail.get('configJson')
-            cfg_keys: list = []
-            if isinstance(cfg, dict):
-                cfg_keys = sorted(cfg.keys())
-            elif isinstance(cfg, str) and cfg.strip():
-                try:
-                    obj = json.loads(cfg)
-                    if isinstance(obj, dict):
-                        cfg_keys = sorted(obj.keys())
-                except ValueError:
-                    pass
-            if cfg_keys:
-                core.log(f'[学习通] configJson 字段 {cfg_keys}')
-            core.log('[学习通] signDetail ifRefreshEwm=%s'
-                     % detail.get('ifRefreshEwm'))
-            # signDetail 没有 enc 字段，但 url 往往就是「当前」的签到链接，
-            # 里面带 enc。拿它去提交，过期的图也能签。
-            raw_url = str(detail.get('url') or '')
-            if raw_url:
-                q2 = urllib.parse.parse_qs(urllib.parse.urlparse(raw_url).query)
-                fresh_enc = str((q2.get('enc') or [''])[0] or '')
-                core.log('[学习通] signDetail.url %s enc'
-                         % ('带' if fresh_enc else '没带'))
-            else:
-                core.log('[学习通] signDetail 没有 url')
-            server_code = str(detail.get('signCode') or '')
-            expired = bool(server_code and code and code != server_code)
-        except Exception as exc:                           # noqa: BLE001
-            core.log(f'[学习通] 签到码复核失败（不影响提交）：{exc}')
-        # 优先用服务端给的当前 enc；拿不到才退回图里的
-        return {'activeId': aid, 'enc': fresh_enc or enc, 'code': code,
-                'expired': expired, 'fresh': bool(fresh_enc)}, ''
+        return {'activeId': aid, 'enc': enc, 'code': code,
+                'expired': False, 'fresh': False}, ''

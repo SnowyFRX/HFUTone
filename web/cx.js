@@ -123,7 +123,7 @@
     // "已截止却还显示待签"的假象。
     var now = Date.now();
     return (S.signs || []).filter(function (x) {
-      if (x.signed) { return false; }
+      if (x.signed || x.ended) { return false; }
       if (x.endTime && now > x.endTime) { return false; }
       return true;
     });
@@ -171,9 +171,9 @@
         +       '<span class="cx-tag">' + esc(label) + '</span>'
         +     '</div>'
         +     '<div class="ykt-row-meta">'
+        +       (x.startTime ? when(x.startTime) + ' · ' : '')
         +       esc(x.name || x.desc || '')
         +       (x.place ? ' · ' + esc(x.place) : '')
-        +       (x.startTime ? ' · ' + when(x.startTime) : '')
         +       (x.fromChat ? ' · 来自班级群' : '')
         +     '</div>'
         +   '</div>'
@@ -767,7 +767,11 @@
     // 手机端 paste 事件通常只给文本，剪贴板里的图拿不到 —— 补一条拍照/选文件。
     var pickWrap = $('cxQrPickWrap');
     var fileInput = $('cxQrFile');
-    if (pickWrap) { pickWrap.hidden = kind !== '二维码' || !onImage; }
+    if (pickWrap) {
+      pickWrap.hidden = !onImage;
+      var qrLink = pickWrap.querySelector('.cx-qr-link');
+      if (qrLink) { qrLink.hidden = kind !== '二维码'; }
+    }
     if (fileInput) {
       fileInput.onchange = function () {
         var f = fileInput.files && fileInput.files[0];
@@ -857,6 +861,458 @@
     api('/api/settings').then(open, function () { open({}); });
   }
 
+  /* ---------------------------------------------------- 人脸现场捕获（自动刷脸环）
+     主流刷脸交互：圆形取景框 + 持续自动检测人脸/光线/清晰度/稳定性 + 进度环跑满
+     自动抓拍提交；若服务端校验未通过则保持摄像头开启并自动进入下一轮重试，直到
+     签到成功或用户取消。同时保留「立即抓拍」「相册/相机选图」「Ctrl+V 粘贴」兜底。 */
+  var FACE_RING_LEN = 2 * Math.PI * 122; // 766.55
+  var FACE = {
+    stream: null,
+    dataUrl: '',
+    item: null,
+    ex: null,
+    timer: 0,
+    busy: false,
+    progress: 0,
+    prevLuma: null,
+    detector: null,
+    detecting: false,
+    autoTries: 0,
+    sampleCanvas: null
+  };
+
+  function faceSetRing(pct, mode) {
+    var fg = $('cxFaceRingFg');
+    var stage = $('cxFaceStage');
+    var pill = $('cxFacePill');
+    var p = Math.max(0, Math.min(1, pct || 0));
+    if (fg) {
+      if (mode === 'busy') {
+        fg.style.strokeDasharray = '';
+        fg.style.strokeDashoffset = '';
+      } else {
+        fg.style.strokeDasharray = FACE_RING_LEN.toFixed(2);
+        fg.style.strokeDashoffset = (FACE_RING_LEN * (1 - p)).toFixed(2);
+      }
+    }
+    if (stage) {
+      stage.classList.toggle('is-warn', mode === 'warn');
+      stage.classList.toggle('is-busy', mode === 'busy');
+      stage.classList.toggle('is-ok', mode === 'ok');
+      stage.classList.toggle('is-locked', p > 0.08 && mode !== 'warn');
+      stage.classList.toggle('is-scanning', !!FACE.stream && !FACE.busy && mode !== 'ok');
+    }
+    if (pill) {
+      pill.classList.toggle('is-warn', mode === 'warn');
+      pill.classList.toggle('is-busy', mode === 'busy');
+      pill.classList.toggle('is-ok', mode === 'ok');
+    }
+  }
+
+  function faceSetTip(tip, sub) {
+    var lead = $('cxFaceLead');
+    var msg = $('cxFaceMsg');
+    if (lead && tip !== undefined) { lead.textContent = tip; }
+    if (msg && sub !== undefined) { msg.textContent = sub; }
+  }
+
+  function faceStopLoop() {
+    if (FACE.timer) {
+      clearInterval(FACE.timer);
+      FACE.timer = 0;
+    }
+    FACE.detecting = false;
+    FACE.prevLuma = null;
+  }
+
+  function faceStopCamera() {
+    faceStopLoop();
+    if (FACE.stream) {
+      try {
+        FACE.stream.getTracks().forEach(function (t) { t.stop(); });
+      } catch (e) { /* ignore */ }
+      FACE.stream = null;
+    }
+    var v = $('cxFaceVideo');
+    if (v) { v.srcObject = null; }
+  }
+
+  function faceSetPreview(dataUrl, showManualSubmit) {
+    FACE.dataUrl = dataUrl || '';
+    var v = $('cxFaceVideo');
+    var img = $('cxFacePreview');
+    var empty = $('cxFaceEmpty');
+    var snap = $('cxFaceSnap');
+    var retake = $('cxFaceRetake');
+    var sub = $('cxFaceSubmit');
+    if (FACE.dataUrl) {
+      if (img) { img.src = FACE.dataUrl; img.hidden = false; }
+      if (v) { v.hidden = true; }
+      if (empty) { empty.hidden = true; }
+      if (snap) { snap.hidden = true; }
+      if (retake) { retake.hidden = false; }
+      if (sub) { sub.hidden = !showManualSubmit; sub.disabled = false; }
+    } else {
+      if (img) { img.removeAttribute('src'); img.hidden = true; }
+      if (v) { v.hidden = !FACE.stream; }
+      if (empty) { empty.hidden = !!FACE.stream; }
+      if (snap) { snap.hidden = !FACE.stream; }
+      if (retake) { retake.hidden = true; }
+      if (sub) { sub.hidden = true; sub.disabled = true; }
+    }
+  }
+
+  function faceCaptureFrame() {
+    var v = $('cxFaceVideo');
+    if (!v || !v.videoWidth || !v.videoHeight) { return ''; }
+    var w = v.videoWidth, h = v.videoHeight;
+    var s = Math.min(1, 720 / Math.max(w, h));
+    var c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(w * s));
+    c.height = Math.max(1, Math.round(h * s));
+    c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+    return c.toDataURL('image/jpeg', 0.88);
+  }
+
+  /* 轻量纯 Canvas 帧分析：采样圆框中心 96×96，算亮度、YCbCr 肤色占比、边缘清晰度与帧差稳定性。 */
+  function faceAnalyzeCanvas(v) {
+    var size = 96;
+    if (!FACE.sampleCanvas) {
+      FACE.sampleCanvas = document.createElement('canvas');
+      FACE.sampleCanvas.width = size;
+      FACE.sampleCanvas.height = size;
+    }
+    var g = FACE.sampleCanvas.getContext('2d', { willReadFrequently: true });
+    var vw = v.videoWidth, vh = v.videoHeight;
+    var side = Math.min(vw, vh);
+    var sx = Math.round((vw - side) / 2);
+    var sy = Math.round((vh - side) / 2);
+    g.drawImage(v, sx, sy, side, side, 0, 0, size, size);
+    var data = g.getImageData(0, 0, size, size).data;
+
+    var count = 0, lumSum = 0, skinCount = 0, edgeSum = 0, diffSum = 0;
+    var luma = new Uint8Array(size * size);
+    var r2Max = (size * 0.42) * (size * 0.42);
+    var cx0 = size / 2, cy0 = size / 2;
+
+    for (var y = 0; y < size; y++) {
+      for (var x = 0; x < size; x++) {
+        var idx = y * size + x;
+        var p = idx * 4;
+        var r = data[p], gr = data[p + 1], b = data[p + 2];
+        var yv = 0.299 * r + 0.587 * gr + 0.114 * b;
+        luma[idx] = yv;
+        var dx = x - cx0, dy = y - cy0;
+        if (dx * dx + dy * dy > r2Max) { continue; }
+        count++;
+        lumSum += yv;
+        var cb = 128 - 0.168736 * r - 0.331264 * gr + 0.5 * b;
+        var cr = 128 + 0.5 * r - 0.418688 * gr - 0.081312 * b;
+        if (yv > 45 && cb >= 77 && cb <= 127 && cr >= 133 && cr <= 173) {
+          skinCount++;
+        }
+        if (x > 0 && y > 0) {
+          edgeSum += Math.abs(yv - luma[idx - 1]) + Math.abs(yv - luma[idx - size]);
+        }
+        if (FACE.prevLuma) {
+          diffSum += Math.abs(yv - FACE.prevLuma[idx]);
+        }
+      }
+    }
+    var motion = FACE.prevLuma ? (diffSum / Math.max(1, count)) : 99;
+    FACE.prevLuma = luma;
+
+    return {
+      brightness: lumSum / Math.max(1, count),
+      skinRatio: skinCount / Math.max(1, count),
+      sharpness: edgeSum / Math.max(1, count),
+      motion: motion
+    };
+  }
+
+  /* 优先用浏览器原生 FaceDetector，不支持时平滑回退到 Canvas 启发式分析。 */
+  function faceCheckFrame(v) {
+    var m = faceAnalyzeCanvas(v);
+    if (m.brightness < 45) {
+      return Promise.resolve({ ok: false, mode: 'warn', tip: '光线偏暗，请面向光源' });
+    }
+    if (m.brightness > 238) {
+      return Promise.resolve({ ok: false, mode: 'warn', tip: '画面过曝，请避开强背光' });
+    }
+    if (typeof window.FaceDetector === 'function') {
+      if (!FACE.detector) {
+        try {
+          FACE.detector = new window.FaceDetector({ fastMode: true, maxDetectedFaces: 1 });
+        } catch (e) {
+          FACE.detector = false;
+        }
+      }
+      if (FACE.detector) {
+        return FACE.detector.detect(v).then(function (faces) {
+          if (!faces || !faces.length) {
+            return { ok: false, mode: 'warn', tip: '请把正脸放入圆框中' };
+          }
+          var box = faces[0].boundingBox;
+          var vw = v.videoWidth || 1, vh = v.videoHeight || 1;
+          var ratio = box.width / Math.min(vw, vh);
+          var fx = (box.x + box.width / 2) / vw;
+          var fy = (box.y + box.height / 2) / vh;
+          if (ratio < 0.22) { return { ok: false, mode: 'warn', tip: '请靠近一点' }; }
+          if (ratio > 0.85) { return { ok: false, mode: 'warn', tip: '请稍微离远一点' }; }
+          if (Math.abs(fx - 0.5) > 0.24 || Math.abs(fy - 0.5) > 0.24) {
+            return { ok: false, mode: 'warn', tip: '请把脸移到圆框中央' };
+          }
+          if (m.motion > 13) {
+            return { ok: false, mode: 'warn', tip: '请保持头部静止…', soft: true };
+          }
+          return { ok: true, tip: '保持不动，正在识别…' };
+        }).catch(function () {
+          FACE.detector = false;
+          return faceHeuristicJudge(m);
+        });
+      }
+    }
+    return Promise.resolve(faceHeuristicJudge(m));
+  }
+
+  function faceHeuristicJudge(m) {
+    if (m.skinRatio < 0.14 || m.skinRatio > 0.86 || m.sharpness < 5.5) {
+      return { ok: false, mode: 'warn', tip: '请把正脸放入圆框中' };
+    }
+    if (m.motion > 13) {
+      return { ok: false, mode: 'warn', tip: '请保持头部静止…', soft: true };
+    }
+    return { ok: true, tip: '保持不动，正在识别…' };
+  }
+
+  function faceTriggerFlash() {
+    var fl = $('cxFaceFlash');
+    var st = $('cxFaceStage');
+    if (fl) {
+      fl.classList.add('is-flash');
+      setTimeout(function () { fl.classList.remove('is-flash'); }, 240);
+    }
+    if (st) {
+      st.classList.add('is-snap');
+      setTimeout(function () { st.classList.remove('is-snap'); }, 220);
+    }
+  }
+
+  function faceSubmitImage(dataUrl, fromAuto) {
+    if (!dataUrl || FACE.busy || !FACE.item) { return; }
+    FACE.busy = true;
+    faceStopLoop();
+    faceSetRing(1, 'busy');
+    faceSetTip('正在核验身份…', '');
+    var save = !!($('cxFaceSave') && $('cxFaceSave').checked);
+    var item = FACE.item;
+    // 若后续还有尚未收集的条件（例如滑块验证码或二维码），先把人脸存好/带入参数直接进下一步，
+    // 绝不先选码再花十几秒刷脸导致动态二维码 enc 过期，也不在缺码时白打一次 /api/cx/sign。
+    var curEx = FACE.ex || {};
+    var stillNeedMore = (item.signType === 'qrcode' && !curEx.enc)
+      || (item.needCaptcha && item.signType !== 'qrcode' && !curEx.validate)
+      || (item.needPhoto && !curEx.photoImage);
+    if (stillNeedMore) {
+      var finishPrep = function () {
+        FACE.busy = false;
+        if (save) { S.hasLocalFace = true; }
+        faceStopCamera();
+        faceSetRing(1, 'ok');
+        faceSetTip('人脸已就绪，继续下一步…', '');
+        var nextEx = mergeExtra(curEx, { faceImage: dataUrl, saveFace: save });
+        setTimeout(function () {
+          faceClose();
+          signOne(item, nextEx);
+        }, 320);
+      };
+      if (save) {
+        api('/api/cx/face', { image: dataUrl }).then(finishPrep, finishPrep);
+      } else {
+        finishPrep();
+      }
+      return;
+    }
+    var ex = mergeExtra(FACE.ex, { faceImage: dataUrl, saveFace: save, _inFaceModal: true });
+
+    signOne(item, ex).then(function (res) {
+      FACE.busy = false;
+      var bd = $('cxFaceBackdrop');
+      if (!bd || !bd.classList.contains('open')) { return; }
+      if (res && res.ok) {
+        if (save) { S.hasLocalFace = true; }
+        faceStopCamera();
+        faceSetRing(1, 'ok');
+        faceSetTip('核验通过，已签到', '');
+        setTimeout(faceClose, 420);
+        return;
+      }
+      var needs = (res && res.needs) || [];
+      // 仍是人脸没过：保持摄像头开启，自动清零进度环继续下一轮，直到识别成功
+      if (needs.indexOf('人脸') >= 0) {
+        FACE.autoTries++;
+        var why = (res && res.detail) || '人脸校验未通过';
+        if (fromAuto && FACE.autoTries >= 8) {
+          faceSetRing(0, 'warn');
+          faceSetTip('多次识别未通过，请调整光线后点「重新识别」', why);
+          faceSetPreview(dataUrl, true);
+          return;
+        }
+        faceSetPreview('', false);
+        faceSetRing(0, 'warn');
+        faceSetTip('识别未通过，请微调角度继续对准…', why);
+        if (FACE.stream) {
+          setTimeout(function () {
+            if ($('cxFaceBackdrop') && $('cxFaceBackdrop').classList.contains('open') && !FACE.busy) {
+              faceStartLoop();
+            }
+          }, 900);
+        }
+        return;
+      }
+      // 转到其它人工步骤（比如验证码/位置/二维码）或硬失败：关掉刷脸框交给主流程
+      faceClose();
+    }).catch(function () {
+      FACE.busy = false;
+      faceSetRing(0, 'warn');
+      faceSetTip('网络异常，请重试', '');
+    });
+  }
+
+  function faceStartLoop() {
+    faceStopLoop();
+    FACE.progress = 0;
+    faceSetRing(0, '');
+    var v = $('cxFaceVideo');
+    if (!v || !FACE.stream) { return; }
+    FACE.timer = setInterval(function () {
+      if (FACE.busy || FACE.detecting || !FACE.stream) { return; }
+      if (!v.videoWidth || !v.videoHeight) { return; }
+      FACE.detecting = true;
+      faceCheckFrame(v).then(function (r) {
+        FACE.detecting = false;
+        if (FACE.busy || !FACE.stream) { return; }
+        if (r.ok) {
+          FACE.progress = Math.min(1, FACE.progress + 0.11);
+          faceSetRing(FACE.progress, '');
+          faceSetTip(r.tip);
+          if (FACE.progress >= 1) {
+            var shot = faceCaptureFrame();
+            if (shot) {
+              faceTriggerFlash();
+              faceSetPreview(shot, false);
+              faceSubmitImage(shot, true);
+            }
+          }
+        } else {
+          FACE.progress = Math.max(0, FACE.progress - (r.soft ? 0.08 : 0.18));
+          faceSetRing(FACE.progress, r.mode || 'warn');
+          faceSetTip(r.tip);
+        }
+      });
+    }, 110);
+  }
+
+  function faceStartCamera() {
+    faceStopCamera();
+    var empty = $('cxFaceEmpty');
+    var v = $('cxFaceVideo');
+    var isAndroid = document.body && document.body.classList.contains('is-android');
+    var fallbackHint = isAndroid
+      ? '请授予相机权限，或点下方「相册 / 相机」选图'
+      : '请点「相册 / 相机」选图或 Ctrl+V 粘贴照片';
+    faceSetRing(0, '');
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      if (v) { v.hidden = true; }
+      if (empty) {
+        empty.innerHTML = isAndroid
+          ? '未检测到可用摄像头<br>请点下方「相册 / 相机」拍照或选图'
+          : '未检测到可用摄像头<br>可从相册选图或 Ctrl+V 粘贴';
+        empty.hidden = false;
+      }
+      if ($('cxFaceSnap')) { $('cxFaceSnap').hidden = true; }
+      faceSetTip('当前环境不支持网页摄像头', fallbackHint);
+      return;
+    }
+    faceSetTip('正在打开摄像头…', '');
+    // 安卓前置相机使用柔性约束，避免部分 ROM 因固定 640×480 报 OverconstrainedError
+    var primary = isAndroid
+      ? { video: { facingMode: 'user' }, audio: false }
+      : { video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false };
+    navigator.mediaDevices.getUserMedia(primary).catch(function () {
+      return navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    }).then(function (stream) {
+      var bd = $('cxFaceBackdrop');
+      if (!bd || !bd.classList.contains('open')) {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        return;
+      }
+      FACE.stream = stream;
+      if (v) {
+        v.srcObject = stream;
+        v.hidden = false;
+        v.play().catch(function () { /* autoplay */ });
+      }
+      if (empty) { empty.hidden = true; }
+      if ($('cxFaceSnap')) { $('cxFaceSnap').hidden = false; }
+      faceSetTip('请将正脸置于圆框中央', '');
+      faceStartLoop();
+    }).catch(function () {
+      if (v) { v.hidden = true; }
+      if (empty) {
+        empty.innerHTML = isAndroid
+          ? '无法打开摄像头<br>请授予相机权限或点下方「相册 / 相机」'
+          : '未检测到可用摄像头<br>可从相册选图或 Ctrl+V 粘贴';
+        empty.hidden = false;
+      }
+      if ($('cxFaceSnap')) { $('cxFaceSnap').hidden = true; }
+      faceSetTip('无法打开摄像头', fallbackHint);
+    });
+  }
+
+  function faceClose() {
+    faceStopCamera();
+    FACE.dataUrl = '';
+    FACE.item = null;
+    FACE.ex = null;
+    FACE.busy = false;
+    FACE.progress = 0;
+    FACE.autoTries = 0;
+    faceSetRing(0, '');
+    var bd = $('cxFaceBackdrop');
+    if (bd) { bd.classList.remove('open'); }
+  }
+
+  function faceSnapNow() {
+    if (FACE.busy) { return; }
+    var shot = faceCaptureFrame();
+    if (!shot) {
+      faceSetTip('摄像头画面还没就绪，稍等一秒…');
+      return;
+    }
+    faceTriggerFlash();
+    faceSetPreview(shot, false);
+    faceSubmitImage(shot, false);
+  }
+
+  function openFaceCapture(item, ex, reason) {
+    var bd = $('cxFaceBackdrop');
+    if (!bd) { return; }
+    pauseAuto();
+    FACE.item = item;
+    FACE.ex = ex || {};
+    FACE.busy = false;
+    FACE.autoTries = 0;
+    if ($('cxFaceFile')) { $('cxFaceFile').value = ''; }
+    faceSetPreview('', false);
+    faceSetTip('请把正脸放入圆框中', reason || '');
+    bd.classList.add('open');
+    faceStartCamera();
+    api('/api/cx/face').then(function (d) {
+      var clr = $('cxFaceClear');
+      if (clr) { clr.hidden = !(d && d.saved); }
+    }).catch(function () { /* ignore */ });
+  }
+
   function openGesture(item, ex) {
     var label = [(item && item.courseName) || '', (item && item.name) || '']
       .filter(Boolean).join(' · ');
@@ -878,11 +1334,72 @@
     }
   }
 
+  function openQrPrompt(item, ex) {
+    var pickQrTarget = function (qrAid) {
+      var qid = String(qrAid || '').trim();
+      var cur = String(item.activeId || '').trim();
+      if (!qid || qid === cur) { return item; }
+      var all = S.signs || [];
+      for (var k = 0; k < all.length; k++) {
+        if (String(all[k].activeId || '').trim() === qid) {
+          toast('已自动匹配到二维码对应的签到活动', 'ok');
+          return all[k];
+        }
+      }
+      toast('这张码属于另一场签到（' + qid + '），请先点「刷新签到」后再试', 'warn');
+      return null;
+    };
+    askInput('二维码',
+      '拍老师屏幕上的码，或粘链接；纯本地解析不刷新原码。',
+      '粘二维码链接…',
+      function (v) {
+        if (/^https?:\/\//i.test(v)) {
+          api('/api/cx/qr_parse', { text: v }).then(function (p) {
+            if (p && p.ok && p.data) {
+              var target = pickQrTarget(p.data.activeId);
+              if (!target) { return; }
+              signOne(target, mergeExtra(ex, { enc: p.data.enc, code: p.data.code || '' }));
+            } else {
+              toast((p && p.error) || '二维码解析失败', 'warn');
+            }
+          });
+          return;
+        }
+        toast('看起来不是链接，试试粘贴二维码图片', 'warn');
+      },
+      function (imageDataUrl) {
+        api('/api/cx/qr_image', { image: imageDataUrl }).then(function (p) {
+          if (p && p.ok && p.data) {
+            var target = pickQrTarget(p.data.activeId);
+            if (!target) { return; }
+            toast('已从图片里读到签到码', 'ok');
+            signOne(target, mergeExtra(ex, { enc: p.data.enc, code: p.data.code || '' }));
+          } else {
+            toast((p && p.error) || '图里没找到学习通签到码', 'warn');
+          }
+        });
+      });
+  }
+
+  function openPhotoPrompt(item, ex) {
+    askInput('照片',
+      '此签到要求附带一张现场照片，点下方「选图片」拍照或选择照片。',
+      '请点击下方选图片…',
+      function () {
+        toast('请点击「选图片」选择或拍摄一张照片', 'warn');
+      },
+      function (imageDataUrl) {
+        signOne(item, mergeExtra(ex, { photoImage: imageDataUrl }));
+      });
+  }
+
   function signOne(item, extra) {
     pauseAuto();
     var ex = extra || {};
-    // 手势/签到码如果同时带验证码：先让用户填手势/签到码，再弹滑块，
-    // 一来避免填码期间 validate 过期，二来通过 mergeExtra 保留已填参数不再死循环。
+    var isAndroid = document.body && document.body.classList.contains('is-android');
+    // 多重条件堆叠的有序收集流水线（从长效静态 -> 短效实时）：
+    //   1) 手势 / 签到码 -> 2) 人脸核验（全类型通用） -> 3) 现场照片 ->
+    //   4) 滑块验证码 -> 5) 二维码（时效最短，永远最后一步压轴）
     if (item && item.signType === 'pattern' && !ex.pattern) {
       paintState();
       openGesture(item, ex);
@@ -896,18 +1413,36 @@
       });
       return Promise.resolve({ ok: false, status: 'need' });
     }
-    // 已知需要滑块验证码的项：先弹滑块，避免白提交一次换来「环境异常」
-    if (item && item.needCaptcha && !ex.validate) {
+    if (item && item.needFace && !ex.faceImage && !S.hasLocalFace) {
+      paintState();
+      openFaceCapture(item, ex, '');
+      return Promise.resolve({ ok: false, status: 'need' });
+    }
+    if (item && item.needPhoto && !ex.photoImage) {
+      paintState();
+      openPhotoPrompt(item, ex);
+      return Promise.resolve({ ok: false, status: 'need' });
+    }
+    // 非二维码类型（普通/手势/签到码/位置）直接预弹滑块拿 validate 一发提交；
+    // 二维码类型的验证码必须绑定第一发服务端回执里的 enc2（validate_<enc2>），
+    // 不能在没拿 enc2 前提前裸传 validate（否则会消耗过期二维码的原 enc）！
+    if (item && item.needCaptcha && item.signType !== 'qrcode' && !ex.validate) {
       capOpen(item.url || 'https://mobilelearn.chaoxing.com/', function (v) {
         signOne(item, mergeExtra(ex, { validate: v }));
       }, !!ex._manualCap);
+      return Promise.resolve({ ok: false, status: 'need' });
+    }
+    // 安卓端没有桌面课件直播流，缺二维码时直接弹选码框，省掉一趟空请求
+    if (item && item.signType === 'qrcode' && !ex.enc && isAndroid) {
+      paintState();
+      openQrPrompt(item, ex);
       return Promise.resolve({ ok: false, status: 'need' });
     }
     S.busy = true;
     paintState();
     var payload = { item: item };
     Object.keys(ex).forEach(function (k) {
-      if (k !== '_manualCap') { payload[k] = ex[k]; }
+      if (k !== '_manualCap' && k !== '_inFaceModal') { payload[k] = ex[k]; }
     });
     return api('/api/cx/sign', payload).then(function (d) {
       S.busy = false;
@@ -929,9 +1464,12 @@
         // 这次用的坐标记到这门课名下：下次同一门课直接命中，不再问人
         if (d.usedLocation) { rememberLocation(item, d.usedLocation); }
         if (window.refreshAutoSignState) { window.refreshAutoSignState(); }
+        if (ex._inFaceModal) {
+          // 留给 faceSubmitImage 播放 420ms 绿色对勾动画再收起
+        }
         resumeAuto();
         // 后端 _refresh_one 已同步更新快照，用轻量的 refresh() 代替耗时十几秒的 doScan()
-        return refresh();
+        return refresh().then(function () { return d; });
       }
       // 缺东西：按 missing 弹对应输入框，填完再签一次（保留已有 extra）
       var needs = (d && d.needs) || [];
@@ -950,47 +1488,12 @@
       }
       if (needs.indexOf('二维码') >= 0) {
         paintState();
-        // 学习通没有「App 头免签」这条路，只能把二维码本身拿到手：
-        //   1) 桌面版已自动从课件画面里抓过了（后端 qr_from_relay），到这里说明没抓到
-        //   2) 截图/图片粘进来（走 /api/cx/qr_image，OpenCV 解码）
-        //   3) 手机扫码后把链接粘进来（走 /api/cx/qr_parse）
-        askInput('二维码',
-          '拍老师屏幕上的码，或粘链接；展示码过期也能签。',
-          '粘二维码链接…',
-          function (v) {
-            if (/^https?:\/\//i.test(v)) {
-              api('/api/cx/qr_parse', { text: v }).then(function (p) {
-                if (p && p.ok && p.data) {
-                  if (p.data.activeId && String(p.data.activeId) !== String(item.activeId)) {
-                    toast('这张码属于另一场签到（' + p.data.activeId + '），没有提交', 'warn');
-                    return;
-                  }
-                  if (p.data.expired) {
-                    toast('这张码已被老师刷新，旧 enc 多半失效；先试一次，失败就重拍', 'warn');
-                  }
-                  signOne(item, mergeExtra(ex, { enc: p.data.enc, code: p.data.code || '' }));
-                } else {
-                  toast((p && p.error) || '二维码解析失败', 'warn');
-                }
-              });
-              return;
-            }
-            toast('看起来不是链接，试试粘贴二维码图片', 'warn');
-          },
-          function (imageDataUrl) {
-            api('/api/cx/qr_image', { image: imageDataUrl }).then(function (p) {
-              if (p && p.ok && p.data) {
-                if (p.data.activeId && String(p.data.activeId) !== String(item.activeId)) {
-                  toast('这张码属于另一场签到（' + p.data.activeId + '），没有提交', 'warn');
-                  return;
-                }
-                toast('已从图片里读到签到码', 'ok');
-                signOne(item, mergeExtra(ex, { enc: p.data.enc, code: p.data.code || '' }));
-              } else {
-                toast((p && p.error) || '图里没找到学习通签到码', 'warn');
-              }
-            });
-          });
+        openQrPrompt(item, ex);
+        return;
+      }
+      if (needs.indexOf('照片') >= 0) {
+        paintState();
+        openPhotoPrompt(item, ex);
         return;
       }
       if (needs.indexOf('验证码') >= 0) {
@@ -1008,13 +1511,13 @@
           toast('坐标已自动校准到 ' + d.calibrated.lat.toFixed(6) + ', '
                 + d.calibrated.lng.toFixed(6), 'ok');
         }
-        // 学习通的验证码是滑块，不是手填字符串：取图 → 拖动 → 换 validate → 重交
+        // 学习通的验证码是滑块：enc2 独立放到 enc2 字段，绝不能覆盖二维码自己的 ex.enc！
         capOpen(item.url || 'https://mobilelearn.chaoxing.com/', function (validate) {
           signOne(item, mergeExtra(ex, {
             validate: validate,
-            enc: (d && d.enc2) || ex.enc || '',
-            lat: item.lat,
-            lng: item.lng
+            enc2: (d && d.enc2) || ex.enc2 || '',
+            lat: item.lat !== undefined ? item.lat : ex.lat,
+            lng: item.lng !== undefined ? item.lng : ex.lng
           }));
         });
         return;
@@ -1024,7 +1527,25 @@
         openLocation(item, ex, null);
         return;
       }
+      if (needs.indexOf('人脸') >= 0) {
+        paintState();
+        // 如果已经在刷脸弹层内自动提交，把结果交回 faceSubmitImage 决定继续扫描，不要重开摄像头
+        if (ex._inFaceModal) { return d; }
+        openFaceCapture(item, ex, (d && d.detail) || '');
+        return d;
+      }
       paintState();
+      if (d && d.ended) {
+        var endAid = String(item.activeId || '');
+        S.signs.forEach(function (row) {
+          if (String(row.activeId || '') === endAid) { row.ended = true; }
+        });
+        paintState();
+        paintList();
+        toast((d && d.detail) || '该签到已结束', 'warn');
+        resumeAuto();
+        return d;
+      }
       // 位置类失败：与其只弹一条 toast，不如把「改坐标 / 换地点 / 自动定位」
       // 直接摆出来，这一次就能签完。
       // 只有「根本没坐标」才弹窗让人填；配了主次地点后探测失败就只 toast，
@@ -1143,6 +1664,80 @@
       });
     }
 
+    if ((el = $('cxFaceSnap'))) { el.addEventListener('click', faceSnapNow); }
+    if ((el = $('cxFaceRetake'))) {
+      el.addEventListener('click', function () {
+        FACE.autoTries = 0;
+        faceSetPreview('', false);
+        if (FACE.stream) {
+          faceSetTip('请把正脸放入圆框中', '');
+          faceStartLoop();
+        } else {
+          faceStartCamera();
+        }
+      });
+    }
+    if ((el = $('cxFaceFile'))) {
+      el.addEventListener('change', function () {
+        var f = el.files && el.files[0];
+        if (!f) { return; }
+        compressImage(f, 720, 0.88).then(function (dataUrl) {
+          faceStopLoop();
+          faceSetPreview(dataUrl, true);
+          faceSetRing(1, '');
+          faceSetTip('已选择照片', '点「使用此图签到」提交');
+        }, function () {
+          faceSetTip('这张图读不出来', '换一张试试');
+        });
+      });
+    }
+    if ((el = $('cxFaceClear'))) {
+      el.addEventListener('click', function () {
+        api('/api/cx/face', { action: 'clear' }).then(function () {
+          S.hasLocalFace = false;
+          el.hidden = true;
+          toast('已清除本机保存的人脸底图', 'ok');
+        });
+      });
+    }
+    if ((el = $('cxFaceCancel'))) {
+      el.addEventListener('click', function () {
+        faceClose();
+        resumeAuto();
+      });
+    }
+    if ((el = $('cxFaceSubmit'))) {
+      el.addEventListener('click', function () {
+        if (!FACE.dataUrl) { return; }
+        faceSubmitImage(FACE.dataUrl, false);
+      });
+    }
+    if ((el = $('cxFaceBackdrop'))) {
+      el.addEventListener('click', function (e) {
+        if (e.target === el) { faceClose(); resumeAuto(); }
+      });
+    }
+    document.addEventListener('paste', function (e) {
+      var bd = $('cxFaceBackdrop');
+      if (!bd || !bd.classList.contains('open')) { return; }
+      var items = (e.clipboardData && e.clipboardData.items) || [];
+      for (var i = 0; i < items.length; i++) {
+        if (items[i].type && items[i].type.indexOf('image') === 0) {
+          e.preventDefault();
+          var f = items[i].getAsFile();
+          if (f) {
+            compressImage(f, 720, 0.88).then(function (dataUrl) {
+              faceStopLoop();
+              faceSetPreview(dataUrl, true);
+              faceSetRing(1, '');
+              faceSetTip('已粘贴照片', '点「使用此图签到」提交');
+            });
+          }
+          return;
+        }
+      }
+    });
+
     // 列表按钮用事件委托，行是动态渲染的
     if ((el = $('cxSigns'))) {
       el.addEventListener('click', function (e) {
@@ -1157,8 +1752,24 @@
     document.addEventListener('keydown', function (e) {
       if (e.key !== 'Escape') { return; }
       closeLogin();
+      faceClose();
       if ($('cxInputBackdrop')) { $('cxInputBackdrop').classList.remove('open'); }
     });
+
+    // 安卓/手机切后台立刻释放摄像头（不留绿色隐私小点），切回前台自动恢复扫描
+    document.addEventListener('visibilitychange', function () {
+      var bd = $('cxFaceBackdrop');
+      if (!bd || !bd.classList.contains('open')) { return; }
+      if (document.hidden) {
+        faceStopCamera();
+      } else if (!FACE.busy && !FACE.dataUrl) {
+        faceStartCamera();
+      }
+    });
+
+    api('/api/cx/face').then(function (d) {
+      S.hasLocalFace = !!(d && d.saved);
+    }).catch(function () { /* ignore */ });
   }
 
   function start() {
@@ -1214,6 +1825,7 @@
     activate: activate,
     scan: doScan,
     signById: signById,
+    setLocalFace: function (v) { S.hasLocalFace = !!v; },
     state: function () { return S; }
   };
 })();
