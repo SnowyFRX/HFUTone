@@ -14,6 +14,7 @@ import android.os.Bundle;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.util.Log;
+import android.webkit.PermissionRequest;
 import android.webkit.WebSettings;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -34,9 +35,13 @@ public class MainActivity extends Activity {
     private static final String TAG = "HFUTone";
     private WebView web;
 
-    /** 二维码弹层「选图片」的回调：WebView 不会自己拉文件选择器，得在这儿接住。 */
+    /** 二维码/人脸弹层「选图片」的回调：WebView 不会自己拉文件选择器，得在这儿接住。 */
     private ValueCallback<Uri[]> filePathCallback;
     private static final int REQ_PICK_IMAGE = 0x51;
+
+    /** 人脸现场捕获的摄像头权限回调：WebView getUserMedia 触发时动态申请 CAMERA。 */
+    private PermissionRequest pendingWebPermission;
+    private static final int REQ_CAMERA = 1002;
 
     /**
      * 电池白名单。
@@ -135,6 +140,22 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        if (requestCode == REQ_CAMERA && pendingWebPermission != null) {
+            PermissionRequest req = pendingWebPermission;
+            pendingWebPermission = null;
+            boolean ok = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (ok) {
+                req.grant(req.getResources());
+            } else {
+                req.deny();
+            }
+            return;
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
@@ -150,13 +171,47 @@ public class MainActivity extends Activity {
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setAllowFileAccess(false);
+        s.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        s.setMediaPlaybackRequiresUserGesture(false);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         // WebView 默认白底：Python 起服务的那几百毫秒会先闪一屏纯白。
         // 设成页面自己的米色，冷启动看起来是一体的。
         web.setBackgroundColor(Color.parseColor("#F7F4ED"));
         web.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onPermissionRequest(final PermissionRequest request) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        String[] res = request.getResources();
+                        boolean wantVideo = false;
+                        for (String r : res) {
+                            if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r)) {
+                                wantVideo = true;
+                                break;
+                            }
+                        }
+                        if (!wantVideo) {
+                            request.deny();
+                            return;
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                                && checkSelfPermission(Manifest.permission.CAMERA)
+                                != PackageManager.PERMISSION_GRANTED) {
+                            if (pendingWebPermission != null) {
+                                pendingWebPermission.deny();
+                            }
+                            pendingWebPermission = request;
+                            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+                        } else {
+                            request.grant(res);
+                        }
+                    }
+                });
+            }
+
             /**
-             * 二维码弹层里的「选图片」：不实现这个回调，<input type=file> 点了
+             * 二维码/人脸弹层里的「选图片」：不实现这个回调，<input type=file> 点了
              * 一点反应都没有（安卓 WebView 的默认行为）。
              */
             @Override
@@ -170,7 +225,7 @@ public class MainActivity extends Activity {
                     Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
                     intent.addCategory(Intent.CATEGORY_OPENABLE);
                     intent.setType("image/*");
-                    startActivityForResult(Intent.createChooser(intent, "选择二维码图片"),
+                    startActivityForResult(Intent.createChooser(intent, "选择图片"),
                                            REQ_PICK_IMAGE);
                     return true;
                 } catch (Exception e) {
@@ -276,6 +331,10 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (pendingWebPermission != null) {
+            try { pendingWebPermission.deny(); } catch (Throwable ignored) {}
+            pendingWebPermission = null;
+        }
         // 刻意不 shutdown Python：Activity 退出只是界面没了，签到守护还要继续跑
         // （KeepAliveService 常驻前台，HTTP 服务与两条监控线程都在这个进程里）。
         // 真要停，只能由用户划掉最近任务或系统回收进程。

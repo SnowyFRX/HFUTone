@@ -1,32 +1,41 @@
 package com.hfutone.app;
 
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 import android.widget.TextView;
 
 /**
- * 签到成功的「灵动岛」横幅。
+ * 签到事件的「灵动岛」顶部悬浮横幅。
  *
- * 为什么不用通知：通知的 heads-up（悬浮通知）开关归系统管，国产 ROM 默认关，
- * 应用改不了，用户还得自己去设置里翻。悬浮窗是应用自己往屏幕上画，只看
- * 「显示在其他应用上层」这一个权限，做完就能弹。
- *
- * 形态：屏幕顶部一条深色圆角胶囊，滑入、停 4 秒、自动消失；点它回到 App。
- * 没有权限就静默返回 false，由调用方退回通知横幅。
+ * 亮屏时从状态栏下方滑入，点它直接回到 App；同时由 KeepAliveService 保留
+ * 通知栏记录与震动提醒，息屏或没看屏幕也不会漏签。
  */
 public class OverlayAlert {
     private static final String TAG = "HFUTone";
-    private static final long SHOW_MS = 4000;
+    private static final long SHOW_MS_NORMAL = 4500;
+    private static final long SHOW_MS_URGENT = 8000;
+
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final Runnable AUTO_HIDE = new Runnable() {
+        @Override
+        public void run() {
+            hide();
+        }
+    };
 
     private static WindowManager wm;
     private static View view;
@@ -50,10 +59,21 @@ public class OverlayAlert {
         }
     }
 
-    /** 弹一条。返回 false 表示没权限或失败，调用方自己决定要不要退回通知。 */
-    public static boolean show(Context ctx, String line) {
+    /** 弹一条悬浮横幅。息屏或无权限时返回 false（仍由通知栏兜底提醒）。 */
+    public static boolean show(Context ctx, String titleText, String detailText,
+                               String timeText, boolean urgent) {
         if (!canShow(ctx)) { return false; }
         Context app = ctx.getApplicationContext();
+        // 息屏时不白弹 4 秒悬浮窗（亮屏早就消失了），直接交由通知栏留痕
+        try {
+            PowerManager pm = (PowerManager) app.getSystemService(Context.POWER_SERVICE);
+            if (pm != null && !pm.isInteractive()) {
+                return false;
+            }
+        } catch (Throwable ignored) {
+            // 读取屏幕状态失败不阻断弹出
+        }
+
         try {
             if (wm == null) {
                 wm = (WindowManager) app.getSystemService(Context.WINDOW_SERVICE);
@@ -61,53 +81,55 @@ public class OverlayAlert {
             if (wm == null) { return false; }
             hide();
 
+            // 用外层 FrameLayout 给左右 12dp 边距，避免 lp.x + MATCH_PARENT 把右侧挤出屏幕
+            FrameLayout wrap = new FrameLayout(app);
+            int padH = dp(app, 12);
+            wrap.setPadding(padH, 0, padH, 0);
+
             LayoutInflater inf = LayoutInflater.from(app);
-            View v = inf.inflate(R.layout.notify_alert, null);
-            TextView name = v.findViewById(R.id.alert_name);
-            TextView time = v.findViewById(R.id.alert_time);
-            if (name != null) { name.setText(line); }
-            if (time != null) { time.setText(""); }
+            View card = inf.inflate(R.layout.notify_alert, wrap, false);
+            TextView title = card.findViewById(R.id.alert_title);
+            TextView name = card.findViewById(R.id.alert_name);
+            TextView time = card.findViewById(R.id.alert_time);
+            if (title != null) {
+                title.setText(titleText != null ? titleText : "签到提醒");
+                title.setTextColor(Color.parseColor(urgent ? "#E89275" : "#FCFBF8"));
+            }
+            if (name != null) { name.setText(detailText != null ? detailText : ""); }
+            if (time != null) { time.setText(timeText != null ? timeText : ""); }
+            wrap.addView(card);
 
             int type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                     ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                     : WindowManager.LayoutParams.TYPE_PHONE;
+            // 不加 FLAG_LAYOUT_IN_SCREEN：自动落在状态栏/挖孔下方，不再与顶部图标重叠
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                     WindowManager.LayoutParams.MATCH_PARENT,
                     WindowManager.LayoutParams.WRAP_CONTENT,
                     type,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                     PixelFormat.TRANSLUCENT);
             lp.gravity = Gravity.TOP;
-            lp.y = dp(app, 12);
-            lp.x = dp(app, 12);
-            // 左右各留 12dp：MATCH_PARENT 下用水平边距让胶囊不贴边
-            lp.width = WindowManager.LayoutParams.MATCH_PARENT;
+            lp.y = dp(app, 10);
 
-            v.setOnClickListener(new View.OnClickListener() {
+            card.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View x) {
                     hide();
-                    try {
-                        Intent open = new Intent(app, MainActivity.class);
-                        open.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
-                                | Intent.FLAG_ACTIVITY_SINGLE_TOP
-                                | Intent.FLAG_ACTIVITY_NEW_TASK);
-                        app.startActivity(open);
-                    } catch (Throwable t) {
-                        Log.w(TAG, "从横幅打开 App 失败：" + t);
-                    }
+                    openApp(app);
                 }
             });
 
-            wm.addView(v, lp);
-            view = v;
+            // 轻微滑入动效
+            card.setAlpha(0f);
+            card.setTranslationY(-dp(app, 16));
+            wm.addView(wrap, lp);
+            view = wrap;
+            card.animate().alpha(1f).translationY(0f).setDuration(220).start();
 
-            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-                @Override
-                public void run() { hide(); }
-            }, SHOW_MS);
+            MAIN.removeCallbacks(AUTO_HIDE);
+            MAIN.postDelayed(AUTO_HIDE, urgent ? SHOW_MS_URGENT : SHOW_MS_NORMAL);
             return true;
         } catch (Throwable t) {
             Log.w(TAG, "悬浮横幅失败：" + t);
@@ -116,8 +138,28 @@ public class OverlayAlert {
         }
     }
 
-    /** 收掉当前这条。重复调用安全。 */
+    private static void openApp(Context app) {
+        Intent open = new Intent(app, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                | Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            int piFlag = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                    ? PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                    : PendingIntent.FLAG_UPDATE_CURRENT;
+            PendingIntent.getActivity(app, 2, open, piFlag).send();
+        } catch (Throwable t) {
+            try {
+                app.startActivity(open);
+            } catch (Throwable t2) {
+                Log.w(TAG, "从横幅打开 App 失败：" + t2);
+            }
+        }
+    }
+
+    /** 收掉当前这条并取消残留定时器，防止旧定时器误杀新横幅。 */
     public static void hide() {
+        MAIN.removeCallbacks(AUTO_HIDE);
         View v = view;
         view = null;
         if (v == null || wm == null) { return; }

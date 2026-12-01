@@ -51,6 +51,8 @@ public class KeepAliveService extends Service {
      */
     private static final String CHANNEL = "hfutone_status_v2";
     private static final String EVENT_CHANNEL = "hfutone_event_v2";
+    /** 亮屏已弹悬浮窗时的静默留痕通道：只在通知栏保留记录，不再重复弹系统横幅 */
+    private static final String EVENT_SILENT_CHANNEL = "hfutone_event_silent_v1";
     private static final int NOTIFY_ID = 1;
     /** 事件横幅用独立的 id 段，绝不能和常驻那条撞 */
     private static final int EVENT_ID_BASE = 100;
@@ -114,6 +116,16 @@ public class KeepAliveService extends Service {
                 }
                 if (m.getNotificationChannel(EVENT_CHANNEL) == null) {
                     m.createNotificationChannel(ev);
+                }
+
+                // 静默留痕通道：亮屏已弹自绘悬浮窗时，只往通知栏静默记一条，绝不再叠第二个系统横幅
+                NotificationChannel evSilent = new NotificationChannel(
+                        EVENT_SILENT_CHANNEL, "签到记录（静默）", NotificationManager.IMPORTANCE_LOW);
+                evSilent.setSound(null, null);
+                evSilent.enableVibration(false);
+                evSilent.setShowBadge(false);
+                if (m.getNotificationChannel(EVENT_SILENT_CHANNEL) == null) {
+                    m.createNotificationChannel(evSilent);
                 }
             }
         }
@@ -242,14 +254,18 @@ public class KeepAliveService extends Service {
         handler.post(new Runnable() {
             @Override
             public void run() {
-                title = t;
-                detail = d;
-                tail = tl;
-                dot = dt;
-                try {
-                    nm.notify(NOTIFY_ID, buildNotification());
-                } catch (Throwable ex) {
-                    Log.w(TAG, "刷新通知失败：" + ex);
+                boolean changed = !t.equals(title) || !d.equals(detail)
+                        || !tl.equals(tail) || dt != dot;
+                if (changed) {
+                    title = t;
+                    detail = d;
+                    tail = tl;
+                    dot = dt;
+                    try {
+                        nm.notify(NOTIFY_ID, buildNotification());
+                    } catch (Throwable ex) {
+                        Log.w(TAG, "刷新通知失败：" + ex);
+                    }
                 }
                 checkEvents(evs);
             }
@@ -278,33 +294,31 @@ public class KeepAliveService extends Service {
             lastEventId = id;
             String status = e.optString("status");
             if ("signed".equals(status)) {
-                alertEvent("已自动签到", e);
+                alertEvent("已自动签到", e, false);
             } else if ("need_action".equals(status)) {
-                // 验证码/手势/签到码/二维码/位置：要让用户知道现在必须自己点一下
-                alertEvent("需要手动处理", e);
+                // 验证码/手势/签到码/二维码/位置/人脸：明确用醒目标题提醒用户手动处理
+                alertEvent("需要手动处理", e, true);
             }
         }
     }
 
     /**
-     * 事件横幅（heads-up）：签到成功、需要人工处理都走这里，只是标题不同。
-     * 点它回到 App。
+     * 事件提醒：亮屏时弹顶部悬浮横幅，同时一律下发系统通知（带震动/声音并留在通知栏），
+     * 避免息屏或短暂没看屏时悬浮窗 4 秒消失导致漏签。
      */
-    private void alertEvent(String title, JSONObject e) {
+    private void alertEvent(String title, JSONObject e, boolean urgent) {
         if (nm == null) { return; }
         String name = e.optString("name", "签到");
         String detail = e.optString("detail", "");
+        String timeStr = e.optString("time", "");
         String who = name + (detail.isEmpty() ? "" : " · " + detail);
 
-        // 先试悬浮窗：它不受「悬浮通知」开关影响，能真的从屏幕上方弹出来。
-        // 弹成了就不再发通知横幅，免得同一件事提示两次。
-        if (OverlayAlert.show(this, title + "：" + who)) {
-            return;
-        }
+        // 亮屏时弹自绘悬浮横幅；若已弹出，通知栏改走静默留痕通道，避免屏幕上同时叠两个横幅
+        boolean overlayShown = OverlayAlert.show(this, title, who, timeStr, urgent);
 
         Notification.Builder b;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            b = new Notification.Builder(this, EVENT_CHANNEL);
+            b = new Notification.Builder(this, overlayShown ? EVENT_SILENT_CHANNEL : EVENT_CHANNEL);
         } else {
             //noinspection deprecation
             b = new Notification.Builder(this);
@@ -324,9 +338,15 @@ public class KeepAliveService extends Service {
                 .setContentTitle(title)
                 .setContentText(who)
                 .setContentIntent(pi)
-                .setAutoCancel(true)
-                .setPriority(Notification.PRIORITY_HIGH)
-                .setDefaults(Notification.DEFAULT_ALL);
+                .setAutoCancel(true);
+        if (overlayShown) {
+            //noinspection deprecation
+            b.setPriority(Notification.PRIORITY_LOW);
+        } else {
+            //noinspection deprecation
+            b.setPriority(Notification.PRIORITY_HIGH)
+                    .setDefaults(Notification.DEFAULT_ALL);
+        }
 
         // 横幅也用自定义布局，和常驻胶囊同一套视觉：深底、粗标题、灰副行、等宽时间
         try {
