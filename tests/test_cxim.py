@@ -236,6 +236,14 @@ check(eng.status_payload()['effectiveCxPollSec'] == 45, 'IM 离线时兜底间�
 im_online[0] = True
 check(eng.status_payload()['effectiveCxPollSec'] == 180, 'IM 在线时兜底间隔恢复为配置的 180s')
 
+print('--- 6. FIFO 去重窗口超过上限只淘汰最老记录 ---')
+cli_dedup = cxim.BackendIMClient(get_cx_state=lambda: None, on_activities=lambda a, r: None)
+for i in range(5):
+    check(cli_dedup._remember_msg_id(f'm{i}', limit=3) is True, f'新消息 m{i} 应放行')
+check(cli_dedup._remember_msg_id('m4', limit=3) is False, '最近消息 m4 仍应被去重')
+check(cli_dedup._remember_msg_id('m2', limit=3) is False, '窗口内消息 m2 仍应被去重')
+check(cli_dedup._remember_msg_id('m0', limit=3) is True, '最老消息 m0 已被 FIFO 淘汰')
+
 if fails:
     print(f'\n共 {len(fails)} 项失败')
     raise SystemExit(1)

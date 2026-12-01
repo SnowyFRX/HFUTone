@@ -89,13 +89,23 @@ _app_uid = ''
 # 想要 App 身份只有一个来源：yktapplogin 走 /api/v3/user/login/app 登录，
 # 拿到 App 体系的 set-cookie（存 app_cookie），再通过 set_identity(True) 开启。
 # 开关会落盘（app_identity 字段），重启由 restore_identity() 恢复。
+# 保护 APP_IDENTITY 与 _app_uid 并发读写的锁
+_identity_lock = threading.RLock()
+
 APP_IDENTITY = False
+
+
+def get_identity_snapshot() -> tuple[bool, str]:
+    """原子读取当前身份开关与 uid，供请求头构造使用。"""
+    with _identity_lock:
+        return APP_IDENTITY, _app_uid
 
 
 def set_app_uid(uid) -> None:
     """登录成功后调一次，之后所有雨课堂请求都会带 x-uid。"""
     global _app_uid
-    _app_uid = str(uid or '').strip()
+    with _identity_lock:
+        _app_uid = str(uid or '').strip()
 
 
 def set_identity(app: bool, store: Store | None = None) -> bool:
@@ -106,28 +116,30 @@ def set_identity(app: bool, store: Store | None = None) -> bool:
     """
     global APP_IDENTITY
     store = store or Store()
-    if app and not store.get_app_cookie():
-        log('[身份] 没有 App 凭据，拒绝切到 App 身份')
-        APP_IDENTITY = False
-        store.save_app_identity(False)
-        return False
-    APP_IDENTITY = bool(app)
-    store.save_app_identity(APP_IDENTITY)
-    log(f'[身份] 当前身份 = {"App" if APP_IDENTITY else "web"}')
-    return APP_IDENTITY
+    with _identity_lock:
+        if app and not store.get_app_cookie():
+            log('[身份] 没有 App 凭据，拒绝切到 App 身份')
+            APP_IDENTITY = False
+            store.save_app_identity(False)
+            return False
+        APP_IDENTITY = bool(app)
+        store.save_app_identity(APP_IDENTITY)
+        log(f'[身份] 当前身份 = {"App" if APP_IDENTITY else "web"}')
+        return APP_IDENTITY
 
 
 def restore_identity(store: Store | None = None) -> bool:
     """启动时恢复上次的身份。没有 App 凭据就自动退回 web。"""
     global APP_IDENTITY
     store = store or Store()
-    want = store.get_app_identity()
-    have = bool(store.get_app_cookie())
-    APP_IDENTITY = bool(want and have)
-    if want and not have:
-        store.save_app_identity(False)
-        log('[身份] 上次是 App 身份，但 App 凭据已丢失，回退到 web')
-    return APP_IDENTITY
+    with _identity_lock:
+        want = store.get_app_identity()
+        have = bool(store.get_app_cookie())
+        APP_IDENTITY = bool(want and have)
+        if want and not have:
+            store.save_app_identity(False)
+            log('[身份] 上次是 App 身份，但 App 凭据已丢失，回退到 web')
+        return APP_IDENTITY
 
 
 def is_ykt_url(url: str) -> bool:
@@ -398,11 +410,12 @@ def _request_py(method: str, url: str, *, cookie: str = '', referer: str = '',
     """
     started = time.perf_counter()
     extra = {k: v for k, v in (extra_headers or {}).items() if k}
-    if APP_IDENTITY and is_ykt_url(url):
+    app_on, app_uid = get_identity_snapshot()
+    if app_on and is_ykt_url(url):
         merged = dict(APP_HEADERS)
         merged.update(extra)
-        if _app_uid and not any(k.lower() == 'x-uid' for k in merged):
-            merged['x-uid'] = _app_uid
+        if app_uid and not any(k.lower() == 'x-uid' for k in merged):
+            merged['x-uid'] = app_uid
         extra = merged
     if not any(k.lower() == 'user-agent' for k in extra):
         extra['User-Agent'] = UA
@@ -591,11 +604,12 @@ def request(method: str, url: str, *, cookie: str = '', referer: str = '',
     #
     # 注意 APP_IDENTITY 默认是 False：长江雨课堂的 web cookie 在 App 身份下
     # 会被判 UNAUTHENTICATED（见上面常量的实测记录），硬开会把整个会话弄废。
-    if APP_IDENTITY and is_ykt_url(url):
+    app_on, app_uid = get_identity_snapshot()
+    if app_on and is_ykt_url(url):
         merged = dict(APP_HEADERS)
         merged.update(extra)
-        if _app_uid and not any(k.lower() == 'x-uid' for k in merged):
-            merged['x-uid'] = _app_uid
+        if app_uid and not any(k.lower() == 'x-uid' for k in merged):
+            merged['x-uid'] = app_uid
         extra = merged
 
     # multipart 上传要摘掉调用方的 content-type：学习通 App 头固定写

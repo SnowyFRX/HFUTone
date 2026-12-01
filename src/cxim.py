@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import hashlib
 import json
 import os
@@ -644,7 +645,7 @@ class BackendIMClient:
         self._received = 0
         self._last_heartbeat = 0.0
         self._last_message = 0.0
-        self._seen_msg_ids: set[str] = set()
+        self._seen_msg_ids: OrderedDict[str, None] = OrderedDict()
         self._roaming_done_uid = ''
 
     @property
@@ -916,13 +917,8 @@ class BackendIMClient:
                         if not act:
                             continue
                         mid = act.get('msgId') or ''
-                        with self.lock:
-                            if mid and mid in self._seen_msg_ids:
-                                continue
-                            if mid:
-                                self._seen_msg_ids.add(mid)
-                                if len(self._seen_msg_ids) > 500:
-                                    self._seen_msg_ids.clear()
+                        if not self._remember_msg_id(mid):
+                            continue
                         acts.append(act)
 
                     if acts:
@@ -960,6 +956,18 @@ class BackendIMClient:
                     self._last_heartbeat = now
 
         return provisioned
+
+    def _remember_msg_id(self, mid: str, limit: int = 500) -> bool:
+        """FIFO 去重：已见过返回 False；新消息记入并按先进先出淘汰最老记录。"""
+        if not mid:
+            return True
+        with self.lock:
+            if mid in self._seen_msg_ids:
+                return False
+            self._seen_msg_ids[mid] = None
+            while len(self._seen_msg_ids) > limit:
+                self._seen_msg_ids.popitem(last=False)
+            return True
 
     def _pull_roaming_bg(self, token: str, uid: str, groups: list[dict]) -> None:
         try:

@@ -257,6 +257,15 @@ check(snap['stats']['signed'] == 4, f'统计已签应为 4，实际 {snap["stats
 check(snap['stats']['needAction'] == 1, f'统计当前待人工应为 1，实际 {snap["stats"]["needAction"]}')
 check(len(webhooks) >= 4, f'Webhook 异步推送触发次数正常（{len(webhooks)} 次）')
 
+print('--- 7. 跟踪表超期自动淘汰 ---')
+old_now = now_box[0]
+with engine.lock:
+    engine._cx_track['OLD_ACT'] = {'done': True, 'updated_at': old_now - 90000}
+    engine._cx_track['FRESH_ACT'] = {'done': False, 'updated_at': old_now - 60}
+removed = engine._prune_tracks(old_now, ttl=86400.0)
+check(removed >= 1 and 'OLD_ACT' not in engine._cx_track, '超过 24 小时的旧跟踪记录应被清理')
+check('FRESH_ACT' in engine._cx_track, '近期跟踪记录应保留')
+
 if fails:
     print(f'\n共 {len(fails)} 项失败')
     raise SystemExit(1)

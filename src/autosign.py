@@ -39,6 +39,8 @@ MIN_POLL_INTERVAL = 60
 MAX_POLL_INTERVAL = 600
 # 当后端 IM 长连接暂时离线时，自动把学习通兜底轮询收紧到 45 秒以内，避免退化成 180 秒漏签
 IM_OFFLINE_FALLBACK_SEC = 45.0
+# 跟踪表（_cx_track / _ykt_track）旧活动保留时长（秒）：超期自动淘汰防长驻内存增长
+TRACK_TTL_SEC = 86400.0
 
 
 def _now_str(ts: float | None = None) -> str:
@@ -507,8 +509,10 @@ class AutoSignEngine:
         now = self._clock()
         with self.lock:
             tr = self._cx_track.setdefault(aid, {
-                'done': False, 'attempts': 0, 'next_try': 0.0, 'notified_need': False,
+                'done': False, 'attempts': 0, 'next_try': 0.0,
+                'notified_need': False, 'updated_at': now,
             })
+            tr['updated_at'] = now
             if tr['done']:
                 return {'status': 'already', 'activeId': aid}
             if tr['next_try'] and now < tr['next_try']:
@@ -651,8 +655,10 @@ class AutoSignEngine:
 
             with self.lock:
                 tr = self._ykt_track.setdefault(lid, {
-                    'done': False, 'attempts': 0, 'next_try': 0.0, 'notified_need': False,
+                    'done': False, 'attempts': 0, 'next_try': 0.0,
+                    'notified_need': False, 'updated_at': now,
                 })
+                tr['updated_at'] = now
                 if tr['done'] or (tr['next_try'] and now < tr['next_try']):
                     continue
                 if tr['attempts'] >= MAX_ATTEMPTS:
@@ -754,12 +760,30 @@ class AutoSignEngine:
             return min(base, IM_OFFLINE_FALLBACK_SEC)
         return base
 
+    def _prune_tracks(self, now: float | None = None,
+                      ttl: float = TRACK_TTL_SEC) -> int:
+        """清理超过 ttl 秒未更新的旧活动跟踪记录，防止长驻进程内存缓慢增长。"""
+        ts = self._clock() if now is None else now
+        cutoff = ts - ttl
+        removed = 0
+        with self.lock:
+            for table in (self._cx_track, self._ykt_track):
+                stale = [
+                    k for k, v in table.items()
+                    if float(v.get('updated_at') or v.get('next_try') or 0) < cutoff
+                ]
+                for k in stale:
+                    table.pop(k, None)
+                    removed += 1
+        return removed
+
     def _poll_loop(self) -> None:
         # 启动后稍等 5 秒，等登录态/IM 连接预热
         self._wake.wait(timeout=5.0)
         while not self._stop.is_set():
             self._wake.clear()
             now = self._clock()
+            self._prune_tracks(now)
             cfg = self._cfg()
             cx_on = self._cx_enabled(cfg)
             ykt_on = self._ykt_enabled(cfg)
