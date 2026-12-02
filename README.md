@@ -12,13 +12,6 @@ Windows 一个 `HFUTone.exe`，Android 一个 apk，两端共用同一套业务�
 
 到 [Releases](https://github.com/SnowyFRX/HFUTone/releases) 下最新版：
 
-| 平台 | 文件 | 说明 |
-| --- | --- | --- |
-| Windows x64 | `HFUTone-1.6.3-win64.zip` | 解压到任意目录，双击 `HFUTone.exe`。免安装、无依赖 |
-| Android | `HFUTone-1.6.3.apk` | 应用内版本 **1.6.3**（versionCode 38），支持 arm64 / x86_64，Android 7.0+ |
-
-> 安卓装完请到「设置 → 应用 → HFUTone」确认版本是 **1.6.3**。显示的比这个旧，说明装的是旧包，卸载重装一次。
-
 ## 安装
 
 **Windows**：解压 zip，把整个 `HFUTone` 文件夹放到一个**有写权限**的位置（别放 `C:\Program Files`），双击 `HFUTone.exe`。首次启动会在同目录建 `.config`，用来存登录态和设置。
