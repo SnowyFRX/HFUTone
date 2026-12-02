@@ -100,6 +100,23 @@ print('--- 5. force=True 无视缓存 ---')
 sig4.scan(force=True)
 check(len(sig4.batches) == n1 + 1, 'force 会重新扫')
 
+print('--- 6. server.py POST /api/cx/scan 透传 fast + place/search 正确定义 city ---')
+server_src = (Path(__file__).resolve().parent.parent / 'web' / 'server.py').read_text('utf-8')
+check("fast=bool(body.get('fast'" in server_src, 'POST /api/cx/scan 透传 fast 参数')
+import ast
+tree = ast.parse(server_src)
+search_has_city = False
+suggest_uses_city = False
+for node in ast.walk(tree):
+    if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
+        src_seg = ast.get_source_segment(server_src, node) or ''
+        if "path == '/api/cx/place/search'" in src_seg:
+            search_has_city = ('city = ' in src_seg and 'region=city' in src_seg)
+        if "path == '/api/cx/place/suggest'" in src_seg:
+            suggest_uses_city = ('region=city' in src_seg)
+check(search_has_city, '/api/cx/place/search 已定义 city 并传给 cxgeo.search')
+check(suggest_uses_city, '/api/cx/place/suggest 使用带 mapCity 兜底的 city')
+
 print()
 if fails:
     print(f'{len(fails)} 条不通过：')

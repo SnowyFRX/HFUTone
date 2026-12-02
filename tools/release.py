@@ -64,6 +64,38 @@ def version() -> str:
     raise SystemExit('读不到 versionName')
 
 
+def _curl_call(method: str, url: str, body=None, token_: str = '',
+               raw: bytes | None = None):
+    """兜底：当本机 Python 缺少 _ssl 时改走系统 curl 调 GitHub API。"""
+    cmd = [
+        'curl', '-sS', '-X', method,
+        '-w', '\n%{http_code}',
+        '-H', 'Authorization: Bearer ' + token_,
+        '-H', 'Accept: application/vnd.github+json',
+        '-H', 'User-Agent: HFUTone-Release',
+    ]
+    inp = None
+    if body is not None:
+        cmd += ['-H', 'Content-Type: application/json; charset=utf-8', '--data-binary', '@-']
+        inp = json.dumps(body, ensure_ascii=False).encode('utf-8')
+    elif raw is not None:
+        cmd += ['-H', 'Content-Type: application/octet-stream', '--data-binary', '@-']
+        inp = raw
+    cmd.append(url)
+    out = subprocess.run(cmd, input=inp, capture_output=True)
+    if out.returncode != 0:
+        raise SystemExit(f'{method} {url} -> curl 失败：{out.stderr.decode("utf-8", "replace")[:200]}')
+    text = out.stdout.decode('utf-8', 'replace')
+    body_s, _, code_s = text.rpartition('\n')
+    try:
+        code = int(code_s.strip())
+    except ValueError:
+        code = 0
+    if code >= 400 or code == 0:
+        raise SystemExit(f'{method} {url} -> {code} {body_s[:300]}')
+    return json.loads(body_s) if body_s.strip() else {}
+
+
 def call(method: str, path: str, body=None, token_: str = '', raw: bytes | None = None):
     url = path if path.startswith('http') else API + path
     req = urllib.request.Request(url, method=method)
@@ -82,6 +114,10 @@ def call(method: str, path: str, body=None, token_: str = '', raw: bytes | None 
     except urllib.error.HTTPError as e:
         detail = e.read().decode('utf-8', 'replace')[:300]
         raise SystemExit(f'{method} {url} -> {e.code} {detail}')
+    except urllib.error.URLError as e:
+        if 'unknown url type: https' in str(e):
+            return _curl_call(method, url, body=body, token_=token_, raw=raw)
+        raise SystemExit(f'{method} {url} -> {e}')
 
 
 def find_release(tag: str, tok: str) -> dict | None:
@@ -120,8 +156,15 @@ def purge() -> None:
             with urllib.request.urlopen(url, timeout=30) as r:
                 body = json.loads(r.read().decode('utf-8') or '{}')
             print(f'  purge {url.split("@")[1].split("/")[0]}: {body.get("status")}')
-        except Exception as e:                       # noqa: BLE001
-            print(f'  purge 失败 {url}: {e}')
+        except Exception:                                  # noqa: BLE001
+            out = subprocess.run(['curl', '-sS', '--max-time', '30', url],
+                                 capture_output=True, text=True,
+                                 encoding='utf-8', errors='replace')
+            try:
+                body = json.loads(out.stdout or '{}')
+                print(f'  purge {url.split("@")[1].split("/")[0]}: {body.get("status")}')
+            except ValueError:
+                print(f'  purge 失败 {url}: {out.stderr[:120]}')
 
 
 def main() -> int:

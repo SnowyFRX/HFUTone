@@ -14,12 +14,15 @@ import android.os.Bundle;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.util.Log;
+import android.widget.Toast;
 import android.webkit.PermissionRequest;
 import android.webkit.WebSettings;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+
+import java.io.File;
 
 /**
  * 原生外壳。
@@ -167,6 +170,17 @@ public class MainActivity extends Activity {
         }
 
         web = new WebView(this);
+        // 防止 Android 15 / 国产 ROM 全面屏下 WebView 顶进状态栏把顶栏文字裁掉一半；
+        // 同时将状态栏设为与奶油纸面一致的 #F7F4ED 浅底深字，视觉浑然一体。
+        web.setFitsSystemWindows(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            getWindow().setStatusBarColor(Color.parseColor("#F7F4ED"));
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                int flags = getWindow().getDecorView().getSystemUiVisibility();
+                getWindow().getDecorView().setSystemUiVisibility(
+                        flags | android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+            }
+        }
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
@@ -259,6 +273,11 @@ public class MainActivity extends Activity {
                     openChannelSettings();
                     return true;
                 }
+                // 应用内更新：安装已下载的 APK（hfutone://install-apk?file=HFUTone-x.y.z.apk）
+                if (url != null && url.startsWith("hfutone://install-apk")) {
+                    installDownloadedApk(Uri.parse(url).getQueryParameter("file"));
+                    return true;
+                }
                 if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
                     try {
                         Intent it = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url));
@@ -318,6 +337,42 @@ public class MainActivity extends Activity {
                 }
             }
         }, "hfutone-boot").start();
+    }
+
+    /** 拉起系统安装器安装已下载的新版 APK。 */
+    private void installDownloadedApk(String fileName) {
+        if (!UpdateApkProvider.isSafeName(fileName)) {
+            Toast.makeText(this, "安装包文件名无效", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        File apk = UpdateApkProvider.resolveApk(this, fileName);
+        if (apk == null || !apk.isFile()) {
+            Toast.makeText(this, "安装包不存在，请重新下载", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && !getPackageManager().canRequestPackageInstalls()) {
+            Toast.makeText(this, "请先允许「安装未知应用」，授权后返回再点安装",
+                           Toast.LENGTH_LONG).show();
+            try {
+                Intent perm = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(perm);
+            } catch (Exception e) {
+                Log.w(TAG, "打开未知来源授权页失败：" + e);
+            }
+            return;
+        }
+        try {
+            Uri uri = UpdateApkProvider.uriFor(fileName);
+            Intent it = new Intent(Intent.ACTION_VIEW);
+            it.setDataAndType(uri, "application/vnd.android.package-archive");
+            it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(it);
+        } catch (Exception e) {
+            Log.w(TAG, "拉起系统安装器失败：" + e);
+            Toast.makeText(this, "无法拉起系统安装器：" + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
     }
 
     @Override

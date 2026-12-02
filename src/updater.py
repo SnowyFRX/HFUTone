@@ -1,21 +1,29 @@
-"""updater.py —— 检查有没有新版本。
+"""updater.py —— 检查新版本、拉取更新日志、应用内下载安装包。
 
 每个用户在自己的设备上直接查，不经任何中转；也**不碰 api.github.com**
 （匿名 60 次/小时/IP，校园网 NAT 后面几十个人共用出口，撑不住）。
 
-两路都是「读公开文件」，不限流：
+检查新版本走三路公开文件（不限流）：
+  jsdelivr      @latest/web/version.json（公共 CDN，国内可达，发版打 tag 立即可见）
+  jsdelivr-main @main/web/version.json（公共 CDN 兜底）
+  atom          GitHub Releases 的 atom feed（最终兜底，超时压短免卡死）
 
-  jsdelivr  仓库里的 web/version.json，公共 CDN，国内可达
-  atom      GitHub Releases 的 atom feed，走 github.com 的 CDN，拿 tag
-
-结果缓存 30 分钟，写 .config/update.json。检查失败一律静默返回，
-不抛异常、不阻断任何功能。
+检测到新版时额外从 jsDelivr 拉取 `docs/release-<ver>.md` 作为完整更新内容；
+支持应用内多镜像流式下载安装包（安卓 APK / Windows Win64 zip），
+下载前校验 ZIP/APK 魔数（PK\\x03\\x04）与文件大小，防止镜像站返回错误 HTML 页。
 """
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
+import sys
+import threading
 import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import yktcore as core
@@ -28,9 +36,39 @@ SOURCES = (
     ('atom', 'https://github.com/SnowyFRX/HFUTone/releases.atom'),
 )
 TIMEOUT = 8
-# 30 分钟：jsDelivr 不限额，请求又是用户自己的设备发的，没必要压到 6 小时
+ATOM_TIMEOUT = 4               # atom 仅作兜底，国内直连不通时别让手动检查干等 8 秒
+CHANGELOG_TIMEOUT = 6
 TTL = 30 * 60
 REPO = 'https://github.com/SnowyFRX/HFUTone'
+REPO_SLUG = 'SnowyFRX/HFUTone'
+
+# 多镜像下载候选（国内加速镜像优先，直连 GitHub 兜底；首个返回有效 ZIP/APK 流的胜出）
+DOWNLOAD_MIRRORS = (
+    ('gh-proxy', 'https://gh-proxy.com/{url}'),
+    ('ghfast', 'https://ghfast.top/{url}'),
+    ('ghproxy', 'https://mirror.ghproxy.com/{url}'),
+    ('github', '{url}'),
+)
+
+_MIN_PACKAGE_BYTES = 512 * 1024        # 真实 APK / win64.zip 至少数十 MB；<512KB 必为错误页
+_ZIP_MAGIC = b'PK\x03\x04'
+_VER_RE = re.compile(r'^[0-9A-Za-z._-]{1,32}$')
+
+_dl_lock = threading.RLock()
+_dl_cancel = threading.Event()
+_dl_state: dict = {
+    'state': 'idle',           # idle / downloading / ready / error / cancelled
+    'version': '',
+    'platform': '',
+    'assetName': '',
+    'downloaded': 0,
+    'total': 0,
+    'percent': 0,
+    'speed': 0,
+    'mirror': '',
+    'path': '',
+    'error': '',
+}
 
 
 def ver_tuple(text: str) -> tuple:
@@ -51,6 +89,32 @@ def ver_tuple(text: str) -> tuple:
     return tuple(parts) or (0,)
 
 
+def current_platform() -> str:
+    """识别当前运行平台：android / windows。"""
+    if (os.environ.get('ANDROID_ROOT')
+            or os.environ.get('ANDROID_DATA')
+            or Path('/system/build.prop').exists()):
+        return 'android'
+    return 'windows'
+
+
+def asset_name(ver: str, platform: str = '') -> str:
+    """按平台返回对应的 Release 附件文件名。"""
+    v = str(ver or '').strip().lstrip('vV')
+    plat = platform or current_platform()
+    if plat == 'android':
+        return f'HFUTone-{v}.apk'
+    return f'HFUTone-{v}-win64.zip'
+
+
+def download_candidates(ver: str, platform: str = '') -> list[tuple[str, str]]:
+    """构造某版本某平台的下载候选列表 [(镜像名, 完整URL), ...]。"""
+    v = str(ver or '').strip().lstrip('vV')
+    name = asset_name(v, platform)
+    raw = f'{REPO}/releases/download/v{v}/{name}'
+    return [(m, tpl.format(url=raw)) for m, tpl in DOWNLOAD_MIRRORS]
+
+
 def local_version(web_dir: Path) -> dict:
     """读随包发布的 version.json（构建时就在 web/ 里）。"""
     try:
@@ -63,7 +127,8 @@ def local_version(web_dir: Path) -> dict:
 
 def _fetch(name: str, url: str) -> dict | None:
     accept = 'application/atom+xml' if name == 'atom' else 'application/json'
-    r = core.request('GET', url, timeout=TIMEOUT, tag='update',
+    to = ATOM_TIMEOUT if name == 'atom' else TIMEOUT
+    r = core.request('GET', url, timeout=to, tag='update',
                      extra_headers={'Accept': accept})
     if r.status != 200 or not r.body:
         return None
@@ -93,6 +158,29 @@ def _fetch(name: str, url: str) -> dict | None:
             'notes': str(d.get('notes') or '')[:300]}
 
 
+def fetch_changelog(ver: str) -> str:
+    """从 jsDelivr 拉取 docs/release-<ver>.md 作为完整更新日志；失败返回空串。"""
+    v = str(ver or '').strip().lstrip('vV')
+    if not v or not _VER_RE.match(v):
+        return ''
+    urls = (
+        f'https://cdn.jsdelivr.net/gh/{REPO_SLUG}@v{v}/docs/release-{v}.md',
+        f'https://cdn.jsdelivr.net/gh/{REPO_SLUG}@main/docs/release-{v}.md',
+    )
+    for url in urls:
+        try:
+            r = core.request('GET', url, timeout=CHANGELOG_TIMEOUT, tag='update',
+                             extra_headers={'Accept': 'text/plain, text/markdown'})
+        except Exception:                                  # noqa: BLE001
+            continue
+        if r.status == 200 and r.body:
+            body = r.body.strip()
+            # 确认拿到的是 markdown 而不是 HTML 错误页
+            if body and not body.lstrip().startswith('<'):
+                return body[:4000]
+    return ''
+
+
 def check(web_dir: Path, force: bool = False) -> dict:
     """查一次版本。force=True 忽略缓存（用户手动点的那一下）。"""
     cur = local_version(web_dir)
@@ -103,6 +191,7 @@ def check(web_dir: Path, force: bool = False) -> dict:
                 'detail': 'web/version.json 不存在或读不出来', 'cached': False}
     cache = core.CONFIG_DIR / 'update.json'
     now = time.time()
+    plat = current_platform()
 
     if not force:
         try:
@@ -115,26 +204,46 @@ def check(web_dir: Path, force: bool = False) -> dict:
                     and str(cached.get('current') or '') == str(cur['version'] or '')):
                 out = dict(cached)
                 out['cached'] = True
+                out.setdefault('platform', plat)
+                out.setdefault('assetName', asset_name(out.get('latest') or cur['version'], plat))
+                out['download'] = download_status()
                 return out
         except (OSError, ValueError):
             pass
 
-    errors = []
-    seen = []
+    errors: list[str] = []
+    seen: list[tuple[str, dict]] = []
     cur_t = ver_tuple(cur['version'])
-    for name, url in SOURCES:
-        try:
-            got = _fetch(name, url)
-        except Exception as exc:                       # noqa: BLE001
-            errors.append(f'{name}:{str(exc)[:40]}')
-            continue
-        if not got:
-            errors.append(f'{name}:无数据')
-            continue
-        seen.append((name, got))
-        # 已经拿到比本地新的版本，后面几路不用再问（省 API 那 60 次额度）
-        if ver_tuple(got['version']) > cur_t:
-            break
+
+    # 第一路 jsdelivr@latest 先查：正常情况 200ms 内返回；若已经比本地新直接短路，
+    # 否则把剩余两路（jsdelivr-main + atom）并发查完，避免串行卡满 8 秒超时。
+    first_name, first_url = SOURCES[0]
+    try:
+        got0 = _fetch(first_name, first_url)
+    except Exception as exc:                               # noqa: BLE001
+        got0 = None
+        errors.append(f'{first_name}:{str(exc)[:40]}')
+    if got0:
+        seen.append((first_name, got0))
+    elif not errors:
+        errors.append(f'{first_name}:无数据')
+
+    need_rest = not (got0 and ver_tuple(got0['version']) > cur_t)
+    if need_rest and len(SOURCES) > 1:
+        def _probe(item: tuple[str, str]):
+            nm, u = item
+            try:
+                g = _fetch(nm, u)
+                return nm, g, '' if g else f'{nm}:无数据'
+            except Exception as exc:                       # noqa: BLE001
+                return nm, None, f'{nm}:{str(exc)[:40]}'
+
+        with ThreadPoolExecutor(max_workers=len(SOURCES) - 1) as pool:
+            for nm, g, err in pool.map(_probe, SOURCES[1:]):
+                if g:
+                    seen.append((nm, g))
+                elif err:
+                    errors.append(err)
 
     if not seen:
         return {'ok': False, 'current': cur['version'], 'error': '检查失败',
@@ -147,18 +256,30 @@ def check(web_dir: Path, force: bool = False) -> dict:
     # 远端比本地旧：cdn 缓存滞后就会这样。latest 一律回落到本地版本，
     # 免得接口对外报一个比已装版本还低的「最新版」。
     stale = remote_t < cur_t
+    has_new = remote_t > cur_t
+    latest_ver = cur['version'] if stale else got['version']
+
+    # 有新版本时拉取完整更新说明（docs/release-<ver>.md）；拉不到就退回 version.json 的摘要
+    notes = got.get('notes') or ''
+    changelog = ''
+    if has_new:
+        changelog = fetch_changelog(latest_ver) or notes
 
     out = {
         'ok': True,
         'current': cur['version'],
-        'latest': cur['version'] if stale else got['version'],
-        'hasNew': remote_t > cur_t,
+        'latest': latest_ver,
+        'hasNew': has_new,
         'stale': stale,
-        'release': got.get('release') or f'{REPO}/releases',
-        'notes': got.get('notes') or '',
+        'release': got.get('release') or f'{REPO}/releases/tag/v{latest_ver}',
+        'notes': notes,
+        'changelog': changelog,
+        'platform': plat,
+        'assetName': asset_name(latest_ver, plat),
         'source': name,
         'cached': False,
         'checkedAt': int(now),
+        'download': download_status(),
     }
     try:
         cache.write_text(json.dumps({'ts': now, 'result': out},
@@ -173,3 +294,270 @@ def reset_cache() -> None:
         (core.CONFIG_DIR / 'update.json').unlink()
     except OSError:
         pass
+
+
+# --------------------------------------------------------------------- 应用内下载
+
+def _download_dir(platform: str) -> Path:
+    """下载保存目录：安卓放私有 config/updates（供 UpdateApkProvider 授权安装）；
+    桌面放用户 Downloads 目录（找不到则退回 config/updates）。"""
+    if platform == 'android':
+        d = core.CONFIG_DIR / 'updates'
+    else:
+        dl = Path.home() / 'Downloads'
+        d = dl if dl.is_dir() else (core.CONFIG_DIR / 'updates')
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _is_valid_package(path: Path, min_bytes: int = _MIN_PACKAGE_BYTES) -> bool:
+    """校验已下载文件确实是完整的 ZIP/APK 包而非镜像站返回的错误 HTML 页。"""
+    try:
+        if not path.is_file():
+            return False
+        if path.stat().st_size < min_bytes:
+            return False
+        with path.open('rb') as f:
+            head = f.read(4)
+        return head == _ZIP_MAGIC
+    except OSError:
+        return False
+
+
+def download_status() -> dict:
+    with _dl_lock:
+        return dict(_dl_state)
+
+
+def _set_dl(**kw) -> None:
+    with _dl_lock:
+        _dl_state.update(kw)
+
+
+def _cleanup_old_updates(directory: Path, keep_name: str) -> None:
+    """清掉私有 updates 目录里早先残留的旧包，省手机空间。"""
+    try:
+        if directory.name != 'updates':
+            return
+        for p in directory.iterdir():
+            if p.name != keep_name and p.is_file():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _stream_urllib(url: str, part: Path, mirror: str) -> tuple[bool, str]:
+    req = urllib.request.Request(
+        url,
+        headers={
+            'User-Agent': 'HFUTone-Updater/1.0',
+            'Accept': 'application/octet-stream, */*',
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        code = int(getattr(resp, 'status', 200) or 200)
+        if code != 200:
+            return False, f'HTTP {code}'
+        total_s = resp.headers.get('Content-Length') or ''
+        total = int(total_s) if total_s.isdigit() else 0
+        if total and total < _MIN_PACKAGE_BYTES:
+            return False, f'文件过小（{total} B）'
+
+        downloaded = 0
+        t0 = time.monotonic()
+        last_tick = t0
+        last_bytes = 0
+        first_chunk = True
+        with part.open('wb') as out:
+            while True:
+                if _dl_cancel.is_set():
+                    return False, '已取消'
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                if first_chunk:
+                    first_chunk = False
+                    if not chunk.startswith(_ZIP_MAGIC):
+                        return False, '镜像返回非安装包内容'
+                out.write(chunk)
+                downloaded += len(chunk)
+                now = time.monotonic()
+                if now - last_tick >= 0.25 or (total and downloaded >= total):
+                    dt = max(0.05, now - last_tick)
+                    spd = int((downloaded - last_bytes) / dt)
+                    pct = int(downloaded * 100 / total) if total > 0 else 0
+                    _set_dl(downloaded=downloaded, total=total,
+                            percent=min(99, pct), speed=spd, mirror=mirror)
+                    last_tick = now
+                    last_bytes = downloaded
+        if total and downloaded < total:
+            return False, f'下载不完整（{downloaded}/{total}）'
+    if not _is_valid_package(part):
+        return False, '校验失败（不是有效的安装包）'
+    return True, ''
+
+
+def _stream_curl(url: str, part: Path, mirror: str) -> tuple[bool, str]:
+    """兜底下载：本机 Python 缺少 _ssl 时改走系统 curl 流式落盘，并轮询文件大小回报进度。"""
+    cmd = [
+        'curl', '-sSL', '--fail', '--connect-timeout', '12',
+        '-A', 'HFUTone-Updater/1.0',
+        '-o', str(part),
+        url,
+    ]
+    creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        creationflags=creationflags,
+    )
+    last_bytes = 0
+    last_tick = time.monotonic()
+    while proc.poll() is None:
+        if _dl_cancel.is_set():
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except Exception:                              # noqa: BLE001
+                proc.kill()
+            return False, '已取消'
+        try:
+            cur = part.stat().st_size if part.exists() else 0
+        except OSError:
+            cur = last_bytes
+        now = time.monotonic()
+        if now - last_tick >= 0.35:
+            dt = max(0.05, now - last_tick)
+            spd = int(max(0, cur - last_bytes) / dt)
+            _set_dl(downloaded=cur, speed=spd, mirror=mirror)
+            last_tick = now
+            last_bytes = cur
+        time.sleep(0.2)
+    err_b = proc.stderr.read() if proc.stderr else b''
+    if proc.returncode != 0:
+        return False, (err_b.decode('utf-8', 'replace').strip()[:120]
+                       or f'curl 退出码 {proc.returncode}')
+    if not _is_valid_package(part):
+        return False, '校验失败（镜像返回非安装包内容）'
+    return True, ''
+
+
+def _download_worker(ver: str, plat: str, dest: Path) -> None:
+    part = dest.with_suffix(dest.suffix + '.part')
+    last_err = '所有下载源均不可用'
+    for mirror, url in download_candidates(ver, plat):
+        if _dl_cancel.is_set():
+            _set_dl(state='cancelled', speed=0, error='已取消')
+            return
+        _set_dl(state='downloading', mirror=mirror, downloaded=0, total=0,
+                percent=0, speed=0, error='')
+        try:
+            if part.exists():
+                part.unlink()
+        except OSError:
+            pass
+        try:
+            ok, err = _stream_urllib(url, part, mirror)
+        except urllib.error.URLError as exc:
+            if 'unknown url type: https' in str(exc):
+                ok, err = _stream_curl(url, part, mirror)
+            else:
+                ok, err = False, str(exc.reason or exc)[:120]
+        except Exception as exc:                           # noqa: BLE001
+            ok, err = False, str(exc)[:120]
+
+        if _dl_cancel.is_set():
+            try:
+                if part.exists():
+                    part.unlink()
+            except OSError:
+                pass
+            _set_dl(state='cancelled', speed=0, error='已取消')
+            return
+
+        if ok:
+            try:
+                part.replace(dest)
+                size = dest.stat().st_size
+                _cleanup_old_updates(dest.parent, dest.name)
+                _set_dl(state='ready', downloaded=size, total=size,
+                        percent=100, speed=0, path=str(dest), error='')
+                core.log(f'[更新] 下载完成 {dest.name} ({size} B, 源={mirror})')
+                return
+            except OSError as exc:
+                last_err = f'保存安装包失败：{exc}'
+                break
+        last_err = f'{mirror}: {err}'
+        core.log(f'[更新] 下载源 {mirror} 失败：{err}')
+        try:
+            if part.exists():
+                part.unlink()
+        except OSError:
+            pass
+
+    _set_dl(state='error', speed=0, error=last_err)
+
+
+def start_download(ver: str, platform: str = '') -> dict:
+    """启动后台下载。若同一版本安装包已存在且有效，直接返回 ready。"""
+    v = str(ver or '').strip().lstrip('vV')
+    if not v or not _VER_RE.match(v):
+        return {'ok': False, 'error': '版本号无效'}
+    plat = platform or current_platform()
+    name = asset_name(v, plat)
+    dest = _download_dir(plat) / name
+
+    with _dl_lock:
+        if _dl_state.get('state') == 'downloading':
+            return {'ok': True, **dict(_dl_state)}
+        if _is_valid_package(dest):
+            size = dest.stat().st_size
+            _dl_state.update(
+                state='ready', version=v, platform=plat, assetName=name,
+                downloaded=size, total=size, percent=100, speed=0,
+                mirror='local', path=str(dest), error='',
+            )
+            return {'ok': True, **dict(_dl_state)}
+
+        _dl_cancel.clear()
+        _dl_state.update(
+            state='downloading', version=v, platform=plat, assetName=name,
+            downloaded=0, total=0, percent=0, speed=0,
+            mirror='', path=str(dest), error='',
+        )
+        threading.Thread(
+            target=_download_worker, args=(v, plat, dest),
+            name='update-download', daemon=True,
+        ).start()
+        return {'ok': True, **dict(_dl_state)}
+
+
+def cancel_download() -> dict:
+    _dl_cancel.set()
+    with _dl_lock:
+        if _dl_state.get('state') == 'downloading':
+            _dl_state['state'] = 'cancelled'
+            _dl_state['speed'] = 0
+        return {'ok': True, **dict(_dl_state)}
+
+
+def open_downloaded() -> dict:
+    """打开/定位已下载的安装包：安卓返回安装 scheme，桌面打开资源管理器选中 zip。"""
+    st = download_status()
+    p = Path(st.get('path') or '')
+    if st.get('state') != 'ready' or not p.is_file():
+        return {'ok': False, 'error': '还没有已下载完成的安装包'}
+    plat = st.get('platform') or current_platform()
+    if plat == 'android':
+        return {'ok': True, 'platform': 'android',
+                'scheme': f'hfutone://install-apk?file={p.name}'}
+    try:
+        if sys.platform == 'win32':
+            subprocess.Popen(['explorer', '/select,', str(p)])
+        else:
+            subprocess.Popen(['xdg-open', str(p.parent)])
+        return {'ok': True, 'platform': 'windows', 'path': str(p)}
+    except Exception as exc:                               # noqa: BLE001
+        return {'ok': False, 'error': f'打开目录失败：{exc}'}

@@ -187,6 +187,56 @@ bad = updater.check(WEB, force=True)
 check(bad.get('ok') is False, '全挂时 ok=False')
 check(bad.get('error') == '检查失败', '给出可展示的错误文案')
 
+print('--- 5. 有新版本时自动拉取 docs/release-<ver>.md 更新内容 ---')
+
+
+def with_changelog(method, url, **kw):
+    if 'version.json' in url:
+        return Resp(200, json.dumps({
+            'version': NEXT,
+            'notes': '简短摘要',
+            'release': f'https://github.com/SnowyFRX/HFUTone/releases/tag/v{NEXT}',
+        }))
+    if f'release-{NEXT}.md' in url:
+        return Resp(200, f'# HFUTone {NEXT}\n\n## 新功能\n- 支持应用内更新\n')
+    return Resp(404, '')
+
+
+updater.core.request = with_changelog
+out_cl = updater.check(WEB, force=True)
+check(out_cl.get('ok') is True and out_cl.get('hasNew') is True, '拉取更新日志时仍判定有新版本')
+check('支持应用内更新' in (out_cl.get('changelog') or ''), '返回了完整的 markdown 更新日志')
+check(out_cl.get('assetName') in (f'HFUTone-{NEXT}.apk', f'HFUTone-{NEXT}-win64.zip'),
+      '返回了对应平台的附件名（%s）' % out_cl.get('assetName'))
+
+print('--- 6. 镜像列表、ZIP/APK 魔数校验、已下载安装包直接 ready ---')
+cands_and = updater.download_candidates(NEXT, 'android')
+cands_win = updater.download_candidates(NEXT, 'windows')
+check(len(cands_and) >= 2 and cands_and[0][1].endswith(f'HFUTone-{NEXT}.apk'),
+      '安卓下载源包含国内镜像与 APK 附件')
+check(len(cands_win) >= 2 and cands_win[-1][0] == 'github'
+      and cands_win[-1][1].endswith(f'HFUTone-{NEXT}-win64.zip'),
+      '桌面下载源以 GitHub 直连兜底且对应 win64.zip')
+
+dl_tmp = Path(tempfile.mkdtemp())
+updater.core.CONFIG_DIR = dl_tmp
+bad_pkg = dl_tmp / 'updates' / f'HFUTone-{NEXT}.apk'
+bad_pkg.parent.mkdir(parents=True, exist_ok=True)
+bad_pkg.write_bytes(b'<html>502 Bad Gateway</html>' * 30000)
+check(not updater._is_valid_package(bad_pkg), '拒绝 HTML 错误页伪装的安装包')
+
+good_pkg = dl_tmp / 'updates' / f'HFUTone-{NEXT}.apk'
+good_pkg.write_bytes(b'PK\x03\x04' + b'\x00' * (600 * 1024))
+check(updater._is_valid_package(good_pkg), '合法 ZIP/APK 魔数 + 体积通过校验')
+
+st_ready = updater.start_download(NEXT, platform='android')
+check(st_ready.get('ok') is True and st_ready.get('state') == 'ready',
+      '本地已有有效 APK 时直接返回 ready 不重复下载')
+opened = updater.open_downloaded()
+check(opened.get('ok') is True
+      and opened.get('scheme') == f'hfutone://install-apk?file=HFUTone-{NEXT}.apk',
+      '安卓 open_downloaded 返回安装 scheme')
+
 print()
 if fails:
     print(f'{len(fails)} 条不通过')

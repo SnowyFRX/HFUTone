@@ -229,6 +229,12 @@ class Cx:
         self.avatar = str(u.get('avatar') or '')
         # sc / cid 是签名参数，没有它们位置签到签不了
         self.device = u.get('deviceInfo') if isinstance(u.get('deviceInfo'), dict) else {}
+        # 课程列表短缓存（15 分钟）：backclazzdata 单次 RTT 约 1.2s，同一会话内不必每次扫描重拉
+        self._courses_lock = threading.Lock()
+        self._courses_cache: list[dict] = []
+        self._courses_ts: float = 0.0
+        self._courses_uid: str = ''
+        self.courses_ttl: float = 15 * 60.0
 
     # -- 基础 --------------------------------------------------------------
 
@@ -420,6 +426,10 @@ class Cx:
         self.cookie = ''
         self.uid = self.name = self.school = self.avatar = ''
         self.device = {}
+        with self._courses_lock:
+            self._courses_cache = []
+            self._courses_ts = 0.0
+            self._courses_uid = ''
 
     def profile(self) -> dict:
         return {'ok': bool(self.uid), 'uid': self.uid, 'name': self.name,
@@ -428,8 +438,8 @@ class Cx:
 
     # -- 课程与活动 --------------------------------------------------------
 
-    def courses(self, include_rest: bool = False) -> list[dict]:
-        """课程列表。
+    def courses(self, include_rest: bool = False, force: bool = False) -> list[dict]:
+        """课程列表（带 15 分钟内存缓存，避免每次扫描都重打 1.2s 的 backclazzdata）。
 
         state 为 0 的班**也要留着**：教务后台安排的课常常还没"激活"，
         或者压根不走课程中心那套状态位，原来的过滤会把它们直接丢掉，
@@ -439,20 +449,28 @@ class Cx:
 
         include_rest=True 时连 state=0 的一起返回，每项带 state 与 inactive 标记。
         """
+        now = time.time()
+        ttl = float(getattr(self, 'courses_ttl', 15 * 60.0) or 0.0)
+        if not force and ttl > 0:
+            with self._courses_lock:
+                if (self._courses_cache
+                        and self._courses_uid == self.uid
+                        and (now - self._courses_ts) < ttl):
+                    return [dict(c) for c in self._courses_cache
+                            if include_rest or not c.get('inactive')]
+
         r = self._get(MOOC_API + '/mycourse/backclazzdata',
                       {'view': 'json', 'getTchClazzType': '1', 'mcode': ''})
         d = self._json(r)
         if str(d.get('result')) != '1':
             return []
-        out = []
+        all_rows = []
         for ch in d.get('channelList') or []:
             if not isinstance(ch, dict):
                 continue
             content = ch.get('content') or {}
             st_raw = content.get('state')
             inactive = str(st_raw) in ('0', 'False', 'false', 'None') or st_raw in (0, False)
-            if inactive and not include_rest:
-                continue
             # course 有两种形态：旧版是扁平 dict（id/clazzid/name），新版包了一层
             # {"data": [{...}]}。商益学这类走新版，按老结构取字段会全空，
             # 导致活动请求带着空 courseId 打出去直接 500，签到自然检测不到。
@@ -477,7 +495,7 @@ class Cx:
             else:
                 t = content.get('teacher')
                 teacher = str((t or {}).get('name') or '') if isinstance(t, dict) else ''
-            out.append({
+            all_rows.append({
                 'courseId': str(course_id),
                 'classId': str(class_id or ''),
                 'cpi': str(cpi or ''),
@@ -486,7 +504,11 @@ class Cx:
                 'state': st_raw,
                 'inactive': inactive,
             })
-        return out
+        with self._courses_lock:
+            self._courses_cache = all_rows
+            self._courses_ts = time.time()
+            self._courses_uid = self.uid
+        return [dict(c) for c in all_rows if include_rest or not c.get('inactive')]
 
     def join_class_time(self, course_id: str, class_id: str, cpi: str) -> str:
         """进班时间。taskactivelist 把它当必填参数，缺了拿不到列表。

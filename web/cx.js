@@ -152,30 +152,40 @@
         stateText = x.statusText || '已签到';
         cls = 'is-on';
       } else if (x.missing && x.missing.length) {
-        stateText = '缺' + x.missing.join('/');
+        stateText = '需' + x.missing.join(' · ');
         cls = 'is-warn';
       } else {
-        stateText = '未签到';
+        stateText = '可直接签';
         cls = 'is-off';
       }
 
-      var btn = x.signed
-        ? '<button type="button" disabled>已签</button>'
-        : '<button data-act="sign" data-i="' + i + '" type="button">签到</button>';
+      // 去掉与类型标签重复的标题（例如标签已是「二维码签到」，副标题不再重复写一遍）
+      var rawName = String(x.name || x.desc || '').trim();
+      var extraName = (rawName && rawName !== label) ? rawName : '';
+      var metaParts = [];
+      if (x.startTime) { metaParts.push(when(x.startTime)); }
+      if (extraName) { metaParts.push(esc(extraName)); }
+      if (x.place) { metaParts.push(esc(x.place)); }
+      if (x.fromChat) { metaParts.push('来自班级群'); }
+      var metaHtml = metaParts.join(' · ');
+
+      var btn;
+      if (x.signed) {
+        btn = '<button type="button" class="cx-sign-btn is-done" disabled>已签到 ✓</button>';
+      } else if (x.missing && x.missing.length) {
+        btn = '<button data-act="sign" data-i="' + i + '" type="button" class="cx-sign-btn is-need">去签到 →</button>';
+      } else {
+        btn = '<button data-act="sign" data-i="' + i + '" type="button" class="cx-sign-btn is-ready">立即签到</button>';
+      }
 
       return ''
-        + '<div class="ykt-row" data-i="' + i + '">'
+        + '<div class="ykt-row cx-card" data-i="' + i + '">'
         +   '<div class="ykt-row-main">'
         +     '<div class="ykt-row-name">'
-        +       esc(x.courseName || '')
+        +       '<span class="cx-course-name">' + esc(x.courseName || '') + '</span>'
         +       '<span class="cx-tag">' + esc(label) + '</span>'
         +     '</div>'
-        +     '<div class="ykt-row-meta">'
-        +       (x.startTime ? when(x.startTime) + ' · ' : '')
-        +       esc(x.name || x.desc || '')
-        +       (x.place ? ' · ' + esc(x.place) : '')
-        +       (x.fromChat ? ' · 来自班级群' : '')
-        +     '</div>'
+        +     (metaHtml ? '<div class="ykt-row-meta">' + metaHtml + '</div>' : '')
         +   '</div>'
         +   '<span class="ykt-row-state ' + cls + '">' + esc(stateText) + '</span>'
         +   '<div class="ykt-row-btns">' + btn + '</div>'
@@ -820,7 +830,13 @@
     // locationText，免得把「安大的坐标 + 工大的地址」这种矛盾存进记忆。
     var keepAddr = addrSource === 'local' ? '' : (loc.address || '');
     var one = {};
-    one[key] = { address: keepAddr, lat: loc.lat, lng: loc.lng, at: stamp() };
+    one[key] = {
+      address: keepAddr,
+      lat: loc.lat,
+      lng: loc.lng,
+      at: stamp(),
+      courseName: String(item.courseName || '').slice(0, 60)
+    };
     api('/api/settings', { cx: { locationMemory: one } })
       .catch(function () { /* 记不住不影响这次签到 */ });
   }

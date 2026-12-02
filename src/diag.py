@@ -679,9 +679,37 @@ def _client_errors() -> str:
     return '\n'.join(out)
 
 
+def _recent_sign_events() -> str:
+    """读取 .config/cx-events.jsonl 末尾 20 条签到历史，方便定位漏签或成功率。"""
+    p = core.CONFIG_DIR / 'cx-events.jsonl'
+    out = ['', '-- 最近签到记录（最多 20 条）--']
+    if not p.is_file():
+        out.append('(暂无持久化记录)')
+        return '\n'.join(out)
+    lines = _read_tail(p, 20)
+    if not lines:
+        out.append('(暂无持久化记录)')
+        return '\n'.join(out)
+    for raw in reversed(lines):
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        out.append('%s  [%s/%s] %s: %s (%s)' % (
+            ev.get('time') or '--:--:--',
+            ev.get('platform') or '?',
+            ev.get('trigger') or '轮询',
+            ev.get('name') or '?',
+            ev.get('status') or '?',
+            str(ev.get('detail') or '')[:60],
+        ))
+    return '\n'.join(out)
+
+
 SECTION_FNS = (
     ('header', _header),
     ('status', _guard),
+    ('events', _recent_sign_events),
     ('config', _configs),
     ('logs', _logs),
     ('crash', _crash),

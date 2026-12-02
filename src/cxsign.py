@@ -893,16 +893,17 @@ class CxSigner:
         # 老师看到的就是 locationText 那行字，提交它最不会引起疑问，也省一次
         # 逆地理（额度紧张时有用）；没填才去反解。
         teacher_place = str(item.get('place') or '').strip()
-        fresh_addr = self._reverse_addr(t_lat, t_lng)
         if teacher_place:
             new_addr = teacher_place
             addr_source = 'teacher'
-        elif fresh_addr:
-            new_addr = fresh_addr
-            addr_source = 'map'
         else:
-            new_addr = addr
-            addr_source = 'local'
+            fresh_addr = self._reverse_addr(t_lat, t_lng)
+            if fresh_addr:
+                new_addr = fresh_addr
+                addr_source = 'map'
+            else:
+                new_addr = addr
+                addr_source = 'local'
         item['_calibrated'] = {
             'lat': t_lat, 'lng': t_lng, 'address': new_addr,
             'addrSource': addr_source,
@@ -915,7 +916,7 @@ class CxSigner:
             # 「已签到」，不会重复记账）。
             if new_addr and new_addr != addr:
                 core.log('[学习通] 探测命中但地址不一致，补交一次修正地址')
-                submit(t_lat, t_lng, fresh_addr)
+                submit(t_lat, t_lng, new_addr)
             return True, '签到成功（坐标已自动校准）'
 
         ok, msg = submit(t_lat, t_lng, new_addr)
@@ -935,16 +936,24 @@ class CxSigner:
         )
         if far_from_primary and sec.get('lat') is not None and sec.get('lng') is not None:
             core.log('[学习通] 定位点不在主地点附近，切次地点重试')
-            s_addr = str(sec.get('address') or addr)
+            s_addr = teacher_place or str(sec.get('address') or addr)
             s_lat, s_lng = float(sec['lat']), float(sec['lng'])
-            # 不在这儿先直接提交一次：下一层的第一件事就是围绕次地点定位，
-            # 那一轮的初始观测正是这次提交的距离，预交一次等于把同一组坐标
-            # 打两遍。用 d0 的距离当起始观测，交给下面统一走。
-            d2 = self._haversine_km(s_lat, s_lng, t_lat, t_lng) * 1000
-            core.log('[学习通] 次地点距离定位点约 %.0f 米，就地重新定位' % d2)
-            return self._sign_location_auto(
-                cid, aid, url, s_addr, s_lat, s_lng, d2, item, submit,
-                depth=depth + 1)
+            # 先对次地点发起一次真实提交：若次地点已在范围内直接 1 次命中；
+            # 否则拿到服务端返回的真实距离 d2 作为下一轮三点定位的 obs[0]，
+            # 避免拿第一轮可能有误差的估算点距离混入方程带偏解。
+            ok2, msg2 = submit(s_lat, s_lng, s_addr)
+            if ok2 or '已签到' in str(msg2 or ''):
+                item['_calibrated'] = {
+                    'lat': s_lat, 'lng': s_lng, 'address': s_addr,
+                    'addrSource': 'teacher' if teacher_place else 'local',
+                }
+                return True, msg2 or '签到成功（次地点）'
+            d2 = _parse_meters(msg2)
+            if d2 is not None and d2 > 0:
+                core.log('[学习通] 次地点距离签到点约 %.0f 米，就地重新定位' % d2)
+                return self._sign_location_auto(
+                    cid, aid, url, s_addr, s_lat, s_lng, d2, item, submit,
+                    depth=depth + 1)
         return False, msg
 
     def _do_sign(self, item, st, aid, cid, url, pattern, code, enc,
@@ -973,6 +982,15 @@ class CxSigner:
                     break
         if not addr:
             addr = str(item.get('place') or '').strip()
+        # 课程记忆可能只存了坐标（address 为空，避免把旧地址配新坐标）；
+        # 若老师也没填 place，用主/次/默认地点地址兜底，避免明明有坐标却判「要位置」。
+        if not addr and la is not None and ln is not None:
+            for cand in (self.primary_location, self.secondary_location,
+                         self.default_location):
+                if cand and cand.get('address'):
+                    addr = str(cand['address']).strip()
+                    if addr:
+                        break
 
         # 1) 统一前置检查所有可堆叠条件（未齐时绝不白打提交请求消耗 enc / validate）
         if st == 'pattern' and not pattern:

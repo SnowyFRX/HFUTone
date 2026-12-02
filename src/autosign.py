@@ -146,6 +146,8 @@ class AutoSignEngine:
         # 事件环形日志（最新在右，输出时倒序给前端）
         self._events: deque[dict] = deque(maxlen=60)
         self._event_seq = 0
+        self._events_path = core.CONFIG_DIR / 'cx-events.jsonl'
+        self._events_retention_sec = 30 * 86400
 
         # 每个活动的去重、冷却与重试状态
         self._cx_track: dict[str, dict] = {}
@@ -162,6 +164,74 @@ class AutoSignEngine:
             'failed': 0,
             'imTriggered': 0,
         }
+        self._load_persisted_events()
+
+    def _load_persisted_events(self) -> None:
+        """重启后从 .config/cx-events.jsonl 恢复近 30 天的签到记录。"""
+        p = self._events_path
+        if not p.is_file():
+            return
+        cutoff = self._clock() - self._events_retention_sec
+        loaded: list[dict] = []
+        try:
+            for line in p.read_text('utf-8', errors='replace').splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if float(rec.get('ts') or 0) < cutoff:
+                    continue
+                loaded.append(rec)
+        except OSError:
+            return
+        if not loaded:
+            return
+        with self.lock:
+            for rec in loaded[-60:]:
+                self._event_seq += 1
+                rec['id'] = self._event_seq
+                self._events.append(rec)
+                if rec.get('status') == 'signed':
+                    self._stats['signed'] += 1
+                elif rec.get('status') == 'failed':
+                    self._stats['failed'] += 1
+            self._recount_need_action_locked()
+
+    def _persist_event(self, ev: dict) -> None:
+        """追加单条签到事件到 .config/cx-events.jsonl（超 400 行时按 30 天窗口裁剪）。"""
+        p = self._events_path
+        slim = {
+            'ts': ev.get('ts'),
+            'time': ev.get('time', ''),
+            'platform': ev.get('platform', ''),
+            'status': ev.get('status', ''),
+            'name': ev.get('name', ''),
+            'detail': ev.get('detail', ''),
+            'trigger': ev.get('trigger', ''),
+            'refId': ev.get('refId', ''),
+        }
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with p.open('a', encoding='utf-8') as f:
+                f.write(json.dumps(slim, ensure_ascii=False) + '\n')
+            if p.stat().st_size > 128 * 1024:
+                cutoff = self._clock() - self._events_retention_sec
+                kept = []
+                for line in p.read_text('utf-8', errors='replace').splitlines():
+                    try:
+                        obj = json.loads(line)
+                        if float(obj.get('ts') or 0) >= cutoff:
+                            kept.append(line)
+                    except ValueError:
+                        continue
+                p.write_text('\n'.join(kept[-300:]) + ('\n' if kept else ''), 'utf-8')
+        except OSError:
+            pass
 
     # ------------------------------------------------------------ 生命周期
 
@@ -204,6 +274,11 @@ class AutoSignEngine:
         with self.lock:
             self._events.clear()
             self._recount_need_action_locked()
+        try:
+            if self._events_path.exists():
+                self._events_path.unlink()
+        except OSError:
+            pass
 
     def _recount_need_action_locked(self) -> None:
         self._stats['needAction'] = sum(
@@ -353,6 +428,7 @@ class AutoSignEngine:
                 self._stats['failed'] += 1
             self._recount_need_action_locked()
 
+        self._persist_event(ev)
         core.log(f'[自动签到][{platform}][{trigger}] {name}: {status} - {detail}')
 
         if notify:

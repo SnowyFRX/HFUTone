@@ -234,10 +234,52 @@ def _clean_location_memory(raw) -> dict:
             'lat': _clamp(val.get('lat'), -90, 90),
             'lng': _clamp(val.get('lng'), -180, 180),
             'at': str(val.get('at') or '').strip()[:20],
+            'courseName': str(val.get('courseName') or '').strip()[:60],
         }
         if len(out) >= 200:
             break
     return out
+
+
+def _enrich_location_memory_names(cfg: dict) -> None:
+    """为历史只存了 courseId 的 locationMemory 补全真实课程名，方便用户在设置页辨认。"""
+    mem = (cfg.get('cx') or {}).get('locationMemory')
+    if not isinstance(mem, dict) or not mem:
+        return
+    missing = [k for k, v in mem.items() if isinstance(v, dict) and not str(v.get('courseName') or '').strip()]
+    if not missing:
+        return
+    names: dict[str, str] = {}
+    try:
+        signer = CX.signer
+        for cid, c in (getattr(signer, '_cache', None) or {}).items():
+            if isinstance(c, dict) and c.get('name'):
+                names[str(cid)] = str(c['name']).strip()
+        for c in (getattr(signer, 'extra_courses', None) or []):
+            if isinstance(c, dict) and c.get('courseId') and c.get('name'):
+                names.setdefault(str(c['courseId']), str(c['name']).strip())
+        api_obj = getattr(signer, 'api', None)
+        for c in (getattr(api_obj, '_courses_cache', None) or []):
+            if isinstance(c, dict) and c.get('courseId') and c.get('name'):
+                names.setdefault(str(c['courseId']), str(c['name']).strip())
+        # 若仍有未命中的 courseId 且已登录，借 courses()（带 15 分钟缓存）补拉一次
+        if any(k not in names for k in missing) and CX.logged_in and api_obj is not None:
+            for c in api_obj.courses(include_rest=True) or []:
+                if isinstance(c, dict) and c.get('courseId') and c.get('name'):
+                    names.setdefault(str(c['courseId']), str(c['name']).strip())
+    except Exception:                                  # noqa: BLE001
+        pass
+    patch = {}
+    for k in missing:
+        nm = names.get(str(k))
+        if nm:
+            mem[k]['courseName'] = nm[:60]
+            patch[k] = dict(mem[k])
+    if patch:
+        try:
+            write_settings({'cx': {'locationMemory': patch}})
+        except Exception:                              # noqa: BLE001
+            pass
 
 
 def read_settings() -> dict:
@@ -468,6 +510,13 @@ def write_settings(patch: dict) -> dict:
             if len(cur) > 200:
                 for k in list(cur.keys())[:-200]:
                     cur.pop(k, None)
+        mem_del = cx.get('locationMemoryDelete')
+        if mem_del == '__all__':
+            cfg['cx']['locationMemory'] = {}
+        elif isinstance(mem_del, list):
+            cur = cfg['cx']['locationMemory']
+            for k in mem_del:
+                cur.pop(str(k or '').strip(), None)
         # 让 location 始终等于当前默认地点：旧 UI 改 location、新 UI 改
         # locations/locationId，两条路最后都落到同一个状态。
         if cfg['cx']['locations']:
@@ -1472,7 +1521,9 @@ class Handler(BaseHTTPRequestHandler):
             if not kw:
                 self._json({'ok': False, 'error': '要关键词'})
                 return
-            key = str(read_settings()['cx'].get('mapKey') or '')
+            cx_cfg = read_settings()['cx']
+            key = str(cx_cfg.get('mapKey') or '')
+            city = one('city') or str(cx_cfg.get('mapCity') or '')
             try:
                 import cxgeo
                 items, err = cxgeo.search(kw, key, region=city)
@@ -1486,14 +1537,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/cx/place/suggest':
             # 设置页输入框的联想：边打字边给候选，走腾讯 suggestion 接口
             kw = one('kw').strip()
-            key = str(read_settings()['cx'].get('mapKey') or '')
-            city = one('city') or str(read_settings()['cx'].get('mapCity') or '')
+            cx_cfg = read_settings()['cx']
+            key = str(cx_cfg.get('mapKey') or '')
+            city = one('city') or str(cx_cfg.get('mapCity') or '')
             if not kw:
                 self._json({'ok': True, 'places': []})
                 return
             try:
                 import cxgeo
-                items, err = cxgeo.suggest(kw, key, region=one('city'), limit=6)
+                items, err = cxgeo.suggest(kw, key, region=city, limit=6)
             except Exception as e:                   # noqa: BLE001
                 self._json({'ok': False, 'error': friendly_error(e), 'places': []})
                 return
@@ -1550,7 +1602,8 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == '/api/cx/scan':
-            self._json(CX.scan(force=bool(body.get('force', True))))
+            self._json(CX.scan(force=bool(body.get('force', True)),
+                               fast=bool(body.get('fast', False))))
             return
 
         if path == '/api/cx/sign':
@@ -2331,12 +2384,17 @@ class Handler(BaseHTTPRequestHandler):
             self._cx_get(path)
             return
         if path == '/api/settings':
-            self._json({'ok': True, 'settings': read_settings()})
+            cfg = read_settings()
+            _enrich_location_memory_names(cfg)
+            self._json({'ok': True, 'settings': cfg})
             return
         if path == '/api/update/check':
             # force=1 是用户手动点「检查更新」，否则走 30 分钟缓存
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             self._json(updater.check(HERE, force='1' in (qs.get('force') or [])))
+            return
+        if path == '/api/update/status':
+            self._json({'ok': True, **updater.download_status()})
             return
         if path == '/api/diag/text':
             # 不落盘，直接把报告给页面：安卓上 Android/data 不好找，
@@ -2450,6 +2508,19 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(body, dict) and ('autoPlay' in body or 'streams' in body):
                 wake_autopilot()
             self._json({'ok': True, 'settings': cfg})
+            return
+
+        if path == '/api/update/download':
+            ver = str(body.get('version') or '').strip()
+            self._json(updater.start_download(ver))
+            return
+
+        if path == '/api/update/cancel':
+            self._json(updater.cancel_download())
+            return
+
+        if path == '/api/update/open':
+            self._json(updater.open_downloaded())
             return
 
         if path == '/api/autosign/trigger':

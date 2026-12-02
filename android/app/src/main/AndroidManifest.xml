@@ -17,6 +17,8 @@
     <!-- 人脸签到现场捕获：仅在用户打开人脸捕获弹层时动态申请 -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <!-- 应用内更新：下载新版本 APK 后拉起系统安装器 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:name=".App"
@@ -47,5 +49,12 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="campus_signin_guard" />
         </service>
+
+        <!-- 应用内更新 APK 安装授权：只读暴露 files/config/updates/HFUTone-*.apk -->
+        <provider
+            android:name=".UpdateApkProvider"
+            android:authorities="com.hfutone.app.updateprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

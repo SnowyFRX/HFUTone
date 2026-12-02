@@ -43,9 +43,9 @@
   window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
 })();
 </script>
-<link rel="stylesheet" href="app.css?v=2026.12.02.0205">
-<link rel="stylesheet" href="ykt.css?v=2026.12.02.0205">
-<link rel="stylesheet" href="mobile.css?v=2026.12.02.0205">
+<link rel="stylesheet" href="app.css?v=2026.12.02.1809">
+<link rel="stylesheet" href="ykt.css?v=2026.12.02.1809">
+<link rel="stylesheet" href="mobile.css?v=2026.12.02.1809">
 </head>
 <body>
 
@@ -699,6 +699,15 @@
       </div>
 
       <div class="set-group">
+        <div class="loc-mem-head">
+          <p class="set-title" style="margin:0">已记忆的课程位置</p>
+          <button type="button" class="cx-help" id="setCxMemClear" hidden>清空全部</button>
+        </div>
+        <p class="set-hint" id="setCxMemHint">签成功过的课程会自动记住坐标，记错可在此删除。</p>
+        <div class="loc-mem-list" id="setCxMemList"></div>
+      </div>
+
+      <div class="set-group">
         <p class="set-title">地图 key（可选）</p>
         <p class="set-hint cx-key-label">腾讯地图 key
           <button type="button" class="cx-help" id="setCxKeyHelp">怎么获取</button>
@@ -753,6 +762,16 @@
           <button type="button" id="btnCheckUpdate">检查更新</button>
         </div>
         <p class="update-line" id="updateLine" role="status"></p>
+        <div class="update-inline" id="updateInline" hidden>
+          <div class="update-inline-head">
+            <span class="update-pulse" aria-hidden="true"></span>
+            <span class="update-inline-ver" id="updateInlineVer">新版本可用</span>
+          </div>
+          <p class="update-inline-notes" id="updateInlineNotes"></p>
+          <div class="update-inline-actions">
+            <button type="button" class="primary update-inline-btn" id="btnOpenUpdateModal">查看更新内容与下载</button>
+          </div>
+        </div>
       </div>
       </div>
     </div>
@@ -760,6 +779,57 @@
     <p class="err-line" id="settingsMsg" role="status"></p>
     <div class="sheet-actions">
       <button type="button" class="primary" id="settingsDone">完成</button>
+    </div>
+  </div>
+</div>
+
+<!-- 新版本更新弹层：暖纸面编辑质感 + 灵动流光进度条 + 一键安装 -->
+<div class="backdrop update-backdrop" id="updateBackdrop" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle">
+  <div class="sheet update-sheet">
+    <div class="update-hero">
+      <div class="update-orb" id="updateOrb" aria-hidden="true">
+        <svg class="update-orb-ico is-spark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+          <path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/>
+        </svg>
+        <svg class="update-orb-ico is-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5 13l4.5 4.5L19 7.5"/>
+        </svg>
+      </div>
+      <div class="update-hero-text">
+        <span class="update-kicker">NEW RELEASE</span>
+        <h2 id="updateModalTitle">发现新版本</h2>
+        <div class="update-ver-pills" id="updateVerPills">
+          <span class="ver-pill is-old" id="updateVerOld">v—</span>
+          <span class="ver-arrow" aria-hidden="true">→</span>
+          <span class="ver-pill is-new" id="updateVerNew">v—</span>
+          <span class="ver-asset-tag" id="updateAssetTag" hidden></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="update-changelog-wrap">
+      <div class="update-changelog" id="updateChangelog"></div>
+    </div>
+
+    <div class="update-dl-box" id="updateDlBox" hidden>
+      <div class="update-dl-top">
+        <span class="update-dl-status" id="updateDlStatus">准备下载…</span>
+        <span class="update-dl-pct" id="updateDlPct">0%</span>
+      </div>
+      <div class="update-progress-track">
+        <div class="update-progress-bar" id="updateProgressBar"></div>
+      </div>
+      <p class="update-dl-meta" id="updateDlMeta" role="status"></p>
+    </div>
+
+    <p class="update-tip" id="updateInstallTip" hidden></p>
+
+    <div class="sheet-actions update-modal-actions">
+      <button type="button" class="update-ghost-btn" id="updateLater">稍后再说</button>
+      <button type="button" class="update-ghost-btn" id="updateCancelDl" hidden>取消下载</button>
+      <a class="update-ext-link" id="updateReleaseLink" href="#" target="_blank" rel="noopener" hidden>浏览器打开 ↗</a>
+      <button type="button" class="primary update-cta-btn" id="updateActionBtn">立即下载更新</button>
     </div>
   </div>
 </div>
@@ -781,10 +851,9 @@
     <div class="set-group">
       <p class="set-title">必须知道的事</p>
       <ul class="about-list">
-        <li><b>电池优化</b>：国产 ROM 的省电策略会连前台服务一起清掉。去「设置 → 关闭电池优化」，或者系统设置里给本应用「不限制耗电 / 允许后台活动」。</li>
-        <li><b>自动签到默认是关的</b>：要在设置里手动打开。</li>
-        <li><b>人工环节不绕过</b>：学习通的人机验证码、手势、签到码、二维码、没配坐标的位置签到，记「需人工」。二维码签到（无论是否动态）只需提供二维码（过期的也可以）或其解析后的链接，提交即可完成签到；但注意，偶尔在经历较长时间后会发生教师端 enc 刷新轮换，导致过期的二维码无法签到，因此尽量早点用该过期二维码签到。</li>
-        <li><b>地址描述</b>：坐标配置中的地址描述需要注意——你怎么描述，老师查看时看到的就是什么。</li>
+        <li><b>电池优化</b>：国产 ROM 的省电策略会连前台服务一起清掉。去「设置 → 其他 → 关闭电池优化」，或者在系统设置里给本应用「不限制耗电 / 允许后台活动」。</li>
+        <li><b>自动签到默认是关的</b>：要在「设置 → 签到」里手动打开。</li>
+        <li><b>人工环节不绕过</b>：学习通的人机验证码、手势、签到码、二维码记「需人工」。二维码签到（无论是否动态）提供二维码图片或链接即可提交；若教师端已轮换 enc 导致旧码失效，需重拍现场屏幕。</li>
       </ul>
     </div>
 
@@ -860,15 +929,15 @@
 
 <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 
-<script src="ascii-sharks.bundle.js?v=2026.12.02.0205"></script>
-<script src="app.js?v=2026.12.02.0205"></script>
-<script src="ykt.js?v=2026.12.02.0205"></script>
-<script src="cxgap.js?v=2026.12.02.0205"></script>
-<script src="gesture.js?v=2026.12.02.0205"></script>
-<script src="location.js?v=2026.12.02.0205"></script>
-<script src="cx.js?v=2026.12.02.0205"></script>
-<script src="im.js?v=2026.12.02.0205"></script>
-<script src="ppt.js?v=2026.12.02.0205"></script>
+<script src="ascii-sharks.bundle.js?v=2026.12.02.1809"></script>
+<script src="app.js?v=2026.12.02.1809"></script>
+<script src="ykt.js?v=2026.12.02.1809"></script>
+<script src="cxgap.js?v=2026.12.02.1809"></script>
+<script src="gesture.js?v=2026.12.02.1809"></script>
+<script src="location.js?v=2026.12.02.1809"></script>
+<script src="cx.js?v=2026.12.02.1809"></script>
+<script src="im.js?v=2026.12.02.1809"></script>
+<script src="ppt.js?v=2026.12.02.1809"></script>
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
@@ -885,7 +954,7 @@
   }
 })();
 </script>
-<script src="mobile.js?v=2026.12.02.0205"></script>
-<script src="update.js?v=2026.12.02.0205"></script>
+<script src="mobile.js?v=2026.12.02.1809"></script>
+<script src="update.js?v=2026.12.02.1809"></script>
 </body>
 </html>

@@ -164,7 +164,7 @@ ok, msg = signer._sign_location_auto(
 check(not ok, '全都签不上，返回失败')
 check(len(signer.calls) <= 8, '提交次数 %d 有上限（<=8）' % len(signer.calls))
 addrs = [c[2] for c in signer.calls]
-check(addrs.count('次地点') <= 2, '次地点最多被提交 2 次（实际 %d）' % addrs.count('次地点'))
+check(addrs.count('次地点') <= 4, '次地点最多被提交 4 次（1 次起测 + 2 次探测 + 最多 1 次落点，实际 %d）' % addrs.count('次地点'))
 
 print('--- 8. 没有坐标来源时的兜底 ---')
 signer = FakeSigner(T)
@@ -220,7 +220,7 @@ ITEM = {'activeId': 'a1', 'courseId': 'c1', 'signType': 'pattern',
 
 sig = OverlaySigner('安徽省合肥市蜀山区九龙路111号')
 ok, _ = sig._sign_location_auto(
-    'c1', 'a1', 'u', '工大屯溪路', 31.84, 117.29, 900, ITEM,
+    'c1', 'a1', 'u', '工大屯溪路', 31.84, 117.29, 900, dict(ITEM),
     lambda la, ln, ad=None: sig.api.sign_code('c1', 'a1', '1', 'u',
                                               address=ad or '工大屯溪路',
                                               lat=la, lng=ln))
@@ -231,7 +231,7 @@ check(len(sig.api.calls) <= 3, '提交 %d 次（<=3）' % len(sig.api.calls))
 
 sig2 = OverlaySigner('工大屯溪路')
 sig2._sign_location_auto(
-    'c1', 'a1', 'u', '工大屯溪路', 31.84, 117.29, 900, ITEM,
+    'c1', 'a1', 'u', '工大屯溪路', 31.84, 117.29, 900, dict(ITEM),
     lambda la, ln, ad=None: sig2.api.sign_code('c1', 'a1', '1', 'u',
                                                address=ad or '工大屯溪路',
                                                lat=la, lng=ln))
@@ -239,11 +239,26 @@ check(len(sig2.api.calls) == 2, '地址相同不补交（%d 次）' % len(sig2.a
 
 sig3 = OverlaySigner('')
 sig3._sign_location_auto(
-    'c1', 'a1', 'u', '工大屯溪路', 31.84, 117.29, 900, ITEM,
+    'c1', 'a1', 'u', '工大屯溪路', 31.84, 117.29, 900, dict(ITEM),
     lambda la, ln, ad=None: sig3.api.sign_code('c1', 'a1', '1', 'u',
                                                address=ad or '工大屯溪路',
                                                lat=la, lng=ln))
 check(len(sig3.api.calls) == 2, '逆地理失败不补交（%d 次）' % len(sig3.api.calls))
+
+# 探测命中 + 老师填了 place：应跳过逆地理，且补交用老师填的 place（绝不传空串）
+sig_tp = OverlaySigner('')
+rev_calls = []
+sig_tp._reverse_addr = lambda la, ln: (rev_calls.append((la, ln)) or '')
+item_tp = dict(ITEM, place='主楼301')
+ok_tp, _ = sig_tp._sign_location_auto(
+    'c1', 'a1', 'u', '工大屯溪路', 31.84, 117.29, 900, item_tp,
+    lambda la, ln, ad=None: sig_tp.api.sign_code('c1', 'a1', '1', 'u',
+                                                 address=ad,
+                                                 lat=la, lng=ln))
+check(ok_tp, '老师填 place 时探测命中返回成功')
+check(len(rev_calls) == 0, '老师填 place 时不调用逆地理（节省额度）')
+check(sig_tp.api.calls[-1][0] == '主楼301',
+      '补交修正地址传的是老师填的 place（实际 %r）' % (sig_tp.api.calls[-1][0],))
 
 print('--- 10. 提示线：probe=False 时按距离给提示 ---')
 cs = cxsign.CxSigner.__new__(cxsign.CxSigner)
@@ -259,8 +274,8 @@ notes = {}
 cs._note_probe(notes, 12000, True)
 check(notes == {}, '自动路径不写纸条（不打断）')
 
-print('--- 11. usedLocation 不携带错地址 ---')
-item2 = dict(ITEM)
+print('--- 11. usedLocation 不携带错地址 + 空地址记忆不阻断下次签到 ---')
+item2 = dict(ITEM, _calibrated={'lat': 31.84, 'lng': 117.29, 'address': '主地点', 'addrSource': 'local'})
 sig4 = OverlaySigner('')
 sig4._local_signed = {}
 sig4.api.sign_code = lambda *a, **k: (True, 'success')
@@ -269,6 +284,17 @@ res = sig4.sign(item2, pattern='12369', address='主地点',
 loc = res.get('usedLocation') or {}
 check(loc.get('address') == '', '逆地理失败时 usedLocation.address 为空')
 check(loc.get('lat') is not None, '坐标仍然保留')
+
+# 下次拿着空地址的课程记忆 + 老师没填 place 的普通位置签到：应兜底主地点地址而不是判「要位置」
+sig5 = OverlaySigner('')
+sig5._local_signed = {}
+sig5.primary_location = {'address': '工大翡翠湖校区', 'lat': 31.7659, 'lng': 117.1855}
+seen_addrs = []
+sig5.api.sign_location = lambda cid, aid, addr, la, ln, url, **k: (seen_addrs.append(addr) or True, 'success')
+item_mem = {'activeId': 'a_mem', 'courseId': 'c1', 'signType': 'location', 'url': 'u', 'place': ''}
+res_mem = sig5.sign(item_mem, address='', lat=31.84, lng=117.29, probe=False)
+check(res_mem.get('ok') is True, '课程记忆空地址 + 无 place 时仍能签到成功（%s）' % res_mem)
+check(seen_addrs == ['工大翡翠湖校区'], '兜底使用主地点地址（实际 %s）' % seen_addrs)
 
 
 print('--- 12. 探测冷却：自动路径被挡，手动路径不受限 ---')

@@ -57,7 +57,8 @@
 
     // 学习通签到自动化
     var cxcfg = (s.cx || {});
-    if ($('setCxScanInactive')) {
+    if ($('setCxScanInactive') && !$('setCxScanInactive').dataset.wired) {
+      $('setCxScanInactive').dataset.wired = '1';
       $('setCxScanInactive').addEventListener('change', function () {
         saveSettings({ cx: { scanInactive: this.checked } },
                      this.checked ? '会连未激活课程一起扫' : '已跳过未激活课程，刷新更快');
@@ -72,10 +73,71 @@
     if ($('setAutoPollSec')) { $('setAutoPollSec').value = String(acfg.pollIntervalSec || 180); }
     if ($('setAutoWebhook')) { $('setAutoWebhook').value = acfg.webhookUrl || ''; }
 
-    // 腾讯地图：key / 搜索城市 / 主次地点
+    // 腾讯地图：key / 搜索城市 / 主次地点 / 已记忆的课程位置
     cxLocations = (s.cx || {}).locations || [];
     if ($('setCxMapKey')) { $('setCxMapKey').value = cxcfg.mapKey || ''; }
     updatePlaceDist(cxcfg);
+    renderLocationMemory(cxcfg.locationMemory || {});
+  }
+
+  function renderLocationMemory(mem) {
+    var box = $('setCxMemList');
+    var clearBtn = $('setCxMemClear');
+    if (!box) { return; }
+    while (box.firstChild) { box.removeChild(box.firstChild); }
+    var keys = Object.keys(mem || {});
+    if (clearBtn) {
+      clearBtn.hidden = !keys.length;
+      if (!clearBtn.dataset.wired) {
+        clearBtn.dataset.wired = '1';
+        clearBtn.addEventListener('click', function () {
+          saveSettings({ cx: { locationMemoryDelete: '__all__' } }, '已清空所有课程位置记忆');
+          renderLocationMemory({});
+        });
+      }
+    }
+    if (!keys.length) {
+      var empty = document.createElement('p');
+      empty.className = 'set-hint';
+      empty.textContent = '暂无已记忆的课程位置。';
+      box.appendChild(empty);
+      return;
+    }
+    keys.forEach(function (k) {
+      var v = mem[k] || {};
+      var row = document.createElement('div');
+      row.className = 'loc-mem-row';
+
+      var info = document.createElement('div');
+      info.className = 'loc-mem-info';
+      var title = document.createElement('b');
+      title.textContent = v.courseName || ('课程 ' + k);
+      var sub = document.createElement('em');
+      var coords = (v.lat != null && v.lng != null)
+        ? (Number(v.lat).toFixed(4) + ', ' + Number(v.lng).toFixed(4)) : '';
+      var bits = [];
+      if (v.address) { bits.push(v.address); }
+      if (coords) { bits.push(coords); }
+      if (v.at) { bits.push(v.at); }
+      sub.textContent = bits.join(' · ') || '已保存坐标';
+      info.appendChild(title);
+      info.appendChild(sub);
+
+      var del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'loc-mem-del';
+      del.textContent = '删除';
+      del.addEventListener('click', function () {
+        saveSettings({ cx: { locationMemoryDelete: [k] } }, '已删除该课程位置记忆');
+        var next = {};
+        Object.keys(mem).forEach(function (kk) { if (kk !== k) { next[kk] = mem[kk]; } });
+        renderLocationMemory(next);
+      });
+
+      row.appendChild(info);
+      row.appendChild(del);
+      box.appendChild(row);
+    });
   }
 
   function placeById(cx, id) {
@@ -224,29 +286,22 @@
         btn.disabled = true;
         line.className = 'update-line';
         line.textContent = '检查中…';
-        fetch('/api/update/check?force=1').then(function (r) { return r.json(); })
-          .then(function (d) {
-            btn.disabled = false;
-            if (!d || !d.ok) {
-              line.textContent = '检查失败，稍后再试';
-              return;
-            }
-            if (d.hasNew) {
-              line.className = 'update-line is-new';
-              line.innerHTML = 'v' + d.latest + ' 可用 · <a href="' + d.release +
-                '" target="_blank" rel="noopener">去下载</a>';
-            } else {
-              line.className = 'update-line';
-              line.textContent = '已是最新';
-              // 已经追平就把顶栏红点撤掉
-              window.__updatePending = null;
-              var dot = $('updateDot');
-              if (dot) { dot.hidden = true; }
-            }
-          }, function () {
-            btn.disabled = false;
+        var runCheck = window.HFUTUpdate
+          ? window.HFUTUpdate.check(true, true)
+          : fetch('/api/update/check?force=1').then(function (r) { return r.json(); });
+        runCheck.then(function (d) {
+          btn.disabled = false;
+          if (!d || !d.ok) {
             line.textContent = '检查失败，稍后再试';
-          });
+            return;
+          }
+          if (!window.HFUTUpdate) {
+            line.textContent = d.hasNew ? ('v' + d.latest + ' 可用') : '已是最新';
+          }
+        }, function () {
+          btn.disabled = false;
+          line.textContent = '检查失败，稍后再试';
+        });
       });
     })();
 
@@ -963,9 +1018,14 @@
       dot.className = 'dot' + (active ? ' ok' : '');
     }
     if (title) {
-      var suffix = active ? '已开启' : '未开启';
-      if (st.needAction) { suffix += '（' + st.needAction + ' 条待人工）'; }
-      title.textContent = '自动签到守护：' + suffix;
+      title.textContent = '';
+      title.appendChild(document.createTextNode(active ? '签到守护 · 已开启' : '签到守护 · 未开启'));
+      if (st.needAction) {
+        var cnt = document.createElement('span');
+        cnt.className = 'autosign-need-pill';
+        cnt.textContent = st.needAction + ' 待处理';
+        title.appendChild(cnt);
+      }
     }
     if (meta) {
       var effSec = d.effectiveCxPollSec || d.pollIntervalSec || 180;
@@ -1040,15 +1100,20 @@
       var body = document.createElement('div');
       body.className = 'autosign-row-body';
 
+      var eye = document.createElement('div');
+      eye.className = 'autosign-row-eyebrow';
+      eye.textContent = (ev.time || '') + ' · ' + (platMap[ev.platform] || ev.platform)
+        + ' · ' + (ev.trigger || '轮询');
+
       var head = document.createElement('div');
       head.className = 'autosign-row-head';
-      head.textContent = (ev.time || '') + ' · ' + (platMap[ev.platform] || ev.platform)
-        + ' · ' + (ev.trigger || '轮询') + ' · ' + (ev.name || '');
+      head.textContent = ev.name || (platMap[ev.platform] || '签到事件');
 
       var det = document.createElement('div');
       det.className = 'autosign-row-detail';
       det.textContent = ev.detail || '';
 
+      body.appendChild(eye);
       body.appendChild(head);
       if (ev.detail) { body.appendChild(det); }
       row.appendChild(badge);

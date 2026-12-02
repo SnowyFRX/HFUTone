@@ -42,9 +42,9 @@ os.environ.setdefault('QTWEBENGINE_DISABLE_SANDBOX', '1')
 # 用户目录写不进去（安全软件锁了 LocalLow），缓存改放到可写目录，避免每次启动迁移失败
 os.environ.setdefault('QTWEBENGINE_DISK_CACHE', str(BASE / '.qtcache'))
 
-from PyQt5.QtCore import Qt, QUrl, QEvent       # noqa: E402
-from PyQt5.QtGui import QKeySequence, QIcon     # noqa: E402
-from PyQt5.QtWidgets import QShortcut           # noqa: E402
+from PyQt5.QtCore import Qt, QUrl, QEvent, QTimer  # noqa: E402
+from PyQt5.QtGui import QKeySequence, QIcon        # noqa: E402
+from PyQt5.QtWidgets import QShortcut, QSystemTrayIcon  # noqa: E402
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QMessageBox)  # noqa: E402
 from PyQt5.QtWebEngineWidgets import (QWebEngineView, QWebEngineProfile,
                                       QWebEnginePage)  # noqa: E402
@@ -89,6 +89,72 @@ class MainWindow(QMainWindow):
         for seq in ('F5', 'Ctrl+R'):
             QShortcut(QKeySequence(seq), self,
                       activated=self.view.reload)
+
+        # 桌面端系统通知：窗口最小化或在后台时，自动签到成功 / 需人工处理直接弹系统气泡
+        self._tray = None
+        self._last_ev_id = 0
+        self._init_tray_notifier(icon_path)
+
+    def _init_tray_notifier(self, icon_path: Path) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(self)
+        if icon_path.is_file():
+            tray.setIcon(QIcon(str(icon_path)))
+        tray.setToolTip('HFUTone')
+        tray.messageClicked.connect(self._raise_window)
+        tray.activated.connect(lambda reason: self._raise_window()
+                               if reason == QSystemTrayIcon.DoubleClick else None)
+        tray.show()
+        self._tray = tray
+        try:
+            evs = sv.AUTOSIGN.status_payload().get('events') or []
+            if evs:
+                self._last_ev_id = int(evs[0].get('id') or 0)
+        except Exception:                      # noqa: BLE001
+            self._last_ev_id = 0
+        self._ev_timer = QTimer(self)
+        self._ev_timer.setInterval(2500)
+        self._ev_timer.timeout.connect(self._poll_autosign_notify)
+        self._ev_timer.start()
+
+    def _raise_window(self) -> None:
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _poll_autosign_notify(self) -> None:
+        if not self._tray:
+            return
+        try:
+            evs = sv.AUTOSIGN.status_payload().get('events') or []
+        except Exception:                      # noqa: BLE001
+            return
+        if not evs:
+            return
+        fresh = [e for e in evs if int(e.get('id') or 0) > self._last_ev_id]
+        if not fresh:
+            return
+        self._last_ev_id = max(int(e.get('id') or 0) for e in fresh)
+        # 仅在有新事件时提示最新一条，避免短时间连弹刷屏
+        top = fresh[0]
+        status = str(top.get('status') or '')
+        name = str(top.get('name') or '签到')
+        detail = str(top.get('detail') or '')
+        if status == 'need_action':
+            self._tray.showMessage(
+                '需要手动处理签到',
+                f'{name}：{detail}' if detail else name,
+                QSystemTrayIcon.Warning, 6000,
+            )
+        elif status == 'signed':
+            self._tray.showMessage(
+                '已自动签到',
+                f'{name}（{detail}）' if detail else name,
+                QSystemTrayIcon.Information, 4500,
+            )
 
     @staticmethod
     def _log(msg: str) -> None:
@@ -138,6 +204,11 @@ class MainWindow(QMainWindow):
             sv.PPT_RELAY.stop()
         except Exception:                     # noqa: BLE001
             pass
+        if getattr(self, '_tray', None):
+            try:
+                self._tray.hide()
+            except Exception:                 # noqa: BLE001
+                pass
         self.view.stop()
         super().closeEvent(event)
 
