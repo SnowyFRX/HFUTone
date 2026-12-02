@@ -76,6 +76,7 @@ GET_ROUTES = (
     '/version.json',
     '/api/settings',
     '/api/autosign/state',
+    '/api/autosign/report',
     '/api/update/status',
     '/api/cx/state',
     '/api/cx/face',

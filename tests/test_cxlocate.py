@@ -370,6 +370,19 @@ cal6 = item6.get('_calibrated') or {}
 check(cal6.get('address') == '主楼301', '地址用老师填的「主楼301」')
 check(cal6.get('addrSource') == 'teacher', 'addrSource=teacher')
 
+# 首次直接命中（无需三角定位）时，只要老师填了 place，也必须优先提交 place 而不是旧的本地地址
+sig_direct = OverlaySigner('')
+sig_direct._local_signed = {}
+direct_addrs = []
+sig_direct.api.sign_location = lambda cid, aid, addr, la, ln, url, **k: (
+    direct_addrs.append(addr) or True, 'success'
+)
+item_direct = {'activeId': 'a_dir', 'courseId': 'c1', 'signType': 'location',
+               'url': 'u', 'place': '合肥工业大学-西二教学楼'}
+res_dir = sig_direct.sign(item_direct, address='马鞍山路辅路', lat=31.84, lng=117.29, probe=True)
+check(res_dir.get('ok') is True and direct_addrs == ['合肥工业大学-西二教学楼'],
+      '首次直接命中时也优先使用老师填的 locationText（实际 %s）' % direct_addrs)
+
 print()
 if fails:
     print(f'{len(fails)} 条不通过：')

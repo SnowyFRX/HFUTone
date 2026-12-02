@@ -968,8 +968,10 @@ class CxSigner:
                     'detail': f'不认识的签到类型 {st}', 'needs': []}
 
         # 坐标来源：调用方传的（课程记忆/弹窗）> 主地点 > 次地点 > 默认地点（旧）。
-        # 地址跟着坐标来源走；都没有才用老师填的 locationText。
-        addr = (address or '').strip()
+        # 地址优先级：老师指定的 locationText（item['place']）> 调用方传的 > 本机地点地址。
+        # 只要老师设了指定地点名就优先提交它，哪怕首次提交直接命中也能保证后台展示一致。
+        teacher_place = str(item.get('place') or '').strip()
+        addr = teacher_place or (address or '').strip()
         la, ln = lat, lng
         if la is None or ln is None:
             for cand in (self.primary_location, self.secondary_location,
@@ -980,8 +982,6 @@ class CxSigner:
                     if not addr:
                         addr = str(cand.get('address') or '')
                     break
-        if not addr:
-            addr = str(item.get('place') or '').strip()
         # 课程记忆可能只存了坐标（address 为空，避免把旧地址配新坐标）；
         # 若老师也没填 place，用主/次/默认地点地址兜底，避免明明有坐标却判「要位置」。
         if not addr and la is not None and ln is not None:

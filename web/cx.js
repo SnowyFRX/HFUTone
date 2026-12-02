@@ -1485,6 +1485,7 @@
         paintState();
         paintList();
         toast((item.courseName || '') + ' ' + (item.name || '') + ' 签到成功', 'ok');
+        if (window.HFUTFun && window.HFUTFun.playSignSound) { window.HFUTFun.playSignSound(); }
         // 这次用的坐标记到这门课名下：下次同一门课直接命中，不再问人
         if (d.usedLocation) {
           rememberLocation(item, d.usedLocation,

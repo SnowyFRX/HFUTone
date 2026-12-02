@@ -2024,3 +2024,271 @@ button.play {
   border-radius: 7px;
   white-space: nowrap;
 }
+
+/* 修正地点搜索结果项行高，避免副标题贴底边 */
+.cx-place-item {
+  padding: 9px 11px;
+  line-height: 1.45;
+  height: auto;
+}
+.cx-place-item em {
+  margin-top: 2px;
+  line-height: 1.35;
+}
+
+/* ============================================================================
+   趣味彩蛋样式（早八黄历 / 电子木鱼浮字 / 下课进度条 / 签到战报与成就）
+   ========================================================================== */
+.fun-almanac {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  opacity: 0.85;
+  transition: opacity var(--fast) var(--ease), color var(--fast) var(--ease);
+}
+.fun-almanac:hover { opacity: 1; color: var(--body-strong); }
+
+.autosign-drawer-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+/* 电子木鱼「功德 +1」浮字 */
+.fun-merit-float {
+  position: fixed;
+  left: 50%;
+  bottom: 84px;
+  z-index: 95;
+  transform: translateX(-50%);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--accent-deep);
+  background: rgba(251, 249, 244, 0.94);
+  border: 1px solid rgba(204, 120, 92, 0.28);
+  padding: 4px 12px;
+  border-radius: var(--r-full);
+  box-shadow: 0 8px 20px -8px rgba(204, 120, 92, 0.35);
+  pointer-events: none;
+  animation: funMeritUp 1s var(--ease-out) forwards;
+}
+@keyframes funMeritUp {
+  0%   { opacity: 0; transform: translate(-50%, 10px) scale(0.92); }
+  22%  { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  100% { opacity: 0; transform: translate(-50%, -32px) scale(1.03); }
+}
+
+/* 桌面端本节下课进度条 */
+.fun-class-prog {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-right: auto;
+  min-width: 0;
+}
+.fun-class-prog[hidden] { display: none !important; }
+.fun-class-prog-track {
+  width: 72px;
+  height: 5px;
+  border-radius: var(--r-full);
+  background: rgba(28, 28, 28, 0.08);
+  overflow: hidden;
+  flex: none;
+}
+.fun-class-prog-bar {
+  height: 100%;
+  width: 0%;
+  border-radius: var(--r-full);
+  background: linear-gradient(90deg, var(--accent) 0%, #de8f73 100%);
+  transition: width 400ms var(--ease-out);
+}
+.fun-class-prog-text {
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* 签到战报 & 成就徽章弹层 */
+#funReportBackdrop { z-index: 76; }
+.fun-report-sheet {
+  width: min(460px, calc(100vw - 28px));
+  background:
+    radial-gradient(120% 48% at 15% -6%, rgba(204, 120, 92, 0.14), transparent 60%),
+    linear-gradient(180deg, #fbf9f4 0%, var(--canvas) 100%);
+}
+.fun-rep-hero { margin-bottom: 16px; }
+.fun-rep-hero h2 { margin: 2px 0 4px; font-size: 22px; }
+.fun-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.fun-metric {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.76);
+  border: 1px solid rgba(28, 28, 28, 0.07);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.fun-metric b {
+  font-family: var(--font-mono);
+  font-size: 19px;
+  font-weight: 700;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.fun-metric span {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.fun-rep-sec { margin-bottom: 14px; }
+.fun-rep-label {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--body-strong);
+}
+.fun-top-row { margin-bottom: 8px; }
+.fun-top-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: var(--ink);
+  margin-bottom: 4px;
+}
+.fun-top-head em {
+  font-style: normal;
+  font-family: var(--font-mono);
+  color: var(--accent-deep);
+}
+.fun-top-track {
+  height: 5px;
+  border-radius: var(--r-full);
+  background: rgba(28, 28, 28, 0.07);
+  overflow: hidden;
+}
+.fun-top-fill {
+  height: 100%;
+  border-radius: var(--r-full);
+  background: linear-gradient(90deg, var(--accent) 0%, #de8f73 100%);
+}
+.fun-badges {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.fun-badge {
+  padding: 10px 11px;
+  border-radius: 11px;
+  border: 1px dashed rgba(28, 28, 28, 0.14);
+  background: rgba(28, 28, 28, 0.025);
+  opacity: 0.56;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transition: opacity 200ms var(--ease);
+}
+.fun-badge.is-on {
+  opacity: 1;
+  border-style: solid;
+  border-color: rgba(204, 120, 92, 0.30);
+  background:
+    radial-gradient(85% 95% at 0% 0%, rgba(204, 120, 92, 0.11), transparent 72%),
+    rgba(255, 255, 255, 0.80);
+}
+.fun-badge-ico {
+  font-size: 14px;
+  color: var(--accent-deep);
+  line-height: 1;
+  margin-bottom: 2px;
+}
+.fun-badge b { font-size: 12.5px; color: var(--ink); }
+.fun-badge em { font-style: normal; font-size: 11px; color: var(--muted); line-height: 1.35; }
+.fun-rep-save-msg {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: var(--live);
+  word-break: break-all;
+}
+
+/* 顶栏右侧：极简纯图标战报入口，与操作栏同排齐平 */
+.head-actions button.head-icon-btn {
+  flex: 0 0 auto;
+  width: 36px;
+  min-width: 36px;
+  padding: 0;
+  display: inline-grid;
+  place-items: center;
+  color: var(--muted);
+}
+.head-actions button.head-icon-btn svg { width: 16px; height: 16px; }
+.head-actions button.head-icon-btn:hover {
+  color: var(--accent-deep);
+  border-color: rgba(204, 120, 92, 0.35);
+  background: rgba(204, 120, 92, 0.08);
+}
+
+/* 设置页重构：精致分组卡片 + 可折叠高级项 + 权限快捷芯片 */
+.set-card-list .set-row + .set-row {
+  border-top: 1px solid rgba(28, 28, 28, 0.06);
+}
+.set-fold {
+  padding: 0 !important;
+  overflow: hidden;
+}
+.set-fold-head {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px var(--s3);
+  cursor: pointer;
+  user-select: none;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.set-fold-head::-webkit-details-marker { display: none; }
+.set-fold-head::after {
+  content: "›";
+  font-size: 16px;
+  line-height: 1;
+  color: var(--muted);
+  transition: transform 200ms var(--ease);
+  flex: none;
+}
+.set-fold[open] .set-fold-head::after { transform: rotate(90deg); }
+.set-fold-sub {
+  margin-left: auto;
+  margin-right: 4px;
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.set-fold-body {
+  padding-top: 4px;
+  border-top: 1px solid rgba(28, 28, 28, 0.06);
+}
+.set-perm-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0 var(--s3) var(--s3);
+}
+.set-perm-chips .btn-link {
+  flex: 1 1 auto;
+  justify-content: center;
+  text-align: center;
+  margin: 0;
+}

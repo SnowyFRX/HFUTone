@@ -85,6 +85,7 @@
     version: UI_VERSION,
     openLogin: () => openLogin({ username: state.username }),
     setActive: (active) => setPageActive(active),
+    getCourses: () => state.allCourses || [],
     reportError: (error) => window.HFUTLiveBoot?.report('manual', {
       message: error?.message || String(error), error,
     }),

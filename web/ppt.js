@@ -582,6 +582,17 @@
       if ($('setCxPlaceSecondary')) { $('setCxPlaceSecondary').hidden = false; }
     }
 
+    function clearPlaceResults() {
+      var box = $('setCxPlaceResults');
+      if (box) {
+        box.innerHTML = '';
+        box.hidden = true;
+      }
+      pickedPlace = null;
+      if ($('setCxPlacePrimary')) { $('setCxPlacePrimary').hidden = true; }
+      if ($('setCxPlaceSecondary')) { $('setCxPlaceSecondary').hidden = true; }
+    }
+
     function savePickedPlace(role) {
       if (!pickedPlace) { toast('先搜索并选一个结果', 'warn'); return; }
       var lat = parseFloat(pickedPlace.lat);
@@ -589,13 +600,15 @@
       if (!isFinite(lat) || !isFinite(lng)) { toast('这个结果没有坐标', 'warn'); return; }
       var list = cxLocations.slice();
       var id = 'p' + Date.now().toString(36);
-      list.push({ id: id, name: pickedPlace.name || '未命名地点',
+      var savedName = pickedPlace.name || '未命名地点';
+      list.push({ id: id, name: savedName,
                   address: pickedPlace.address || '', lat: lat, lng: lng });
       var patch = { locations: list };
       if (role === 'primary') { patch.primaryId = id; } else { patch.secondaryId = id; }
       saveSettings({ cx: patch },
-                   '已存为' + (role === 'primary' ? '主' : '次') + '地点：'
-                   + (pickedPlace.name || ''));
+                   '已存为' + (role === 'primary' ? '主' : '次') + '地点：' + savedName);
+      clearPlaceResults();
+      if ($('setCxPlaceKw')) { $('setCxPlaceKw').value = ''; }
     }
 
     var placeSearch = $('setCxPlaceSearch');
@@ -622,8 +635,8 @@
         if (kwTimer) { clearTimeout(kwTimer); }
         kwTimer = setTimeout(function () {
           var kw = placeKw.value.trim();
-          var keyEl = $('setCxMapKey');
-          if (kw.length < 2 || !keyEl || !keyEl.value.trim()) { return; }
+          if (!kw) { clearPlaceResults(); return; }
+          if (kw.length < 2) { return; }
           api('/api/cx/place/suggest?kw=' + encodeURIComponent(kw)).then(function (d) {
             if (!d || !d.ok || !d.places || !d.places.length) { return; }
             fillPlaceResults(d.places);
@@ -1063,6 +1076,7 @@
         var latest = events[0];
         if (latest.status === 'signed') {
           toast('[' + latest.trigger + '] 已签到：' + latest.name, 'ok');
+          if (window.HFUTFun && window.HFUTFun.playSignSound) { window.HFUTFun.playSignSound(); }
         } else if (latest.status === 'need_action') {
           toast('需人工处理：' + latest.name + '（' + latest.detail + '）');
         }

@@ -914,3 +914,108 @@ class AutoSignEngine:
             'stats': stats,
             'events': events[:30],
         }
+
+    def report_payload(self) -> dict:
+        """汇总近 30 天持久化签到事件，生成战报数据与趣味成就徽章。"""
+        records: list[dict] = []
+        p = self._events_path
+        if p.is_file():
+            try:
+                for line in p.read_text('utf-8', errors='replace').splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict):
+                        records.append(obj)
+            except OSError:
+                pass
+        if not records:
+            with self.lock:
+                records = list(self._events)
+
+        signed_rows = [r for r in records if r.get('status') in ('signed', 'already')]
+        failed_rows = [r for r in records if r.get('status') == 'failed']
+        total_signed = len(signed_rows)
+        total_failed = len(failed_rows)
+        im_signed = sum(1 for r in signed_rows if 'IM' in str(r.get('trigger') or ''))
+        geo_signed = sum(1 for r in signed_rows
+                         if ('校准' in str(r.get('detail') or '')
+                             or '位置' in str(r.get('name') or '')))
+
+        early_eight = 0
+        times: list[str] = []
+        course_counts: dict[str, int] = {}
+        plats: set[str] = set()
+        for r in signed_rows:
+            pl = str(r.get('platform') or '')
+            if pl:
+                plats.add(pl)
+            tm = str(r.get('time') or '')
+            if len(tm) >= 5 and tm[2] == ':':
+                hhmm = tm[:5]
+                times.append(hhmm)
+                if hhmm <= '08:35':
+                    early_eight += 1
+            nm = str(r.get('name') or '').split('·', 1)[0].strip()
+            if nm:
+                course_counts[nm] = course_counts.get(nm, 0) + 1
+
+        top_courses = [
+            {'name': k, 'count': v}
+            for k, v in sorted(course_counts.items(), key=lambda x: (-x[1], x[0]))[:3]
+        ]
+        denom = total_signed + total_failed
+        rate = int(round(total_signed * 100 / denom)) if denom > 0 else 100
+
+        if total_signed == 0:
+            title = '静待开课'
+        elif early_eight >= 3:
+            title = '早八守望者'
+        elif im_signed >= 3:
+            title = 'IM 光速侠'
+        elif total_signed >= 15 and rate >= 90:
+            title = '全勤战神'
+        elif total_signed >= 5:
+            title = '稳健签手'
+        else:
+            title = '初露锋芒'
+
+        badges = [
+            {'id': 'first', 'icon': '✦', 'name': '破冰一签',
+             'desc': '完成首次签到记录',
+             'unlocked': total_signed >= 1},
+            {'id': 'early', 'icon': '☀', 'name': '早八守望者',
+             'desc': '08:35 前签上 3 次',
+             'unlocked': early_eight >= 3},
+            {'id': 'flash', 'icon': '⚡', 'name': '光速响应',
+             'desc': 'IM 实时通道秒签 3 次',
+             'unlocked': im_signed >= 3},
+            {'id': 'steady', 'icon': '◈', 'name': '十全十美',
+             'desc': '近 30 天累计签上 10 次',
+             'unlocked': total_signed >= 10},
+            {'id': 'geo', 'icon': '◎', 'name': '百米穿杨',
+             'desc': '位置签到校准或命中成功',
+             'unlocked': geo_signed >= 1},
+            {'id': 'dual', 'icon': '∞', 'name': '双栖玩家',
+             'desc': '雨课堂与学习通均有记录',
+             'unlocked': ('cx' in plats and 'ykt' in plats)},
+        ]
+
+        return {
+            'ok': True,
+            'title': title,
+            'totalSigned': total_signed,
+            'totalFailed': total_failed,
+            'successRate': rate,
+            'imSigned': im_signed,
+            'earlyEight': early_eight,
+            'earliestTime': min(times) if times else '—',
+            'latestTime': max(times) if times else '—',
+            'topCourses': top_courses,
+            'badges': badges,
+            'unlockedCount': sum(1 for b in badges if b['unlocked']),
+        }

@@ -406,9 +406,18 @@ body.is-android .side:not(.is-open) {
   pointer-events: auto !important;
 }
 
-/* 顶栏按钮在 Android 上只剩「设置」一个，摊满整行更好按 */
+/* 顶栏按钮在 Android 上均匀排开，右侧奖杯图标固定 40px 正方形不撑宽 */
+body.is-android .head-actions {
+  flex-wrap: nowrap;
+}
 body.is-android .head-actions button {
-  flex: 1;
+  flex: 1 1 0;
+}
+body.is-android .head-actions button.head-icon-btn {
+  flex: 0 0 40px !important;
+  width: 40px !important;
+  min-width: 40px !important;
+  padding: 0 !important;
 }
 
 /* 安卓没有直播画面、侧栏又常驻，这个按钮点开是空的，直接撤掉 */

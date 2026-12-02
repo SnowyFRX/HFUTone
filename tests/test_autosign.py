@@ -25,6 +25,7 @@ def check(cond, msg):
 # ---- 1. 设置读写与边界校验 ------------------------------------------------
 print('--- 1. 自动签到设置读写与校验 ---')
 tmp = Path(tempfile.mkdtemp())
+autosign.core.CONFIG_DIR = tmp
 server.CRED_DIR = tmp
 server.SETTINGS_FILE = tmp / 'settings.json'
 

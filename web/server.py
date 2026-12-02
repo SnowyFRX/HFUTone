@@ -2427,6 +2427,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/autosign/state':
             self._json(AUTOSIGN.status_payload())
             return
+        if path == '/api/autosign/report':
+            self._json(AUTOSIGN.report_payload())
+            return
         if path == '/api/live/state':
             with STATE.lock:
                 auto = dict(STATE.auto)
@@ -2539,6 +2542,59 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/autosign/clear':
             AUTOSIGN.clear_events()
             self._json({'ok': True, 'state': AUTOSIGN.status_payload()})
+            return
+
+        if path == '/api/autosign/report/save':
+            raw = str(body.get('image') or '').strip()
+            if ',' in raw and raw.startswith('data:image/'):
+                raw = raw.split(',', 1)[1]
+            try:
+                blob = base64.b64decode(raw)
+            except Exception:                          # noqa: BLE001
+                self._json({'ok': False, 'error': '图片数据无效'})
+                return
+            if len(blob) < 500 or len(blob) > 10 * 1024 * 1024:
+                self._json({'ok': False, 'error': '图片大小异常'})
+                return
+            fname = f'HFUTone-report-{time.strftime("%Y%m%d-%H%M%S")}.png'
+            is_android = (updater.current_platform() == 'android')
+            if is_android:
+                # 安卓 10+ 禁止直接写公共 Pictures 目录：先落到私有 config/reports，
+                # 再返回 hfutone://save-image 让 MainActivity 通过 MediaStore 写入系统相册。
+                rep_dir = yktcore.CONFIG_DIR / 'reports'
+                try:
+                    rep_dir.mkdir(parents=True, exist_ok=True)
+                    p = rep_dir / fname
+                    p.write_bytes(blob)
+                except OSError as exc:
+                    self._json({'ok': False, 'error': f'保存失败：{exc}'})
+                    return
+                self._json({'ok': True, 'path': str(p), 'name': fname,
+                            'platform': 'android',
+                            'scheme': f'hfutone://save-image?file={fname}'})
+                return
+            cands = [Path.home() / 'Desktop', Path.home() / 'Downloads',
+                     yktcore.CONFIG_DIR / 'reports']
+            saved_path = None
+            for d in cands:
+                try:
+                    d.mkdir(parents=True, exist_ok=True)
+                    p = d / fname
+                    p.write_bytes(blob)
+                    saved_path = p
+                    break
+                except OSError:
+                    continue
+            if not saved_path:
+                self._json({'ok': False, 'error': '没有可写目录保存图片'})
+                return
+            if sys.platform == 'win32':
+                try:
+                    subprocess.Popen(['explorer', '/select,', str(saved_path)])
+                except Exception:                      # noqa: BLE001
+                    pass
+            self._json({'ok': True, 'path': str(saved_path), 'name': fname,
+                        'platform': 'windows'})
             return
 
         if path == '/api/live/ppt/stop':

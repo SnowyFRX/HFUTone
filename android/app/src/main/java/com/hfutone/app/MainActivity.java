@@ -3,6 +3,7 @@ package com.hfutone.app;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
@@ -11,7 +12,9 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.PowerManager;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Log;
 import android.widget.Toast;
@@ -23,6 +26,8 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.OutputStream;
 
 /**
  * 原生外壳。
@@ -278,6 +283,11 @@ public class MainActivity extends Activity {
                     installDownloadedApk(Uri.parse(url).getQueryParameter("file"));
                     return true;
                 }
+                // 签到战报：通过 MediaStore 写入系统相册（Android 10+ 免存储权限）
+                if (url != null && url.startsWith("hfutone://save-image")) {
+                    saveReportImageToGallery(Uri.parse(url).getQueryParameter("file"));
+                    return true;
+                }
                 if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
                     try {
                         Intent it = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url));
@@ -337,6 +347,54 @@ public class MainActivity extends Activity {
                 }
             }
         }, "hfutone-boot").start();
+    }
+
+    /** 将私有 config/reports/ 下的战报 PNG 通过 MediaStore 写入系统相册（Pictures/HFUTone）。 */
+    private void saveReportImageToGallery(String fileName) {
+        if (fileName == null || !fileName.matches("^HFUTone-[0-9A-Za-z._-]+\\.png$")) {
+            Toast.makeText(this, "图片文件名无效", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        File src = new File(new File(getFilesDir(), "config/reports"), fileName);
+        if (!src.isFile()) {
+            Toast.makeText(this, "找不到待保存的战报图片", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.Images.Media.DISPLAY_NAME, fileName);
+            cv.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                cv.put(MediaStore.Images.Media.RELATIVE_PATH,
+                        Environment.DIRECTORY_PICTURES + "/HFUTone");
+                cv.put(MediaStore.Images.Media.IS_PENDING, 1);
+            }
+            Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+            if (uri == null) {
+                Toast.makeText(this, "写入相册失败", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            try (FileInputStream in = new FileInputStream(src);
+                 OutputStream out = getContentResolver().openOutputStream(uri)) {
+                if (out == null) {
+                    throw new java.io.IOException("openOutputStream null");
+                }
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.Images.Media.IS_PENDING, 0);
+                getContentResolver().update(uri, done, null, null);
+            }
+            Toast.makeText(this, "战报已保存到系统相册（Pictures/HFUTone）", Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Log.w(TAG, "写入相册失败：" + e);
+            Toast.makeText(this, "保存到相册失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
     }
 
     /** 拉起系统安装器安装已下载的新版 APK。 */
