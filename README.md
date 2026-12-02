@@ -10,7 +10,7 @@ Windows 一个 `HFUTone.exe`，Android 一个 apk，两端共用同一套业务�
 
 ## 下载
 
-到 [Releases](https://github.com/SnowyFRX/HFUTone/releases) 下最新版：
+到 [Releases](https://github.com/SnowyFRX/HFUTone/releases) 下最新版
 
 ## 安装
 
