@@ -57,8 +57,15 @@
 
     // 学习通签到自动化
     var cxcfg = (s.cx || {});
+    if ($('setCxScanInactive')) {
+      $('setCxScanInactive').addEventListener('change', function () {
+        saveSettings({ cx: { scanInactive: this.checked } },
+                     this.checked ? '会连未激活课程一起扫' : '已跳过未激活课程，刷新更快');
+      });
+    }
     if ($('setCxAutoScan')) { $('setCxAutoScan').checked = cxcfg.autoScan !== false; }
     if ($('setCxAutoSign')) { $('setCxAutoSign').checked = !!cxcfg.autoSign; }
+    if ($('setCxScanInactive')) { $('setCxScanInactive').checked = cxcfg.scanInactive !== false; }
 
     // 自动签到调度与 Webhook 推送
     var acfg = (s.autoSign || {});
@@ -257,7 +264,18 @@
       btn.addEventListener('click', function () {
         btn.disabled = true;
         if (line) { line.className = 'update-line'; line.textContent = '生成中…'; }
-        fetch('/api/diag/text').then(function (r) { return r.json(); })
+        var secs = [];
+        var box = $('diagSections');
+        if (box) {
+          var cbs = box.querySelectorAll('input[data-sec]');
+          for (var i = 0; i < cbs.length; i++) {
+            if (cbs[i].checked) { secs.push(cbs[i].getAttribute('data-sec')); }
+          }
+        }
+        var url = '/api/diag/text';
+        // 一段都没勾就给 header（至少带版本平台），别退回成全量
+        url += '?sections=' + encodeURIComponent(secs.length ? secs.join(',') : 'header');
+        fetch(url).then(function (r) { return r.json(); })
           .then(function (d) {
             btn.disabled = false;
             if (!d || !d.ok) {
@@ -433,6 +451,14 @@
     function attachTap(el, fn) {
       if (!el) { return; }
       var sx = 0, sy = 0, moved = false;
+      var lastFire = 0;
+      // touchend 之后部分 WebView 仍会补一个 click，80ms 内只认一次
+      var fire = function () {
+        var now = Date.now();
+        if (now - lastFire < 80) { return; }
+        lastFire = now;
+        fn();
+      };
       el.addEventListener('touchstart', function (e) {
         var t = e.touches[0];
         if (!t) { return; }
@@ -449,9 +475,9 @@
         if (moved) { return; }
         e.preventDefault();
         e.stopPropagation();
-        fn();
+        fire();
       }, { passive: false });
-      el.addEventListener('click', function () { fn(); });
+      el.addEventListener('click', fire);
     }
 
     var pickedPlace = null;

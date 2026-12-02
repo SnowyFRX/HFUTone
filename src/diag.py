@@ -679,13 +679,31 @@ def _client_errors() -> str:
     return '\n'.join(out)
 
 
-def build_report(web_dir: Path) -> str:
-    """组装诊断报告（纯文本，已脱敏）。任何一段失败都只影响它自己。"""
+SECTION_FNS = (
+    ('header', _header),
+    ('status', _guard),
+    ('config', _configs),
+    ('logs', _logs),
+    ('crash', _crash),
+    ('client', _client_errors),
+)
+
+
+def build_report(web_dir: Path, sections=None) -> str:
+    """组装诊断报告（纯文本，已脱敏）。任何一段失败都只影响它自己。
+
+    sections 为空表示全要；否则只拼指定的段（'header'/'status'/'config'/
+    'logs'/'crash'/'client'）。header 永远带上，否则报告没有版本和平台。
+    """
     web_dir = Path(web_dir)
+    want = set(sections) if sections else {k for k, _ in SECTION_FNS}
+    want.add('header')
     parts = []
-    for fn in (_header, _guard, _configs, _logs, _crash, _client_errors):
+    for name, fn in SECTION_FNS:
+        if name not in want:
+            continue
         try:
-            parts.append(fn(web_dir) if fn is _header else fn())
+            parts.append(fn(web_dir) if name == 'header' else fn())
         except Exception as exc:                     # noqa: BLE001
             parts.append('(这一段没生成出来：%s)' % str(exc)[:120])
     text = redact('\n'.join(parts))

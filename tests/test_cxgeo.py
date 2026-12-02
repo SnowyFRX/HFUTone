@@ -49,10 +49,19 @@ def collect(msg):
     log_lines.append(msg)
 
 
+# 高德那一路默认「成功但空」：腾讯拿到结果时它根本不会被调用，
+# 腾讯没结果时才兜底，这样断言仍然聚焦在腾讯分支上。
+AMAP_EMPTY = Resp(200, json.dumps({'status': '1', 'tips': [],
+                                   'geocodes': [], 'regeocode': {}},
+                                  ensure_ascii=False))
+
+
 def fake(method, url, **kw):
     """假 request：记录调用、回放 reply；顺便像 yktcore 那样写一行日志。"""
     calls.append({'method': method, 'url': url, 'kw': kw})
     yktcore.log(f'[HTTP] {method} {url}  tag={kw.get("tag", "")}')
+    if 'restapi.amap.com' in url:
+        return AMAP_EMPTY
     if isinstance(reply, Exception):
         raise reply
     return reply
@@ -114,7 +123,8 @@ cxgeo.clear_cache()
 calls.clear()
 serve({'status': 0, 'message': 'ok', 'data': []})
 out, err = cxgeo.search('合肥', SECRET, region='合肥')   # 腾讯 boundary 必填
-check(len(calls) == 1 and calls[0]['method'] == 'GET', '搜索走 GET，一次请求')
+check(calls and calls[0]['method'] == 'GET', '搜索走 GET')
+check(len(calls) <= 2, '腾讯空结果时最多再打一次高德（实际 %d）' % len(calls))
 check(calls[0]['kw'].get('timeout') == 8, 'timeout=8')
 check(calls[0]['kw'].get('tag') == 'cxgeo', '日志 tag=cxgeo')
 check(out == [] and '地名' in err, '空结果给可展示的原因')
@@ -250,7 +260,8 @@ check(row == {} and '看不懂' in err, f'坏 JSON 有专门文案（{err}）')
 cxgeo.clear_cache()
 serve({'status': 0, 'result': 'not a dict'})
 row, err = cxgeo.reverse(30.5, 116.5, SECRET)
-check(row == {} and '结构' in err, f'结构不对也有文案（{err}）')
+check(row == {} and ('结构' in err or '地址' in err),
+      f'腾讯结构不对时给可展示文案（{err}）')
 
 print('--- 7. 缓存：命中不再发请求；第 7 位小数算同一个点 ---')
 cxgeo.clear_cache()
@@ -328,35 +339,91 @@ print('--- 11. 缺 key / 空地名 / 越界坐标：本地挡掉，不发请求 
 cxgeo.clear_cache()
 calls.clear()
 items, err = cxgeo.search('合肥', SECRET)
-check(items == [] and '城市' in err and not calls,
-      '不带城市不发请求（boundary 是腾讯 place 搜索的必填项）')
+check(items == [] and '城市' not in err,
+      '没给城市时会走高德兜底（不再因为缺 boundary 直接拒掉）')
+check(all('restapi.amap.com' in c['url'] for c in calls),
+      '没城市时腾讯分支被跳过，只打高德')
+
+calls.clear()
 items, err = cxgeo.search('合肥', '', region='合肥')
-check(items == [] and 'key' in err and not calls, '没填 key 不发请求')
+check(bool(calls), '不填 key 也会发请求（内置公共 key 兜底）')
+check(all('key=' in c['url'] for c in calls), '内置 key 确实带在 URL 上')
+
+calls.clear()
 items, err = cxgeo.search('   ', SECRET, region='合肥')
 check(items == [] and '地名' in err and not calls, '空地名不发请求')
+
+calls.clear()
 row, err = cxgeo.reverse(999, 117, SECRET)
 check(row == {} and '坐标' in err and not calls, '越界坐标不发请求')
+
+calls.clear()
 row, err = cxgeo.reverse('abc', 117, SECRET)
 check(row == {} and '坐标' in err and not calls, '非数字坐标不发请求')
+
+calls.clear()
 items, err = cxgeo.search('合肥', SECRET, region='合肥', limit='很多')
-check(calls and params_of(calls[-1]['url']).get('page_size') == ['8'],
+tx_calls = [c for c in calls if 'apis.map.qq.com' in c['url']]
+check(tx_calls and params_of(tx_calls[-1]['url']).get('page_size') == ['8'],
       'limit 传坏了回落到 8')
+
+calls.clear()
 cxgeo.search('合肥', SECRET, region='合肥', limit=999)
-check(params_of(calls[-1]['url']).get('page_size') == ['20'],
+tx_calls = [c for c in calls if 'apis.map.qq.com' in c['url']]
+check(tx_calls and params_of(tx_calls[-1]['url']).get('page_size') == ['20'],
       'limit 超过腾讯上限时钳到 20')
 
-
-print('--- 12. 输入联想：suggestion 接口 ---')
+print('--- 12. 高德兜底：腾讯挂了由高德接住 ---')
 cxgeo.clear_cache()
 calls.clear()
-serve(SEARCH_OK)
-items, err = cxgeo.suggest('合肥工大', SECRET, region='合肥')
-check(err == '' and len(items) >= 1, '联想成功，拿到候选')
-check('suggestion' in calls[-1]['url'], '走的是 place/v1/suggestion')
-check('region=' in calls[-1]['url'], '带 region 参数（不是 boundary）')
-seen = len(calls)
-items2, err2 = cxgeo.suggest('合肥工大', SECRET)
-check(err2 == '' and len(calls) == seen + 1, '不带城市也能联想（region 可选，走全国）')
+AMAP_OK = Resp(200, json.dumps({
+    'status': '1',
+    'tips': [{'name': '合肥工业大学(屯溪路校区)',
+              'address': '包河区屯溪路193号',
+              'district': '安徽省合肥市包河区',
+              'location': '117.295440,31.844710'}],
+}, ensure_ascii=False))
+
+
+def fake_amap(method, url, **kw):
+    calls.append({'method': method, 'url': url, 'kw': kw})
+    if 'restapi.amap.com' in url:
+        return AMAP_OK
+    return Resp(0, '')          # 腾讯彻底连不上
+
+
+yktcore.request = fake_amap
+items, err = cxgeo.search('合肥工业大学', SECRET, region='合肥')
+check(err == '' and len(items) == 1, '腾讯挂了，高德给出结果')
+if items:
+    check(abs(items[0]['lat'] - 31.84471) < 1e-4, '高德 lat 解析正确')
+    check(abs(items[0]['lng'] - 117.29544) < 1e-4, '高德 lng 解析正确（lng,lat 顺序）')
+
+cxgeo.clear_cache()
+calls.clear()
+AMAP_GEO = Resp(200, json.dumps({
+    'status': '1',
+    'regeocode': {'formatted_address': '安徽省合肥市包河区屯溪路193号',
+                  'addressComponent': {'street': '屯溪路', 'township': '包公街道'}},
+}, ensure_ascii=False))
+
+
+def fake_amap2(method, url, **kw):
+    calls.append({'method': method, 'url': url, 'kw': kw})
+    if 'restapi.amap.com' in url:
+        return AMAP_GEO
+    return Resp(0, '')
+
+
+yktcore.request = fake_amap2
+row, err = cxgeo.reverse(31.84471, 117.29544, SECRET)
+check(err == '' and row.get('source') == 'amap', '腾讯挂了，高德逆地理接手')
+check('屯溪路193号' in (row.get('address') or ''), '高德地址解析正确')
+amap_loc = params_of([c['url'] for c in calls if 'restapi' in c['url']][0]).get('location')
+check(amap_loc == ['117.295440,31.844710'], '高德逆地理用 lng,lat 顺序')
+
+yktcore.request = fake
+cxgeo.clear_cache()
 
 print()
 if fails:

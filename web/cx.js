@@ -362,12 +362,17 @@
 
   window.cxApplySettings = applySettings;
 
-  function doScan() {
+  function doScan(useCache) {
     if (!S.loggedIn) { return Promise.resolve(); }
     S.busy = true;
     S.error = '';
     paintState();
-    return api('/api/cx/scan', { force: true }).then(function (d) {
+    // 第一次先扫「已激活」的课，几秒出结果；未激活的课程后端会后台补扫，
+    // 下一轮刷新自然带上。用户不用干等十几秒。
+    // useCache=true：自动轮询 / 切面板时用后端 90 秒缓存，别每 60 秒重扫一遍。
+    var body = { force: !useCache };
+    if (!S.loaded) { body.fast = 1; }
+    return api('/api/cx/scan', body).then(function (d) {
       S.busy = false;
       if (d && d.ok) {
         S.signs = d.signs || [];
@@ -445,7 +450,7 @@
       if (!S.loggedIn || S.busy || AUTO.running) { schedule(); return; }
       if (document.hidden) { schedule(); return; }
       if (!S.cfg || S.cfg.autoScan === false) { schedule(); return; }
-      doScan().then(schedule, schedule);
+      doScan(true).then(schedule, schedule);
     }
     function schedule(delay) {
       if (AUTO.timer) { return; }
@@ -808,11 +813,14 @@
       + ' ' + ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
   }
 
-  function rememberLocation(item, loc) {
+  function rememberLocation(item, loc, addrSource) {
     var key = locationKey(item);
     if (!key || !loc) { return; }
+    // 地址没反解出来时只记坐标：下次坐标能直接命中，地址留给老师填的
+    // locationText，免得把「安大的坐标 + 工大的地址」这种矛盾存进记忆。
+    var keepAddr = addrSource === 'local' ? '' : (loc.address || '');
     var one = {};
-    one[key] = { address: loc.address || '', lat: loc.lat, lng: loc.lng, at: stamp() };
+    one[key] = { address: keepAddr, lat: loc.lat, lng: loc.lng, at: stamp() };
     api('/api/settings', { cx: { locationMemory: one } })
       .catch(function () { /* 记不住不影响这次签到 */ });
   }
@@ -1462,7 +1470,16 @@
         paintList();
         toast((item.courseName || '') + ' ' + (item.name || '') + ' 签到成功', 'ok');
         // 这次用的坐标记到这门课名下：下次同一门课直接命中，不再问人
-        if (d.usedLocation) { rememberLocation(item, d.usedLocation); }
+        if (d.usedLocation) {
+          rememberLocation(item, d.usedLocation,
+                           (d.calibrated || {}).addrSource || '');
+        }
+        // 坐标是探测出来的、但逆地理没成功：地址还是本机那行，说一声
+        if (d.calibrated && d.calibrated.addrSource === 'local') {
+          setTimeout(function () {
+            toast('坐标已校准，但地址没能反解，学习通上仍显示本机那行地址', 'warn');
+          }, 1400);
+        }
         if (window.refreshAutoSignState) { window.refreshAutoSignState(); }
         if (ex._inFaceModal) {
           // 留给 faceSubmitImage 播放 420ms 绿色对勾动画再收起
@@ -1817,7 +1834,7 @@
     var now = Date.now();
     if (now - lastActivate < 15000) { return; }
     lastActivate = now;
-    doScan();
+    doScan(true);
   }
 
   window.HFUTCx = {

@@ -551,7 +551,8 @@ class AutoSignEngine:
             res = cx_state.signer.sign(
                 item,
                 address=str(one.get('address') or ''),
-                lat=one.get('lat'), lng=one.get('lng'))
+                lat=one.get('lat'), lng=one.get('lng'),
+                trigger='auto')
         except Exception as exc:                         # noqa: BLE001
             res = {'ok': False, 'status': 'failed', 'detail': str(exc)[:120], 'needs': []}
 

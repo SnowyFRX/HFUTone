@@ -279,7 +279,7 @@
 <div class="backdrop" id="yktAppBackdrop" role="dialog" aria-modal="true" aria-labelledby="yktAppTitle">
   <div class="sheet sheet-app-login">
     <h2 id="yktAppTitle">雨课堂 App 登录</h2>
-    <p class="lead">用 App 身份登录一次即可：同一套凭据既走 App 接口（动态码考勤免扫），也走网页接口，14 天内不用重登。需要过一次官方人机验证。</p>
+    <p class="lead">App 身份登录一次，14 天内免重登。</p>
 
     <div id="yktAppForm">
       <div class="seg" id="yktAppMode" role="tablist" aria-label="登录方式">
@@ -379,7 +379,7 @@
 <div class="backdrop" id="cxLoginBackdrop" role="dialog" aria-modal="true" aria-labelledby="cxLoginTitle">
   <div class="sheet">
     <h2 id="cxLoginTitle">登录学习通</h2>
-    <p class="lead">手机学习通扫码，或者用账号密码。密码走的是学习通网页登录口，和浏览器里登录是同一套。</p>
+    <p class="lead">手机号密码登录，与网页同一套。</p>
 
     <div class="cx-login-tabs" role="tablist">
       <button type="button" class="cx-login-tab is-on" data-mode="qr" role="tab">扫码登录</button>
@@ -578,7 +578,7 @@
 <div class="backdrop" id="settingsBackdrop" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
   <div class="sheet sheet-wide">
     <h2 id="settingsTitle">设置</h2>
-    <p class="lead">改完即时生效，配置存在本机 .config/settings.json。</p>
+    <p class="lead">改完即时生效，存在本机。</p>
 
     <div class="set-nav" role="tablist" aria-label="设置分类">
       <button type="button" role="tab" class="set-tab" data-pane="live">直播</button>
@@ -617,10 +617,10 @@
       <div class="set-pane" data-pane="sign">
       <div class="set-group">
         <p class="set-title">雨课堂签到</p>
-        <p class="set-hint">固定走 App 身份（App 登录拿的凭据 + App 头）。动态码考勤按这条路不需要再扫码。</p>
+        <p class="set-hint">走 App 身份，动态码免扫。</p>
         <label class="set-row">
           <input type="checkbox" id="setYktAutoSign">
-          <span><b>雨课堂自动签到</b><em>后台定时监测进行中课堂并自动免扫签到（桌面与安卓均支持，默认关）</em></span>
+          <span><b>雨课堂自动签到</b><em>后台监测并免扫签到（默认关）</em></span>
         </label>
       </div>
 
@@ -628,17 +628,25 @@
         <p class="set-title">学习通签到自动化</p>
         <label class="set-row">
           <input type="checkbox" id="setCxAutoScan" checked>
-          <span><b>自动刷新签到</b><em>前端列表定时刷新，展示当前进行中的活动</em></span>
+          <span><b>自动刷新签到</b><em>定时刷新进行中的活动</em></span>
         </label>
         <label class="set-row">
           <input type="checkbox" id="setCxAutoSign">
-          <span><b>学习通自动签到（IM 秒签 + 低频兜底）</b><em>由后端守护线程执行，桌面与安卓均支持；遇验证码/手势/签到码自动通知人工处理</em></span>
+          <span><b>学习通自动签到（IM 秒签 + 低频兜底）</b><em>IM 秒签 + 低频兜底，遇人工环节提醒</em></span>
+        </label>
+      </div>
+
+      <div class="set-group">
+        <p class="set-title">扫描范围</p>
+        <label class="set-row">
+          <input type="checkbox" id="setCxScanInactive" checked>
+          <span><b>连未激活课程一起扫</b><em>未激活课也能发签到；关掉更快</em></span>
         </label>
       </div>
 
       <div class="set-group" id="setCxFaceGroup">
         <p class="set-title">学习通人脸底图</p>
-        <p class="set-hint">仅保存在本机私有目录（.config/cx-face.jpg），绝不上传任何第三方；开启后，遇到强制人脸的签到可自动换算新凭据免重复开摄像头。</p>
+        <p class="set-hint">仅存本机，不上传；下次免开摄像头。</p>
         <div class="set-face-card">
           <button type="button" class="set-face-thumb" id="setCxFaceView" title="点击查看原图" aria-label="查看本机人脸底图">
             <img id="setCxFaceImg" alt="本机人脸底图" hidden>
@@ -646,7 +654,7 @@
           </button>
           <div class="set-face-info">
             <b id="setCxFaceStatus">未保存本机人脸底图</b>
-            <em id="setCxFaceMeta">刷脸签到时勾选「存为本机底图」，或直接点下方按钮上传/拍照保存</em>
+            <em id="setCxFaceMeta">刷脸时勾选保存，或点下方上传/拍照</em>
             <div class="set-face-btns">
               <button type="button" id="setCxFaceZoom" hidden>查看大图</button>
               <label class="cx-qr-btn" for="setCxFaceInput">上传 / 拍照</label>
@@ -676,25 +684,8 @@
 
       <div class="set-pane set-pane-loc" data-pane="loc" hidden>
       <div class="set-group">
-        <p class="set-title">腾讯地图</p>
-        <p class="set-hint cx-key-label">腾讯地图 key
-          <button type="button" class="cx-help" id="setCxKeyHelp">怎么获取</button>
-        </p>
-        <div class="cx-loc-manage">
-          <input type="text" id="setCxMapKey" spellcheck="false" placeholder="lbs.qq.com 申请，勾选 WebServiceAPI">
-          <button type="button" id="setCxKeySave">保存</button>
-        </div>
-        <div class="cx-help-box" id="setCxKeyHelpBox" hidden>
-          <p>1. 注册并登录 <a href="https://lbs.qq.com/dev/console/home" target="_blank" rel="noopener">lbs.qq.com/dev/console/home</a></p>
-          <p>2. 控制台 → 应用管理 → 我的应用：建应用、加 key</p>
-          <p>3. 配额管理 → 账号额度：把「坐标转换 / 地点搜索 / 关键词输入提示 / 逆地址解析」都分配给这个应用</p>
-          <p>4. 把 key 填到上面，点保存</p>
-        </div>
-      </div>
-
-      <div class="set-group">
         <p class="set-title">主要地点</p>
-        <p class="set-hint">输入地名搜一次，选中结果后设为主地点或次地点。两地建议相距 10 公里以上。</p>
+        <p class="set-hint">搜一次设为主/次地点，两地相距 10 公里以上。</p>
         <div class="cx-loc-manage">
           <input type="text" id="setCxPlaceKw" placeholder="例如 合肥工业大学屯溪路校区">
           <button type="button" id="setCxPlaceSearch">搜索</button>
@@ -706,25 +697,51 @@
         </div>
         <p class="set-hint" id="setCxPlaceDist">主地点：— · 次地点：—</p>
       </div>
+
+      <div class="set-group">
+        <p class="set-title">地图 key（可选）</p>
+        <p class="set-hint cx-key-label">腾讯地图 key
+          <button type="button" class="cx-help" id="setCxKeyHelp">怎么获取</button>
+        </p>
+        <p class="set-hint">留空用内置 key（腾讯+高德）。</p>
+        <div class="cx-loc-manage">
+          <input type="text" id="setCxMapKey" spellcheck="false" placeholder="留空 = 用内置公共 key">
+          <button type="button" id="setCxKeySave">保存</button>
+        </div>
+        <div class="cx-help-box" id="setCxKeyHelpBox" hidden>
+          <p><b>不填也能用</b>：内置了公共 key，额度共用，用光了会提示。</p>
+          <p>想换成自己的（腾讯，额度更大）：</p>
+          <p>1. 登录 <a href="https://lbs.qq.com/dev/console/home" target="_blank" rel="noopener">lbs.qq.com/dev/console/home</a></p>
+          <p>2. 控制台 → 应用管理 → 我的应用：建应用、加 key</p>
+          <p>3. 配额管理 → 账号额度：把「地点搜索 / 关键词输入提示 / 逆地址解析」分配给这个应用</p>
+          <p>4. 把 key 填到上面，点保存</p>
+        </div>
+      </div>
       </div>
 
       <div class="set-pane" data-pane="misc" hidden>
       <div class="set-group set-android-only">
         <p class="set-title">后台保活</p>
-        <p class="set-hint">息屏后系统可能连前台服务一起清掉，签到守护就静默停了。把本应用排除出电池优化，比把轮询间隔调小更有用。</p>
+        <p class="set-hint">息屏后可能被省电策略清掉。</p>
         <a class="btn-link" href="hfutone://battery">关闭电池优化</a>
       </div>
 
       <div class="set-group set-android-only">
         <p class="set-title">悬浮提醒</p>
-        <p class="set-hint">签到成功要从屏幕上方弹一条横幅，得先允许「显示在其他应用上层」。这个和通知设置里的「悬浮通知」无关，开着它就不受厂家默认关闭的影响。</p>
+        <p class="set-hint">需允许「显示在其他应用上层」。</p>
         <a class="btn-link" href="hfutone://overlay">允许悬浮提醒</a>
         <a class="btn-link" href="hfutone://notify">打开通知设置</a>
       </div>
 
       <div class="set-group">
         <p class="set-title">诊断</p>
-        <p class="set-hint">出问题时先点这里：把版本、平台、后台守护状态和最近 200 行日志写成一份文本，直接发给维护者就能定位，不用再靠复述。token / cookie / 手机号 / 姓名 / 经纬度都换成了 &lt;redacted&gt;，不带登录态。</p>
+        <p class="set-hint">打包状态与日志，已脱敏。</p>
+        <div class="diag-sections" id="diagSections">
+          <label><input type="checkbox" data-sec="status" checked>守护状态</label>
+          <label><input type="checkbox" data-sec="logs" checked>最近日志</label>
+          <label><input type="checkbox" data-sec="config" checked>配置摘要</label>
+          <label><input type="checkbox" data-sec="crash" checked>崩溃日志</label>
+        </div>
         <button type="button" id="btnExportDiag">生成诊断</button>
         <p class="update-line" id="diagLine" role="status"></p>
       </div>
@@ -772,6 +789,15 @@
     </div>
 
     <div class="set-group">
+      <p class="set-title">位置签到的边界</p>
+      <ul class="about-list">
+        <li><b>三角定位会在老师后台留记录</b>：坐标不对时会先用几个偏移点试探，每次试探都是一条真实的签到提交。自动签到对同一门课失败过一次后会冷却 30 分钟不再连试；你手动点「签到」不受这个限制。</li>
+        <li><b>地图 key 不用自己申请</b>：内置了公共 key（腾讯 + 高德双路），开箱能用；想更稳可以在设置里填自己的。两家额度都用光时，位置签到仍能签，只是地址文字会退回老师填的那行。</li>
+        <li><b>人脸自动检测看系统</b>：部分手机 WebView 没有原生人脸检测，会退回画面分析（只看像不像正脸），可能白拍一次；服务端最终会比对，签错人的情况不会发生。</li>
+      </ul>
+    </div>
+
+    <div class="set-group">
       <p class="set-title">其他</p>
       <ul class="about-list">
         <li>群聊签到靠后端的环信长连接，无论页面在不在前台；掉线时轮询自动降到 45 秒。</li>
@@ -790,7 +816,7 @@
 <div class="backdrop" id="loginBackdrop" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
   <div class="sheet">
     <h2 id="loginTitle">工大统一身份认证</h2>
-    <p class="lead">凭据只保存在本机注册表，用于 CAS 登录换取直播会话。</p>
+    <p class="lead">仅本机保存。</p>
     <form id="loginForm" novalidate>
       <div class="field">
         <label for="u">学号</label>

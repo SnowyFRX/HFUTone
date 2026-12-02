@@ -36,6 +36,16 @@ PLACE_URL = 'https://apis.map.qq.com/ws/place/v1/search'
 SUGGEST_URL = 'https://apis.map.qq.com/ws/place/v1/suggestion'
 GEO_URL = 'https://apis.map.qq.com/ws/geocoder/v1/'
 
+# 高德 Web 服务（国内额度大、免实名门槛低，作为腾讯挂了之后的第二路）
+AMAP_GEO_URL = 'https://restapi.amap.com/v3/geocode/geo'
+AMAP_REVERSE_URL = 'https://restapi.amap.com/v3/geocode/regeo'
+AMAP_TIPS_URL = 'https://restapi.amap.com/v3/assistant/inputtips'
+
+# 内置公共 key：用户不填也能用。两家的额度是共用的，用光了会自动降级，
+# 想稳定就把自己的 key 填进设置里（设置里的 key 优先于这里）。
+DEFAULT_TX_KEY = 'OPZBZ-BHY6V-4HRPJ-5FH6I-JVYRF-BKFB3'
+DEFAULT_AMAP_KEY = '5df4a0dc417c7058d05d47e6b1311f93'
+
 TIMEOUT = 8                    # 秒；地图挂了要及时失败，别拖住签到
 PAGE_MAX = 20                  # 腾讯 place/v1/search 的 page_size 上限
 REVERSE_TTL = 24 * 3600        # 逆地理：同一个坐标一天内结果不会变
@@ -102,6 +112,11 @@ def _masked_log(*secrets):
                 _log_wrapper = None
                 _log_orig = None
                 _log_secrets.clear()
+
+def resolve_keys(key: str = '', amap_key: str = '') -> tuple[str, str]:
+    """用户填的 key 优先，没填就用内置公共 key。"""
+    return (_text(key) or DEFAULT_TX_KEY, _text(amap_key) or DEFAULT_AMAP_KEY)
+
 
 # --------------------------------------------------------------------- 错误文案
 
@@ -245,6 +260,72 @@ def _get(url: str, params: dict) -> tuple[dict | None, str]:
 # --------------------------------------------------------------------- 搜索
 
 
+def _amap_place(item) -> dict | None:
+    """高德一条结果 → {'title','address','lat','lng'}。location 是 'lng,lat'。"""
+    if not isinstance(item, dict):
+        return None
+    name = _text(item.get('name'))
+    addr = _text(item.get('address'))
+    if isinstance(item.get('district'), str) and item.get('district'):
+        addr = (_text(item.get('district')) + addr) if addr else _text(item.get('district'))
+    loc = item.get('location')
+    if isinstance(loc, list):
+        # inputtips 里没有坐标时给的是空数组
+        return None
+    loc = _text(loc)
+    if ',' not in loc:
+        return None
+    lng_s, _, lat_s = loc.partition(',')
+    try:
+        lng = float(lng_s)
+        lat = float(lat_s)
+    except ValueError:
+        return None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+        return None
+    if abs(lat) < 1e-9 and abs(lng) < 1e-9:
+        return None
+    if not name and not addr:
+        return None
+    return {'title': name or addr, 'address': addr, 'lat': lat, 'lng': lng}
+
+
+def _amap_get(url: str, params: dict) -> tuple[dict | None, str]:
+    """高德接口：status 是字符串 '1' 表示成功，错误在 info 里。"""
+    query = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+    full = f'{url}?{query}'
+    try:
+        with _masked_log(_text(params.get('key'))):
+            resp = core.request('GET', full, timeout=TIMEOUT, tag='cxgeo')
+    except OSError:
+        return None, '地图服务连不上，检查网络'
+    except Exception:                # noqa: BLE001
+        return None, '地图服务连不上，检查网络'
+    try:
+        status = int(getattr(resp, 'status', 0) or 0)
+    except (TypeError, ValueError):
+        status = 0
+    body = getattr(resp, 'body', '') or ''
+    if isinstance(body, bytes):
+        body = body.decode('utf-8', 'replace')
+    if status in (0, 28):
+        return None, '地图服务连不上（超时或网络不通）'
+    if status != 200:
+        return None, f'地图服务返回 {status}，稍后再试'
+    if not body.strip():
+        return None, '地图服务没返回内容'
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None, '地图服务返回了看不懂的内容'
+    if not isinstance(data, dict):
+        return None, '地图服务返回了看不懂的内容'
+    if _text(data.get('status')) != '1':
+        info = _text(data.get('info')) or '地图服务报错'
+        return None, f'高德：{info}'
+    return data, ''
+
+
 def _place(item) -> dict | None:
     """一条搜索结果 → {'title','address','lat','lng'}；脏数据返回 None。"""
     if not isinstance(item, dict):
@@ -267,8 +348,8 @@ def _place(item) -> dict | None:
             'lat': lat, 'lng': lng}
 
 
-def search(keyword: str, key: str, *, region: str = '',
-           limit: int = 8) -> tuple[list[dict], str]:
+def search(keyword: str, key: str = '', *, region: str = '',
+           limit: int = 8, amap_key: str = '') -> tuple[list[dict], str]:
     """地名 → 候选点。成功返回 ([{'title','address','lat','lng'}…], '')。
 
     腾讯 place/v1/search 的 boundary 是必填项，所以 region（城市名）不能空：
@@ -276,15 +357,10 @@ def search(keyword: str, key: str, *, region: str = '',
     第二个参数 0 表示只在当前城市里搜、不自动扩大范围。
     """
     keyword = _text(keyword)
-    key = _text(key)
     region = _text(region)
+    tx_key, amap_key = resolve_keys(key, amap_key)
     if not keyword:
         return [], '请输入要搜的地名'
-    if not key:
-        return [], '设置里还没填腾讯地图 key'
-    if not region:
-        # 腾讯地点搜索的 boundary 是必填项，没有城市会回 348「参数错误」
-        return [], '要城市名（腾讯地点搜索必须带 boundary，例如「合肥」）'
 
     try:
         want = int(limit)
@@ -298,42 +374,67 @@ def search(keyword: str, key: str, *, region: str = '',
     if hit is not None and hit[0] >= want:
         return [dict(x) for x in hit[1]][:want], ''
 
-    params = {'keyword': keyword, 'page_size': want, 'key': key,
-              'boundary': f'region({region},0)'}
-    data, err = _get(PLACE_URL, params)
+    errs: list = []
+
+    # 第一路：腾讯。boundary 必填，没有城市就跳过（会回 348）
+    if region:
+        params = {'keyword': keyword, 'page_size': want, 'key': tx_key,
+                  'boundary': f'region({region},0)'}
+        data, err = _get(PLACE_URL, params)
+        if err:
+            errs.append(err)
+        else:
+            raw = data.get('data')
+            items = []
+            if isinstance(raw, list):
+                for item in raw:
+                    row = _place(item)
+                    if row is not None:
+                        items.append(row)
+                    if len(items) >= want:
+                        break
+            if items:
+                _cache_put(ck, (want, tuple(items)))
+                return [dict(x) for x in items], ''
+
+    # 第二路：高德。不需要城市（给了就更准），腾讯挂了或没结果时兜底
+    params = {'keywords': keyword, 'key': amap_key, 'offset': want}
+    if region:
+        params['city'] = region
+        params['citylimit'] = 'false'
+    data, err = _amap_get(AMAP_TIPS_URL, params)
     if err:
-        return [], err
+        errs.append(err)
+    else:
+        raw = data.get('tips')
+        items = []
+        if isinstance(raw, list):
+            for item in raw:
+                row = _amap_place(item)
+                if row is not None:
+                    items.append(row)
+                if len(items) >= want:
+                    break
+        if items:
+            _cache_put(ck, (want, tuple(items)))
+            return [dict(x) for x in items], ''
 
-    raw = data.get('data')
-    if not isinstance(raw, list):
-        return [], '地图服务返回结构不对'
-    items: list = []
-    for item in raw:
-        row = _place(item)
-        if row is not None:
-            items.append(row)
-        if len(items) >= want:
-            break
-    if not items:
-        return [], '没搜到这个地名，换个说法试试'
+    if errs:
+        return [], errs[0]
+    return [], '没搜到这个地名，换个说法试试'
 
-    _cache_put(ck, (want, tuple(items)))
-    return [dict(x) for x in items], ''
-
-def suggest(keyword: str, key: str, *, region: str = '',
-            limit: int = 8) -> tuple[list[dict], str]:
+def suggest(keyword: str, key: str = '', *, region: str = '',
+            limit: int = 8, amap_key: str = '') -> tuple[list[dict], str]:
     """输入联想：边打字边给候选点。
 
     和 search 的差别：腾讯这个接口用 region（城市名）而不是 boundary，
     返回结构一样。它只用来让用户少打几个字，选中后仍然走 search/存地点。
     """
     keyword = _text(keyword)
-    key = _text(key)
     region = _text(region)
+    tx_key, amap_key = resolve_keys(key, amap_key)
     if not keyword:
         return [], '请输入要搜的地名'
-    if not key:
-        return [], '设置里还没填腾讯地图 key'
     # region 可选：腾讯 suggestion 不传就是全国搜，前几条通常已经够准
     try:
         want = int(limit)
@@ -346,40 +447,63 @@ def suggest(keyword: str, key: str, *, region: str = '',
     if hit is not None and hit[0] >= want:
         return [dict(x) for x in hit[1]][:want], ''
 
-    params = {'keyword': keyword, 'page_size': want, 'key': key}
+    errs: list = []
+
+    params = {'keyword': keyword, 'page_size': want, 'key': tx_key}
     if region:
         params['region'] = region
     data, err = _get(SUGGEST_URL, params)
     if err:
-        return [], err
+        errs.append(err)
+    else:
+        raw = data.get('data')
+        items = []
+        if isinstance(raw, list):
+            for item in raw:
+                row = _place(item)
+                if row is not None:
+                    items.append(row)
+                if len(items) >= want:
+                    break
+        if items:
+            _cache_put(ck, (want, tuple(items)))
+            return [dict(x) for x in items], ''
 
-    raw = data.get('data')
-    if not isinstance(raw, list):
-        return [], '地图服务返回结构不对'
-    items: list = []
-    for item in raw:
-        row = _place(item)
-        if row is not None:
-            items.append(row)
-        if len(items) >= want:
-            break
-    if not items:
-        return [], '没有匹配的地点'
+    # 腾讯挂了或没结果：高德输入提示兜底
+    aparams = {'keywords': keyword, 'key': amap_key, 'offset': want}
+    if region:
+        aparams['city'] = region
+    adata, aerr = _amap_get(AMAP_TIPS_URL, aparams)
+    if aerr:
+        errs.append(aerr)
+    else:
+        raw = adata.get('tips')
+        items = []
+        if isinstance(raw, list):
+            for item in raw:
+                row = _amap_place(item)
+                if row is not None:
+                    items.append(row)
+                if len(items) >= want:
+                    break
+        if items:
+            _cache_put(ck, (want, tuple(items)))
+            return [dict(x) for x in items], ''
 
-    _cache_put(ck, (want, tuple(items)))
-    return [dict(x) for x in items], ''
+    if errs:
+        return [], errs[0]
+    return [], '没有匹配的地点'
 
 # --------------------------------------------------------------------- 逆地理
 
 
-def reverse(lat: float, lng: float, key: str) -> tuple[dict, str]:
+def reverse(lat: float, lng: float, key: str = '',
+            amap_key: str = '') -> tuple[dict, str]:
     """坐标 → 地址。成功返回 ({'address': 完整地址, 'short': 推荐短地址}, '')。
 
     缓存键按 6 位小数取：GPS 抖动在第 7 位上，6 位之后当成同一个点，省请求。
     """
-    key = _text(key)
-    if not key:
-        return {}, '设置里还没填腾讯地图 key'
+    tx_key, amap_key = resolve_keys(key, amap_key)
     la = _coord(lat)
     ln = _coord(lng)
     if la is None or ln is None:
@@ -393,30 +517,55 @@ def reverse(lat: float, lng: float, key: str) -> tuple[dict, str]:
     if hit is not None:
         return dict(hit), ''
 
-    data, err = _get(GEO_URL, {'location': where, 'key': key, 'get_poi': 0})
+    errs: list = []
+
+    # 第一路：腾讯（lat,lng）
+    data, err = _get(GEO_URL, {'location': where, 'key': tx_key, 'get_poi': 0})
     if err:
-        return {}, err
+        errs.append(err)
+    else:
+        result = data.get('result')
+        if isinstance(result, dict):
+            full = _text(result.get('address'))
+            short = ''
+            faces = result.get('formatted_addresses')
+            if isinstance(faces, dict):
+                short = _text(faces.get('recommend'))
+            if not short:
+                short = full
+            if not full:
+                full = short
+            if full:
+                row = {'address': full, 'short': short, 'source': 'tx'}
+                _cache_put(ck, row)
+                return dict(row), ''
 
-    result = data.get('result')
-    if not isinstance(result, dict):
-        return {}, '地图服务返回结构不对'
-    full = _text(result.get('address'))
-    short = ''
-    faces = result.get('formatted_addresses')
-    if isinstance(faces, dict):
-        short = _text(faces.get('recommend'))
-    # recommend 是「推荐短地址」，address 是标准完整地址；缺哪个都拿另一个补，
-    # 签到提交的地址描述不能是空串。
-    if not short:
-        short = full
-    if not full:
-        full = short
-    if not full:
-        return {}, '地图没给出地址描述'
+    # 第二路：高德（lng,lat，顺序和腾讯相反）
+    amap_loc = f'{ln:.6f},{la:.6f}'
+    adata, aerr = _amap_get(AMAP_REVERSE_URL,
+                            {'location': amap_loc, 'key': amap_key})
+    if aerr:
+        errs.append(aerr)
+    else:
+        rg = adata.get('regeocode')
+        if isinstance(rg, dict):
+            full = _text(rg.get('formatted_address'))
+            comp = rg.get('addressComponent')
+            short = ''
+            if isinstance(comp, dict):
+                short = _text(comp.get('street')) or _text(comp.get('township'))
+            if not full:
+                full = short
+            if not short:
+                short = full
+            if full:
+                row = {'address': full, 'short': short, 'source': 'amap'}
+                _cache_put(ck, row)
+                return dict(row), ''
 
-    row = {'address': full, 'short': short}
-    _cache_put(ck, row)
-    return dict(row), ''
+    if errs:
+        return {}, errs[0]
+    return {}, '地图没给出地址描述'
 
 # --------------------------------------------------------------------- 距离
 

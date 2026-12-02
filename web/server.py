@@ -133,6 +133,8 @@ DEFAULT_SETTINGS = {
             'secondaryId': '',
             # 定位点离主地点超过多少公里就切次地点
             'placeSwitchKm': 10.0,
+            # 扫描时是否连未激活课程一起扫；关掉刷新更快，但可能漏签到
+            'scanInactive': True,
             'extraCourses': [],
             # 自动刷新签到信息：程序开着时定时扫一遍（两端都支持）
             'autoScan': True,
@@ -309,6 +311,8 @@ def read_settings() -> dict:
             for k in ('mapKey', 'mapCity', 'primaryId', 'secondaryId'):
                 if isinstance(cx.get(k), str):
                     blob['cx'][k] = cx[k].strip()[:120]
+            if isinstance(cx.get('scanInactive'), bool):
+                blob['cx']['scanInactive'] = cx['scanInactive']
             if cx.get('placeSwitchKm') is not None:
                 blob['cx']['placeSwitchKm'] = _clamp(cx.get('placeSwitchKm'), 1, 200)
     # 旧配置只有一组 location：迁移成一条地点档案，多地点从第一版起就有内容
@@ -453,6 +457,8 @@ def write_settings(patch: dict) -> dict:
         for k in ('mapKey', 'mapCity', 'primaryId', 'secondaryId'):
             if isinstance(cx.get(k), str):
                 cfg['cx'][k] = cx[k].strip()[:120]
+        if isinstance(cx.get('scanInactive'), bool):
+            cfg['cx']['scanInactive'] = cx['scanInactive']
         if cx.get('placeSwitchKm') is not None:
             cfg['cx']['placeSwitchKm'] = _clamp(cx.get('placeSwitchKm'), 1, 200)
         mem = cx.get('locationMemory')
@@ -1184,6 +1190,7 @@ class CxState:
         self.signer.probe_warn_km = float(cx_cfg.get('probeWarnKm') or 5.0)
         self.signer.map_key = str(cx_cfg.get('mapKey') or '')
         self.signer.place_switch_km = float(cx_cfg.get('placeSwitchKm') or 10.0)
+        self.signer.scan_inactive = bool(cx_cfg.get('scanInactive', True))
         by_id = {x['id']: x for x in (cx_cfg.get('locations') or [])}
         self.signer.primary_location = dict(by_id.get(cx_cfg.get('primaryId')) or {})
         self.signer.secondary_location = dict(by_id.get(cx_cfg.get('secondaryId')) or {})
@@ -1193,12 +1200,12 @@ class CxState:
         self.signer.extra_courses = list(
             read_settings()['cx']['extraCourses'] or [])
 
-    def scan(self, force: bool = True) -> dict:
+    def scan(self, force: bool = True, fast: bool = False) -> dict:
         with self.lock:
             try:
                 self.sync_location()
                 self.sync_extra_courses()
-                data = self.signer.scan(force=force)
+                data = self.signer.scan(force=force, fast=fast)
                 self.last_scan = time.time()
                 self.error = '' if data.get('ok') else str(data.get('error') or '')
                 if data.get('ok') and 'AUTOSIGN' in globals():
@@ -1466,9 +1473,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'ok': False, 'error': '要关键词'})
                 return
             key = str(read_settings()['cx'].get('mapKey') or '')
-            if not key:
-                self._json({'ok': False, 'error': '先到设置里填腾讯地图 key'})
-                return
             try:
                 import cxgeo
                 items, err = cxgeo.search(kw, key, region=city)
@@ -1499,7 +1503,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == '/api/cx/scan':
             # 只读地扫一遍课程活动。放 GET 是因为它不改服务端状态。
-            self._json(CX.scan(force=(one('force') != '0')))
+            # fast=1：先返回已激活课程的结果，未激活的放后台补扫。
+            self._json(CX.scan(force=(one('force') != '0'),
+                               fast=(one('fast') == '1')))
             return
 
         self._json({'error': 'unknown endpoint'}, 404)
@@ -1666,8 +1672,10 @@ class Handler(BaseHTTPRequestHandler):
                     photo_path=photo_tmp or str(body.get('photo') or ''),
                     face_path=face_tmp,
                     with_face=bool(body.get('face') or face_tmp),
-                    # 三角定位会连发好几条签到记录，默认关；用户点「自动定位」才传 true
-                    probe=body.get('probe') is not False,   # 没传就是自动探测
+                    # 默认自动探测；只有弹层里手填坐标那次显式传 probe=false
+                    probe=body.get('probe') is not False,
+                    # 用户手动点的签到：永远允许探测，不受自动路径的冷却限制
+                    trigger='manual',
                 )
             except Exception as e:                   # noqa: BLE001
                 self._json({'ok': False, 'error': friendly_error(e)})
@@ -2333,8 +2341,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/diag/text':
             # 不落盘，直接把报告给页面：安卓上 Android/data 不好找，
             # 显示出来让用户复制更实际。
+            raw_sec = one('sections')
+            sections = [x for x in raw_sec.split(',') if x] if raw_sec else None
             try:
-                text = diag.build_report(HERE)
+                text = diag.build_report(HERE, sections=sections)
                 self._json({'ok': True, 'text': text,
                             'bytes': len(text.encode('utf-8'))})
             except Exception as e:                   # noqa: BLE001
