@@ -2399,7 +2399,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/diag/text':
             # 不落盘，直接把报告给页面：安卓上 Android/data 不好找，
             # 显示出来让用户复制更实际。
-            raw_sec = one('sections')
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            raw_sec = (qs.get('sections') or [''])[0]
             sections = [x for x in raw_sec.split(',') if x] if raw_sec else None
             try:
                 text = diag.build_report(HERE, sections=sections)
