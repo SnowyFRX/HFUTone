@@ -1,6 +1,6 @@
 {
-  "version": "1.6.4",
-  "code": 39,
-  "notes": "应用内多镜像一键更新与更新日志展示、全站暖纸面 UI 精修、位置签到与扫描提速、事件落盘与桌面系统通知",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v1.6.4"
+  "version": "1.6.5",
+  "code": 40,
+  "notes": "新增签到战报与成就徽章、电子木鱼反馈音效、早八黄历与真实课表下课进度条，重排设置页并修复安卓相册保存与 locationText 优先",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v1.6.5"
 }
