@@ -1488,6 +1488,12 @@
   }
   window.addEventListener('online', reportOnlineState);
   window.addEventListener('offline', reportOnlineState);
+  window.addEventListener('focus', reportOnlineState);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) { reportOnlineState(); }
+  });
+  // 安卓 WebView 切网时 online 事件经常不触发，定时补报一次兜底
+  setInterval(reportOnlineState, 30000);
 
   window.refreshAutoSignState = refreshAutoSignState;
   window.HFUTLivePpt = { openSettings: openSettings, poll: poll };

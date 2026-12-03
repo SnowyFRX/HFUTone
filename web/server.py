@@ -1505,10 +1505,34 @@ def _on_backend_im_activities(items: list[dict], realtime: bool) -> None:
 _POWER_STATE = {'foreground': True, 'online': True}
 
 
+_LAST_NET_PROBE = 0.0
+
+
+def _probe_network() -> bool:
+    """轻量探测外网；只用于纠正前端漏报的联网状态。"""
+    try:
+        with socket.create_connection(('www.baidu.com', 443), timeout=2.0):
+            return True
+    except OSError:
+        return False
+
+
 def _cx_im_should_connect() -> tuple[bool, str]:
     """根据网络、深夜休眠、前后台与自动签到开关决定是否维持环信长连接。"""
+    global _LAST_NET_PROBE
     if not _POWER_STATE.get('online', True):
-        return False, '等待网络恢复'
+        # 安卓 WebView 切网时 online 事件可能不触发，前端会一直报 offline。
+        # 每 30 秒自己探一次外网，通了就恢复，不把长连接永久卡在 paused。
+        now = time.time()
+        if now - _LAST_NET_PROBE >= 30.0:
+            _LAST_NET_PROBE = now
+            if _probe_network():
+                _POWER_STATE['online'] = True
+                yktcore.log('[后端IM] 前端漏报网络恢复，主动探测成功，恢复连接')
+            else:
+                return False, '等待网络恢复'
+        else:
+            return False, '等待网络恢复'
     cfg = read_settings()
     if 'AUTOSIGN' in globals() and AUTOSIGN.is_sleeping(cfg):
         return False, '夜间休眠（07:00 恢复）'
@@ -1535,11 +1559,15 @@ def _on_autosign_location_used(item: dict, used_loc: dict) -> None:
 
 
 def _set_power_state(foreground=None, online=None) -> dict:
+    global _LAST_NET_PROBE
     prev_fg = bool(_POWER_STATE['foreground'])
     if isinstance(foreground, bool):
         _POWER_STATE['foreground'] = foreground
     if isinstance(online, bool):
         _POWER_STATE['online'] = online
+        if not online:
+            # 刚报断网时先给 30 秒宽限，别被主动探测立刻改回在线
+            _LAST_NET_PROBE = time.time()
     try:
         CX_IM.notify_policy_changed()
     except Exception:                                  # noqa: BLE001
