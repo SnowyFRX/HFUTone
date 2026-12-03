@@ -7,6 +7,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -204,7 +205,8 @@ check(any(e.get('refId') == 'a99' and e.get('status') == 'signed' for e in evs2)
 
 print('--- 5. 自动签到写入课程位置记忆 + 按课程延迟/手动策略 + 深夜休眠 ---')
 saved_locs = []
-fake_now = [1733076000.0]  # 2024-12-02 02:00:00 CST (in night sleep window)
+# 用本地时区构造凌晨 02:00，避免 GitHub Actions (UTC) 与本地 (CST) 时区不同导致误判
+fake_now = [time.mktime((2024, 12, 2, 2, 0, 0, 0, 0, -1))]
 
 
 class DummyCx:
