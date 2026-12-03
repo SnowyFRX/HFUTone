@@ -93,6 +93,15 @@ python tools/namecheck.py
 
 - **提交、推送、移动 tag 之前必须先问过用户**，得到明确同意再执行。不要自己
   commit / push / `git tag -f`。
-- **提交信息一律只写两个字：`改动`**。不要标题、不要正文、不要版本号、不要前缀。
+- **提交信息一律统一写四个字：`优化改动`**。不要标题、不要正文、不要版本号、不要前缀。
 - 入库前确认没有 `.config/`（含 cookie、登录日志）、`dist/`、`vendor/ffmpeg/`。
-- 常用：`git add -A && git commit -m "..."`，不要 `--amend` 已经推送过的提交。
+- 常用：`git add -A && git commit -m "优化改动"`，不要 `--amend` 已经推送过的提交。
+
+## 教务与 CI 实测避坑
+
+- **测试时间必须时区无关**：`tests/` 中涉及本地时间窗（如深夜休眠 23:30–07:00）的断言必须用 `time.mktime(...)` 按本地时区构造，禁止写死 CST 时间戳（GitHub Actions 为 UTC，直接写死会导致 CI 红）。
+- **HFUT eams5 教务实测结论**：
+  - `POST /ws/schedule-table/datum` 必须提交对象 `{"lessonIds": [...], "studentId": ..., "weekIndex": ""}`，不能只传裸数组（会 500）。
+  - 节次定位以真实 `startTime / endTime` 为准，不要直接信任 eams5 返回的 `startUnit`（实测多门课恒为 `1`）。
+  - 直连换 ticket 必须用干净 Cookie 罐隔离 `cas.hfut.edu.cn`，并保留 `jxglstu.hfut.edu.cn` 全部 Cookie（含 `SESSION` 与负载均衡粘性 `SRVID`）。
+  - 本校教务处（`jwc.hfut.edu.cn`）通知列表结构为 `<a class="l3-news--item">`，日期拆在 `.l3-news--month` 与 `.l3-news--day`。
