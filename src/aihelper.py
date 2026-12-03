@@ -1,0 +1,870 @@
+"""aihelper.py —— 纯标准库多协议 AI 随堂题辅助解析模块（零第三方依赖）。
+
+支持用户自带 API Key（BYOK）与多种主流接口协议：
+- openai            : OpenAI Chat Completions 兼容（DeepSeek / 通义千问 / 智谱 / 硅基流动 / OpenAI / Ollama / 中转站）
+- anthropic         : Anthropic Messages API（Claude 官方与兼容中转站）
+- gemini            : Google Gemini REST API（Google AI Studio 与兼容中转站）
+- openai-responses  : OpenAI Responses API（/v1/responses）
+
+仅提供审题思路与推荐选项供用户人工参考，不执行任何自动提交。
+"""
+from __future__ import annotations
+
+import base64
+import json
+import re
+import time
+import urllib.error
+import urllib.request
+
+import aicache
+
+PROTOCOLS = {
+    'openai': 'OpenAI Chat 兼容 (/chat/completions)',
+    'anthropic': 'Anthropic Messages (/messages)',
+    'gemini': 'Google Gemini (:generateContent)',
+    'openai-responses': 'OpenAI Responses (/responses)',
+}
+
+PRESETS = {
+    'deepseek': {
+        'label': 'DeepSeek',
+        'protocol': 'openai',
+        'baseUrl': 'https://api.deepseek.com/v1',
+        'model': 'deepseek-chat',
+    },
+    'qwen': {
+        'label': '通义千问 (DashScope)',
+        'protocol': 'openai',
+        'baseUrl': 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+        'model': 'qwen-plus',
+    },
+    'zhipu': {
+        'label': '智谱 GLM',
+        'protocol': 'openai',
+        'baseUrl': 'https://open.bigmodel.cn/api/paas/v4',
+        'model': 'glm-4-flash',
+    },
+    'siliconflow': {
+        'label': '硅基流动 (SiliconFlow)',
+        'protocol': 'openai',
+        'baseUrl': 'https://api.siliconflow.cn/v1',
+        'model': 'Qwen/Qwen2.5-7B-Instruct',
+    },
+    'openai': {
+        'label': 'OpenAI',
+        'protocol': 'openai',
+        'baseUrl': 'https://api.openai.com/v1',
+        'model': 'gpt-4o-mini',
+    },
+    'anthropic': {
+        'label': 'Anthropic Claude',
+        'protocol': 'anthropic',
+        'baseUrl': 'https://api.anthropic.com/v1',
+        'model': 'claude-3-5-haiku-latest',
+    },
+    'gemini': {
+        'label': 'Google Gemini',
+        'protocol': 'gemini',
+        'baseUrl': 'https://generativelanguage.googleapis.com/v1beta',
+        'model': 'gemini-2.5-flash',
+    },
+    'custom': {
+        'label': '自定义接口',
+        'protocol': 'openai',
+        'baseUrl': '',
+        'model': '',
+    },
+}
+
+SYSTEM_PROMPT = (
+    '你是一位严谨的大学课程助教。请根据学生提供的随堂题题干、选项或课件图片，'
+    '快速给出准确的参考答案和 2~4 句精炼解析。'
+    '请严格按如下格式回复：\n'
+    '推荐答案：<如 A、AB、正确，或简短填空/要点>\n'
+    '解析：<简洁明了的推理过程，不超过 120 字>'
+)
+
+# 按题型补充约束：让同一套 SYSTEM_PROMPT 在不同题型下给出可用的答案形态。
+TYPE_PROMPTS = {
+    '单选': '这是单选题：只有一个正确选项，推荐答案只给一个选项字母。',
+    '多选': '这是多选题：可能有多个正确选项，推荐答案给出全部正确字母，用英文逗号分隔。',
+    '判断': '这是判断题：推荐答案只写「正确」或「错误」。',
+    '填空': '这是填空题：多个空按顺序用逗号分隔给出，不要写无关解释。',
+    '主观': '这是主观题：用 1~3 个核心要点作答，简明扼要。',
+}
+
+
+def build_system_prompt(type_name: str = '') -> str:
+    """按题型在基础 SYSTEM_PROMPT 后追加一条约束。"""
+    base = SYSTEM_PROMPT
+    t = str(type_name or '').strip()
+    if not t:
+        return base
+    for key, hint in TYPE_PROMPTS.items():
+        if key in t:
+            return base + '\n' + hint
+    return base
+
+
+def normalize_protocol(proto: str | None) -> str:
+    p = str(proto or 'openai').strip().lower()
+    return p if p in PROTOCOLS else 'openai'
+
+
+def _endpoint(base_url: str, protocol: str = 'openai', model: str = '',
+              stream: bool = False) -> str:
+    b = (base_url or '').strip().rstrip('/')
+    if not b:
+        return ''
+    proto = normalize_protocol(protocol)
+    if proto == 'anthropic':
+        if b.endswith('/messages'):
+            return b
+        return b + '/messages'
+    if proto == 'openai-responses':
+        if b.endswith('/responses'):
+            return b
+        return b + '/responses'
+    if proto == 'gemini':
+        action = 'streamGenerateContent?alt=sse' if stream else 'generateContent'
+        # baseUrl 已写到具体动作为止时，按 stream 与否替换动作，别把流式请求发到非流式端点
+        if ':streamGenerateContent' in b:
+            return b if stream else b.replace(':streamGenerateContent?alt=sse', ':generateContent')
+        if ':generateContent' in b:
+            return b.replace(':generateContent', ':' + action) if stream else b
+        m = (model or '').strip()
+        if not m:
+            return ''
+        if m.startswith('models/'):
+            m = m[len('models/'):]
+        if b.endswith('/models'):
+            return f'{b}/{m}:{action}'
+        return f'{b}/models/{m}:{action}'
+    # 默认 openai chat completions
+    if b.endswith('/chat/completions'):
+        return b
+    return b + '/chat/completions'
+
+
+def _auth_headers(api_key: str, protocol: str) -> dict[str, str]:
+    proto = normalize_protocol(protocol)
+    headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'User-Agent': 'HFUTone/2.1',
+    }
+    if proto == 'anthropic':
+        headers['anthropic-version'] = '2023-06-01'
+        if api_key:
+            headers['x-api-key'] = api_key
+    elif proto == 'gemini':
+        if api_key:
+            headers['x-goog-api-key'] = api_key
+    else:
+        if api_key:
+            headers['Authorization'] = f'Bearer {api_key}'
+    return headers
+
+
+def _post_json(url: str, api_key: str, payload: dict,
+               timeout: int = 30, protocol: str = 'openai') -> tuple[int, dict, str]:
+    data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    headers = _auth_headers(api_key, protocol)
+    req = urllib.request.Request(url, data=data, headers=headers, method='POST')
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode('utf-8', 'replace')
+            return resp.status, json.loads(raw), ''
+    except urllib.error.HTTPError as e:
+        return e.code, {}, _http_error_message(e)
+    except Exception as e:
+        return 0, {}, f'连接失败：{e}'
+
+
+# ---------------------------------------------------------------- 错误分类与重试
+ERROR_HINTS = {
+    'auth': 'API Key 无效或未授权：检查 Key 是否正确、是否过期。',
+    'rate_limit': '请求被限流或额度不足：稍后重试，或更换 Key。',
+    'not_found': '接口或模型不存在：检查 Base URL，并点「拉取模型」重新选择。',
+    'bad_request': '请求被拒绝：检查模型名称、参数或图片格式。',
+    'context_length': '输入超出模型上下文长度：已自动截断，可直接重试。',
+    'vision_unsupported': '当前模型不支持识图：请换用视觉模型，或改用文字题干。',
+    'server': '服务端错误：稍后重试。',
+    'network': '网络连接失败：检查网络、代理或 Base URL。',
+    'timeout': '请求超时：稍后重试。',
+    'config': 'AI 接口尚未配置完整：请先在设置里填写 Base URL、模型与 Key。',
+}
+RETRYABLE_KINDS = {'rate_limit', 'server', 'network', 'timeout', 'context_length'}
+
+
+def classify_error(code: int, msg: str = '') -> str:
+    """把 HTTP 状态与错误文本归成可指导用户处理的一类。"""
+    m = str(msg or '').lower()
+    if code in (401, 403):
+        return 'auth'
+    if code == 429:
+        return 'rate_limit'
+    if code in (404, 405):
+        return 'not_found'
+    if 500 <= code < 600:
+        return 'server'
+    if code == 0:
+        return 'timeout' if ('timed out' in m or 'timeout' in m or '超时' in m) else 'network'
+    if code == 400:
+        if any(w in m for w in ('image', 'vision', 'visual', 'multimodal', '图片', '识图', 'image_url')):
+            return 'vision_unsupported'
+        if any(w in m for w in ('context', 'too long', 'maximum', 'token', 'length', 'too large', '超长')):
+            return 'context_length'
+        return 'bad_request'
+    return 'bad_request'
+
+
+def error_result(kind: str, error: str, **extra) -> dict:
+    d = {
+        'ok': False,
+        'error': error,
+        'kind': kind,
+        'hint': ERROR_HINTS.get(kind, ''),
+        'retryable': kind in RETRYABLE_KINDS,
+    }
+    d.update(extra)
+    return d
+
+
+def _call_post_retry(post_fn, url: str, key: str, payload: dict, timeout: int,
+                     protocol: str, retries: int = 1):
+    """429 / 5xx 退避重试一次；其它错误立即返回。"""
+    code, body, err = _call_post(post_fn, url, key, payload, timeout, protocol)
+    if retries > 0 and (code == 429 or 500 <= code < 600):
+        time.sleep(0.8)
+        return _call_post(post_fn, url, key, payload, timeout, protocol)
+    return code, body, err
+
+
+def _http_error_message(e: urllib.error.HTTPError) -> str:
+    raw = ''
+    try:
+        raw = e.read().decode('utf-8', 'replace')
+    except Exception:                                # noqa: BLE001
+        pass
+    msg = f'HTTP {e.code}'
+    try:
+        err_obj = json.loads(raw)
+        err_inner = err_obj.get('error')
+        em = (err_inner.get('message') if isinstance(err_inner, dict) else err_inner) or err_obj.get('message')
+        if em:
+            msg = f'HTTP {e.code}：{str(em)[:160]}'
+    except ValueError:
+        if raw:
+            msg = f'HTTP {e.code}：{raw[:120]}'
+    return msg
+
+
+def _post_stream(url: str, api_key: str, payload: dict,
+                 timeout: int = 90, protocol: str = 'openai'):
+    """发起流式请求，返回 (status, response_or_None, error)。
+
+    response 由调用方负责 close；读取时按行取 SSE 事件。
+    """
+    data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    headers = _auth_headers(api_key, protocol)
+    headers['Accept'] = 'text/event-stream'
+    req = urllib.request.Request(url, data=data, headers=headers, method='POST')
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+        return resp.status, resp, ''
+    except urllib.error.HTTPError as e:
+        return e.code, None, _http_error_message(e)
+    except Exception as e:                           # noqa: BLE001
+        return 0, None, f'连接失败：{e}'
+
+
+def _iter_sse(resp):
+    """逐事件产出 SSE 的 data 字段（多行 data 以换行拼接）。"""
+    buf: list[str] = []
+    while True:
+        line = resp.readline()
+        if not line:
+            break
+        s = line.decode('utf-8', 'replace').rstrip('\r\n')
+        if not s:
+            if buf:
+                yield '\n'.join(buf)
+                buf = []
+            continue
+        if s.startswith('data:'):
+            buf.append(s[5:].lstrip())
+        # event: / id: / 注释行忽略
+    if buf:
+        yield '\n'.join(buf)
+
+
+def _delta_from_event(protocol: str, data: str) -> str:
+    """从一条 SSE 事件里取出增量文本。"""
+    if not data or data.strip() == '[DONE]':
+        return ''
+    try:
+        obj = json.loads(data)
+    except ValueError:
+        return ''
+    if not isinstance(obj, dict):
+        return ''
+    proto = normalize_protocol(protocol)
+    if proto == 'anthropic':
+        if obj.get('type') == 'content_block_delta':
+            return str(((obj.get('delta') or {}).get('text')) or '')
+        return ''
+    if proto == 'gemini':
+        cands = obj.get('candidates') or []
+        if cands and isinstance(cands[0], dict):
+            parts = ((cands[0].get('content') or {}).get('parts')) or []
+            return ''.join(str(p.get('text') or '') for p in parts if isinstance(p, dict))
+        return ''
+    if proto == 'openai-responses':
+        if obj.get('type') == 'response.output_text.delta':
+            return str(obj.get('delta') or '')
+        return ''
+    # 默认 openai chat completions
+    choices = obj.get('choices') or []
+    if choices and isinstance(choices[0], dict):
+        return str(((choices[0].get('delta') or {}).get('content')) or '')
+    return ''
+
+
+def _build_payload(protocol: str, *, model: str, system_prompt: str,
+                   prompt_text: str, image_bytes: bytes | None = None,
+                   image_mime: str = 'image/jpeg',
+                   max_tokens: int = 360, temperature: float = 0.2,
+                   stream: bool = False) -> dict:
+    proto = normalize_protocol(protocol)
+    b64 = base64.b64encode(image_bytes).decode('ascii') if image_bytes else ''
+
+    if proto == 'anthropic':
+        if b64:
+            content: str | list = [
+                {'type': 'image', 'source': {'type': 'base64', 'media_type': image_mime, 'data': b64}},
+                {'type': 'text', 'text': prompt_text},
+            ]
+        else:
+            content = prompt_text
+        payload: dict = {
+            'model': model,
+            'max_tokens': max_tokens,
+            'temperature': temperature,
+            'messages': [{'role': 'user', 'content': content}],
+        }
+        if system_prompt:
+            payload['system'] = system_prompt
+        if stream:
+            payload['stream'] = True
+        return payload
+
+    if proto == 'gemini':
+        parts: list[dict] = [{'text': prompt_text}]
+        if b64:
+            parts.append({'inlineData': {'mimeType': image_mime, 'data': b64}})
+        payload = {
+            'contents': [{'role': 'user', 'parts': parts}],
+            'generationConfig': {
+                'maxOutputTokens': max_tokens,
+                'temperature': temperature,
+            },
+        }
+        if system_prompt:
+            payload['systemInstruction'] = {'parts': [{'text': system_prompt}]}
+        return payload
+
+    if proto == 'openai-responses':
+        if b64:
+            inp: str | list = [{
+                'role': 'user',
+                'content': [
+                    {'type': 'input_text', 'text': prompt_text},
+                    {'type': 'input_image', 'image_url': f'data:{image_mime};base64,{b64}'},
+                ],
+            }]
+        else:
+            inp = prompt_text
+        payload = {
+            'model': model,
+            'input': inp,
+            'max_output_tokens': max_tokens,
+        }
+        if system_prompt:
+            payload['instructions'] = system_prompt
+        if stream:
+            payload['stream'] = True
+        return payload
+
+    # 默认 openai chat completions
+    if b64:
+        user_content: str | list = [
+            {'type': 'text', 'text': prompt_text},
+            {'type': 'image_url', 'image_url': {'url': f'data:{image_mime};base64,{b64}'}},
+        ]
+    else:
+        user_content = prompt_text
+    msgs = []
+    if system_prompt:
+        msgs.append({'role': 'system', 'content': system_prompt})
+    msgs.append({'role': 'user', 'content': user_content})
+    payload = {
+        'model': model,
+        'messages': msgs,
+        'max_tokens': max_tokens,
+        'temperature': temperature,
+    }
+    if stream:
+        payload['stream'] = True
+    return payload
+
+
+def _extract_reply(protocol: str, resp: dict) -> str:
+    if not isinstance(resp, dict):
+        return ''
+    proto = normalize_protocol(protocol)
+    if proto == 'anthropic':
+        blocks = resp.get('content') or []
+        texts = [
+            str(b.get('text') or '')
+            for b in blocks
+            if isinstance(b, dict) and b.get('type') == 'text'
+        ]
+        return '\n'.join(t for t in texts if t).strip()
+
+    if proto == 'gemini':
+        cands = resp.get('candidates') or []
+        if cands and isinstance(cands[0], dict):
+            parts = ((cands[0].get('content') or {}).get('parts')) or []
+            texts = [str(p.get('text') or '') for p in parts if isinstance(p, dict) and p.get('text')]
+            return '\n'.join(texts).strip()
+        return ''
+
+    if proto == 'openai-responses':
+        ot = resp.get('output_text')
+        if isinstance(ot, str) and ot.strip():
+            return ot.strip()
+        texts = []
+        for item in resp.get('output') or []:
+            if not isinstance(item, dict):
+                continue
+            for c in item.get('content') or []:
+                if isinstance(c, dict) and c.get('text'):
+                    texts.append(str(c['text']))
+        return '\n'.join(texts).strip()
+
+    # 默认 openai chat completions
+    choices = resp.get('choices') or []
+    if choices and isinstance(choices[0], dict):
+        msg = choices[0].get('message') or {}
+        c = msg.get('content')
+        if isinstance(c, list):
+            parts = [str(x.get('text') or '') for x in c if isinstance(x, dict) and x.get('text')]
+            return '\n'.join(parts).strip()
+        if c:
+            return str(c).strip()
+        rc = msg.get('reasoning_content')
+        if rc:
+            return str(rc).strip()
+    return ''
+
+
+def _call_post(post_fn, url: str, key: str, payload: dict, timeout: int, protocol: str):
+    """兼容仅接收 4 参数的旧测试 stub 与接收 protocol 的新实现。"""
+    try:
+        return post_fn(url, key, payload, timeout=timeout, protocol=protocol)
+    except TypeError:
+        return post_fn(url, key, payload, timeout=timeout)
+
+
+def _norm_letters(raw: str) -> str:
+    """把 "a、c d" 这类选项串归成 "A,C,D"。"""
+    m = re.match(r'^[A-Ha-h](?:[,，、\s]*[A-Ha-h])*', str(raw or '').strip())
+    if not m:
+        return ''
+    return re.sub(r'[\s,，、]+', ',', m.group(0).upper())
+
+
+def extract_answer_and_reason(text: str) -> tuple[str, str]:
+    """从模型回复中提取「推荐答案」与「解析」。
+
+    模型不严格按格式输出时做宽松兜底：单独一行的字母、应选/正确选项、
+    判断题的「正确/错误」都能认；解析缺失时把答案行之外的正文当解析。
+    """
+    s = (text or '').strip()
+    if not s:
+        return '', ''
+    suggested = ''
+    reason = s
+    m = re.search(r'(?:推荐答案|参考答案|正确答案|答案)\s*[:：]?\s*([^\n\r]+)', s)
+    if m:
+        suggested = _norm_letters(m.group(1).strip().strip('*`[]()（） '))
+    if not suggested:
+        m2 = re.search(r'(?m)^\s*([A-Ha-h](?:[,，、\s]*[A-Ha-h])*)\s*$', s)
+        if m2:
+            suggested = _norm_letters(m2.group(1))
+    if not suggested:
+        m3 = re.search(r'(?:应选|正确选项|选择|选)\s*[:：]?\s*([A-Ha-h](?:[,，、\s]*[A-Ha-h])*)', s)
+        if m3:
+            suggested = _norm_letters(m3.group(1))
+    if not suggested:
+        mj = re.search(r'(?:答案|结论)\s*[:：]?\s*(正确|错误|对|错|√|×|true|false)', s, re.I)
+        if mj:
+            word = mj.group(1)
+            suggested = {'对': '正确', '√': '正确', '错': '错误', '×': '错误'}.get(
+                word, word.upper() if word.isascii() else word)
+    if not suggested:
+        # 判断题只回一个词的情况（模型常见输出）
+        bare = s.strip().strip('。.!！ ')
+        if bare in ('正确', '错误', '对', '错', '√', '×', 'True', 'False', 'true', 'false'):
+            suggested = {'对': '正确', '√': '正确', '错': '错误', '×': '错误'}.get(bare, bare)
+    m_exp = re.search(r'(?:解析|理由|分析)\s*[:：]\s*([\s\S]+)', s)
+    if m_exp:
+        reason = m_exp.group(1).strip()
+    elif suggested:
+        cleaned = re.sub(
+            r'^.*?(?:推荐答案|参考答案|正确答案|答案|应选|正确选项)\s*[:：]?[^\n\r]*[\r\n]*',
+            '', s, count=1).strip()
+        if cleaned:
+            reason = cleaned
+    return suggested, reason
+
+
+def _models_endpoint(base_url: str, protocol: str = 'openai') -> str:
+    b = (base_url or '').strip().rstrip('/')
+    if not b:
+        return ''
+    for suffix in ('/chat/completions', '/messages', '/responses'):
+        if b.endswith(suffix):
+            b = b[:-len(suffix)].rstrip('/')
+            break
+    if ':generateContent' in b:
+        b = b.split('/models/', 1)[0].rstrip('/')
+    if b.endswith('/models'):
+        return b
+    return b + '/models'
+
+
+def _get_json(url: str, api_key: str, timeout: int = 20, protocol: str = 'openai') -> tuple[int, dict, str]:
+    headers = _auth_headers(api_key, protocol)
+    headers.pop('Content-Type', None)
+    req = urllib.request.Request(url, headers=headers, method='GET')
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode('utf-8', 'replace')
+            return resp.status, json.loads(raw), ''
+    except urllib.error.HTTPError as e:
+        return e.code, {}, _http_error_message(e)
+    except Exception as e:
+        return 0, {}, f'连接失败：{e}'
+
+
+def list_models(cfg: dict, get_fn=_get_json) -> dict:
+    """拉取当前接口可用的模型列表（支持 OpenAI / Anthropic / Gemini / Responses）。"""
+    proto = normalize_protocol((cfg or {}).get('protocol'))
+    base = str((cfg or {}).get('baseUrl') or '').strip()
+    key = str((cfg or {}).get('apiKey') or '').strip()
+    url = _models_endpoint(base, proto)
+    if not url:
+        return error_result('config', '请先填写 API Base URL')
+    if not key and 'localhost' not in url and '127.0.0.1' not in url:
+        return error_result('config', '请先填写 API Key')
+    code, body, err = get_fn(url, key, timeout=20, protocol=proto)
+    if err or code != 200:
+        msg = err or f'拉取模型失败（HTTP {code}）'
+        return error_result(classify_error(code, msg), msg)
+
+    ids: list[str] = []
+    if proto == 'gemini':
+        for m in body.get('models') or []:
+            if not isinstance(m, dict):
+                continue
+            methods = m.get('supportedGenerationMethods')
+            if isinstance(methods, list) and methods and 'generateContent' not in methods:
+                continue
+            name = str(m.get('name') or '').strip()
+            if name.startswith('models/'):
+                name = name[len('models/'):]
+            if name:
+                ids.append(name)
+    else:
+        for item in body.get('data') or body.get('models') or []:
+            if isinstance(item, dict):
+                mid = str(item.get('id') or item.get('name') or '').strip()
+                if mid:
+                    ids.append(mid)
+            elif isinstance(item, str) and item.strip():
+                ids.append(item.strip())
+
+    seen = set()
+    uniq = []
+    for mid in sorted(ids):
+        if mid not in seen:
+            seen.add(mid)
+            uniq.append(mid)
+    if not uniq:
+        return error_result('not_found', '接口未返回模型列表，请手动输入模型名称')
+    return {'ok': True, 'models': uniq, 'count': len(uniq), 'protocol': proto}
+
+
+def test_connection(cfg: dict, post_fn=_post_json) -> dict:
+    """用最小 token 请求测试 AI 接口连通性。"""
+    proto = normalize_protocol((cfg or {}).get('protocol'))
+    base = str((cfg or {}).get('baseUrl') or '').strip()
+    model = str((cfg or {}).get('model') or '').strip()
+    key = str((cfg or {}).get('apiKey') or '').strip()
+    url = _endpoint(base, proto, model)
+    if not url or not model:
+        return error_result('config', '请先填写 API Base URL 与模型名称')
+    if not key and 'localhost' not in url and '127.0.0.1' not in url:
+        return error_result('config', '请先填写 API Key')
+    payload = _build_payload(
+        proto,
+        model=model,
+        system_prompt='',
+        prompt_text='只回复两个字：正常',
+        max_tokens=64,
+        temperature=0,
+    )
+    code, body, err = _call_post_retry(post_fn, url, key, payload, timeout=15, protocol=proto)
+    if err or code != 200:
+        msg = err or f'接口返回 HTTP {code}'
+        return error_result(classify_error(code, msg), msg, model=model, protocol=proto)
+    reply = _extract_reply(proto, body)
+    return {'ok': True, 'reply': reply or '连接成功', 'model': model, 'protocol': proto}
+
+
+def _compose_prompt(type_name: str, body: str, options, context_text: str,
+                    *, truncate: bool = False) -> str:
+    """拼题干/选项/上下文。truncate=True 用于上下文超长后的自动重试。"""
+    lim_body = 1200 if truncate else 0
+    lim_opt = 120 if truncate else 0
+    lines = []
+    if type_name:
+        lines.append(f'【题型】{type_name}')
+    if body:
+        lines.append(f'【题干】{body[:lim_body] if truncate else body}')
+    if options:
+        opts_txt = '\n'.join(
+            f"{o.get('key', '')}. "
+            + (str(o.get('value', ''))[:lim_opt] if truncate else str(o.get('value', '')))
+            for o in options if isinstance(o, dict)
+        )
+        if opts_txt:
+            lines.append(f'【选项】\n{opts_txt}')
+    if context_text and not truncate:
+        lines.append(f'【相邻课件上下文】{context_text[:600]}')
+    return '\n'.join(lines).strip()
+
+
+def explain_question(cfg: dict, *,
+                     type_name: str = '',
+                     body: str = '',
+                     options: list[dict] | None = None,
+                     context_text: str = '',
+                     image_bytes: bytes | None = None,
+                     image_mime: str = 'image/jpeg',
+                     problem_id: str = '',
+                     use_cache: bool = True,
+                     post_fn=_post_json) -> dict:
+    """调用已配置的 AI 接口生成随堂题参考答案与精炼解析。"""
+    proto = normalize_protocol((cfg or {}).get('protocol'))
+    # 先查共享缓存：即使 API Key 被清空，也还能显示预生成/别处解析过的答案
+    pid = str(problem_id or '')
+    h = aicache.body_hash(body, options) if pid else ''
+    if pid and use_cache:
+        cached = aicache.get(pid, h)
+        if cached and cached.get('suggested'):
+            return {
+                'ok': True,
+                'suggested': str(cached.get('suggested') or ''),
+                'explanation': str(cached.get('explanation') or ''),
+                'raw': str(cached.get('explanation') or ''),
+                'model': str(cached.get('model') or ''),
+                'protocol': proto,
+                'cached': True,
+            }
+
+    base = str((cfg or {}).get('baseUrl') or '').strip()
+    model = str((cfg or {}).get('model') or '').strip()
+    key = str((cfg or {}).get('apiKey') or '').strip()
+    url = _endpoint(base, proto, model)
+    if not url or not model:
+        return error_result('config', '请先在「设置 → 其他 → AI 随堂题辅助」中配置接口与模型')
+    if not key and 'localhost' not in url and '127.0.0.1' not in url:
+        return error_result('config', '请先在设置中填写 AI API Key')
+
+    prompt_text = _compose_prompt(type_name, body, options, context_text)
+    if not prompt_text:
+        prompt_text = '请识别图片中的题目并给出参考答案与简短解析。'
+
+    payload = _build_payload(
+        proto,
+        model=model,
+        system_prompt=build_system_prompt(type_name),
+        prompt_text=prompt_text,
+        image_bytes=image_bytes,
+        image_mime=image_mime,
+        max_tokens=1024,
+        temperature=0.2,
+    )
+    vision_fallback = False
+    code, resp, err = _call_post_retry(post_fn, url, key, payload, timeout=35, protocol=proto)
+    if err or code != 200:
+        msg = err or f'AI 接口返回 HTTP {code}'
+        kind = classify_error(code, msg)
+        # 纯文本模型收到图片常报 vision_unsupported / HTTP 400：有文字题干时自动降级纯文本重试一次
+        if kind in ('vision_unsupported', 'bad_request') and image_bytes and (body or '').strip():
+            text_payload = _build_payload(
+                proto, model=model, system_prompt=build_system_prompt(type_name),
+                prompt_text=prompt_text, image_bytes=None,
+                max_tokens=1024, temperature=0.2)
+            code, resp, err = _call_post(post_fn, url, key, text_payload, timeout=35, protocol=proto)
+            msg = err or f'AI 接口返回 HTTP {code}'
+            kind = classify_error(code, msg)
+            if not err and code == 200:
+                vision_fallback = True
+        # 上下文超长时自动裁掉上下文与长选项，再试一次
+        if (err or code != 200) and kind == 'context_length':
+            short = _compose_prompt(type_name, body, options, context_text, truncate=True)
+            if short:
+                payload = _build_payload(
+                    proto, model=model, system_prompt=build_system_prompt(type_name),
+                    prompt_text=short, image_bytes=image_bytes, image_mime=image_mime,
+                    max_tokens=1024, temperature=0.2)
+                code, resp, err = _call_post(post_fn, url, key, payload, timeout=35, protocol=proto)
+                msg = err or f'AI 接口返回 HTTP {code}'
+                kind = classify_error(code, msg)
+        if err or code != 200:
+            return error_result(kind, msg, model=model, protocol=proto)
+    raw_reply = _extract_reply(proto, resp)
+    if not raw_reply:
+        return error_result('bad_request', 'AI 未返回有效解析内容', model=model, protocol=proto)
+    suggested, reason = extract_answer_and_reason(raw_reply)
+    if vision_fallback:
+        reason = '（当前模型不支持识图，已按文字题干解析）\n' + (reason or '')
+    if pid:
+        aicache.put(pid, suggested=suggested, explanation=reason,
+                    model=model, h=h)
+    return {
+        'ok': True,
+        'suggested': suggested,
+        'explanation': reason,
+        'raw': raw_reply,
+        'model': model,
+        'protocol': proto,
+        'visionFallback': vision_fallback,
+    }
+
+
+def explain_question_stream(cfg: dict, *,
+                            type_name: str = '',
+                            body: str = '',
+                            options: list[dict] | None = None,
+                            context_text: str = '',
+                            image_bytes: bytes | None = None,
+                            image_mime: str = 'image/jpeg',
+                            problem_id: str = '',
+                            use_cache: bool = True,
+                            emit=None,
+                            timeout: int = 90,
+                            post_fn=_post_json,
+                            stream_fn=_post_stream) -> dict:
+    """流式解析：逐块 emit(delta_text)，结束时返回与非流式相同的结构。
+
+    兼容不支持 SSE 的接口：若一个增量都没收到，自动退回 explain_question()。
+    共享缓存命中时不发任何流式请求，直接返回。
+    """
+    proto = normalize_protocol((cfg or {}).get('protocol'))
+    pid = str(problem_id or '')
+    h = aicache.body_hash(body, options) if pid else ''
+    if pid and use_cache:
+        cached = aicache.get(pid, h)
+        if cached and cached.get('suggested'):
+            return {
+                'ok': True,
+                'suggested': str(cached.get('suggested') or ''),
+                'explanation': str(cached.get('explanation') or ''),
+                'raw': str(cached.get('explanation') or ''),
+                'model': str(cached.get('model') or ''),
+                'protocol': proto,
+                'cached': True,
+            }
+
+    base = str((cfg or {}).get('baseUrl') or '').strip()
+    model = str((cfg or {}).get('model') or '').strip()
+    key = str((cfg or {}).get('apiKey') or '').strip()
+    url = _endpoint(base, proto, model, stream=True)
+    if not url or not model:
+        return error_result('config', '请先在「设置 → 其他 → AI 随堂题辅助」中配置接口与模型')
+    if not key and 'localhost' not in url and '127.0.0.1' not in url:
+        return error_result('config', '请先在设置中填写 AI API Key')
+
+    prompt_text = _compose_prompt(type_name, body, options, context_text)
+    if not prompt_text:
+        prompt_text = '请识别图片中的题目并给出参考答案与简短解析。'
+    payload = _build_payload(
+        proto, model=model, system_prompt=build_system_prompt(type_name),
+        prompt_text=prompt_text, image_bytes=image_bytes, image_mime=image_mime,
+        max_tokens=1024, temperature=0.2, stream=True)
+
+    status, resp, err = stream_fn(url, key, payload, timeout=timeout, protocol=proto)
+    if err or status != 200 or resp is None:
+        msg = err or f'AI 接口返回 HTTP {status}'
+        kind = classify_error(status, msg)
+        # 尚未输出任何增量时，遇限流/服务端抖动/上下文超长/带图拒收，退回非流式（自带重试、截断与纯文本降级）
+        if kind in ('rate_limit', 'server', 'context_length') or (kind in ('vision_unsupported', 'bad_request') and image_bytes and (body or '').strip()):
+            return explain_question(
+                cfg, type_name=type_name, body=body, options=options,
+                context_text=context_text, image_bytes=image_bytes,
+                image_mime=image_mime, problem_id=problem_id,
+                use_cache=use_cache, post_fn=post_fn)
+        return error_result(kind, msg, model=model, protocol=proto)
+
+    chunks: list[str] = []
+    client_gone = False
+    try:
+        for data in _iter_sse(resp):
+            piece = _delta_from_event(proto, data)
+            if not piece:
+                continue
+            chunks.append(piece)
+            if emit:
+                try:
+                    emit(piece)
+                except Exception:                    # noqa: BLE001
+                    client_gone = True
+                    break
+    except Exception as e:                           # noqa: BLE001
+        if not chunks:
+            return error_result('network', f'流式连接中断：{e}', model=model, protocol=proto)
+    finally:
+        try:
+            resp.close()
+        except Exception:                            # noqa: BLE001
+            pass
+
+    raw_reply = ''.join(chunks).strip()
+    if client_gone:
+        # 客户端中途断开时，chunks 只是残缺片段，绝不能写入共享缓存污染后续 24 小时
+        return error_result('network', '客户端已断开', model=model, protocol=proto)
+    if not raw_reply:
+        # 有些兼容接口不支持流式，退回一次性请求
+        return explain_question(
+            cfg, type_name=type_name, body=body, options=options,
+            context_text=context_text, image_bytes=image_bytes,
+            image_mime=image_mime, problem_id=problem_id,
+            use_cache=use_cache, post_fn=post_fn)
+    suggested, reason = extract_answer_and_reason(raw_reply)
+    if problem_id:
+        aicache.put(str(problem_id), suggested=suggested, explanation=reason,
+                    model=model, h=aicache.body_hash(body, options))
+    return {
+        'ok': True,
+        'suggested': suggested,
+        'explanation': reason,
+        'raw': raw_reply,
+        'model': model,
+        'protocol': proto,
+    }

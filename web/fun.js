@@ -412,7 +412,15 @@
     var bd = $('funReportBackdrop');
     if (!bd) { return; }
     bd.classList.add('open');
-    fetch('/api/autosign/report', { cache: 'no-store' })
+    // 先补录今天漏记的雨课堂签到，再读战报
+    fetch('/api/autosign/backfill', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    }).catch(function () {})
+      .then(function () {
+        return fetch('/api/autosign/report', { cache: 'no-store' });
+      })
       .then(function (r) { return r.json(); })
       .then(function (d) { if (d && d.ok) { renderReport(d); } })
       .catch(function () {});

@@ -54,6 +54,7 @@
       if (el) { el.checked = (m === mode); }
     });
     if ($('setYktAutoSign')) { $('setYktAutoSign').checked = !!yktcfg.autoSign; }
+    if ($('setYktAiAuto')) { $('setYktAiAuto').checked = !!yktcfg.aiAutoAnswer; }
 
     // 学习通签到自动化
     var cxcfg = (s.cx || {});
@@ -83,6 +84,161 @@
       }
     }
     renderCourseRules(acfg.courseRules || {});
+
+    // AI 随堂题辅助配置
+    var aiCfg = (cfg && cfg.ai) || {};
+    var aiPresets = {
+      deepseek: { protocol: 'openai', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+      qwen: { protocol: 'openai', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
+      zhipu: { protocol: 'openai', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash' },
+      siliconflow: { protocol: 'openai', baseUrl: 'https://api.siliconflow.cn/v1', model: 'Qwen/Qwen2.5-7B-Instruct' },
+      openai: { protocol: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+      anthropic: { protocol: 'anthropic', baseUrl: 'https://api.anthropic.com/v1', model: 'claude-3-5-haiku-latest' },
+      gemini: { protocol: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-flash' }
+    };
+    var aiPlaceholders = {
+      openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini', key: 'sk-...' },
+      anthropic: { baseUrl: 'https://api.anthropic.com/v1', model: 'claude-3-5-haiku-latest', key: 'sk-ant-...' },
+      gemini: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-flash', key: 'AIza...' },
+      'openai-responses': { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini', key: 'sk-...' }
+    };
+    function syncAiPlaceholders(proto) {
+      var ph = aiPlaceholders[proto] || aiPlaceholders.openai;
+      if ($('setAiBaseUrl')) { $('setAiBaseUrl').placeholder = ph.baseUrl; }
+      if ($('setAiModel')) { $('setAiModel').placeholder = ph.model; }
+      if ($('setAiKey')) { $('setAiKey').placeholder = ph.key; }
+    }
+    if ($('setAiProvider')) { $('setAiProvider').value = aiCfg.provider || 'deepseek'; }
+    if ($('setAiProtocol')) { $('setAiProtocol').value = aiCfg.protocol || 'openai'; }
+    syncAiPlaceholders(aiCfg.protocol || 'openai');
+    if ($('setAiBaseUrl')) { $('setAiBaseUrl').value = aiCfg.baseUrl || ''; }
+    if ($('setAiModel')) { $('setAiModel').value = aiCfg.model || ''; }
+    if ($('setAiKey')) { $('setAiKey').value = aiCfg.apiKey || ''; }
+    if ($('setAiSub')) {
+      $('setAiSub').textContent = aiCfg.apiKey
+        ? ('已配置 · ' + (aiCfg.model || '未选模型'))
+        : '未配置 API Key';
+    }
+    if ($('setAiFetchModels') && !$('setAiFetchModels').dataset.wired) {
+      $('setAiFetchModels').dataset.wired = '1';
+      $('setAiFetchModels').addEventListener('click', function () {
+        var btn = $('setAiFetchModels');
+        var st = $('setAiStatus');
+        var pick = $('setAiModelPick');
+        btn.disabled = true;
+        btn.textContent = '拉取中…';
+        if (st) { st.className = 'set-hint'; st.textContent = '正在拉取可用模型列表…'; }
+        api('/api/ai/models', {
+          protocol: ($('setAiProtocol') && $('setAiProtocol').value) || 'openai',
+          baseUrl: ($('setAiBaseUrl') && $('setAiBaseUrl').value.trim()) || '',
+          apiKey: ($('setAiKey') && $('setAiKey').value.trim()) || ''
+        }).then(function (d) {
+          btn.disabled = false;
+          btn.textContent = '拉取模型';
+          if (!d || !d.ok || !Array.isArray(d.models) || !d.models.length) {
+            var lmErr = (d && d.error) || '拉取模型列表失败';
+            if (d && d.hint) { lmErr += '（' + d.hint + '）'; }
+            if (st) { st.className = 'set-hint is-err'; st.textContent = '× ' + lmErr; }
+            return;
+          }
+          if (pick) {
+            var cur = ($('setAiModel') && $('setAiModel').value.trim()) || '';
+            pick.textContent = '';
+            var headOpt = document.createElement('option');
+            headOpt.value = '';
+            headOpt.textContent = '— 选择模型（共 ' + d.models.length + ' 个）—';
+            pick.appendChild(headOpt);
+            d.models.forEach(function (m) {
+              var opt = document.createElement('option');
+              opt.value = m;
+              opt.textContent = m;
+              if (m === cur) { opt.selected = true; }
+              pick.appendChild(opt);
+            });
+            pick.hidden = false;
+          }
+          if (st) { st.className = 'set-hint is-ok'; st.textContent = '✓ 已拉取 ' + d.models.length + ' 个模型，请在下方下拉框选择后保存'; }
+          toast('已拉取 ' + d.models.length + ' 个可用模型', 'ok');
+        });
+      });
+    }
+    if ($('setAiModelPick') && !$('setAiModelPick').dataset.wired) {
+      $('setAiModelPick').dataset.wired = '1';
+      $('setAiModelPick').addEventListener('change', function () {
+        if (this.value && $('setAiModel')) {
+          $('setAiModel').value = this.value;
+        }
+      });
+    }
+    function clearAiModelPick() {
+      var pick = $('setAiModelPick');
+      if (pick) { pick.hidden = true; pick.textContent = ''; }
+    }
+    if ($('setAiProvider') && !$('setAiProvider').dataset.wired) {
+      $('setAiProvider').dataset.wired = '1';
+      $('setAiProvider').addEventListener('change', function () {
+        clearAiModelPick();
+        var pr = aiPresets[this.value];
+        if (pr) {
+          if ($('setAiProtocol')) { $('setAiProtocol').value = pr.protocol; }
+          syncAiPlaceholders(pr.protocol);
+          if ($('setAiBaseUrl')) { $('setAiBaseUrl').value = pr.baseUrl; }
+          if ($('setAiModel')) { $('setAiModel').value = pr.model; }
+        }
+      });
+    }
+    if ($('setAiProtocol') && !$('setAiProtocol').dataset.wired) {
+      $('setAiProtocol').dataset.wired = '1';
+      $('setAiProtocol').addEventListener('change', function () {
+        clearAiModelPick();
+        syncAiPlaceholders(this.value);
+      });
+    }
+    if ($('setAiSave') && !$('setAiSave').dataset.wired) {
+      $('setAiSave').dataset.wired = '1';
+      $('setAiSave').addEventListener('click', function () {
+        var patch = {
+          ai: {
+            provider: ($('setAiProvider') && $('setAiProvider').value) || 'deepseek',
+            protocol: ($('setAiProtocol') && $('setAiProtocol').value) || 'openai',
+            baseUrl: ($('setAiBaseUrl') && $('setAiBaseUrl').value.trim()) || '',
+            model: ($('setAiModel') && $('setAiModel').value.trim()) || '',
+            apiKey: ($('setAiKey') && $('setAiKey').value.trim()) || ''
+          }
+        };
+        saveSettings(patch, 'AI 配置已保存');
+        if ($('setAiSub')) {
+          $('setAiSub').textContent = patch.ai.apiKey ? ('已配置 · ' + (patch.ai.model || '已就绪')) : '未配置 API Key';
+        }
+      });
+    }
+    if ($('setAiTest') && !$('setAiTest').dataset.wired) {
+      $('setAiTest').dataset.wired = '1';
+      $('setAiTest').addEventListener('click', function () {
+        var btn = $('setAiTest');
+        var st = $('setAiStatus');
+        btn.disabled = true;
+        btn.textContent = '测试中…';
+        if (st) { st.className = 'set-hint'; st.textContent = '正在测试接口连通性…'; }
+        api('/api/ai/test', {
+          protocol: ($('setAiProtocol') && $('setAiProtocol').value) || 'openai',
+          baseUrl: ($('setAiBaseUrl') && $('setAiBaseUrl').value.trim()) || '',
+          model: ($('setAiModel') && $('setAiModel').value.trim()) || '',
+          apiKey: ($('setAiKey') && $('setAiKey').value.trim()) || ''
+        }).then(function (d) {
+          btn.disabled = false;
+          btn.textContent = '测试连通';
+          if (d && d.ok) {
+            if (st) { st.className = 'set-hint is-ok'; st.textContent = '✓ 连接正常（模型：' + (d.model || '') + '，回复：' + (d.reply || 'ok') + '）'; }
+            toast('AI 接口连接正常', 'ok');
+          } else {
+            var tcErr = (d && d.error) || '连接失败';
+            if (d && d.hint) { tcErr += '（' + d.hint + '）'; }
+            if (st) { st.className = 'set-hint is-err'; st.textContent = '× ' + tcErr; }
+          }
+        });
+      });
+    }
 
     // 腾讯地图：key / 搜索城市 / 主次地点 / 已记忆的课程位置
     cxLocations = (s.cx || {}).locations || [];
@@ -555,6 +711,12 @@
       $('setYktAutoSign').addEventListener('change', function () {
         saveSettings({ ykt: { autoSign: this.checked } },
           this.checked ? '已开启雨课堂自动签到' : '已关闭雨课堂自动签到');
+      });
+    }
+    if ($('setYktAiAuto')) {
+      $('setYktAiAuto').addEventListener('change', function () {
+        saveSettings({ ykt: { aiAutoAnswer: this.checked } },
+          this.checked ? '已开启雨课堂 AI 自动作答（按时限自动提交，至少留 30 秒）' : '已关闭雨课堂 AI 自动作答');
       });
     }
     if ($('setCxAutoScan')) {

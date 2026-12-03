@@ -174,6 +174,12 @@ class MainWindow(QMainWindow):
                 f'{name}：{detail}' if detail else name,
                 QSystemTrayIcon.Warning, 6000,
             )
+        elif status == 'notice':
+            self._tray.showMessage(
+                '雨课堂新题提醒',
+                f'{name}：{detail}' if detail else name,
+                QSystemTrayIcon.Information, 6000,
+            )
         elif status == 'signed':
             self._tray.showMessage(
                 '已自动签到',

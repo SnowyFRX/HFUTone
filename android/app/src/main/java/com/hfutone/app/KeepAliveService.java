@@ -416,6 +416,9 @@ public class KeepAliveService extends Service {
             } else if ("need_action".equals(status)) {
                 // 验证码/手势/签到码/二维码/位置/人脸：明确用醒目标题提醒用户手动处理
                 alertEvent("需要手动处理", e, true);
+            } else if ("notice".equals(status)) {
+                // AI 只做题不代答主观题：提醒用户手动完成
+                alertEvent("新题提醒", e, true);
             }
         }
     }

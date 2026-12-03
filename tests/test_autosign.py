@@ -267,6 +267,219 @@ removed = engine._prune_tracks(old_now, ttl=86400.0)
 check(removed >= 1 and 'OLD_ACT' not in engine._cx_track, '超过 24 小时的旧跟踪记录应被清理')
 check('FRESH_ACT' in engine._cx_track, '近期跟踪记录应保留')
 
+print('--- 8. 手动雨课堂签到补记战报 ---')
+
+
+def _ykt_signed_count():
+    return sum(1 for e in engine._events
+               if e.get('platform') == 'ykt' and e.get('status') in ('signed', 'already'))
+
+
+mem_before = _ykt_signed_count()
+ev1 = engine.record_manual_ykt('L_MANUAL', '高等数学·手动', '手动签到成功')
+check(ev1 is not None and ev1.get('platform') == 'ykt' and ev1.get('status') == 'signed',
+      '手动签到写入 ykt/signed 事件')
+check(_ykt_signed_count() == mem_before + 1, '事件表已签 +1')
+ev2 = engine.record_manual_ykt('L_MANUAL', '高等数学·手动', '重复点击')
+check(ev2 is not None and ev2.get('id') == ev1.get('id'), '同一天同一课堂返回原事件')
+check(_ykt_signed_count() == mem_before + 1, '重复手动签到不重复计数')
+check(any(r.get('refId') == 'L_MANUAL' for r in engine._events), '事件表含该课堂 refId')
+ev3 = engine.record_manual_signin('cx', 'CX_MANUAL', '高数·学习通', '签到成功')
+check(ev3 is not None and ev3.get('platform') == 'cx', '学习通手动签到也写入事件')
+check(engine.record_manual_signin('cx', 'CX_MANUAL', '重复').get('id') == ev3.get('id'),
+      '学习通同一天同一活动去重')
+report = engine.report_payload()
+check(report.get('totalSigned', 0) >= 1, '战报接口能统计到雨课堂签到')
+
+print('--- 9. 战报补录今日已签 ---')
+today = time.strftime('%m-%d', time.localtime(now_box[0]))
+bf_before = _ykt_signed_count()
+check(engine.backfill_ykt_today([
+    {'lessonId': 'L_BF1', 'name': '补录课·今天', 'checkedAt': today + ' 08:10'},
+]) == 1, '今天已签的课堂补录 1 条')
+check(_ykt_signed_count() == bf_before + 1, '补录后事件表已签 +1')
+check(engine.backfill_ykt_today([
+    {'lessonId': 'L_BF1', 'name': '补录课·今天', 'checkedAt': today + ' 08:10'},
+]) == 0, '重复补录不新增')
+old_day = '12-31' if not today.startswith('12-31') else '01-01'
+check(engine.backfill_ykt_today([
+    {'lessonId': 'L_OLD', 'name': '旧课', 'checkedAt': old_day + ' 08:00'},
+]) == 0, '非今天的记录不补录')
+check(engine.backfill_ykt_today([
+    {'lessonId': 'L_NONAME', 'checkedAt': today + ' 09:00'},
+]) == 0, '没有课程名时不补录')
+engine.record_manual_signin('ykt', 'L_BADNAME', '课堂 1234567890', '补录')
+rep2 = engine.report_payload()
+check(all(not (str(c.get('name') or '').startswith('课堂 ')
+               and str(c.get('name') or '')[3:].isdigit())
+          for c in (rep2.get('topCourses') or [])), '高频课程列表不展示 lessonId 兜底名')
+
+print('--- 11. AI 自动作答（65% 时限） ---')
+
+
+class _FakeCred:
+    bearer = 'bearer-x'
+
+
+class AiYktApi(FakeYktApi):
+    def __init__(self):
+        super().__init__()
+        self.submitted = []
+        self.questions_resp = {}
+
+    def questions(self, lid, wait=4.0):
+        return list(self.questions_resp.get(lid) or []), ''
+
+    def submit_auto(self, pid, ptype, result, dt, bearer=''):
+        self.submitted.append((pid, ptype, result, dt))
+        return {'ok': True}
+
+    def creds_for(self, lid):
+        return _FakeCred()
+
+
+ai_api = AiYktApi()
+ai_state = FakeYktState(ai_api)
+settings_state['ykt']['aiAutoAnswer'] = True
+settings_state['ai'] = {
+    'provider': 'custom', 'protocol': 'openai',
+    'baseUrl': 'http://127.0.0.1:1/v1', 'model': 'm', 'apiKey': '',
+}
+ai_engine = autosign.AutoSignEngine(
+    get_settings=lambda: settings_state,
+    get_cx=lambda: cx_state,
+    get_ykt=lambda: ai_state,
+    webhook_sender=lambda *a, **k: True,
+    clock=lambda: now_box[0],
+    rng=lambda a, b: 1.0,
+)
+ai_state.lessons = [{'lessonId': 'Q1', 'name': '概率论', 'checkedAt': '服务器'}]
+base = int(now_box[0]) + 1000
+now_box[0] = base
+ai_api.questions_resp['Q1'] = [{
+    'problemId': 'P1', 'problemType': 1, 'typeName': '单选',
+    'body': '题干', 'options': [{'key': 'A', 'value': '甲'}, {'key': 'C', 'value': '丙'}],
+    'dt': base, 'limitSec': 100, 'extendSec': 0,
+    'unlimited': False, 'closed': False, 'answered': False,
+}]
+_orig_ai = autosign.aihelper.explain_question
+autosign.aihelper.explain_question = lambda cfg, **kw: {'ok': True, 'suggested': 'C'}
+try:
+    now_box[0] = base + 50
+    r = ai_engine.poll_ykt_questions_once()
+    check(r.get('handled') == 0 and not ai_api.submitted, '未到 65% 不提交')
+    check('P1' in ai_engine._q_pending, '未到点的题已缓存快照')
+
+    now_box[0] = base + 65
+    n = ai_engine._run_due_questions(now_box[0])
+    check(n == 1 and len(ai_api.submitted) == 1 and ai_api.submitted[0][0] == 'P1',
+          '65% 到点直接提交（不重新拉题）')
+    check(ai_api.submitted[0][2] == 'C', '答案映射正确')
+
+    now_box[0] = base + 80
+    ai_engine.poll_ykt_questions_once()
+    check(len(ai_api.submitted) == 1, '同一题只提交一次')
+
+    ai_api.questions_resp['Q1'] = [{
+        'problemId': 'P2', 'problemType': 5, 'typeName': '主观',
+        'body': '简述', 'options': [], 'dt': base, 'limitSec': 100,
+        'extendSec': 0, 'unlimited': False, 'closed': False, 'answered': False,
+    }]
+    now_box[0] = base + 90
+    n0 = len([e for e in ai_engine._events if e.get('status') == 'notice'])
+    ai_engine.poll_ykt_questions_once()
+    notices = [e for e in ai_engine._events if e.get('status') == 'notice']
+    check(len(notices) == n0 + 1 and notices[-1].get('refId') == 'P2',
+          '主观题只发提醒不提交')
+    check(len(ai_api.submitted) == 1, '主观题不自动提交')
+
+    ai_engine.poll_ykt_questions_once()
+    check(len([e for e in ai_engine._events if e.get('status') == 'notice']) == n0 + 1,
+          '主观题提醒只发一次')
+
+    autosign.aihelper.explain_question = lambda cfg, **kw: {'ok': False, 'error': 'no key'}
+    _orig_backoff = autosign.AI_ANSWER_RETRY
+    autosign.AI_ANSWER_RETRY = (1.0, 1.0, 1.0)
+    ai_api.questions_resp['Q1'] = [{
+        'problemId': 'P3', 'problemType': 1, 'typeName': '单选',
+        'body': '题干', 'options': [{'key': 'A', 'value': '甲'}],
+        'dt': base + 200, 'limitSec': 100, 'extendSec': 0,
+        'unlimited': False, 'closed': False, 'answered': False,
+    }]
+    now_box[0] = base + 208
+    ai_engine.poll_ykt_questions_once()      # 先发现，存快照，到提交点再调 AI
+    for delta in (257, 258, 259):
+        now_box[0] = base + delta
+        ai_engine.poll_ykt_questions_once()
+    final_notice = [e for e in ai_engine._events
+                    if e.get('status') == 'notice' and e.get('refId') == 'P3']
+    check(len(final_notice) == 1, 'AI 连续失败后发一次人工提醒')
+    check(len(ai_api.submitted) == 1, 'AI 失败不提交')
+    autosign.AI_ANSWER_RETRY = _orig_backoff
+
+    # 预生成：课件里的未发布题先备答案，发布后直接用
+    ai_api.lesson_info_resp = {'Q1': [{'slides': [
+        {'index': 3, 'problem': {
+            'problemId': 'P4', 'problemType': 1, 'typeName': '单选',
+            'body': '预埋题：选 B',
+            'options': [{'key': 'A', 'value': '甲'}, {'key': 'B', 'value': '乙'}],
+        }},
+    ]}]}
+    ai_api.lesson_info = lambda lid: list(ai_api.lesson_info_resp.get(lid) or [])
+    calls = {'n': 0}
+
+    def fake_ai_ok(cfg, **kw):
+        calls['n'] += 1
+        return {'ok': True, 'suggested': 'B'}
+
+    autosign.aihelper.explain_question = fake_ai_ok
+    ai_engine._prepare_from_presentation(ai_state, 'Q1')
+    while ai_engine._q_prepare_q:
+        p_pid, p_prob = ai_engine._q_prepare_q.popleft()
+        ai_engine._prepare_one(p_pid, p_prob)
+        ai_engine._q_prepare_set.discard(p_pid)
+    check('P4' in ai_engine._q_answers
+          and ai_engine._q_answers['P4']['answer'] == 'B', '未发布题提前备好答案')
+    check(calls['n'] == 1, '预生成只调一次 AI')
+
+    ai_api.questions_resp['Q1'] = [{
+        'problemId': 'P4', 'problemType': 1, 'typeName': '单选',
+        'body': '预埋题：选 B',
+        'options': [{'key': 'A', 'value': '甲'}, {'key': 'B', 'value': '乙'}],
+        'dt': base + 300, 'limitSec': 100, 'extendSec': 0,
+        'unlimited': False, 'closed': False, 'answered': False,
+    }]
+    now_box[0] = base + 365
+    ai_engine.poll_ykt_questions_once()
+    check(calls['n'] == 1, '发布后用预生成答案，不再调 AI')
+    check(ai_engine._q_pending.get('P4', {}).get('submit_at') == base + 367,
+          '预生成答案发现后 2 秒提交')
+    now_box[0] = base + 367
+    ai_engine._run_due_questions(now_box[0])
+    check(ai_api.submitted[-1][0] == 'P4' and ai_api.submitted[-1][2] == 'B',
+          '预生成答案直接提交')
+
+    # 60 秒短题：提交点提前到 30 秒（50%），留 30 秒余量
+    ai_api.questions_resp['Q1'] = [{
+        'problemId': 'P5', 'problemType': 1, 'typeName': '单选',
+        'body': '短题', 'options': [{'key': 'A', 'value': '甲'}],
+        'dt': base + 500, 'limitSec': 60, 'extendSec': 0,
+        'unlimited': False, 'closed': False, 'answered': False,
+    }]
+    now_box[0] = base + 520
+    ai_engine.poll_ykt_questions_once()
+    check('P5' in ai_engine._q_pending
+          and ai_engine._q_pending['P5']['submit_at'] == base + 528,
+          '60 秒题发现晚时提前到 28 秒（留 8 秒准备）')
+    now_box[0] = base + 527
+    ai_engine._run_due_questions(now_box[0])
+    check(not any(s[0] == 'P5' for s in ai_api.submitted), '未到提交点不交')
+    now_box[0] = base + 528
+    ai_engine._run_due_questions(now_box[0])
+    check(any(s[0] == 'P5' for s in ai_api.submitted), '60 秒题到点提交')
+finally:
+    autosign.aihelper.explain_question = _orig_ai
+
 if fails:
     print(f'\n共 {len(fails)} 项失败')
     raise SystemExit(1)

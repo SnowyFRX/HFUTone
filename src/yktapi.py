@@ -150,6 +150,8 @@ class Ykt:
 
     def __init__(self, store: core.Store | None = None):
         self.store = store or core.Store()
+        self._names_path = core.CONFIG_DIR / 'ykt-lessons.json'
+        self._names_saved_at = 0.0
         self._creds: dict[str, Cred] = {}
         self._lock = threading.RLock()
         self.user = self.store.get_user()          # 上次登录的人，先拿出来显示
@@ -251,6 +253,41 @@ class Ykt:
         return self.profile()
 
     # -- 课程 -------------------------------------------------------------
+    def lesson_names(self) -> dict[str, str]:
+        """lessonId -> 课程名缓存（on_lesson 时顺手记下，补录战报用）。"""
+        with self._lock:
+            try:
+                d = json.loads(self._names_path.read_text('utf-8'))
+            except (OSError, ValueError):
+                return {}
+        if not isinstance(d, dict):
+            return {}
+        return {str(k): str(v) for k, v in d.items() if v}
+
+    def _remember_lesson_names(self, rows: list[dict]) -> None:
+        # 前端每 15 秒刷新一次课程列表，别每次都读盘 + 写盘；写盘与读盘共用一把锁
+        now = time.time()
+        with self._lock:
+            if now - self._names_saved_at < 60:
+                return
+            self._names_saved_at = now
+            try:
+                names = self.lesson_names()
+                for row in rows or []:
+                    if not isinstance(row, dict):
+                        continue
+                    lid = str(row.get('lessonId') or '')
+                    nm = str(row.get('name') or row.get('courseName') or '')
+                    if lid and nm:
+                        names[lid] = nm
+                if len(names) > 500:
+                    names = dict(list(names.items())[-500:])
+                self._names_path.parent.mkdir(parents=True, exist_ok=True)
+                self._names_path.write_text(
+                    json.dumps(names, ensure_ascii=False, indent=2), 'utf-8')
+            except OSError:
+                pass
+
     def on_lesson(self) -> list[dict]:
         """进行中的课堂。返回 [{lessonId, name, courseName, classroomName, classroomId}]。"""
         c = self.cookie
@@ -306,6 +343,7 @@ class Ykt:
                 'signinStatus': 1 if signed else 0,
             })
         log(f'[课程] 进行中课堂 {len(rows)} 节')
+        self._remember_lesson_names(rows)
         return rows
 
     # -- 签到 -------------------------------------------------------------
@@ -812,12 +850,16 @@ class Ykt:
             if isinstance(prob, dict):
                 opts = prob.get('options')
                 blanks = prob.get('blanks')
+                my_res = prob.get('result')
+                has_res = bool(my_res) and str(my_res).strip() not in ('[]', '{}', 'null', 'None')
                 slide['problem'] = {
                     'problemId': str(prob.get('problemId') or ''),
                     'type': int(prob.get('problemType') or 0),
                     'body': str(prob.get('body') or ''),
                     'dt': int(prob.get('dt') or 0),
                     'published': bool(prob.get('dt')),
+                    'answered': has_res,
+                    'myResult': my_res if has_res else None,
                     'options': opts if isinstance(opts, list) else [],
                     'blanks': blanks if isinstance(blanks, list) else [],
                 }

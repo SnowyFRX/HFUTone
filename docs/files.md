@@ -21,6 +21,8 @@
 | `yktcore.py` | 基础设施：`.config` 目录、按天日志、curl/HTTP 封装、`Store`（ykt.json）、日志清理 |
 | `yktapi.py` | 雨课堂接口：登录、课表、课件、答题、签到 |
 | `yktapplogin.py` | 雨课堂 App 身份登录 + 人机验证（TCaptcha） |
+| `aihelper.py` | AI 随堂题辅助：四协议、错误分类/重试、流式 SSE、宽松答案解析（零第三方依赖） |
+| `aicache.py` | AI 解析结果共享缓存（前端手动解析与后端预生成共用，避免重复调 AI） |
 | `yktws.py` | 雨课堂直播 WebSocket |
 | `yktqr.py` | 二维码解码：桌面 cv2 → 安卓 Java/ZXing 两条路 |
 | `cxapi.py` | 学习通接口：登录、课程、活动、签到提交、`signDetail` |
@@ -101,6 +103,8 @@
 | `test_qr.py` | 二维码解析、安卓 Java 兜底 |
 | `test_updater.py` | 版本比较、三路降级、缓存 |
 | `test_settings.py` / `test_signmode.py` / `test_headers.py` / `test_upload.py` | 设置、签到通道、请求头、上传 |
+| `test_aihelper.py` | AI 解析：多协议、错误分类、重试、流式增量、宽松解析 |
+| `test_ai_image.py` | AI 识图入参：魔数识别、大小守卫 |
 | `test_cxgap.py` + `cxgap_runner.mjs` | 滑块缺口算法（Node 跑） |
 | `replay.py` / `fixtures/` | 回放夹具 |
 

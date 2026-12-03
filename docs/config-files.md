@@ -12,6 +12,8 @@
 | `session.json` | `hfutlive` | 校园直播会话缓存 | 中 | 下次看直播重新握手 |
 | `courses.json` | `server` | 课表缓存 | 中（含课程名、教师） | 重新拉一次 |
 | `settings.json` | `server.read/write_settings` | 界面设置（见下） | 低（含坐标，会暴露位置） | 回默认值 |
+| `ykt-lessons.json` | `yktapi.on_lesson` | lessonId → 课程名缓存（战报补录用，最多 500 条） | 低 | 刷新课程后重建 |
+| `ai-answers.json` | `aicache` | AI 解析结果共享缓存（前端手动解析 + 后端预生成共用，24 小时 / 500 条） | 低（题目与答案） | 重新解析后重建 |
 | `update.json` | `updater` | 上次检查更新的时间与结果（TTL 30 分钟） | 低 | 下次重新查 |
 | `logs/ykt-YYYYMMDD.log` | `yktcore.log` | 每天一个文件，接口路径与截断后的响应 | 中 | 7 天后自动清理 |
 | `bin/` | `yktcore` | 解压出来的 curl | 低 | 自动重建 |
@@ -39,7 +41,8 @@ autoPlay: bool                         打开就播
 streams: {teacher, student, ppt}       三路直播各开不开（安卓端忽略）
 ppt: {fps: 20, quality: 4}             课件推流参数
 ykt: {signMode: app|scan|both,         app = 只走 App 头（主形态）
-      autoSign: bool}                  scan = 交给 /api/v3/app/scan 解析二维码
+      autoSign: bool,                  scan = 交给 /api/v3/app/scan 解析二维码
+      aiAutoAnswer: bool}              限时客观题按时限自动提交（默认关）
 cx: {location: {address, lat, lng},    位置签到的「当前地点」（旧字段，仍双写）
      locations: [{id, name, address, lat, lng}],  地点档案，最多 20 条
      locationId: '...',                 当前默认地点 id（指向 locations）
@@ -53,6 +56,9 @@ cx: {location: {address, lat, lng},    位置签到的「当前地点」（旧�
      extraCourses: [{courseId, classId, cpi, name}],
      autoScan: bool,                  开着时定时刷新签到列表
      autoSign: bool}                  后端守护自动提交（默认关）
+ai: {provider, protocol, baseUrl, model, apiKey}   AI 随堂题辅助（BYOK）
+                                     protocol 为 openai / anthropic / gemini / openai-responses；
+                                     apiKey 明文存本机，仅发往所填接口
 autoSign: {pollIntervalSec, webhookUrl} 兜底轮询间隔与推送地址
 ```
 

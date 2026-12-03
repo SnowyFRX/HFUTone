@@ -38,8 +38,10 @@ PC_UA = (
     'Chrome/126.0.0.0 Safari/537.36'
 )
 
-# 教务 SESSION 约 3 小时过期，2.5 小时主动刷新
-SESSION_TTL_SEC = 9000.0
+# 教务 SESSION 的服务端有效期由请求侧实测决定（被踢回 CAS 才失效）。
+# 这里只做"信任窗口"上限：窗口内重启程序不再要求重新认证，窗口外才主动重登。
+# 每次成功请求都会滑动续期，所以只要在用它就不会走到这里。
+SESSION_TTL_SEC = 7 * 86400.0
 
 # 合工大默认 11 节作息兜底（未拿到校区 timetable-layout 时使用）
 DEFAULT_LAYOUT = [
@@ -786,6 +788,7 @@ class JwClient:
         self.session_cookie = ''
         self.webvpn_cookie = ''
         self.session_at = 0.0
+        self._last_save_at = 0.0
         self.student_id = ''
         self.biz_type_id = ''
         self.layout_id = 0
@@ -1140,6 +1143,14 @@ class JwClient:
         url = f'{self._base_url()}{path}'
         hdrs = {'Cookie': self._cookie_header(), **(headers or {})}
         code, resp_hdrs, body, final_url = self._http(opener, method, url, data=data, headers=hdrs)
+        # 成功请求即滑动续期：只要还在用，就别因为时间到了把人踢回登录页
+        if code == 200 and 'cas.hfut.edu.cn' not in (final_url or ''):
+            now = self._clock()
+            self.session_at = now
+            if (now - self._last_save_at) > 300:
+                self._last_save_at = now
+                with self.lock:
+                    self._save_cache()
         # 检测到被踢回 CAS 登录页且允许重试 -> 刷新 SESSION 后重来一次
         loc = resp_hdrs.get('Location') or resp_hdrs.get('location') or ''
         if _retry and ('cas.hfut.edu.cn' in loc or 'cas.hfut.edu.cn' in final_url or code in (401, 403)):
@@ -1147,6 +1158,10 @@ class JwClient:
             if res.get('ok'):
                 return self._jw_request(method, path, data=data, headers=headers,
                                         follow_redirects=follow_redirects, _retry=False)
+            # 自动重登失败（没有保存账号密码）：清掉失效会话，让前端提示重新认证
+            with self.lock:
+                self.session_at = 0.0
+                self._save_cache()
         return code, resp_hdrs, body, final_url
 
     def _ensure_student_meta(self) -> tuple[str, str]:

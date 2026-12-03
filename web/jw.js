@@ -1114,9 +1114,9 @@
     }
     var overlays = [
       'cxFaceZoomBackdrop',
-      'yktZoomBackdrop',
+      'yktPresZoom',
+      'yktQBackdrop',
       'yktPresBackdrop',
-      'yktProbBackdrop',
       'updateBackdrop',
       'loginBackdrop',
       'cxSignBackdrop',
@@ -1163,7 +1163,9 @@
     var ids = [
       ['settingsBackdrop', 'mode-settings', 'btnSettings'],
       ['aboutBackdrop', 'mode-about', 'btnAbout'],
-      ['funReportBackdrop', 'mode-fun', 'btnOpenFunReport']
+      ['funReportBackdrop', 'mode-fun', 'btnOpenFunReport'],
+      ['yktQBackdrop', 'mode-ykt-q', ''],
+      ['yktPresBackdrop', 'mode-ykt-pres', '']
     ];
     var anyOpen = false;
     ids.forEach(function (item) {
@@ -1181,7 +1183,7 @@
     var appEl = document.querySelector('.app');
     var jwEl = $('viewJw');
     if (!appEl) { return; }
-    var ids = ['settingsBackdrop', 'aboutBackdrop', 'funReportBackdrop'];
+    var ids = ['settingsBackdrop', 'aboutBackdrop', 'funReportBackdrop', 'yktQBackdrop', 'yktPresBackdrop'];
     ids.forEach(function (id) {
       var el = $(id);
       if (!el) { return; }

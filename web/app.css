@@ -2296,6 +2296,34 @@ button.play {
   padding-top: 4px;
   border-top: 1px solid rgba(28, 28, 28, 0.06);
 }
+
+/* AI 分组：字段紧凑、状态行分色 */
+#setAiGroup .set-fold-body { padding-bottom: 10px; }
+#setAiGroup .cx-field { gap: 5px; }
+#setAiGroup .cx-field > label {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: .02em;
+  color: var(--body-strong);
+}
+#setAiGroup .code-row {
+  display: flex;
+  gap: 6px;
+  align-items: stretch;
+}
+#setAiGroup .code-row input { flex: 1 1 auto; min-width: 0; }
+#setAiGroup .code-row button { flex: 0 0 auto; }
+#setAiGroup #setAiModelPick { width: 100%; }
+#setAiGroup #setAiStatus { min-height: 16px; margin-top: 2px; }
+#setAiGroup #setAiStatus.is-ok { color: var(--live); }
+#setAiGroup #setAiStatus.is-err { color: #b23c3c; }
+#setAiGroup .set-hint code {
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--tint-4);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
 .set-perm-chips {
   display: flex;
   flex-wrap: wrap;

@@ -296,6 +296,17 @@ check(len(cp.get('exams') or []) == 2 and (cp.get('profile') or {}).get('major')
 check((cp.get('program') or {}).get('percent') == 60.0 and len(cli2.get_program_module('m_core')['courses']) == 2,
       '重启后可直接离线读取培养方案摘要与模块明细')
 
+print('--- 4. 会话持久化（重启免登录窗口） ---')
+check(jwapi.SESSION_TTL_SEC >= 7 * 86400 - 1, 'SESSION_TTL 已延长到 7 天信任窗口')
+cli3 = jwapi.JwClient(cache_path=cache_file)
+cli3.session_cookie = 'SESSION=demo; SRVID=s1'
+cli3.session_at = cli3._clock() - 3600       # 1 小时前：旧 2.5h TTL 下已失效
+cli3._save_cache()
+cli4 = jwapi.JwClient(cache_path=cache_file)
+check(cli4.session_at > 0, 'sessionAt 已落盘并在重启后读回')
+check(cli4._session_valid(), '1 小时前的会话在 7 天信任窗口内仍有效')
+check(cli4.session_cookie == 'SESSION=demo; SRVID=s1', '重启后 cookie 原样读回')
+
 print()
 if fails:
     print(f'{len(fails)} 条不通过：')

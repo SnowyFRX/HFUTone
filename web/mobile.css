@@ -593,3 +593,29 @@ body.is-android .set-desktop-only { display: none; }
     padding-top: 16px;
   }
 }
+
+/* AI 随堂题卡：窄屏压缩留白，按钮够手指点 */
+@media (max-width: 480px) {
+  .q-ai-box {
+    margin: 6px 0 3px;
+    padding: 9px 10px 10px 13px;
+    font-size: 12px;
+    line-height: 1.6;
+  }
+  .q-ai-btn {
+    padding: 5px 10px;
+    font-size: 11px;
+  }
+  .q-ai-act {
+    min-height: 30px;
+    padding: 6px 13px;
+  }
+  .q-ai-model {
+    max-width: 42%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .q-opt-btn.is-ai-rec {
+    padding-left: 20px;
+  }
+}

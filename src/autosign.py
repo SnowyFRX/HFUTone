@@ -12,9 +12,11 @@
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import queue
 import random
+import re
 import threading
 import time
 import urllib.error
@@ -24,6 +26,9 @@ from collections import deque
 from datetime import datetime
 from typing import Callable
 
+import aicache
+import aihelper
+import yktapi
 import yktcore as core
 
 # 失败重试上限与退避（秒）
@@ -41,6 +46,28 @@ MAX_POLL_INTERVAL = 600
 IM_OFFLINE_FALLBACK_SEC = 45.0
 # 跟踪表（_cx_track / _ykt_track）旧活动保留时长（秒）：超期自动淘汰防长驻内存增长
 TRACK_TTL_SEC = 86400.0
+
+# AI 自动作答：题目轮询间隔（发现新题）、提交点（限时过去 65%），只自动交客观题。
+# 多节课并发拉题，每轮 ≈4 秒，所以间隔可以压到 8 秒。
+YKT_Q_POLL_SEC = 8.0
+AI_ANSWER_AT = 0.65
+AI_ANSWER_TYPES = (1, 2, 4)          # 单选 / 多选 / 判断；填空与主观只提醒
+AI_ANSWER_MAX_ATTEMPTS = 3
+# 提交点比例随限时递增：60 秒 50%，240 秒 76%，300 秒以上 85%
+AI_ANSWER_RATIO_SHORT = 0.50
+AI_ANSWER_RATIO_LONG = 0.85
+AI_ANSWER_RATIO_RAMP_SEC = 240.0
+# 至少给截止留 30 秒；发现延迟扣除后比例不低于 40%
+AI_ANSWER_MIN_REMAIN = 30.0
+AI_ANSWER_MIN_RATIO = 0.40
+# 发现后至少留的准备时间（秒）：有预生成答案 2s，否则按一次 AI 调用估 8s
+AI_ANSWER_PREP_SEC = 8.0
+AI_ANSWER_CACHE_PREP = 2.0
+# 题目提交失败退避：比签到短，短时限题也来得及重试
+AI_ANSWER_RETRY = (5.0, 10.0, 20.0)
+# 课件里的题（未发布）先让 AI 解析好；每节课最多多久拉一次课件
+PRES_REFRESH_SEC = 120.0
+AI_ANSWER_CACHE_MAX = 500
 
 
 def _now_str(ts: float | None = None) -> str:
@@ -154,16 +181,31 @@ class AutoSignEngine:
         self._event_seq = 0
         self._events_path = core.CONFIG_DIR / 'cx-events.jsonl'
         self._events_retention_sec = 30 * 86400
+        # 事件落盘/裁剪单独一把锁：IM、轮询、预生成线程可能同时写
+        self._file_lock = threading.Lock()
 
         # 每个活动的去重、冷却与重试状态
         self._cx_track: dict[str, dict] = {}
         self._ykt_track: dict[str, dict] = {}
+        # 随堂题：problemId -> {answered, notified, attempts, next_try, updated_at}
+        self._q_track: dict[str, dict] = {}
+        # 已发现但还没到 65% 的题：problemId -> {q, row, submit_at}
+        self._q_pending: dict[str, dict] = {}
+        self._next_q_fire = 0.0
+        self._last_q_refresh = 0.0
+        # 预生成答案：problemId -> {answer, hash, at}
+        self._q_answers: dict[str, dict] = {}
+        self._q_prepare_q: deque[tuple[str, dict]] = deque()
+        self._q_prepare_set: set[str] = set()
+        self._pres_at: dict[str, float] = {}
+        self._pres_busy: set[str] = set()
 
         # 运行统计与时间点
         self._last_cx_poll = 0.0
         self._last_ykt_poll = 0.0
         self._next_cx_poll = 0.0
         self._next_ykt_poll = 0.0
+        self._next_q_poll = 0.0
         self._stats = {
             'signed': 0,
             'needAction': 0,
@@ -223,19 +265,20 @@ class AutoSignEngine:
         }
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
-            with p.open('a', encoding='utf-8') as f:
-                f.write(json.dumps(slim, ensure_ascii=False) + '\n')
-            if p.stat().st_size > 128 * 1024:
-                cutoff = self._clock() - self._events_retention_sec
-                kept = []
-                for line in p.read_text('utf-8', errors='replace').splitlines():
-                    try:
-                        obj = json.loads(line)
-                        if float(obj.get('ts') or 0) >= cutoff:
-                            kept.append(line)
-                    except ValueError:
-                        continue
-                p.write_text('\n'.join(kept[-300:]) + ('\n' if kept else ''), 'utf-8')
+            with self._file_lock:
+                with p.open('a', encoding='utf-8') as f:
+                    f.write(json.dumps(slim, ensure_ascii=False) + '\n')
+                if p.stat().st_size > 128 * 1024:
+                    cutoff = self._clock() - self._events_retention_sec
+                    kept = []
+                    for line in p.read_text('utf-8', errors='replace').splitlines():
+                        try:
+                            obj = json.loads(line)
+                            if float(obj.get('ts') or 0) >= cutoff:
+                                kept.append(line)
+                        except ValueError:
+                            continue
+                    p.write_text('\n'.join(kept[-300:]) + ('\n' if kept else ''), 'utf-8')
         except OSError:
             pass
 
@@ -249,6 +292,8 @@ class AutoSignEngine:
             self._stop.clear()
         threading.Thread(target=self._im_loop, name='autosign-im', daemon=True).start()
         threading.Thread(target=self._poll_loop, name='autosign-poll', daemon=True).start()
+        threading.Thread(target=self._prepare_loop, name='autosign-ai-prepare',
+                         daemon=True).start()
         core.log('[自动签到] 后端引擎已启动（IM 事件秒签 + 低频轮询兜底）')
 
     def stop(self) -> None:
@@ -264,6 +309,7 @@ class AutoSignEngine:
         with self.lock:
             self._next_cx_poll = 0.0
             self._next_ykt_poll = 0.0
+            self._next_q_poll = 0.0
         self._wake.set()
 
     def trigger_now(self, platform: str = 'all') -> dict:
@@ -290,6 +336,73 @@ class AutoSignEngine:
         self._stats['needAction'] = sum(
             1 for ev in self._events if ev.get('status') == 'need_action'
         )
+
+    def record_manual_signin(self, platform: str, ref_id: str, name: str,
+                             detail: str = '', trigger: str = '手动签到') -> dict | None:
+        """手动签到成功后补记事件；同一天同一活动只计一次。
+
+        自动轮询走 _record，手动单条/批量签到原来只 mark_resolved，战报漏计。
+        """
+        plat = str(platform or '').strip().lower()
+        rid = str(ref_id or '')
+        if plat not in ('cx', 'ykt') or not rid:
+            return None
+        today = datetime.fromtimestamp(self._clock()).strftime('%Y-%m-%d')
+        with self.lock:
+            for ev in reversed(self._events):
+                if (ev.get('platform') == plat
+                        and str(ev.get('refId') or '') == rid
+                        and ev.get('status') in ('signed', 'already')):
+                    try:
+                        ev_day = datetime.fromtimestamp(
+                            float(ev.get('ts') or 0)).strftime('%Y-%m-%d')
+                    except (TypeError, ValueError, OSError):
+                        ev_day = ''
+                    if ev_day == today:
+                        return ev
+        return self._record(plat, 'signed', name or rid,
+                            detail or '签到成功', trigger=trigger,
+                            notify=False, ref_id=rid)
+
+    def record_manual_ykt(self, lesson_id: str, name: str, detail: str = '',
+                          trigger: str = '手动签到') -> dict | None:
+        return self.record_manual_signin('ykt', lesson_id, name, detail, trigger)
+
+    def backfill_ykt_today(self, lessons) -> int:
+        """把今天已签、但没写进事件流的雨课堂课堂补记进战报，返回新增条数。"""
+        added = 0
+        prefix = datetime.fromtimestamp(self._clock()).strftime('%m-%d')
+        for row in lessons or []:
+            if not isinstance(row, dict):
+                continue
+            lid = str(row.get('lessonId') or '')
+            if not lid:
+                continue
+            checked_at = str(row.get('checkedAt') or '')
+            if not (row.get('signinStatus') or checked_at.startswith(prefix)):
+                continue
+            name = str(row.get('name') or row.get('courseName') or '')
+            if not name:
+                continue
+            with self.lock:
+                found = False
+                for ev in self._events:
+                    if (ev.get('platform') == 'ykt'
+                            and str(ev.get('refId') or '') == lid
+                            and ev.get('status') in ('signed', 'already')):
+                        try:
+                            day = datetime.fromtimestamp(
+                                float(ev.get('ts') or 0)).strftime('%m-%d')
+                        except (TypeError, ValueError, OSError):
+                            day = ''
+                        if day == prefix:
+                            found = True
+                            break
+                if found:
+                    continue
+            self.record_manual_signin('ykt', lid, name, '补录今日已签', trigger='战报补录')
+            added += 1
+        return added
 
     def mark_resolved(self, platform: str, ref_id: str,
                       detail: str = '已完成签到', count_signed: bool = False) -> int:
@@ -445,6 +558,8 @@ class AutoSignEngine:
                     'signed': '签到成功',
                     'need_action': '需要人工介入',
                     'failed': '签到失败',
+                    'notice': '新题提醒',
+                    'answered': 'AI 已作答',
                 }.get(status, status)
                 title = f'[HFUTone] {plat_label}{st_label}：{name}'
                 content = f'触发方式：{trigger}\n详情：{detail}\n时间：{_now_str(now)}'
@@ -882,6 +997,420 @@ class AutoSignEngine:
 
         return {'ok': True, 'signed': signed, 'needAction': need, 'failed': failed}
 
+    # ------------------------------------------------------------ AI 自动作答
+
+    def _ykt_ai_enabled(self, cfg: dict | None = None) -> bool:
+        c = cfg if cfg is not None else self._cfg()
+        return bool((c.get('ykt') or {}).get('aiAutoAnswer'))
+
+    def poll_ykt_questions_once(self, trigger: str = 'AI 自动作答') -> dict:
+        """同步雨课堂随堂题；客观题到 65% 时限时由 AI 作答并提交。"""
+        cfg = self._cfg()
+        if not self._ykt_ai_enabled(cfg):
+            return {'ok': True, 'skipped': 'disabled'}
+        ykt_state = self._get_ykt()
+        if not getattr(ykt_state, 'logged_in', False):
+            return {'ok': True, 'skipped': 'not_logged_in'}
+        if getattr(ykt_state, 'busy', False):
+            return {'ok': True, 'skipped': 'busy'}
+
+        now = self._clock()
+        with ykt_state.lock:
+            lessons = [dict(r) for r in (ykt_state.lessons or [])]
+        # 没有进行中课堂：题目本来就不存在，只低频探测 on_lesson（60 秒一次）
+        if not lessons:
+            refreshed = False
+            if (now - self._last_q_refresh) >= 60:
+                try:
+                    ykt_state.refresh(force=True)
+                    refreshed = True
+                    self._last_q_refresh = now
+                    with ykt_state.lock:
+                        lessons = [dict(r) for r in (ykt_state.lessons or [])]
+                except Exception:                    # noqa: BLE001
+                    pass
+            if not lessons:
+                # 课堂都结束了：缓存里没交出去的题别再等到点提交（服务端已收题）
+                if refreshed:
+                    with self.lock:
+                        self._q_pending.clear()
+                        self._next_q_fire = 0.0
+                return {'ok': True, 'skipped': 'no_lesson', 'lessons': 0}
+        # 只开 AI 作答、没开自动签到时，也要保持课堂列表新鲜
+        elif (now - self._last_ykt_poll) > 60:
+            try:
+                ykt_state.refresh(force=True)
+                self._last_ykt_poll = now
+                with ykt_state.lock:
+                    lessons = [dict(r) for r in (ykt_state.lessons or [])]
+            except Exception:                        # noqa: BLE001
+                pass
+        cfg_ai = dict((cfg.get('ai') or {}))
+        targets = [row for row in lessons
+                   if str(row.get('lessonId') or '')
+                   and (row.get('checkedAt') or row.get('signinStatus'))]
+        # 课件里的未发布题：每节课 120 秒拉一次，后台预生成答案
+        for row in targets:
+            lid = str(row.get('lessonId') or '')
+            if (now - float(self._pres_at.get(lid) or 0)) > PRES_REFRESH_SEC:
+                self._pres_at[lid] = now
+                threading.Thread(
+                    target=self._prepare_from_presentation,
+                    args=(ykt_state, lid), daemon=True).start()
+        fetched: dict[str, tuple] = {}
+        if targets:
+            # 每节课一条独立 WS，串行拉 3 节要 12 秒；并发后整轮 ≈4 秒
+            workers = min(4, len(targets))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = {
+                    ex.submit(ykt_state.ykt.questions,
+                              str(row.get('lessonId') or ''), wait=4.0): row
+                    for row in targets
+                }
+                for fut in concurrent.futures.as_completed(futs):
+                    row = futs[fut]
+                    lid = str(row.get('lessonId') or '')
+                    try:
+                        fetched[lid] = fut.result()
+                    except Exception as exc:         # noqa: BLE001
+                        fetched[lid] = ([], str(exc))
+
+        handled = 0
+        for row in targets:
+            lid = str(row.get('lessonId') or '')
+            qs, err = fetched.get(lid, ([], 'no result'))
+            if err or not qs:
+                continue
+            for q in qs:
+                if self._handle_ykt_question(ykt_state, q, row, cfg_ai, trigger):
+                    handled += 1
+
+        # 顺手清掉一天前的题目跟踪
+        with self.lock:
+            for pid in list(self._q_track):
+                tr = self._q_track.get(pid) or {}
+                if (now - float(tr.get('updated_at') or 0)) > TRACK_TTL_SEC:
+                    self._q_track.pop(pid, None)
+            for pid in list(self._q_answers):
+                if (now - float(self._q_answers[pid].get('at') or 0)) > TRACK_TTL_SEC:
+                    self._q_answers.pop(pid, None)
+            # 快照过期（超过截止 60 秒）或已答的丢弃
+            for pid in list(self._q_pending):
+                snap = self._q_pending[pid]
+                tr = self._q_track.get(pid) or {}
+                if tr.get('answered') or float(snap.get('submit_at') or 0) < now - 60:
+                    self._q_pending.pop(pid, None)
+            self._next_q_fire = min(
+                (float(s.get('submit_at') or 0) for s in self._q_pending.values()),
+                default=0.0)
+        return {'ok': True, 'handled': handled, 'lessons': len(lessons)}
+
+    def _run_due_questions(self, now: float) -> int:
+        """到点提交：用已缓存的题目快照，不再重新拉题。"""
+        cfg = self._cfg()
+        if not self._ykt_ai_enabled(cfg):
+            return 0
+        with self.lock:
+            due = [(pid, dict(snap)) for pid, snap in self._q_pending.items()
+                   if float(snap.get('submit_at') or 0) <= now]
+        if not due:
+            with self.lock:
+                self._next_q_fire = min(
+                    (float(s.get('submit_at') or 0) for s in self._q_pending.values()),
+                    default=0.0)
+            return 0
+        ykt_state = self._get_ykt()
+        if not getattr(ykt_state, 'logged_in', False):
+            return 0
+        cfg_ai = dict((cfg.get('ai') or {}))
+        n = 0
+        for pid, snap in due:
+            try:
+                if self._handle_ykt_question(ykt_state, snap.get('q') or {},
+                                             snap.get('row') or {}, cfg_ai,
+                                             'AI 到点提交'):
+                    n += 1
+            except Exception as exc:                 # noqa: BLE001
+                core.log(f'[AI 作答] 到点提交异常：{exc}')
+            with self.lock:
+                cur = self._q_pending.get(pid)
+                # _handle 可能因为准备时间变长又存了更晚的快照，别误删
+                if not cur or float(cur.get('submit_at') or 0) <= now:
+                    self._q_pending.pop(pid, None)
+        with self.lock:
+            self._next_q_fire = min(
+                (float(s.get('submit_at') or 0) for s in self._q_pending.values()),
+                default=0.0)
+        return n
+
+    def _handle_ykt_question(self, ykt_state, q: dict, row: dict,
+                             cfg_ai: dict, trigger: str) -> bool:
+        if not isinstance(q, dict):
+            return False
+        pid = str(q.get('problemId') or '')
+        if not pid or q.get('closed') or q.get('answered'):
+            return False
+        ptype = int(q.get('problemType') or 1)
+        name = str(row.get('name') or row.get('courseName') or '课堂')
+        type_name = str(q.get('typeName') or yktapi.TYPE_NAME.get(ptype, '题目'))
+        now = self._clock()
+
+        # 主观/填空：不代答，只提醒（桌面托盘 + 安卓悬浮窗/通知）
+        if ptype not in AI_ANSWER_TYPES:
+            with self.lock:
+                tr = self._q_track.setdefault(pid, {'notified': False, 'answered': False})
+                tr['updated_at'] = now
+                if tr.get('notified'):
+                    return False
+                tr['notified'] = True
+            self._record('ykt', 'notice', name,
+                         f'{type_name}已发布，请手动作答（AI 只提供解析）',
+                         trigger=trigger, notify=True, ref_id=pid)
+            return True
+
+        dt = int(q.get('dt') or 0)
+        limit = int(q.get('limitSec') or 0)
+        ext = int(q.get('extendSec') or 0)
+        if q.get('unlimited') or dt <= 0 or limit <= 0:
+            return False
+        window = limit + ext
+        due = dt + window
+        with self.lock:
+            tr = self._q_track.setdefault(pid, {
+                'notified': False, 'answered': False, 'attempts': 0,
+                'next_try': 0.0, 'found_at': now})
+            tr['updated_at'] = now
+            found_at = float(tr.get('found_at') or now)
+        cached_answer = self._answer_from_cache(pid, q)
+        prep = AI_ANSWER_CACHE_PREP if cached_answer else AI_ANSWER_PREP_SEC
+        submit_at = self._submit_at(dt, window, found_at, prep)
+        if now < submit_at:
+            # 还没到提交点：把题目快照留到内存里，让 _poll_loop 到点精确提交
+            with self.lock:
+                self._q_pending[pid] = {'q': dict(q), 'row': dict(row),
+                                        'submit_at': submit_at}
+                if not self._next_q_fire or submit_at < self._next_q_fire:
+                    self._next_q_fire = submit_at
+            return False
+        if now >= due:
+            with self.lock:
+                self._q_pending.pop(pid, None)
+            return False
+
+        with self.lock:
+            tr = self._q_track.get(pid) or tr
+            if tr.get('answered') or (tr.get('next_try') and now < tr['next_try']):
+                return False
+            if int(tr.get('attempts') or 0) >= AI_ANSWER_MAX_ATTEMPTS:
+                return False
+
+        answer = cached_answer
+        if not answer:
+            res = aihelper.explain_question(
+                cfg_ai,
+                type_name=type_name,
+                body=str(q.get('body') or ''),
+                options=q.get('options') or [],
+                problem_id=pid,
+            )
+            if not res.get('ok'):
+                return self._q_fail(pid, name, tr, f'AI 解析失败：{res.get("error")}', trigger)
+            answer = self._answer_key(ptype, str(res.get('suggested') or ''),
+                                      q.get('options') or [])
+            if not answer:
+                return self._q_fail(pid, name, tr, 'AI 没给出可用答案', trigger)
+            with self.lock:
+                self._q_answers[pid] = {'answer': answer,
+                                        'hash': self._body_hash(q),
+                                        'at': now}
+
+        try:
+            bearer = ykt_state.ykt.creds_for(str(row.get('lessonId') or '')).bearer
+        except Exception:                            # noqa: BLE001
+            bearer = ''
+        out = ykt_state.ykt.submit_auto(
+            pid, ptype, yktapi.normalize_result(ptype, answer), dt, bearer=bearer)
+        if out.get('ok'):
+            with self.lock:
+                tr['answered'] = True
+                tr['next_try'] = 0.0
+            self._record('ykt', 'answered', name,
+                         f'AI 自动作答：{answer}', trigger=trigger, ref_id=pid)
+            return True
+        return self._q_fail(pid, name, tr, f'提交失败：{out.get("error") or out}', trigger)
+
+    def _q_fail(self, pid: str, name: str, tr: dict, detail: str, trigger: str) -> bool:
+        with self.lock:
+            attempts = int(tr.get('attempts') or 0) + 1
+            tr['attempts'] = attempts
+            idx = min(attempts - 1, len(AI_ANSWER_RETRY) - 1)
+            tr['next_try'] = self._clock() + AI_ANSWER_RETRY[idx]
+            final = attempts >= AI_ANSWER_MAX_ATTEMPTS and not tr.get('notified')
+            if final:
+                tr['notified'] = True
+        if final:
+            self._record('ykt', 'notice', name, detail + '（请手动作答）',
+                         trigger=trigger, notify=True, ref_id=pid)
+        core.log(f'[AI 作答] {name} {pid} 失败：{detail}')
+        return False
+
+    @staticmethod
+    def _submit_at(dt: int, window: int, found_at: float, prep: float = AI_ANSWER_PREP_SEC) -> int:
+        """提交点：比例随限时递增（60s 50% → 300s+ 85%），再扣发现延迟。
+
+        - 短题受"截止前 30 秒"约束，不会晚于 50%；
+        - 长题没有 65% 上限，300 秒以上按 85% 提交；
+        - 发现越晚比例越提前（下限 40%），并保证发现后留出准备时间；
+        - 已预生成答案时 prep 只需 2 秒，否则按一次 AI 调用估 8 秒。
+        """
+        if window <= 0:
+            return int(dt)
+        ramp = min(1.0, max(0.0, (window - 60.0) / AI_ANSWER_RATIO_RAMP_SEC))
+        base_ratio = AI_ANSWER_RATIO_SHORT + (AI_ANSWER_RATIO_LONG - AI_ANSWER_RATIO_SHORT) * ramp
+        delay = max(0.0, float(found_at) - float(dt))
+        ratio = base_ratio - delay / window
+        ratio = max(AI_ANSWER_MIN_RATIO, min(AI_ANSWER_RATIO_LONG, ratio))
+        target = dt + int(ratio * window)
+        target = min(target, dt + int(window - AI_ANSWER_MIN_REMAIN))
+        target = max(target, int(found_at + prep))
+        return min(target, dt + int(window) - 1)
+
+    @staticmethod
+    def _answer_key(ptype: int, suggested: str, options: list) -> str:
+        """把 AI 的「推荐答案」映射成题目选项 key。"""
+        s = str(suggested or '').strip()
+        if not s:
+            return ''
+        if ptype == 2:
+            return re.sub(r'[，、\s]+', ',', s).strip(',').upper()
+        letters = re.findall(r'[A-Ha-h]', s)
+        if len(s) == 1 and letters:
+            return letters[0].upper()
+        for opt in options or []:
+            if not isinstance(opt, dict):
+                continue
+            val = str(opt.get('value') or '').strip()
+            key = str(opt.get('key') or '').strip()
+            if val and (val == s or s in val or val in s):
+                return key.upper()
+        if ptype == 4:
+            if '正确' in s or s in ('对', '√', 'T', 'true'):
+                return 'A'
+            if '错误' in s or s in ('错', '×', 'F', 'false'):
+                return 'B'
+        return s[:1].upper()
+
+    # ------------------------------------------------------------ 提前备答案
+
+    @staticmethod
+    def _body_hash(q: dict) -> str:
+        return aicache.body_hash(q.get('body') or '', q.get('options') or [])
+
+    def _schedule_prepare(self, pid: str, prob: dict) -> None:
+        pid = str(pid or '')
+        if not pid or not isinstance(prob, dict):
+            return
+        if not (prob.get('body') or prob.get('options')):
+            return
+        h = self._body_hash(prob)
+        with self.lock:
+            cached = self._q_answers.get(pid)
+            if cached and cached.get('hash') == h:
+                return
+            if pid in self._q_prepare_set:
+                return
+            self._q_prepare_set.add(pid)
+            self._q_prepare_q.append((pid, dict(prob)))
+
+    def _prepare_one(self, pid: str, prob: dict) -> None:
+        cfg = self._cfg()
+        if not self._ykt_ai_enabled(cfg):
+            return
+        ptype = int(prob.get('problemType') or 1)
+        if ptype not in AI_ANSWER_TYPES:
+            return
+        res = aihelper.explain_question(
+            dict(cfg.get('ai') or {}),
+            type_name=str(prob.get('typeName') or ''),
+            body=str(prob.get('body') or ''),
+            options=prob.get('options') or [],
+            problem_id=pid,
+        )
+        if not res.get('ok'):
+            return
+        answer = self._answer_key(ptype, str(res.get('suggested') or ''),
+                                  prob.get('options') or [])
+        if not answer:
+            return
+        with self.lock:
+            self._q_answers[pid] = {'answer': answer,
+                                    'hash': self._body_hash(prob),
+                                    'at': self._clock()}
+            if len(self._q_answers) > AI_ANSWER_CACHE_MAX:
+                oldest = sorted(self._q_answers,
+                                key=lambda k: float(self._q_answers[k].get('at') or 0))
+                for k in oldest[:len(self._q_answers) - AI_ANSWER_CACHE_MAX]:
+                    self._q_answers.pop(k, None)
+
+    def _prepare_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                pid, prob = self._q_prepare_q.popleft()
+            except IndexError:
+                self._stop.wait(2.0)
+                continue
+            try:
+                self._prepare_one(pid, prob)
+            except Exception as exc:                 # noqa: BLE001
+                core.log(f'[AI 作答] 预生成失败 {pid}: {exc}')
+            finally:
+                with self.lock:
+                    self._q_prepare_set.discard(pid)
+
+    def _prepare_from_presentation(self, ykt_state, lesson_id: str) -> None:
+        lid = str(lesson_id or '')
+        with self.lock:
+            if lid in self._pres_busy:
+                return
+            self._pres_busy.add(lid)
+        try:
+            items = ykt_state.ykt.lesson_info(lid)
+            for item in items or []:
+                if not isinstance(item, dict):
+                    continue
+                for slide in item.get('slides') or []:
+                    prob = slide.get('problem') if isinstance(slide, dict) else None
+                    if isinstance(prob, dict):
+                        self._schedule_prepare(str(prob.get('problemId') or ''), prob)
+        except Exception as exc:                     # noqa: BLE001
+            core.log(f'[AI 作答] 拉课件失败 {lid}: {exc}')
+        finally:
+            with self.lock:
+                self._pres_busy.discard(lid)
+
+    def _answer_from_cache(self, pid: str, q: dict) -> str:
+        h = self._body_hash(q)
+        with self.lock:
+            cached = self._q_answers.get(pid)
+        if cached and cached.get('hash') == h:
+            return str(cached.get('answer') or '')
+        # 共享缓存里可能已经有前端手动解析过的答案，直接复用并回填
+        try:
+            shared = aicache.get(pid, h)
+        except Exception:                            # noqa: BLE001
+            shared = None
+        if shared and shared.get('suggested'):
+            answer = self._answer_key(int(q.get('problemType') or 1),
+                                      str(shared.get('suggested') or ''),
+                                      q.get('options') or [])
+            if answer:
+                with self.lock:
+                    self._q_answers[pid] = {'answer': answer,
+                                            'hash': h,
+                                            'at': self._clock()}
+                return answer
+        return ''
+
     def _jitter(self, base: float) -> float:
         factor = self._rng(0.85, 1.15)
         return max(10.0, base * factor)
@@ -982,6 +1511,7 @@ class AutoSignEngine:
             cfg = self._cfg()
             cx_on = self._cx_enabled(cfg)
             ykt_on = self._ykt_enabled(cfg)
+            ai_on = self._ykt_ai_enabled(cfg)
 
             # 断网或深夜后台休眠：暂停外网轮询，把射频和 CPU 唤醒压到最低
             offline = (self._is_online is not None and not self._is_online())
@@ -994,12 +1524,29 @@ class AutoSignEngine:
             # 先处理已到点的按课程延迟签到
             next_delay = self._run_due_delayed(now) if cx_on else None
 
+            # 已缓存的题到 65% 就交，不等下一轮拉题
+            if ai_on and self._q_pending:
+                try:
+                    self._run_due_questions(now)
+                except Exception as exc:             # noqa: BLE001
+                    core.log(f'[AI 作答] 到点提交异常：{exc}')
+
             if ykt_on and now >= self._next_ykt_poll:
                 try:
                     self.poll_ykt_once()
                 except Exception as exc:                 # noqa: BLE001
                     core.log(f'[自动签到] 雨课堂轮询异常：{exc}')
                 self._next_ykt_poll = self._clock() + self._jitter(YKT_POLL_BASE)
+
+            if ai_on and now >= self._next_q_poll:
+                qres = {}
+                try:
+                    qres = self.poll_ykt_questions_once()
+                except Exception as exc:             # noqa: BLE001
+                    core.log(f'[AI 作答] 题目轮询异常：{exc}')
+                # 有进行中课堂才高频；没有就 60 秒探测一次
+                interval = YKT_Q_POLL_SEC if (qres or {}).get('lessons') else 60.0
+                self._next_q_poll = self._clock() + interval
 
             if cx_on and now >= self._next_cx_poll:
                 try:
@@ -1017,6 +1564,10 @@ class AutoSignEngine:
                 waits.append(self._next_ykt_poll - now2)
             if cx_on and self._next_cx_poll > now2:
                 waits.append(self._next_cx_poll - now2)
+            if ai_on and self._next_q_poll > now2:
+                waits.append(self._next_q_poll - now2)
+            if ai_on and self._next_q_fire > now2:
+                waits.append(self._next_q_fire - now2)
             wait_sec = max(1.0, min(waits))
             self._wake.wait(timeout=wait_sec)
 
@@ -1094,7 +1645,8 @@ class AutoSignEngine:
                 if hhmm <= '08:35':
                     early_eight += 1
             nm = str(r.get('name') or '').split('·', 1)[0].strip()
-            if nm:
+            # 补录早期可能把 lessonId 当名字（"课堂 1832…"），高频列表里不展示
+            if nm and not (nm.startswith('课堂 ') and nm[3:].isdigit()):
                 course_counts[nm] = course_counts.get(nm, 0) + 1
 
         top_courses = [

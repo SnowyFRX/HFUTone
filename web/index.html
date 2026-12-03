@@ -43,10 +43,10 @@
   window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
 })();
 </script>
-<link rel="stylesheet" href="app.css?v=2026.12.03.1145">
-<link rel="stylesheet" href="ykt.css?v=2026.12.03.1145">
-<link rel="stylesheet" href="mobile.css?v=2026.12.03.1145">
-<link rel="stylesheet" href="jw.css?v=2026.12.03.1430">
+<link rel="stylesheet" href="app.css?v=2026.12.03.1612">
+<link rel="stylesheet" href="ykt.css?v=2026.12.03.1612">
+<link rel="stylesheet" href="mobile.css?v=2026.12.03.1612">
+<link rel="stylesheet" href="jw.css?v=2026.12.03.1612">
 </head>
 <body>
 
@@ -788,6 +788,10 @@
           <span><b>雨课堂自动签到</b><em>App 身份后台监测，动态码免扫</em></span>
         </label>
         <label class="set-row">
+          <input type="checkbox" id="setYktAiAuto">
+          <span><b>雨课堂 AI 自动作答</b><em>限时客观题在时限尾声由 AI 作答并提交（短题提前、至少留 30 秒）；主观题只提醒</em></span>
+        </label>
+        <label class="set-row">
           <input type="checkbox" id="setCxAutoScan" checked>
           <span><b>前台自动刷新</b><em>页面打开时定时同步进行中的签到</em></span>
         </label>
@@ -969,6 +973,60 @@
         </div>
       </div>
 
+      <details class="set-group set-fold" id="setAiGroup">
+        <summary class="set-fold-head">
+          <span>✦ AI 随堂题辅助</span>
+          <em class="set-fold-sub" id="setAiSub">自带 Key · 仅提供解析</em>
+        </summary>
+        <div class="set-fold-body">
+          <p class="set-hint">支持 OpenAI 兼容、Anthropic Messages、Google Gemini、OpenAI Responses 四种协议，用于随堂题审题解析与推荐选项（是否自动作答请在上方「签到」页单独开关）。</p>
+          <div class="cx-field">
+            <label for="setAiProvider">服务商预设</label>
+            <select id="setAiProvider">
+              <option value="deepseek">DeepSeek（推荐，速度快）</option>
+              <option value="qwen">通义千问 (DashScope)</option>
+              <option value="zhipu">智谱 GLM（glm-4-flash）</option>
+              <option value="siliconflow">硅基流动 (SiliconFlow)</option>
+              <option value="openai">OpenAI（官方 / 中转）</option>
+              <option value="anthropic">Anthropic Claude</option>
+              <option value="gemini">Google Gemini</option>
+              <option value="custom">自定义接口（自由选协议）</option>
+            </select>
+          </div>
+          <div class="cx-field">
+            <label for="setAiProtocol">接口协议</label>
+            <select id="setAiProtocol">
+              <option value="openai">OpenAI Chat 兼容 (/chat/completions)</option>
+              <option value="anthropic">Anthropic Messages (/messages)</option>
+              <option value="gemini">Google Gemini (:generateContent)</option>
+              <option value="openai-responses">OpenAI Responses (/responses)</option>
+            </select>
+          </div>
+          <div class="cx-field">
+            <label for="setAiBaseUrl">API Base URL</label>
+            <input type="text" id="setAiBaseUrl" placeholder="https://api.deepseek.com/v1" autocomplete="off">
+          </div>
+          <div class="cx-field">
+            <label for="setAiModel">模型名称</label>
+            <div class="code-row">
+              <input type="text" id="setAiModel" placeholder="deepseek-chat" autocomplete="off">
+              <button type="button" id="setAiFetchModels">拉取模型</button>
+            </div>
+            <select id="setAiModelPick" hidden aria-label="从拉取的模型列表中选择" style="margin-top:6px;"></select>
+          </div>
+          <div class="cx-field">
+            <label for="setAiKey">API Key（仅存本机）</label>
+            <input type="password" id="setAiKey" placeholder="sk-..." autocomplete="off">
+            <p class="set-hint">Key 以明文存于本机 <code>.config/settings.json</code>，只会发往上面填写的接口地址，不会上传到其它地方。</p>
+          </div>
+          <div class="cx-loc-manage" style="padding-top:4px;">
+            <button type="button" class="primary" id="setAiSave">保存 AI 配置</button>
+            <button type="button" id="setAiTest">测试连通</button>
+          </div>
+          <p class="set-hint" id="setAiStatus" role="status"></p>
+        </div>
+      </details>
+
       <details class="set-group set-fold">
         <summary class="set-fold-head">
           <span>问题诊断</span>
@@ -1143,15 +1201,15 @@
 
 <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 
-<script src="ascii-sharks.bundle.js?v=2026.12.03.1145"></script>
-<script src="app.js?v=2026.12.03.1145"></script>
-<script src="ykt.js?v=2026.12.03.1145"></script>
-<script src="cxgap.js?v=2026.12.03.1145"></script>
-<script src="gesture.js?v=2026.12.03.1145"></script>
-<script src="location.js?v=2026.12.03.1145"></script>
-<script src="cx.js?v=2026.12.03.1145"></script>
-<script src="im.js?v=2026.12.03.1145"></script>
-<script src="ppt.js?v=2026.12.03.1145"></script>
+<script src="ascii-sharks.bundle.js?v=2026.12.03.1612"></script>
+<script src="app.js?v=2026.12.03.1612"></script>
+<script src="ykt.js?v=2026.12.03.1612"></script>
+<script src="cxgap.js?v=2026.12.03.1612"></script>
+<script src="gesture.js?v=2026.12.03.1612"></script>
+<script src="location.js?v=2026.12.03.1612"></script>
+<script src="cx.js?v=2026.12.03.1612"></script>
+<script src="im.js?v=2026.12.03.1612"></script>
+<script src="ppt.js?v=2026.12.03.1612"></script>
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
@@ -1193,9 +1251,9 @@
   </div>
 </div>
 
-<script src="mobile.js?v=2026.12.03.1145"></script>
-<script src="update.js?v=2026.12.03.1145"></script>
-<script src="fun.js?v=2026.12.03.1145"></script>
-<script src="jw.js?v=2026.12.03.1420"></script></script></script></script>
+<script src="mobile.js?v=2026.12.03.1612"></script>
+<script src="update.js?v=2026.12.03.1612"></script>
+<script src="fun.js?v=2026.12.03.1612"></script>
+<script src="jw.js?v=2026.12.03.1612"></script>
 </body>
 </html>

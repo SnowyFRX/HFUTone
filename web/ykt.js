@@ -305,10 +305,37 @@
 
   /* --------------------------------------------------------------- 弹层 */
   function openBackdrop(id) { $(id).classList.add('open'); }
-  function closeBackdrop(id) { $(id).classList.remove('open'); }
+  function closeBackdrop(id) {
+    if (id === 'yktQBackdrop') { abortAiStreams(); }
+    $(id).classList.remove('open');
+  }
 
   /* --------------------------------------------------------------- 随堂题 */
   var qTimer = null, qLesson = '';
+  /* 轮询：网关是一次性快照（hello 后立刻断开），老师中途发布/收题/延长
+     这边都收不到。面板打开时每 15 秒重连拉一次，对比新旧快照给出提示。
+     缓存必须挂在模块级（Q_CACHE / Q_SEEN / Q_LOADED），不能挂在 row 上：
+     pull() 每 15 秒用新对象替换 state.lessons，挂在 row 上会导致每 15 秒
+     丢失历史快照，把旧题误判为「老师发布了新题」。 */
+  var Q_CACHE = {};   // lessonId -> items[]
+  var Q_SEEN = {};    // lessonId -> { problemId: true }
+  var Q_LOADED = {};  // lessonId -> boolean
+  var qPollTimer = null;
+  var qFetching = false;
+  var Q_POLL_MS = 15000;
+
+  function qSig(list) {
+    return (list || []).map(function (q) {
+      return [q.problemId, q.closed ? 1 : 0, q.answered ? 1 : 0, q.limitSec || 0, q.extendSec || 0].join(':');
+    }).join('|');
+  }
+
+  function markSeen(lessonId, list) {
+    if (!Q_SEEN[lessonId]) { Q_SEEN[lessonId] = {}; }
+    (list || []).forEach(function (q) {
+      if (q && q.problemId) { Q_SEEN[lessonId][String(q.problemId)] = true; }
+    });
+  }
 
   function leftText(q) {
     if (q.unlimited || !q.limitSec || !q.dt) return '不限时';
@@ -318,18 +345,329 @@
     return '剩 ' + (m ? m + ' 分 ' : '') + s + ' 秒';
   }
 
+  var AI_CACHE = {}; // pid -> {suggested, explanation, model} 或 {error, kind, hint, retryable}
+  var AI_CTRL = {};  // pid -> AbortController，切课/关弹层时取消在飞的流式请求
+
+  function abortAiStreams() {
+    Object.keys(AI_CTRL).forEach(function (pid) {
+      try { AI_CTRL[pid].abort(); } catch (e) { /* 忽略 */ }
+      delete AI_CTRL[pid];
+    });
+  }
+  var AI_REQ = {};   // pid -> 最近一次请求参数，重试用
+  var AI_BUSY = {};  // pid -> 请求进行中，防连点重复烧 token
+  var AI_CACHE_KEY = 'hfutone-ykt-ai-cache';
+  var AI_REQ_KEY = 'hfutone-ykt-ai-req';
+
+  function aiLoadCache() {
+    try {
+      var raw = sessionStorage.getItem(AI_CACHE_KEY);
+      if (!raw) { return; }
+      var obj = JSON.parse(raw);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) { AI_CACHE = obj; }
+    } catch (e) { /* sessionStorage 不可用就纯内存 */ }
+  }
+
+  function aiSaveCache() {
+    try {
+      var persist = {};
+      var keys = Object.keys(AI_CACHE).filter(function (k) {
+        return AI_CACHE[k] && !AI_CACHE[k].error;
+      });
+      if (keys.length > 120) {
+        keys = keys.slice(keys.length - 120);
+      }
+      keys.forEach(function (k) { persist[k] = AI_CACHE[k]; });
+      sessionStorage.setItem(AI_CACHE_KEY, JSON.stringify(persist));
+    } catch (e) { /* 忽略配额与隐私模式报错 */ }
+  }
+
+  // 题干里出现这些词，或题干为空，才把课件图一起送进模型
+  function aiIsImageQuestion(text) {
+    var t = String(text || '').trim();
+    if (!t) { return true; }
+    return /如图|下图|上图|图中|见图|图所示|表格|图片|附图|图表/.test(t);
+  }
+
+  function aiLoadReq() {
+    try {
+      var raw = sessionStorage.getItem(AI_REQ_KEY);
+      if (!raw) { return; }
+      var obj = JSON.parse(raw);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) { AI_REQ = obj; }
+    } catch (e) { /* 忽略 */ }
+  }
+
+  function aiSaveReq() {
+    try { sessionStorage.setItem(AI_REQ_KEY, JSON.stringify(AI_REQ)); } catch (e) { /* 忽略 */ }
+  }
+
+  aiLoadCache();
+  aiLoadReq();
+
+  function findSlideForQuestion(slides, q) {
+    if (!Array.isArray(slides) || !slides.length) { return null; }
+    var pid = String((q && q.problemId) || '');
+    if (pid) {
+      for (var i = 0; i < slides.length; i++) {
+        if (slides[i] && slides[i].problem && String(slides[i].problem.problemId || '') === pid) {
+          return slides[i];
+        }
+      }
+    }
+    return (q && q.index >= 0 && q.index < slides.length) ? slides[q.index] : null;
+  }
+
+  function aiBoxHtml(pid, hasImg, slideIdx, typeName) {
+    var cached = AI_CACHE[pid];
+    if (!cached) { return '<div class="q-ai-box" data-ai-box="' + esc(pid) + '" hidden></div>'; }
+    var extraAttrs = ' data-pid="' + esc(pid) + '"'
+      + (slideIdx !== undefined && slideIdx !== '' && slideIdx !== null ? ' data-slide-idx="' + esc(slideIdx) + '"' : '')
+      + ' data-type="' + esc(typeName || '随堂题') + '"';
+    if (cached.error) {
+      return '<div class="q-ai-box is-err" data-ai-box="' + esc(pid) + '">'
+        + '<div class="q-ai-hd"><span class="q-ai-ans">AI 解析失败</span>'
+        + (cached.kind ? '<span class="q-ai-model">' + esc(cached.kind) + '</span>' : '')
+        + '</div>'
+        + '<p class="q-ai-text">' + esc(cached.error) + '</p>'
+        + (cached.hint ? '<p class="q-ai-hint">' + esc(cached.hint) + '</p>' : '')
+        + '<div class="q-ai-acts">'
+        + (cached.retryable !== false
+          ? '<button type="button" class="q-ai-act" data-act="ai-retry"' + extraAttrs + '>重试</button>'
+          : '')
+        + '<button type="button" class="q-ai-act" data-act="ai-settings">去设置</button>'
+        + '</div></div>';
+    }
+    return '<div class="q-ai-box" data-ai-box="' + esc(pid) + '">'
+      + '<div class="q-ai-hd">'
+      + (cached.suggested ? '<span class="q-ai-ans">AI 建议：' + esc(cached.suggested) + '</span>' : '<span class="q-ai-ans">AI 解析</span>')
+      + (cached.model ? '<span class="q-ai-model">' + esc(cached.model) + '</span>' : '')
+      + '</div>'
+      + '<p class="q-ai-text">' + esc(cached.explanation || '') + '</p>'
+      + '<div class="q-ai-acts">'
+      + '<button type="button" class="q-ai-act" data-act="ai-force"' + extraAttrs + '>重算</button>'
+      + (hasImg ? '<button type="button" class="q-ai-act" data-act="ai-vision"' + extraAttrs + '>带图重算</button>' : '')
+      + '</div>'
+      + '</div>';
+  }
+
+  var AI_HYDRATE_TIMER = null;
+
+  // 后端预生成/别处解析过的答案（含未发布预埋题），打开题目时直接取回来显示，避免重复调 AI
+  function hydrateAiCache() {
+    var bd = $('yktQBackdrop');
+    if (!bd || !bd.classList.contains('open')) { return; }
+    if (AI_HYDRATE_TIMER) { clearTimeout(AI_HYDRATE_TIMER); }
+    AI_HYDRATE_TIMER = setTimeout(function () {
+      AI_HYDRATE_TIMER = null;
+      var slides = (PRES_CACHE[qLesson] || {}).slides || [];
+      var seen = {};
+      var items = [];
+      (Q_CACHE[qLesson] || []).forEach(function (q) {
+        var pid = String((q && q.problemId) || '');
+        if (!pid || seen[pid]) { return; }
+        seen[pid] = true;
+        var slide = findSlideForQuestion(slides, q || {});
+        var prob = slide && slide.problem ? slide.problem : null;
+        items.push({
+          problemId: pid,
+          body: (prob && prob.body) || '',
+          options: (prob && prob.options) || []
+        });
+      });
+      // 同时覆盖课件里预埋的未发布题，命中后端预生成缓存后打开即看
+      slides.forEach(function (s) {
+        var prob = s && s.problem ? s.problem : null;
+        var pid = String((prob && prob.problemId) || '');
+        if (!pid || seen[pid]) { return; }
+        seen[pid] = true;
+        items.push({
+          problemId: pid,
+          body: (prob && prob.body) || '',
+          options: (prob && prob.options) || []
+        });
+      });
+      items = items.filter(function (it) {
+        // 错误态也要重新拉：后端预生成成功后应覆盖之前的失败气泡
+        return it.problemId
+          && (!AI_CACHE[it.problemId] || AI_CACHE[it.problemId].error);
+      });
+      if (!items.length) { return; }
+      api('/api/ai/cache', { items: items }).then(function (d) {
+        if (!d || !d.ok || !d.answers) { return; }
+        var hit = false;
+        Object.keys(d.answers).forEach(function (pid) {
+          var a = d.answers[pid];
+          if (a && a.suggested && (!AI_CACHE[pid] || AI_CACHE[pid].error)) {
+            AI_CACHE[pid] = {
+              suggested: a.suggested,
+              explanation: a.explanation || '',
+              model: a.model || ''
+            };
+            hit = true;
+          }
+        });
+        if (hit) { aiSaveCache(); renderQuestions(); }
+      });
+    }, 300);
+  }
+
+  function openAiSettings() {
+    if ($('yktQBackdrop') && $('yktQBackdrop').classList.contains('open')) {
+      closeBackdrop('yktQBackdrop');
+      stopQuestionPoll();
+      if (qTimer) { clearInterval(qTimer); qTimer = null; }
+    }
+    var ext = window.HFUTLivePpt;
+    if (ext && typeof ext.openSettings === 'function') { ext.openSettings(); }
+    var tab = document.querySelector('.set-tab[data-pane="misc"]');
+    if (tab && !tab.classList.contains('is-on')) { tab.click(); }
+    var grp = document.getElementById('setAiGroup');
+    if (grp) {
+      grp.open = true;
+      setTimeout(function () {
+        try {
+          grp.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        } catch (e) { grp.scrollIntoView(); }
+      }, 80);
+    }
+  }
+
+  function aiSetLoading(pid) {
+    var box = document.querySelector('[data-ai-box="' + pid + '"]');
+    if (!box) { return null; }
+    box.hidden = false;
+    box.className = 'q-ai-box is-loading';
+    box.innerHTML = '<div class="q-ai-hd"><span class="q-ai-ans">AI 解析中…</span></div>'
+      + '<p class="q-ai-text q-ai-stream"></p>';
+    return box;
+  }
+
+  function aiApplyResult(pid, d) {
+    delete AI_BUSY[pid];
+    if (d && d.ok) {
+      AI_CACHE[pid] = {
+        suggested: d.suggested || '',
+        explanation: d.explanation || d.raw || '',
+        model: d.model || ''
+      };
+    } else {
+      AI_CACHE[pid] = {
+        error: (d && d.error) || 'AI 解析失败，请先在「设置 → 其他」配置接口',
+        kind: (d && d.kind) || '',
+        hint: (d && d.hint) || '',
+        retryable: !d || d.retryable !== false
+      };
+    }
+    aiSaveCache();
+    renderQuestions();
+    if (d && d.ok && d.suggested) {
+      var inp = document.querySelector('[data-in="' + pid + '"]');
+      if (inp && !inp.value) { inp.value = d.suggested; }
+    }
+  }
+
+  function aiAsk(pid, req, btn) {
+    if (AI_BUSY[pid]) { return; }
+    AI_BUSY[pid] = true;
+    AI_REQ[pid] = req;
+    aiSaveReq();
+    if (btn) { btn.disabled = true; btn.textContent = '解析中…'; }
+    var box = aiSetLoading(pid);
+    var streamEl = box && box.querySelector('.q-ai-stream');
+    var got = '';
+    function onDelta(piece) {
+      got += piece;
+      if (streamEl) { streamEl.textContent = got; }
+    }
+    function resetBtn() {
+      if (btn) { btn.disabled = false; btn.textContent = '✦ AI 解析'; }
+    }
+    function fallback() {
+      api('/api/ai/explain', req).then(function (d) {
+        resetBtn();
+        aiApplyResult(pid, d);
+      }, function () {
+        resetBtn();
+        aiApplyResult(pid, { ok: false, error: '请求失败，请稍后重试' });
+      });
+    }
+    aiStream(req, onDelta, pid).then(function (res) {
+      if (res && res.__aborted) {
+        // 切课/关弹层主动取消：不要再退回一次性请求，那会白调一次 AI
+        resetBtn();
+        delete AI_BUSY[pid];
+        return;
+      }
+      if (res && res.__error) { resetBtn(); aiApplyResult(pid, res.__error); return; }
+      if (res && res.done) { resetBtn(); aiApplyResult(pid, res); return; }
+      fallback();
+    }, function () {
+      fallback();
+    });
+  }
+
+  function aiStream(req, onDelta, pid) {
+    var ctrl = null;
+    if (pid && typeof AbortController !== 'undefined') {
+      ctrl = new AbortController();
+      AI_CTRL[pid] = ctrl;
+    }
+    var opts = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req)
+    };
+    if (ctrl) { opts.signal = ctrl.signal; }
+    return fetch('/api/ai/explain_stream', opts).then(function (r) {
+      var ct = (r.headers.get('Content-Type') || '');
+      if (ct.indexOf('text/event-stream') < 0 || !r.body || !r.body.getReader) {
+        return r.json().then(function (d) { return { __error: d }; },
+          function () { return null; });
+      }
+      var reader = r.body.getReader();
+      var dec = new TextDecoder('utf-8');
+      var buf = '';
+      var finalRes = null;
+      function pump() {
+        return reader.read().then(function (step) {
+          if (step.done) { return finalRes || { done: false }; }
+          buf = (buf + dec.decode(step.value, { stream: true })).replace(/\r\n/g, '\n');
+          var idx;
+          while ((idx = buf.indexOf('\n\n')) >= 0) {
+            var evt = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            evt.split('\n').forEach(function (line) {
+              if (line.indexOf('data:') !== 0) { return; }
+              try {
+                var obj = JSON.parse(line.slice(5).trim());
+                if (obj.delta) { onDelta(String(obj.delta)); }
+                if (obj.done) { finalRes = obj; }
+              } catch (e) { /* 半行/非 JSON 忽略 */ }
+            });
+          }
+          return pump();
+        });
+      }
+      return pump();
+    }).catch(function (e) {
+      return { __aborted: !!(e && e.name === 'AbortError') };
+    }).finally(function () {
+      if (pid && AI_CTRL[pid] === ctrl) { delete AI_CTRL[pid]; }
+    });
+  }
+
   function renderQuestions() {
-    var row = rowById(qLesson);
-    var items = (row && row._questions) || [];
+    var items = Q_CACHE[qLesson] || [];
     var slides = (PRES_CACHE[qLesson] || {}).slides || [];
     // 课件里预埋、还没发布的题：只摆出来给人看，不提前交（交了会被拒）
     var pending = slides.filter(function (s) {
       return s && s.problem && !s.problem.published
-        && !items.some(function (q) { return q.problemId === s.problem.problemId; });
+        && !items.some(function (q) { return String(q.problemId) === String(s.problem.problemId); });
     });
     $('yktQCount').textContent = items.length
       ? items.length + ' 道' + (pending.length ? ' · 另有 ' + pending.length + ' 道未发布' : '')
-      : '';
+      : (pending.length ? pending.length + ' 道未发布' : '');
     if (!items.length && !pending.length) {
       $('yktQStage').innerHTML = '<p class="pres-empty">这节课还没有题目。老师发了题再点 ↻ 拉一次。</p>';
       return;
@@ -341,37 +679,101 @@
         + ' alt="课件第 ' + (slide.index + 1) + ' 页"'
         + ' src="/api/ykt/img?u=' + encodeURIComponent(slide.url) + '">';
     }
-    function stemHtml(p) {
+    function stemHtml(p, pid, interactive, ptype, pickedList) {
       if (!p) { return ''; }
       var out = p.body ? '<p class="q-stem">' + esc(p.body) + '</p>' : '';
       if (p.options && p.options.length) {
-        out += '<ul class="q-opts">' + p.options.map(function (o) {
-          return '<li><b>' + esc(o.key || '') + '</b>' + esc(o.value || '') + '</li>';
-        }).join('') + '</ul>';
+        if (interactive) {
+          var aiRec = (AI_CACHE[pid] && AI_CACHE[pid].suggested) || '';
+          var aiRecTrim = aiRec.trim().toUpperCase();
+          var aiKeys = aiRec ? aiRecTrim.split(/[\s,，、]+/) : [];
+          var aiBool = /^(正确|对|TRUE|T|✓|√)$/.test(aiRecTrim) ? 'T'
+            : (/^(错误|错|FALSE|F|×|✗)$/.test(aiRecTrim) ? 'F' : '');
+          var pickedKeys = (pickedList || []).map(function (x) { return String(x || '').trim().toUpperCase(); });
+          out += '<div class="q-opt-btns" data-opt-wrap="' + esc(pid) + '" data-ptype="' + (ptype || 1) + '">'
+            + p.options.map(function (o) {
+              var k = String(o.key || '').trim();
+              var ku = k.toUpperCase();
+              var valStr = String(o.value || '').trim();
+              var isRec = aiKeys.indexOf(ku) >= 0
+                || (aiBool === 'T' && /^(正确|对|true)/i.test(valStr))
+                || (aiBool === 'F' && /^(错误|错|false)/i.test(valStr));
+              var isPicked = pickedKeys.indexOf(ku) >= 0;
+              return '<button type="button" class="q-opt-btn' + (isRec ? ' is-ai-rec' : '') + (isPicked ? ' is-picked' : '') + '"'
+                + ' data-act="pick" data-pid="' + esc(pid) + '" data-key="' + esc(k) + '">'
+                + '<b>' + esc(k) + '</b><span>' + esc(o.value || '') + '</span></button>';
+            }).join('') + '</div>';
+        } else {
+          out += '<ul class="q-opts">' + p.options.map(function (o) {
+            return '<li><b>' + esc(o.key || '') + '</b>' + esc(o.value || '') + '</li>';
+          }).join('') + '</ul>';
+        }
       }
       return out;
     }
 
-    var cards = items.map(function (q, i) {
-      var slide = q.index >= 0 ? slides[q.index] : null;
+    // 排序：待作答置顶，已作答/已收题折叠排在中间，未发布预埋题置底
+    var enriched = items.map(function (q, origIdx) {
+      var slide = findSlideForQuestion(slides, q);
       var p = slide && slide.problem ? slide.problem : null;
+      var isAnswered = !!(q.answered || (p && p.answered));
+      var priority = (!isAnswered && !q.closed) ? 0 : 1;
+      return { q: q, origIdx: origIdx, slide: slide, p: p, isAnswered: isAnswered, priority: priority };
+    });
+    enriched.sort(function (a, b) {
+      return (a.priority - b.priority) || (a.origIdx - b.origIdx);
+    });
+
+    var cards = enriched.map(function (entry) {
+      var q = entry.q, i = entry.origIdx, slide = entry.slide, p = entry.p, isAnswered = entry.isAnswered;
+      var hasImg = !!(slide && slide.url);
+      var myResArr = (p && p.myResult) ? (Array.isArray(p.myResult) ? p.myResult : [String(p.myResult)]) : [];
+      var myResStr = myResArr.join(',');
       var badge = q.closed ? '<span class="q-badge is-closed">已收题</span>'
-        : (q.answered ? '<span class="q-badge is-done">已作答</span>'
+        : (isAnswered ? '<span class="q-badge is-done">已作答' + (myResStr ? '（' + esc(myResStr) + '）' : '') + '</span>'
           : '<span class="q-badge">待作答</span>');
       var dead = leftText(q) === '已超时';
-      var ph = q.problemType === 2 ? '多选：A,B,C'
+      var ph = q.problemType === 2 ? '多选：点选上方选项或输入 A,B'
         : q.problemType === 3 ? '填空：多个空用逗号分隔'
           : q.problemType === 5 ? '主观题文字答案'
-            : '单选/判断：A / B / C / D';
-      return '<div class="q-card" data-pid="' + esc(q.problemId) + '">'
-        + '<div class="q-head">'
+            : '点选上方选项或输入 A / B / C / D';
+      var canPick = !!(p && p.options && p.options.length && (q.problemType === 1 || q.problemType === 2 || q.problemType === 4));
+      var headHtml = '<div class="q-head">'
         + '<span class="q-badge">' + esc(q.typeName) + '</span>'
         + badge
-        + '<span title="' + esc(q.problemId) + '">…' + esc(q.problemId.slice(-6)) + '</span>'
+        + '<button type="button" class="q-ai-btn" data-act="ai" data-pid="' + esc(q.problemId) + '" data-type="' + esc(q.typeName) + '">✦ AI 解析</button>'
         + '<span class="q-left" data-left="' + i + '">' + esc(leftText(q)) + '</span>'
+        + '</div>';
+      var bodyDetailHtml = pageHtml(slide)
+        + stemHtml(p, q.problemId, canPick, q.problemType, myResArr)
+        + '<div class="q-body">'
+        + '<input type="text" data-in="' + esc(q.problemId) + '" placeholder="' + esc(ph) + '" value="' + esc(myResStr) + '">'
+        + '<button type="button" data-act="send" data-pid="' + esc(q.problemId) + '"'
+        + ' data-type="' + q.problemType + '" data-dt="' + q.dt + '">' + (isAnswered ? '重新提交' : '提交') + '</button>'
         + '</div>'
+        + '<p class="q-note" data-note="' + esc(q.problemId) + '">'
+        + (dead ? '已超时：提交会先试时限内通道，被拒再走补交通道' : '') + '</p>';
+
+      if (isAnswered) {
+        var preview = (p && p.body) ? String(p.body).replace(/\s+/g, ' ').trim() : ('第 ' + (i + 1) + ' 题');
+        return '<div class="q-card is-answered" data-pid="' + esc(q.problemId) + '">'
+          + headHtml
+          + aiBoxHtml(q.problemId, hasImg, '', q.typeName)
+          + '<details class="q-fold">'
+          + '<summary class="q-fold-sum">'
+          + '<span class="q-fold-title">' + esc(preview) + '</span>'
+          + '<span class="q-fold-act">展开选项</span>'
+          + '</summary>'
+          + '<div class="q-fold-body">' + bodyDetailHtml + '</div>'
+          + '</details>'
+          + '</div>';
+      }
+
+      return '<div class="q-card" data-pid="' + esc(q.problemId) + '">'
+        + headHtml
         + pageHtml(slide)
-        + stemHtml(p)
+        + stemHtml(p, q.problemId, canPick, q.problemType, myResArr)
+        + aiBoxHtml(q.problemId, hasImg, '', q.typeName)
         + '<div class="q-body">'
         + '<input type="text" data-in="' + esc(q.problemId) + '" placeholder="' + esc(ph) + '">'
         + '<button type="button" data-act="send" data-pid="' + esc(q.problemId) + '"'
@@ -383,23 +785,26 @@
     }).join('');
 
     var later = pending.map(function (s) {
-      return '<div class="q-card is-pending">'
+      var pid = String((s.problem && s.problem.problemId) || ('slide_' + s.index));
+      return '<div class="q-card is-pending" data-pid="' + esc(pid) + '">'
         + '<div class="q-head">'
         + '<span class="q-badge is-closed">未发布</span>'
+        + '<button type="button" class="q-ai-btn" data-act="ai" data-pid="' + esc(pid) + '" data-slide-idx="' + s.index + '" data-type="随堂题">✦ AI 解析</button>'
         + '<span class="q-left">课件第 ' + (s.index + 1) + ' 页</span>'
         + '</div>'
         + pageHtml(s)
-        + stemHtml(s.problem)
+        + stemHtml(s.problem, pid, false, 0)
+        + aiBoxHtml(pid, !!(s && s.url), s.index, '随堂题')
         + '</div>';
     }).join('');
 
     $('yktQStage').innerHTML = cards + later;
     tickQuestions();
+    hydrateAiCache();
   }
 
   function tickQuestions() {
-    var row = rowById(qLesson);
-    var items = (row && row._questions) || [];
+    var items = Q_CACHE[qLesson] || [];
     items.forEach(function (q, i) {
       var el = document.querySelector('[data-left="' + i + '"]');
       if (!el) return;
@@ -409,25 +814,94 @@
     });
   }
 
+  /* 对比两次快照：新题、收题、时限变化。返回要提示的文案（可为空）。 */
+  function diffQuestions(lessonId, oldList, newList) {
+    var old = {};
+    (oldList || []).forEach(function (q) { old[String(q.problemId)] = q; });
+    if (!Q_SEEN[lessonId]) { Q_SEEN[lessonId] = {}; }
+    var seen = Q_SEEN[lessonId];
+    var added = 0, closed = [], changed = 0;
+    (newList || []).forEach(function (q) {
+      var pid = String(q.problemId);
+      var was = old[pid];
+      if (!was) {
+        if (!seen[pid]) { added += 1; }
+        seen[pid] = true;
+        return;
+      }
+      seen[pid] = true;
+      var wasClosed = !!was.closed, nowClosed = !!q.closed;
+      if (!wasClosed && nowClosed) { closed.push(q.typeName || '题目'); }
+      if (was.limitSec !== q.limitSec || was.extendSec !== q.extendSec) { changed += 1; }
+    });
+    var msgs = [];
+    if (added) { msgs.push('老师发布了 ' + added + ' 道新题'); }
+    if (closed.length) { msgs.push('已收题：' + closed.slice(0, 3).join('、')); }
+    if (!added && !closed.length && changed) { msgs.push('题目时限有变化'); }
+    return msgs.join('；');
+  }
+
+  function stopQuestionPoll() {
+    if (qPollTimer) { clearInterval(qPollTimer); qPollTimer = null; }
+  }
+
+  function pollQuestions(lessonId) {
+    stopQuestionPoll();          // 幂等：重复调用不会叠定时器
+    qPollTimer = setInterval(function () {
+      if (!$('yktQBackdrop').classList.contains('open')) { stopQuestionPoll(); return; }
+      if (qFetching) { return; }               // 上一次还没回来，别叠请求
+      if (document.hidden) { return; }         // 后台不拉，省流量
+      qFetching = true;
+      api('/api/ykt/questions?lesson=' + encodeURIComponent(lessonId)
+          + '&wait=6').then(function (d) {
+        qFetching = false;
+        if (!d || !d.ok) { return; }           // 失败静默，下一轮再试
+        var after = d.items || [];
+        var before = Q_CACHE[lessonId] || [];
+        // 首次快照尚未落盘时，仅写入基线不弹「新题」提示
+        if (!Q_LOADED[lessonId]) {
+          Q_CACHE[lessonId] = after;
+          markSeen(lessonId, after);
+          Q_LOADED[lessonId] = true;
+          if (qLesson === lessonId) { renderQuestions(); }
+          return;
+        }
+        // 偶发网关空快照不覆盖已有缓存，防止下一轮误报新题
+        if (!after.length && before.length) { return; }
+        var note = diffQuestions(lessonId, before, after);
+        var changed = qSig(before) !== qSig(after);
+        Q_CACHE[lessonId] = after;
+        if (changed && qLesson === lessonId) { renderQuestions(); }
+        if (note) { toast('随堂题更新：' + note, 'ok'); }
+      }, function () { qFetching = false; });
+    }, Q_POLL_MS);
+  }
+
   function loadQuestions(lessonId) {
     qLesson = lessonId;
-    var row = rowById(lessonId);
+    qFetching = true;
     $('yktQStage').innerHTML = '<p class="pres-empty">正在连网关拉题目（最多十几秒）…</p>';
     $('yktQCount').textContent = '';
     api('/api/ykt/questions?lesson=' + encodeURIComponent(lessonId)).then(function (d) {
-      if (row) row._questions = (d && d.items) || [];
+      qFetching = false;
       if (!d || !d.ok) {
         $('yktQStage').innerHTML = '<p class="pres-empty">' + esc((d && d.error) || '拉取失败') + '</p>';
         return;
       }
+      var items = d.items || [];
+      Q_CACHE[lessonId] = items;
+      markSeen(lessonId, items);
+      Q_LOADED[lessonId] = true;
       renderQuestions();
-    });
+    }, function () { qFetching = false; });
   }
 
   function openQuestions(row) {
     openBackdrop('yktQBackdrop');
     $('yktQTitle').textContent = (row.courseName || row.name || '课堂') + ' · 随堂题';
     $('yktQTitle').title = (row.name || row.courseName || '课堂') + ' · 随堂题';
+    stopQuestionPoll();
+    qFetching = false;
     if (qTimer) { clearInterval(qTimer); qTimer = null; }
     qTimer = setInterval(function () {
       if (!$('yktQBackdrop').classList.contains('open')) return;
@@ -437,21 +911,23 @@
     // 题干在课件页里（老师插入习题时连同 body/options 一起下发，未发布也有）。
     // 先把课件拉下来，题目卡片才能带上题干和那一页的图。
     function render() {
-      if (row._questions && row._questions.length) {
+      PRES.slides = (PRES_CACHE[row.lessonId] || {}).slides || [];  // 点题图放大时用这一份
+      if (Q_LOADED[row.lessonId]) {
+        if (qLesson && qLesson !== row.lessonId) { abortAiStreams(); }
         qLesson = row.lessonId;
-        PRES.slides = (PRES_CACHE[row.lessonId] || {}).slides || [];  // 点题图放大时用这一份
         renderQuestions();
       } else {
-        PRES.slides = (PRES_CACHE[row.lessonId] || {}).slides || [];
         loadQuestions(row.lessonId);
       }
     }
-    if (PRES_CACHE[row.lessonId]) { render(); return; }
+    if (PRES_CACHE[row.lessonId]) { render(); pollQuestions(row.lessonId); return; }
     $('yktQStage').innerHTML = '<p class="pres-empty">正在拉课件页（题干在上面）…</p>';
     api('/api/ykt/pres?lesson=' + encodeURIComponent(row.lessonId)).then(function (d) {
       PRES_CACHE[row.lessonId] = { slides: (d && d.ok && d.slides) || [], title: (d && d.title) || '' };
       render();
-    }, function () { PRES_CACHE[row.lessonId] = { slides: [], title: '' }; render(); });
+      pollQuestions(row.lessonId);
+    }, function () { PRES_CACHE[row.lessonId] = { slides: [], title: '' }; render();
+                     pollQuestions(row.lessonId); });
   }
 
   /* --------------------------------------------------------------- 课件 */
@@ -982,6 +1458,86 @@
     $('yktQReload').addEventListener('click', function () { loadQuestions(qLesson); });
 
     $('yktQStage').addEventListener('click', function (e) {
+      // 0. 点击题目里的课件图 → 单页大图放大查看
+      var qImg = e.target.closest('img.q-page[data-i]');
+      if (qImg && PRES.slides && PRES.slides.length) {
+        pzShow(Number(qImg.dataset.i) || 0);
+        return;
+      }
+
+      // 1. 点选 A/B/C/D 选项按钮
+      var pickBtn = e.target.closest('button[data-act="pick"]');
+      if (pickBtn) {
+        var ppid = pickBtn.dataset.pid;
+        var key = String(pickBtn.dataset.key || '').trim();
+        var wrap = pickBtn.closest('.q-opt-btns');
+        var isMulti = wrap && Number(wrap.dataset.ptype) === 2;
+        if (isMulti) {
+          pickBtn.classList.toggle('is-picked');
+        } else {
+          if (wrap) {
+            wrap.querySelectorAll('.q-opt-btn').forEach(function (b) { b.classList.remove('is-picked'); });
+          }
+          pickBtn.classList.add('is-picked');
+        }
+        var picked = [];
+        if (wrap) {
+          wrap.querySelectorAll('.q-opt-btn.is-picked').forEach(function (b) {
+            if (b.dataset.key) { picked.push(b.dataset.key); }
+          });
+        }
+        var inp = document.querySelector('[data-in="' + ppid + '"]');
+        if (inp) { inp.value = picked.join(','); }
+        return;
+      }
+
+      // 2. 点击「✦ AI 解析」或解析卡里的「重算 / 带图重算」
+      var aiBtn = e.target.closest('button[data-act="ai"], button[data-act="ai-force"], button[data-act="ai-vision"]');
+      if (aiBtn) {
+        var actName = aiBtn.dataset.act;
+        var apid = aiBtn.dataset.pid;
+        var slides = (PRES_CACHE[qLesson] || {}).slides || [];
+        var slide = null;
+        if (aiBtn.dataset.slideIdx !== undefined && aiBtn.dataset.slideIdx !== '') {
+          slide = slides[Number(aiBtn.dataset.slideIdx)] || null;
+        } else {
+          var qObj = (Q_CACHE[qLesson] || []).filter(function (x) { return String(x.problemId) === String(apid); })[0];
+          slide = findSlideForQuestion(slides, qObj || { problemId: apid });
+        }
+        var prob = slide && slide.problem ? slide.problem : null;
+        var isForce = actName === 'ai-force' || actName === 'ai-vision';
+        var forceVis = actName === 'ai-vision';
+        if (isForce) { delete AI_CACHE[apid]; }
+        aiAsk(apid, {
+          problemId: apid,
+          typeName: aiBtn.dataset.type || '随堂题',
+          body: (prob && prob.body) || '',
+          options: (prob && prob.options) || [],
+          imageUrl: (slide && slide.url) || '',
+          useVision: forceVis || aiIsImageQuestion(prob && prob.body),
+          force: isForce
+        }, actName === 'ai' ? aiBtn : null);
+        return;
+      }
+
+      // 2b. 失败气泡里的「重试」与「去设置」
+      var retryBtn = e.target.closest('button[data-act="ai-retry"]');
+      if (retryBtn) {
+        var rpid = retryBtn.dataset.pid;
+        var lastReq = AI_REQ[rpid];
+        if (lastReq) {
+          delete AI_CACHE[rpid];
+          aiAsk(rpid, lastReq, null);
+        } else {
+          toast('请重新点题目上的「✦ AI 解析」', '');
+        }
+        return;
+      }
+
+      var aiSetBtn = e.target.closest('button[data-act="ai-settings"]');
+      if (aiSetBtn) { openAiSettings(); return; }
+
+      // 3. 手动点击「提交」
       var btn = e.target.closest('button[data-act="send"]');
       if (!btn) return;
       var pid = btn.dataset.pid;
@@ -1004,11 +1560,17 @@
         if (d && d.ok) {
           note.textContent = (d.note || '提交成功') + (d.retried ? '（已走补交通道）' : '');
           note.className = 'q-note is-ok';
-          var row = rowById(qLesson);
-          (row && row._questions || []).forEach(function (q) {
-            if (q.problemId === pid) q.answered = true;
+          (Q_CACHE[qLesson] || []).forEach(function (q) {
+            if (String(q.problemId) === String(pid)) { q.answered = true; }
           });
-          tickQuestions();
+          var slidesNow = (PRES_CACHE[qLesson] || {}).slides || [];
+          slidesNow.forEach(function (s) {
+            if (s && s.problem && String(s.problem.problemId) === String(pid)) {
+              s.problem.answered = true;
+              s.problem.myResult = text;
+            }
+          });
+          renderQuestions();
         } else {
           note.textContent = '失败：' + ((d && d.error) || '未知');
           note.className = 'q-note is-err';
