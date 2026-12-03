@@ -1,6 +1,6 @@
 {
-  "version": "1.6.5",
-  "code": 40,
-  "notes": "按课程定制自动签到策略（立即/延迟/仅提醒）、自动签到位置记忆补全与折叠管理、双端后台节电调度与夜间休眠窗",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v1.6.5"
+  "version": "2.1.2",
+  "code": 42,
+  "notes": "全新「课表」与「工大教务」全局大板块上线：一屏7天周课表、考试倒计时与主界面提醒、多源通知、培养方案、学籍档案、智能校内外WebVPN通道、全窗口视图切换与安卓返回键逐级返回",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.1.2"
 }

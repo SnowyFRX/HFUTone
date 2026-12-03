@@ -1,0 +1,1158 @@
+/* ============================================================================
+   jw.css —— HFUTone 全局「工大教务」大板块（暖纸面编辑质感，完全与课堂工作区同级切换）
+   ========================================================================== */
+
+/* 全局视图切换：进入课表 / 教务 / 设置 / 说明 / 成就任一大板块时隐藏课堂主区，保留顶栏无缝切换 */
+body.mode-jw .bar,
+body.mode-jw .notice,
+body.mode-jw .split,
+body.mode-jw .jw-home-exams,
+body.mode-jw .foot,
+body.mode-subpage .bar,
+body.mode-subpage .notice,
+body.mode-subpage .split,
+body.mode-subpage .jw-home-exams,
+body.mode-subpage .foot {
+  display: none !important;
+}
+
+/* 顶栏按钮顺滑微交互与激活态 */
+.head-actions button {
+  transition: transform 130ms cubic-bezier(0.22, 1, 0.36, 1),
+              background 180ms ease, color 180ms ease, border-color 180ms ease !important;
+}
+.head-actions button:active {
+  transform: scale(0.96);
+}
+.head-actions button.is-nav-active {
+  background: var(--ink, #1c1c1c) !important;
+  color: #f7f4ed !important;
+  border-color: var(--ink, #1c1c1c) !important;
+}
+
+/* 设置 / 说明 / 签到战报迁入 .app 后真正成为与「课表 / 教务」完全一致的页内全局视图（不再是覆盖顶栏的弹窗） */
+.backdrop.inline-subpage {
+  position: static !important;
+  inset: auto !important;
+  display: none !important;
+  opacity: 1 !important;
+  pointer-events: auto !important;
+  background: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  padding: 0 !important;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+}
+.backdrop.inline-subpage.open {
+  display: flex !important;
+  flex-direction: column !important;
+  flex: 1 1 auto;
+  min-height: 0;
+  animation: jwPageEnter 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.backdrop.inline-subpage.open .sheet {
+  position: static !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  max-height: none !important;
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  overflow-y: auto !important;
+  -webkit-overflow-scrolling: touch;
+  margin: 0 !important;
+  padding: 20px 20px 0 !important;
+  transform: none !important;
+  opacity: 1 !important;
+  border-radius: 18px !important;
+  border: 1px solid rgba(28, 28, 28, 0.08) !important;
+  background:
+    radial-gradient(110% 40% at 10% -6%, rgba(204, 120, 92, 0.09), transparent 56%),
+    linear-gradient(180deg, #fbf9f4 0%, var(--canvas, #f7f4ed) 100%) !important;
+  box-shadow: 0 12px 36px -18px rgba(28, 28, 28, 0.14) !important;
+}
+/* 桌面端：设置面板内部 .set-grid 独立滚动，标题与底栏常驻 */
+#settingsBackdrop.inline-subpage.open .sheet {
+  overflow: hidden !important;
+}
+#settingsBackdrop.inline-subpage.open .set-grid {
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  overflow-y: auto !important;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: 16px;
+}
+#settingsBackdrop.inline-subpage.open .set-nav {
+  flex: 0 0 auto;
+  margin-bottom: 14px;
+}
+#settingsBackdrop.inline-subpage.open .sheet-actions,
+#aboutBackdrop.inline-subpage.open .sheet-actions,
+#funReportBackdrop.inline-subpage.open .sheet-actions {
+  flex: 0 0 auto;
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  margin: auto -20px 0 !important;
+  padding: 12px 20px calc(14px + env(safe-area-inset-bottom, 0px)) !important;
+  background: rgba(247, 244, 237, 0.94);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border-top: 1px solid rgba(28, 28, 28, 0.08);
+  border-radius: 0 0 18px 18px;
+}
+/* 移动端（<=820px）：全部融入页面自然文档流滚动，彻底杜绝嵌套滚动卡死或底部裁切 */
+@media (max-width: 820px) {
+  .backdrop.inline-subpage.open,
+  .backdrop.inline-subpage.open .sheet,
+  #settingsBackdrop.inline-subpage.open .sheet,
+  #settingsBackdrop.inline-subpage.open .set-grid {
+    flex: none !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    overscroll-behavior: auto !important;
+  }
+  .backdrop.inline-subpage.open .sheet {
+    padding: 16px 14px 0 !important;
+    border-radius: 16px !important;
+  }
+  #settingsBackdrop.inline-subpage.open .sheet-actions,
+  #aboutBackdrop.inline-subpage.open .sheet-actions,
+  #funReportBackdrop.inline-subpage.open .sheet-actions {
+    margin: 14px -14px 0 !important;
+    padding: 12px 14px calc(14px + env(safe-area-inset-bottom, 0px)) !important;
+  }
+}
+#aboutBackdrop.inline-subpage.open .about-list {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-bottom: 16px;
+}
+#aboutBackdrop.inline-subpage.open .about-list li {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.8);
+  border: 1px solid rgba(28, 28, 28, 0.07);
+  line-height: 1.6;
+}
+#funReportBackdrop.inline-subpage.open .fun-rep-hero {
+  padding: 18px 20px 14px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, rgba(204, 120, 92, 0.12), rgba(255, 255, 255, 0.72));
+  border: 1px solid rgba(204, 120, 92, 0.2);
+  margin-bottom: 14px;
+}
+#funReportBackdrop.inline-subpage.open .fun-rep-sec {
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid rgba(28, 28, 28, 0.07);
+  margin-bottom: 12px;
+}
+
+@keyframes jwPageEnter {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.jw-pane:not([hidden]) {
+  animation: jwPageEnter 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.jw-prog-tag.is-req {
+  background: rgba(204, 120, 92, 0.14);
+  color: var(--accent-deep, #a85438);
+}
+@media (prefers-reduced-motion: reduce) {
+  .jw-workspace,
+  .jw-pane,
+  .backdrop.inline-subpage.open {
+    animation: none !important;
+  }
+}
+
+/* 主界面下端：即将到来的考试提醒卡片 */
+.jw-home-exams {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  padding: 13px 15px;
+  border-radius: 15px;
+  border: 1px solid rgba(204, 120, 92, 0.24);
+  background: linear-gradient(135deg, rgba(204, 120, 92, 0.08), rgba(255, 255, 255, 0.86));
+  cursor: pointer;
+  transition: border-color 160ms ease, transform 160ms ease;
+}
+.jw-home-exams:hover {
+  border-color: rgba(204, 120, 92, 0.45);
+}
+.jw-home-exams-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.jw-home-exams-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent-deep, #a85438);
+  letter-spacing: 0.02em;
+}
+.jw-home-exams-more {
+  font-size: 11.5px;
+  color: var(--muted, #6f6a60);
+}
+.jw-home-exams-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.jw-home-exam-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.85);
+  border: 1px solid rgba(28, 28, 28, 0.06);
+}
+.jw-home-exam-left {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.jw-home-exam-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink, #1c1c1c);
+}
+.jw-home-exam-meta {
+  font-size: 11.5px;
+  color: var(--muted, #6f6a60);
+}
+body.mode-jw:not(.mode-tt) #btnJw,
+body.mode-jw.mode-tt #btnTimetable {
+  background: var(--ink, #1c1c1c);
+  color: #f7f4ed;
+  border-color: var(--ink, #1c1c1c);
+}
+/* 独立「课表」视图隐藏教务多页签栏，更专注清爽；「教务」视图隐藏周课表页签避免重复 */
+body.mode-jw.mode-tt #viewJw .jw-tabs {
+  display: none !important;
+}
+body.mode-jw:not(.mode-tt) #viewJw .jw-tab[data-jw-tab="timetable"] {
+  display: none !important;
+}
+
+/* 任何带 [hidden] 的教务元素强制隐藏，避免被 display:flex 覆盖 */
+#viewJw[hidden],
+#viewJw [hidden] {
+  display: none !important;
+}
+
+.jw-workspace {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px;
+  border: 1px solid rgba(28, 28, 28, 0.08);
+  background:
+    radial-gradient(110% 45% at 10% -6%, rgba(204, 120, 92, 0.1), transparent 58%),
+    linear-gradient(180deg, #fbf9f4 0%, var(--canvas, #f7f4ed) 100%);
+  box-shadow: 0 12px 36px -18px rgba(28, 28, 28, 0.14);
+  overflow: hidden;
+  animation: jwFadeIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes jwFadeIn {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* 顶部 Hero 条：第一行标题+返回课堂，第二行 WebVPN+账号+同步（永不折成三行） */
+.jw-hero {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 20px 14px;
+  border-bottom: 1px solid rgba(28, 28, 28, 0.07);
+}
+.jw-hero-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.jw-hero-left {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.jw-kicker {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  color: var(--accent-deep, #a85438);
+}
+.jw-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.jw-title-row h2 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--ink, #1c1c1c);
+}
+.jw-status-pill {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(28, 28, 28, 0.055);
+  color: var(--muted, #6f6a60);
+  white-space: nowrap;
+}
+.jw-status-pill.is-ok {
+  background: rgba(74, 124, 89, 0.14);
+  color: #2f5b3d;
+}
+.jw-hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+.jw-vpn-toggle {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--body-strong, #3b3832);
+  min-height: 36px;
+  padding: 0 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(28, 28, 28, 0.12);
+  background: rgba(255, 255, 255, 0.78);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.jw-vpn-toggle input {
+  margin: 0;
+  accent-color: var(--accent, #cc785c);
+}
+.jw-acct-btn,
+.jw-sync-btn,
+.jw-back-btn {
+  flex: 0 0 auto;
+  min-height: 36px;
+  padding: 0 13px;
+  border-radius: 10px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+@media (min-width: 821px) {
+  .jw-hero {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .jw-hero-top {
+    flex: 1 1 auto;
+    justify-content: flex-start;
+    gap: 16px;
+  }
+  .jw-vpn-toggle {
+    flex: 0 0 auto;
+  }
+}
+
+/* 工大统一认证内联登录卡 */
+.jw-creds-box {
+  margin: 0 0 14px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: #fff;
+  border: 1px solid rgba(204, 120, 92, 0.35);
+  box-shadow: 0 4px 14px -8px rgba(204, 120, 92, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.jw-creds-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink, #1c1c1c);
+}
+.jw-creds-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.jw-creds-row input {
+  flex: 1 1 130px;
+  min-width: 0;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(28, 28, 28, 0.16);
+  background: #fff;
+  font-size: 13.5px;
+  color: var(--ink, #1c1c1c);
+}
+
+/* 胶囊式二级导航栏（窄屏平滑横滑，不裁字） */
+.jw-tabs {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 22px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  background: rgba(247, 244, 237, 0.55);
+  border-bottom: 1px solid rgba(28, 28, 28, 0.07);
+}
+.jw-tabs::-webkit-scrollbar { display: none; }
+.jw-tab {
+  flex: 0 0 auto;
+  appearance: none;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  padding: 6px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted, #6f6a60);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 160ms ease;
+}
+.jw-tab:hover {
+  color: var(--ink, #1c1c1c);
+  background: rgba(28, 28, 28, 0.04);
+}
+.jw-tab.is-active {
+  color: var(--accent-deep, #a85438);
+  font-weight: 600;
+  background: rgba(204, 120, 92, 0.13);
+  border-color: rgba(204, 120, 92, 0.28);
+}
+
+/* 内容主区 */
+.jw-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 16px 22px 22px;
+}
+
+.jw-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.jw-bar select {
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(28, 28, 28, 0.13);
+  background: #fff;
+  font-size: 13px;
+  color: var(--ink, #1c1c1c);
+  max-width: 100%;
+  min-width: 0;
+}
+.jw-bar-tt {
+  flex-wrap: nowrap;
+}
+.jw-bar-tt #jwSemesterSelect {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.jw-bar-tt #jwWeekSelect {
+  flex: 0 0 auto;
+}
+.jw-bar-note {
+  font-size: 12.5px;
+  color: var(--muted, #6f6a60);
+}
+
+.jw-msg {
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  background: rgba(204, 120, 92, 0.11);
+  color: #7c3d26;
+  border: 1px solid rgba(204, 120, 92, 0.25);
+}
+.jw-msg.is-ok {
+  background: rgba(74, 124, 89, 0.11);
+  color: #2f5b3d;
+  border-color: rgba(74, 124, 89, 0.25);
+}
+
+/* 图形验证码卡片（仅 CAS 要求时显示，带点击刷新） */
+.jw-captcha-box {
+  margin: 0 0 14px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: #fff;
+  border: 1px solid rgba(204, 120, 92, 0.35);
+  box-shadow: 0 4px 14px -8px rgba(204, 120, 92, 0.3);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.jw-captcha-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.jw-captcha-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--body-strong, #3b3832);
+}
+.jw-captcha-top img {
+  height: 38px;
+  min-width: 96px;
+  border-radius: 7px;
+  border: 1px solid rgba(28, 28, 28, 0.14);
+  background: #faf8f4;
+  cursor: pointer;
+  object-fit: contain;
+}
+.jw-captcha-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.jw-captcha-row input {
+  flex: 1 1 120px;
+  min-width: 0;
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(28, 28, 28, 0.18);
+  font-family: var(--font-mono, monospace);
+  font-size: 14px;
+  letter-spacing: 0.14em;
+}
+
+/* 紧凑一屏 7 天周课表（对标原生课表观感，手机端零横滑一眼看完） */
+.jw-tt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.jw-tt-date-title {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--ink, #1c1c1c);
+}
+.jw-tt-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.jw-tt-controls select {
+  padding: 5px 9px;
+  border-radius: 9px;
+  border: 1px solid rgba(28, 28, 28, 0.12);
+  background: #fff;
+  font-size: 12px;
+  color: var(--ink, #1c1c1c);
+  max-width: 170px;
+}
+.jw-week-all-btn {
+  padding: 5px 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  border: 1px solid rgba(28, 28, 28, 0.12);
+  background: rgba(255, 255, 255, 0.8);
+  color: var(--body-strong, #3b3832);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.jw-week-all-btn.is-active {
+  background: rgba(204, 120, 92, 0.14);
+  border-color: rgba(204, 120, 92, 0.35);
+  color: var(--accent-deep, #a85438);
+  font-weight: 600;
+}
+
+.jw-grid-wrap {
+  border-radius: 14px;
+  border: 1px solid rgba(28, 28, 28, 0.08);
+  background: rgba(255, 255, 255, 0.82);
+  overflow: hidden;
+}
+.jw-grid-7 {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-auto-rows: minmax(42px, auto);
+  width: 100%;
+}
+.jw-day-col-hd {
+  padding: 8px 2px 6px;
+  text-align: center;
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  color: var(--muted, #767166);
+  background: rgba(247, 244, 237, 0.72);
+  border-bottom: 1px solid rgba(28, 28, 28, 0.07);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+}
+.jw-day-col-hd .jw-dh-wk {
+  font-family: inherit;
+  font-size: 10px;
+  opacity: 0.75;
+}
+.jw-day-col-hd.is-today {
+  color: var(--accent-deep, #a85438);
+  font-weight: 700;
+}
+.jw-day-col-hd.is-today .jw-dh-dt {
+  border-bottom: 2px solid var(--accent, #cc785c);
+  padding-bottom: 1px;
+}
+.jw-slot-line {
+  border-left: 1px dashed rgba(28, 28, 28, 0.09);
+  min-height: 42px;
+}
+.jw-slot-line:nth-child(7n + 1) {
+  border-left: none;
+}
+.jw-course-card {
+  margin: 2px;
+  padding: 4px 3px;
+  border-radius: 8px;
+  font-size: 10.5px;
+  line-height: 1.28;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 3px;
+  overflow: hidden;
+  border: 1px solid rgba(28, 28, 28, 0.06);
+  cursor: pointer;
+  text-align: center;
+  transition: transform 140ms ease;
+}
+.jw-course-card:active {
+  transform: scale(0.97);
+}
+.jw-cc-time {
+  font-family: var(--font-mono, monospace);
+  font-size: 9.5px;
+  color: rgba(28, 28, 28, 0.62);
+}
+.jw-cc-main {
+  font-weight: 600;
+  color: var(--ink, #1c1c1c);
+  word-break: break-all;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.jw-cc-room {
+  font-size: 9.5px;
+  color: rgba(28, 28, 28, 0.74);
+  word-break: break-all;
+}
+
+/* 底部悬浮式周次切换胶囊 ← 第 13 周 → */
+.jw-week-pill-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 12px auto 2px;
+  width: fit-content;
+  padding: 4px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid rgba(28, 28, 28, 0.1);
+  box-shadow: 0 6px 18px -8px rgba(28, 28, 28, 0.2);
+  gap: 6px;
+}
+.jw-week-pill-bar button {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink, #1c1c1c);
+  cursor: pointer;
+}
+.jw-week-pill-bar button:hover {
+  background: rgba(28, 28, 28, 0.06);
+}
+.jw-week-pill-bar .jw-week-cur {
+  min-width: 82px;
+  color: var(--accent-deep, #a85438);
+}
+
+/* 今日课程速览条 */
+.jw-today-strip {
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgba(204, 120, 92, 0.1), rgba(255, 255, 255, 0.85));
+  border: 1px solid rgba(204, 120, 92, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.jw-today-hd {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-deep, #a85438);
+}
+.jw-today-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.jw-today-chip {
+  font-size: 12.5px;
+  color: var(--ink, #1c1c1c);
+  padding: 3px 9px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.82);
+  border: 1px solid rgba(28, 28, 28, 0.07);
+}
+
+/* 课程点击详情浮条 */
+.jw-course-detail {
+  margin: 0 0 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: #fff;
+  border: 1px solid rgba(204, 120, 92, 0.32);
+  box-shadow: 0 6px 18px -10px rgba(28, 28, 28, 0.18);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--body-strong, #3b3832);
+}
+.jw-course-detail strong {
+  display: block;
+  font-size: 14px;
+  color: var(--ink, #1c1c1c);
+  margin-bottom: 2px;
+}
+.jw-detail-close {
+  flex: 0 0 auto;
+  padding: 4px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+/* WebVPN 快捷预设芯片 */
+.jw-vpn-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.jw-preset-chip {
+  padding: 4px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  border: 1px solid rgba(28, 28, 28, 0.11);
+  background: rgba(247, 244, 237, 0.9);
+  color: var(--body-strong, #3b3832);
+  cursor: pointer;
+}
+.jw-preset-chip:hover {
+  border-color: rgba(204, 120, 92, 0.45);
+  color: var(--accent-deep, #a85438);
+}
+.jw-course-name {
+  font-weight: 600;
+  color: var(--ink, #1c1c1c);
+  word-break: break-word;
+}
+.jw-course-meta {
+  font-size: 10.5px;
+  color: rgba(28, 28, 28, 0.72);
+  word-break: break-word;
+}
+.jw-c0 { background: #f4e3d7; border-color: rgba(204, 120, 92, 0.3); }
+.jw-c1 { background: #e1ede3; border-color: rgba(74, 124, 89, 0.3); }
+.jw-c2 { background: #e2e9f4; border-color: rgba(84, 114, 168, 0.28); }
+.jw-c3 { background: #f3ecd4; border-color: rgba(176, 140, 56, 0.3); }
+.jw-c4 { background: #ece3f2; border-color: rgba(132, 98, 166, 0.28); }
+.jw-c5 { background: #e0eeee; border-color: rgba(68, 134, 134, 0.28); }
+
+.jw-empty {
+  padding: 44px 20px;
+  text-align: center;
+  color: var(--muted, #6f6a60);
+  font-size: 13.5px;
+  line-height: 1.75;
+}
+.jw-empty p {
+  max-width: 420px;
+  margin: 0 auto 16px;
+}
+
+.jw-layout-fold {
+  margin-top: 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(28, 28, 28, 0.08);
+  background: rgba(255, 255, 255, 0.68);
+  padding: 10px 14px;
+  font-size: 13px;
+}
+.jw-layout-fold summary {
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--body-strong, #3b3832);
+}
+.jw-layout-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 6px 12px;
+  margin-top: 10px;
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  color: var(--muted, #5c5850);
+}
+
+/* 考试查询卡片 */
+.jw-exam-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+}
+.jw-exam-card {
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.84);
+  border: 1px solid rgba(28, 28, 28, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.jw-exam-card.is-past { opacity: 0.65; }
+.jw-exam-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.jw-exam-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink, #1c1c1c);
+  line-height: 1.35;
+}
+.jw-exam-cd {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(204, 120, 92, 0.14);
+  color: #9e4b2e;
+  white-space: nowrap;
+}
+.jw-exam-cd.is-today { background: #cc785c; color: #fff; }
+.jw-exam-cd.is-past { background: rgba(28, 28, 28, 0.06); color: var(--muted, #767166); }
+.jw-exam-meta {
+  font-size: 12.5px;
+  color: var(--body-strong, #46423b);
+  line-height: 1.55;
+}
+
+/* 通知公告 */
+.jw-search-inp {
+  flex: 1 1 160px;
+  min-width: 120px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(28, 28, 28, 0.14);
+  background: #fff;
+  font-size: 13px;
+  color: var(--ink, #1c1c1c);
+}
+.jw-news-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.jw-news-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.82);
+  border: 1px solid rgba(28, 28, 28, 0.08);
+  text-decoration: none;
+  color: var(--ink, #1c1c1c);
+  transition: border-color 150ms ease, background 150ms ease;
+}
+.jw-news-item:hover {
+  border-color: rgba(204, 120, 92, 0.45);
+  background: #fff;
+}
+.jw-news-title {
+  font-size: 13.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+.jw-news-date {
+  flex: 0 0 auto;
+  font-family: var(--font-mono, monospace);
+  font-size: 11.5px;
+  color: var(--muted, #767166);
+}
+.jw-pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+/* 培养方案 */
+.jw-prog-hero {
+  padding: 16px 18px;
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.86);
+  border: 1px solid rgba(28, 28, 28, 0.08);
+  margin-bottom: 12px;
+}
+.jw-prog-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink, #1c1c1c);
+}
+.jw-prog-track {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(28, 28, 28, 0.08);
+  overflow: hidden;
+}
+.jw-prog-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #cc785c, #4a7c59);
+  transition: width 260ms ease;
+}
+.jw-prog-mod {
+  margin-bottom: 8px;
+  border-radius: 12px;
+  border: 1px solid rgba(28, 28, 28, 0.08);
+  background: rgba(255, 255, 255, 0.82);
+  overflow: hidden;
+}
+.jw-prog-mod summary {
+  padding: 12px 15px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink, #1c1c1c);
+  list-style: none;
+}
+.jw-prog-mod summary::-webkit-details-marker { display: none; }
+.jw-prog-mod-meta {
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted, #6f6a60);
+  white-space: nowrap;
+}
+.jw-prog-courses {
+  border-top: 1px solid rgba(28, 28, 28, 0.07);
+  padding: 8px 15px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.jw-prog-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  padding: 5px 0;
+  border-bottom: 1px dashed rgba(28, 28, 28, 0.06);
+}
+.jw-prog-row:last-child { border-bottom: none; }
+.jw-prog-tag {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(28, 28, 28, 0.06);
+  color: var(--muted, #6f6a60);
+  white-space: nowrap;
+}
+.jw-prog-tag.is-pass {
+  background: rgba(74, 124, 89, 0.14);
+  color: #2f5b3d;
+}
+
+/* 个人学籍档案 */
+.jw-profile-card {
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.86);
+  border: 1px solid rgba(28, 28, 28, 0.08);
+  overflow: hidden;
+}
+.jw-profile-hero {
+  padding: 16px 18px;
+  background: linear-gradient(135deg, rgba(204, 120, 92, 0.11), rgba(247, 244, 237, 0.5));
+  border-bottom: 1px solid rgba(28, 28, 28, 0.07);
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.jw-profile-name {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--ink, #1c1c1c);
+}
+.jw-profile-no {
+  font-family: var(--font-mono, monospace);
+  font-size: 12.5px;
+  color: var(--muted, #6f6a60);
+}
+.jw-profile-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 12px 16px;
+  padding: 16px 18px;
+}
+.jw-profile-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.jw-profile-k { font-size: 11.5px; color: var(--muted, #767166); }
+.jw-profile-v { font-size: 13.5px; font-weight: 500; color: var(--ink, #1c1c1c); word-break: break-word; }
+
+/* WebVPN 转换器 */
+.jw-vpn-card {
+  padding: 18px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.84);
+  border: 1px solid rgba(28, 28, 28, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.jw-vpn-card label {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink, #1c1c1c);
+}
+.jw-vpn-card input[type="text"] {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(28, 28, 28, 0.16);
+  background: #fff;
+  font-family: var(--font-mono, monospace);
+  font-size: 12.5px;
+  color: var(--ink, #1c1c1c);
+}
+.jw-vpn-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.jw-vpn-out {
+  padding: 11px 13px;
+  border-radius: 10px;
+  background: rgba(247, 244, 237, 0.9);
+  border: 1px solid rgba(28, 28, 28, 0.1);
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  word-break: break-all;
+  color: var(--ink, #1c1c1c);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* 移动端：融入文档流全屏铺开，不再有嵌套小窗压迫感 */
+@media (max-width: 820px) {
+  .jw-workspace {
+    flex: none;
+    overflow: visible;
+    border-radius: 16px;
+  }
+  .jw-hero {
+    padding: 14px 14px 12px;
+    gap: 10px;
+  }
+  .jw-hero-actions {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .jw-vpn-toggle {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+  .jw-tabs {
+    padding: 8px 12px;
+  }
+  .jw-body {
+    overflow: visible;
+    padding: 14px 14px 18px;
+  }
+}

@@ -232,6 +232,38 @@ def aes_cbc_decrypt(cipher_b64: str, key: str, iv: str | None = None) -> str:
     return _unpad(out).decode('utf-8', 'replace')
 
 
+def aes_cfb_encrypt_hex(text: str, key: str, iv: str | None = None) -> str:
+    """AES-128-CFB-128（NoPadding），返回小写 hex。HFUT WebVPN 域名加密用它。"""
+    k = key.encode('utf-8')
+    rounds = _expand_key(k)
+    prev = (iv.encode('utf-8') if iv else k)[:16]
+    raw = text.encode('utf-8')
+    out = bytearray()
+    for i in range(0, len(raw), 16):
+        chunk = raw[i:i + 16]
+        ks = _encrypt_block(prev, rounds)
+        enc = bytes(a ^ b for a, b in zip(chunk, ks))
+        out.extend(enc)
+        prev = enc
+    return out.hex()
+
+
+def aes_cfb_decrypt_hex(cipher_hex: str, key: str, iv: str | None = None) -> str:
+    """AES-128-CFB-128（NoPadding）解密 hex 串为 UTF-8 文本。"""
+    k = key.encode('utf-8')
+    rounds = _expand_key(k)
+    prev = (iv.encode('utf-8') if iv else k)[:16]
+    raw = bytes.fromhex(cipher_hex.strip())
+    out = bytearray()
+    for i in range(0, len(raw), 16):
+        chunk = raw[i:i + 16]
+        ks = _encrypt_block(prev, rounds)
+        dec = bytes(a ^ b for a, b in zip(chunk, ks))
+        out.extend(dec)
+        prev = chunk
+    return out.decode('utf-8', 'replace')
+
+
 def md5(text: str) -> str:
     return hashlib.md5(text.encode('utf-8')).hexdigest()
 

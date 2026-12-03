@@ -43,9 +43,10 @@
   window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
 })();
 </script>
-<link rel="stylesheet" href="app.css?v=2026.12.02.1900">
-<link rel="stylesheet" href="ykt.css?v=2026.12.02.1900">
-<link rel="stylesheet" href="mobile.css?v=2026.12.02.1900">
+<link rel="stylesheet" href="app.css?v=2026.12.03.1145">
+<link rel="stylesheet" href="ykt.css?v=2026.12.03.1145">
+<link rel="stylesheet" href="mobile.css?v=2026.12.03.1145">
+<link rel="stylesheet" href="jw.css?v=2026.12.03.1430">
 </head>
 <body>
 
@@ -56,18 +57,28 @@
   <header class="head" data-enter style="--d:0">
     <div class="brand">
       <h1>HFUTone</h1>
-      <p class="sub" id="brandSub">直播课堂 · 雨课堂 · 学习通</p>
+      <p class="sub" id="brandSub">直播课堂 · 雨课堂 · 学习通 · 教务</p>
       <p class="fun-almanac" id="funAlmanac" title="点一下换一签"></p>
     </div>
     <div class="head-actions">
       <button id="btnYkt" type="button" aria-expanded="false" aria-controls="viewYkt">
         <span aria-hidden="true">◫</span> 在线课堂<span class="badge" id="yktBadge" hidden></span>
       </button>
+      <button id="btnTimetable" type="button" aria-pressed="false" aria-controls="viewJw">
+        <span aria-hidden="true">▦</span> 课表
+      </button>
+      <button id="btnJw" type="button" aria-pressed="false" aria-controls="viewJw">
+        <span aria-hidden="true">⊞</span> 教务
+      </button>
       <button id="btnSettings" type="button" aria-haspopup="dialog" aria-controls="settingsBackdrop">
         <span aria-hidden="true">☰</span> 设置<span class="badge" id="updateDot" hidden></span>
       </button>
-      <button id="btnAbout" type="button" aria-haspopup="dialog" aria-controls="aboutBackdrop">
-        <span aria-hidden="true">?</span> 说明
+      <button id="btnAbout" type="button" class="head-icon-btn" aria-haspopup="dialog" aria-controls="aboutBackdrop" title="使用说明" aria-label="使用说明">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/>
+          <path d="M9.5 9.2a2.5 2.5 0 0 1 4.8.9c0 1.6-2.3 2.1-2.3 3.4"/>
+          <circle cx="12" cy="17.2" r="0.6" fill="currentColor"/>
+        </svg>
       </button>
       <button id="btnAccount" type="button" onclick="(window.HFUTLive&&window.HFUTLive.openLogin||function(){document.getElementById('loginBackdrop').classList.add('open')})()">
         <span aria-hidden="true">◉</span> 账号
@@ -276,6 +287,140 @@
     </section>
   </aside>
   </div>
+
+  <!-- 主界面下端：即将到来的考试提醒（仅当本地缓存有尚未开始的考试时展示） -->
+  <section class="jw-home-exams" id="homeUpcomingExams" aria-label="即将到来的考试" hidden></section>
+
+  <!-- HFUT 教务全局大板块（与课堂工作区同级切换，非弹窗） -->
+  <section class="jw-workspace" id="viewJw" aria-label="工大教务" hidden>
+    <div class="jw-hero">
+      <div class="jw-hero-top">
+        <div class="jw-hero-left">
+          <span class="jw-kicker">HFUT ACADEMIC</span>
+          <div class="jw-title-row">
+            <h2 id="jwModalTitle">工大教务</h2>
+            <span class="jw-status-pill" id="jwStatusPill">未同步</span>
+          </div>
+        </div>
+        <button type="button" class="jw-back-btn" id="jwCloseBtn">← 返回课堂</button>
+      </div>
+      <div class="jw-hero-actions">
+        <button type="button" class="jw-acct-btn" id="jwAcctBtn">统一认证账号</button>
+        <button type="button" class="primary jw-sync-btn" id="jwSyncBtn">同步课表</button>
+      </div>
+    </div>
+
+    <nav class="jw-tabs" role="tablist" aria-label="教务功能切换">
+      <button type="button" class="jw-tab is-active" data-jw-tab="timetable" role="tab" aria-selected="true">周课表</button>
+      <button type="button" class="jw-tab" data-jw-tab="exams" role="tab" aria-selected="false">考试</button>
+      <button type="button" class="jw-tab" data-jw-tab="news" role="tab" aria-selected="false">通知</button>
+      <button type="button" class="jw-tab" data-jw-tab="program" role="tab" aria-selected="false">培养方案</button>
+      <button type="button" class="jw-tab" data-jw-tab="profile" role="tab" aria-selected="false">档案</button>
+      <button type="button" class="jw-tab" data-jw-tab="webvpn" role="tab" aria-selected="false">WebVPN</button>
+    </nav>
+
+    <div class="jw-body">
+      <p class="jw-msg" id="jwMsg" role="status" hidden></p>
+
+      <div class="jw-creds-box" id="jwCredsBox" hidden>
+        <div class="jw-creds-hd">
+          <span>工大统一身份认证账号（仅保存在本机）</span>
+          <button type="button" class="jw-detail-close" id="jwCredsCancel">收起</button>
+        </div>
+        <div class="jw-creds-row">
+          <input type="text" id="jwUserInput" placeholder="学号" autocomplete="username">
+          <input type="password" id="jwPassInput" placeholder="统一认证密码" autocomplete="current-password">
+          <button type="button" class="primary" id="jwCredsSave">保存并同步</button>
+        </div>
+      </div>
+
+      <div class="jw-captcha-box" id="jwCaptchaBox" hidden>
+        <div class="jw-captcha-top">
+          <span class="jw-captcha-label">统一认证图形验证码（点图换一张）</span>
+          <img id="jwCaptchaImg" alt="图形验证码" title="点击刷新验证码">
+        </div>
+        <div class="jw-captcha-row">
+          <input type="text" id="jwCaptchaInput" maxlength="6" placeholder="输入 4 位验证码" autocomplete="off">
+          <button type="button" class="primary" id="jwCaptchaSubmit">提交验证</button>
+        </div>
+      </div>
+
+      <section class="jw-pane" data-jw-pane="timetable">
+        <div class="jw-tt-head">
+          <div class="jw-tt-date-title" id="jwTtDateTitle">周课表</div>
+          <div class="jw-tt-controls">
+            <select id="jwSemesterSelect" aria-label="选择学期"></select>
+            <button type="button" class="jw-week-all-btn" id="jwWeekAllBtn">全部周</button>
+          </div>
+        </div>
+        <div class="jw-course-detail" id="jwCourseDetail" hidden></div>
+        <div class="jw-grid-wrap" id="jwGridWrap"></div>
+        <div class="jw-week-pill-bar" id="jwWeekPillBar" hidden>
+          <button type="button" id="jwWeekPrev" aria-label="上一周">←</button>
+          <button type="button" class="jw-week-cur" id="jwWeekCurBtn" title="点击回到本周">第 1 周</button>
+          <button type="button" id="jwWeekNext" aria-label="下一周">→</button>
+        </div>
+        <details class="jw-layout-fold">
+          <summary>校区作息时间表</summary>
+          <div class="jw-layout-list" id="jwLayoutList"></div>
+        </details>
+      </section>
+
+      <section class="jw-pane" data-jw-pane="exams" hidden>
+        <div class="jw-bar" id="jwExamBar">
+          <span class="jw-bar-note" id="jwExamCount"></span>
+        </div>
+        <div class="jw-exam-list" id="jwExamList"></div>
+      </section>
+
+      <section class="jw-pane" data-jw-pane="news" hidden>
+        <div class="jw-bar">
+          <select id="jwNewsSource" aria-label="通知频道">
+            <option value="jwc">本校教务处</option>
+            <option value="xcjwb">宣城教务处</option>
+            <option value="xc">宣城总站</option>
+          </select>
+          <select id="jwNewsCat" aria-label="通知分类"></select>
+          <input type="text" id="jwNewsKw" class="jw-search-inp" placeholder="全校通知关键词搜索…">
+          <button type="button" class="primary" id="jwNewsLoadBtn">加载</button>
+        </div>
+        <div class="jw-news-list" id="jwNewsList"></div>
+        <div class="jw-pager" id="jwNewsPager" hidden>
+          <button type="button" id="jwNewsPrev">上一页</button>
+          <span class="jw-bar-note" id="jwNewsPageInfo"></span>
+          <button type="button" id="jwNewsNext">下一页</button>
+        </div>
+      </section>
+
+      <section class="jw-pane" data-jw-pane="program" hidden>
+        <div id="jwProgBox"></div>
+      </section>
+
+      <section class="jw-pane" data-jw-pane="profile" hidden>
+        <div id="jwProfileBox"></div>
+      </section>
+
+      <section class="jw-pane" data-jw-pane="webvpn" hidden>
+        <div class="jw-vpn-card">
+          <label for="jwVpnInput">校内链接 ⇄ WebVPN 加密链接（纯本地 AES-CFB 转换，无需联网）</label>
+          <div class="jw-vpn-presets">
+            <button type="button" class="jw-preset-chip" data-vpn-url="http://jxglstu.hfut.edu.cn/eams5-student/">教务系统</button>
+            <button type="button" class="jw-preset-chip" data-vpn-url="https://lib.hfut.edu.cn/">图书馆</button>
+            <button type="button" class="jw-preset-chip" data-vpn-url="http://210.45.242.57/">座位预约</button>
+            <button type="button" class="jw-preset-chip" data-vpn-url="https://jwc.hfut.edu.cn/">教务处</button>
+          </div>
+          <input type="text" id="jwVpnInput" placeholder="粘贴校内网址或 WebVPN 链接，回车即可智能转换">
+          <div class="jw-vpn-actions">
+            <button type="button" class="primary" id="jwVpnAuto">智能转换</button>
+            <button type="button" id="jwVpnEncode">转为 WebVPN</button>
+            <button type="button" id="jwVpnDecode">还原明文</button>
+            <button type="button" id="jwVpnCopy" hidden>复制结果</button>
+          </div>
+          <div class="jw-vpn-out" id="jwVpnOutput" hidden></div>
+        </div>
+      </section>
+    </div>
+  </section>
 
   <div class="foot" data-enter style="--d:3">
     <div class="fun-class-prog" id="funClassProg" hidden>
@@ -998,15 +1143,15 @@
 
 <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 
-<script src="ascii-sharks.bundle.js?v=2026.12.02.1900"></script>
-<script src="app.js?v=2026.12.02.1900"></script>
-<script src="ykt.js?v=2026.12.02.1900"></script>
-<script src="cxgap.js?v=2026.12.02.1900"></script>
-<script src="gesture.js?v=2026.12.02.1900"></script>
-<script src="location.js?v=2026.12.02.1900"></script>
-<script src="cx.js?v=2026.12.02.1900"></script>
-<script src="im.js?v=2026.12.02.1900"></script>
-<script src="ppt.js?v=2026.12.02.1900"></script>
+<script src="ascii-sharks.bundle.js?v=2026.12.03.1145"></script>
+<script src="app.js?v=2026.12.03.1145"></script>
+<script src="ykt.js?v=2026.12.03.1145"></script>
+<script src="cxgap.js?v=2026.12.03.1145"></script>
+<script src="gesture.js?v=2026.12.03.1145"></script>
+<script src="location.js?v=2026.12.03.1145"></script>
+<script src="cx.js?v=2026.12.03.1145"></script>
+<script src="im.js?v=2026.12.03.1145"></script>
+<script src="ppt.js?v=2026.12.03.1145"></script>
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
@@ -1048,8 +1193,9 @@
   </div>
 </div>
 
-<script src="mobile.js?v=2026.12.02.1900"></script>
-<script src="update.js?v=2026.12.02.1900"></script>
-<script src="fun.js?v=2026.12.02.1900"></script>
+<script src="mobile.js?v=2026.12.03.1145"></script>
+<script src="update.js?v=2026.12.03.1145"></script>
+<script src="fun.js?v=2026.12.03.1145"></script>
+<script src="jw.js?v=2026.12.03.1420"></script></script></script></script>
 </body>
 </html>

@@ -42,6 +42,9 @@ import yktqr                                                        # noqa: E402
 import autosign                                                     # noqa: E402
 import updater                                                      # noqa: E402
 import diag                                                         # noqa: E402
+import webvpn                                                       # noqa: E402
+import jwapi                                                        # noqa: E402
+import jwnews                                                       # noqa: E402
 
 PPT_RELAY = hfutplay.RELAY                       # PPT 抽帧转发（一路）
 
@@ -145,6 +148,9 @@ DEFAULT_SETTINGS = {
         'webhookUrl': '',
         'nightSleep': True,
         'courseRules': {},
+    },
+    'jw': {
+        'webVpn': False,
     },
 }
 
@@ -362,6 +368,10 @@ def read_settings() -> dict:
                 blob['autoSign']['nightSleep'] = auto_cfg['nightSleep']
             if isinstance(auto_cfg.get('courseRules'), dict):
                 blob['autoSign']['courseRules'] = _clean_course_rules(auto_cfg['courseRules'])
+        jw_cfg = raw.get('jw')
+        if isinstance(jw_cfg, dict):
+            if isinstance(jw_cfg.get('webVpn'), bool):
+                blob['jw']['webVpn'] = jw_cfg['webVpn']
         cx = raw.get('cx')
         if isinstance(cx, dict):
             loc = cx.get('location')
@@ -515,6 +525,14 @@ def write_settings(patch: dict) -> dict:
             cur_rules = cfg['autoSign'].setdefault('courseRules', {})
             for rk in rdel:
                 cur_rules.pop(str(rk or '').strip(), None)
+    jw_cfg = patch.get('jw') or {}
+    if isinstance(jw_cfg, dict):
+        if isinstance(jw_cfg.get('webVpn'), bool):
+            cfg['jw']['webVpn'] = jw_cfg['webVpn']
+            try:
+                JW.use_webvpn = jw_cfg['webVpn']
+            except NameError:
+                pass
     cx = patch.get('cx') or {}
     if isinstance(cx, dict):
         loc = cx.get('location')
@@ -1411,6 +1429,12 @@ AUTOSIGN = autosign.AutoSignEngine(
     is_online=lambda: bool(_POWER_STATE['online']),
 )
 
+JW = jwapi.JwClient(get_credentials=read_creds)
+try:
+    JW.use_webvpn = bool((read_settings().get('jw') or {}).get('webVpn'))
+except Exception:                                            # noqa: BLE001
+    pass
+
 
 def _num(v):
     """把前端传来的坐标转成 float；空串/None 一律当「没给」。"""
@@ -1486,6 +1510,98 @@ class Handler(BaseHTTPRequestHandler):
             return json.loads(raw.decode('utf-8'))
         except (UnicodeDecodeError, ValueError):
             return {}
+
+    def _jw_get(self, path: str):
+        """HFUT 教务系统 GET 路由（状态/缓存/通知公告）。"""
+        if path == '/api/jw/state':
+            self._json(JW.cached_payload(cached=True))
+            return
+        if path == '/api/jw/news':
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            src = (q.get('source') or ['jwc'])[0]
+            cat = (q.get('category') or [''])[0]
+            kw = (q.get('keyword') or [''])[0]
+            try:
+                pg = int((q.get('page') or ['1'])[0])
+            except ValueError:
+                pg = 1
+            self._json(jwnews.fetch_news(source=src, category=cat, page=pg, keyword=kw))
+            return
+        self._json({'ok': False, 'error': 'unknown jw endpoint'}, 404)
+
+    def _jw_post(self, path: str):
+        """HFUT 教务系统 POST 路由（登录/课表刷新/WebVPN 链接转换）。"""
+        body = self._body()
+        if path == '/api/jw/login':
+            use_vpn = body.get('useWebvpn')
+            if isinstance(use_vpn, bool):
+                write_settings({'jw': {'webVpn': use_vpn}})
+            u = str(body.get('username') or '').strip()
+            p = str(body.get('password') or '')
+            if u and p:
+                write_creds(u, p)
+            res = JW.login(
+                username=u,
+                password=p,
+                captcha=str(body.get('captcha') or '').strip(),
+                use_webvpn=use_vpn if isinstance(use_vpn, bool) else None,
+                force=bool(body.get('force')),
+            )
+            self._json(res)
+            return
+        if path == '/api/jw/timetable':
+            use_vpn = body.get('useWebvpn')
+            if isinstance(use_vpn, bool):
+                write_settings({'jw': {'webVpn': use_vpn}})
+                JW.use_webvpn = use_vpn
+            sem_raw = body.get('semesterId')
+            try:
+                sem_id = int(sem_raw) if sem_raw not in (None, '') else None
+            except (TypeError, ValueError):
+                sem_id = None
+            res = JW.fetch_timetable(semester_id=sem_id, force=bool(body.get('force')))
+            self._json(res)
+            return
+        if path == '/api/jw/exams':
+            use_vpn = body.get('useWebvpn')
+            if isinstance(use_vpn, bool):
+                write_settings({'jw': {'webVpn': use_vpn}})
+                JW.use_webvpn = use_vpn
+            self._json(JW.fetch_exams(force=bool(body.get('force'))))
+            return
+        if path == '/api/jw/profile':
+            use_vpn = body.get('useWebvpn')
+            if isinstance(use_vpn, bool):
+                write_settings({'jw': {'webVpn': use_vpn}})
+                JW.use_webvpn = use_vpn
+            self._json(JW.fetch_profile(force=bool(body.get('force'))))
+            return
+        if path == '/api/jw/program':
+            use_vpn = body.get('useWebvpn')
+            if isinstance(use_vpn, bool):
+                write_settings({'jw': {'webVpn': use_vpn}})
+                JW.use_webvpn = use_vpn
+            self._json(JW.fetch_program_summary(force=bool(body.get('force'))))
+            return
+        if path == '/api/jw/program/module':
+            mid = str(body.get('moduleId') or '').strip()
+            self._json(JW.get_program_module(mid))
+            return
+        if path == '/api/jw/webvpn':
+            url = str(body.get('url') or '').strip()
+            action = str(body.get('action') or 'auto').strip().lower()
+            if not url:
+                self._json({'ok': False, 'error': '请输入需要转换的链接'})
+                return
+            if action == 'decode' or (action == 'auto' and webvpn.is_webvpn_url(url)):
+                result = webvpn.from_webvpn(url)
+                mode = 'decoded'
+            else:
+                result = webvpn.to_webvpn(url)
+                mode = 'encoded'
+            self._json({'ok': True, 'mode': mode, 'input': url, 'output': result})
+            return
+        self._json({'ok': False, 'error': 'unknown jw endpoint'}, 404)
 
     def _cx_get(self, path: str):
         """学习通 GET 路由。签到是写操作，全在 POST 那边。"""
@@ -2535,6 +2651,9 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith('/api/cx/'):
             self._cx_get(path)
             return
+        if path.startswith('/api/jw/'):
+            self._jw_get(path)
+            return
         if path == '/api/settings':
             cfg = read_settings()
             _enrich_location_memory_names(cfg)
@@ -2656,6 +2775,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path.startswith('/api/cx/'):
             self._cx_post(path)
+            return
+        if path.startswith('/api/jw/'):
+            self._jw_post(path)
             return
         body = self._body()
 

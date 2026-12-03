@@ -447,8 +447,23 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (web != null && web.canGoBack()) {
-            web.goBack();
+        if (web != null) {
+            web.evaluateJavascript(
+                    "(function(){try{return window.HFUTBack?!!window.HFUTBack():false;}catch(e){return false;}})()",
+                    new ValueCallback<String>() {
+                        @Override
+                        public void onReceiveValue(String value) {
+                            if ("true".equals(value)) {
+                                return;
+                            }
+                            if (web != null && web.canGoBack()) {
+                                web.goBack();
+                                return;
+                            }
+                            // 已在主界面：退到后台保活，不直接销毁页面
+                            moveTaskToBack(true);
+                        }
+                    });
             return;
         }
         super.onBackPressed();

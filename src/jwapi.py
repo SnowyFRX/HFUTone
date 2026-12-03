@@ -1,0 +1,1452 @@
+"""jwapi.py —— 合肥工业大学教务系统（eams5）纯标准库客户端。
+
+阶段 1 覆盖：
+1. CAS 统一认证登录（checkInitParams 取 LOGIN_FLAVORING -> AES-ECB 加密密码 ->
+   可选图形验证码回传前端手输 -> 302 ticket 换教务 SESSION，3 小时有效自动续期）
+2. 校外 WebVPN 双通道（复用 webvpn.to_webvpn）
+3. 课程表四步链路（course-table -> info/{studentId} -> get-data -> datum）
+4. 分校区作息时间（ws/schedule-table/timetable-layout）
+5. 本地缓存（.config/jw-cache.json），离线/断网仍可查阅上次拉取的课表与作息。
+"""
+from __future__ import annotations
+
+import base64
+import datetime
+import http.cookiejar
+import json
+import re
+import socket
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+from pathlib import Path
+
+import cxcrypto as cc
+import webvpn
+import yktcore as core
+
+CAS_ORIGIN = 'https://cas.hfut.edu.cn'
+JXGLSTU_BASE = 'http://jxglstu.hfut.edu.cn/eams5-student'
+WEBVPN_CAS_SERVICE = 'https://webvpn.hfut.edu.cn/login?cas_login=true'
+
+PC_UA = (
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+    'AppleWebKit/537.36 (KHTML, like Gecko) '
+    'Chrome/126.0.0.0 Safari/537.36'
+)
+
+# 教务 SESSION 约 3 小时过期，2.5 小时主动刷新
+SESSION_TTL_SEC = 9000.0
+
+# 合工大默认 11 节作息兜底（未拿到校区 timetable-layout 时使用）
+DEFAULT_LAYOUT = [
+    {'index': 1, 'name': '第1节', 'startTime': '08:00', 'endTime': '08:50'},
+    {'index': 2, 'name': '第2节', 'startTime': '09:00', 'endTime': '09:50'},
+    {'index': 3, 'name': '第3节', 'startTime': '10:10', 'endTime': '11:00'},
+    {'index': 4, 'name': '第4节', 'startTime': '11:10', 'endTime': '12:00'},
+    {'index': 5, 'name': '第5节', 'startTime': '14:00', 'endTime': '14:50'},
+    {'index': 6, 'name': '第6节', 'startTime': '15:00', 'endTime': '15:50'},
+    {'index': 7, 'name': '第7节', 'startTime': '16:10', 'endTime': '17:00'},
+    {'index': 8, 'name': '第8节', 'startTime': '17:10', 'endTime': '18:00'},
+    {'index': 9, 'name': '第9节', 'startTime': '19:00', 'endTime': '19:50'},
+    {'index': 10, 'name': '第10节', 'startTime': '20:00', 'endTime': '20:50'},
+    {'index': 11, 'name': '第11节', 'startTime': '21:00', 'endTime': '21:50'},
+]
+
+
+class JwError(RuntimeError):
+    """教务接口业务错误。"""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def parse_semester(semester_id: int) -> str:
+    """将 HFUT 教务 semesterId 转为可读学期名（如 234 -> 2023~2024年第1学期）。"""
+    sid = int(semester_id)
+    codes = (sid - 4) // 10
+    term = 2 if (codes % 4 == 1) else 1
+    year = 2017 + (codes - 3) // 4 + 1
+    return f'{year}~{year + 1}年第{term}学期'
+
+
+def semester_id_for(start_year: int, term: int) -> int:
+    """由学年起始年份与学期（1/2）反算 semesterId。"""
+    y = int(start_year)
+    t = 2 if int(term) == 2 else 1
+    base_codes = (y - 2018) * 4 + 3
+    codes = base_codes + (2 if t == 2 else 0)
+    return codes * 10 + 4
+
+
+def guess_current_semester_id(now: datetime.date | None = None) -> int:
+    """按当前日期推算默认学期代号（8 月起为新学年第一学期，2-7 月为第二学期）。"""
+    d = now or datetime.date.today()
+    if d.month >= 8:
+        return semester_id_for(d.year, 1)
+    if d.month >= 2:
+        return semester_id_for(d.year - 1, 2)
+    return semester_id_for(d.year - 1, 1)
+
+
+def recent_semesters(center_id: int | None = None) -> list[dict]:
+    """生成可供前端下拉选择的近期学期列表（前后共 6 个学期）。"""
+    cur = int(center_id or guess_current_semester_id())
+    ids = [cur - 60, cur - 40, cur - 20, cur, cur + 20]
+    return [{'id': sid, 'name': parse_semester(sid)} for sid in ids if sid >= 114]
+
+
+def _fmt_hhmm(val) -> str:
+    """把 eams5 的时间表示（800 / '08:00' / 1400）规范为 'HH:MM'。"""
+    if val is None:
+        return ''
+    s = str(val).strip()
+    if ':' in s:
+        parts = s.split(':')
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            return f'{int(parts[0]):02d}:{int(parts[1]):02d}'
+        return s
+    if s.isdigit():
+        n = int(s)
+        return f'{n // 100:02d}:{n % 100:02d}'
+    return s
+
+
+def _compress_weeks(weeks: list[int]) -> str:
+    """把周次数组 [1,2,3,4,6,8] 压缩成 '1-4, 6, 8周'。"""
+    ws = sorted({int(w) for w in weeks if isinstance(w, int) or str(w).isdigit()})
+    if not ws:
+        return ''
+    parts = []
+    start = prev = ws[0]
+    for w in ws[1:]:
+        if w == prev + 1:
+            prev = w
+        else:
+            parts.append(f'{start}-{prev}' if start != prev else f'{start}')
+            start = prev = w
+    parts.append(f'{start}-{prev}' if start != prev else f'{start}')
+    return ', '.join(parts) + '周'
+
+
+def parse_layout_json(data: dict) -> list[dict]:
+    """解析 ws/schedule-table/timetable-layout 返回的作息时段列表。"""
+    if not isinstance(data, dict):
+        return list(DEFAULT_LAYOUT)
+    res = data.get('result') if isinstance(data.get('result'), dict) else data
+    raw = res.get('courseUnitList') if isinstance(res, dict) else None
+    if not isinstance(raw, list) or not raw:
+        return list(DEFAULT_LAYOUT)
+    out = []
+    for idx, item in enumerate(raw, 1):
+        if not isinstance(item, dict):
+            continue
+        no = int(item.get('indexNo') or item.get('index') or idx)
+        name = str(item.get('nameZh') or item.get('name') or f'第{no}节').strip()
+        st = _fmt_hhmm(item.get('startTimeText') or item.get('startTime'))
+        et = _fmt_hhmm(item.get('endTimeText') or item.get('endTime'))
+        out.append({'index': no, 'name': name, 'startTime': st, 'endTime': et})
+    return out or list(DEFAULT_LAYOUT)
+
+
+def _hhmm_to_minutes(hhmm: str) -> int:
+    s = _fmt_hhmm(hhmm)
+    if ':' in s:
+        p = s.split(':')
+        if len(p) == 2 and p[0].isdigit() and p[1].isdigit():
+            return int(p[0]) * 60 + int(p[1])
+    return -1
+
+
+# 标准节次起始分钟（兼容屯溪路/翡翠湖/宣城校区作息）
+_STD_UNIT_STARTS = [
+    (1, 8 * 60),        # 08:00
+    (2, 9 * 60),        # 09:00
+    (3, 10 * 60),       # 10:00 / 10:10
+    (4, 11 * 60),       # 11:00 / 11:10
+    (5, 14 * 60),       # 14:00
+    (6, 15 * 60),       # 15:00
+    (7, 15 * 60 + 50),  # 15:50 / 16:10
+    (8, 17 * 60),       # 17:00
+    (9, 19 * 60),       # 19:00 / 19:20
+    (10, 20 * 60),      # 20:00 / 20:10
+    (11, 21 * 60),      # 21:00
+]
+
+
+def _infer_units_from_time(start_hhmm: str, end_hhmm: str) -> tuple[int, int]:
+    """当 eams5 datum 未给出 startUnit/endUnit 时，由 startTime/endTime 精准映射节次。"""
+    sm = _hhmm_to_minutes(start_hhmm)
+    if sm < 0:
+        return 1, 2
+    # 找最接近的起始节次
+    su = min(_STD_UNIT_STARTS, key=lambda x: abs(x[1] - sm))[0]
+    em = _hhmm_to_minutes(end_hhmm)
+    if em <= sm:
+        return su, min(11, su + 1)
+    span_min = em - sm
+    # 约 50 分钟 1 节，100-110 分钟 2 节，150-170 分钟 3 节
+    units = max(1, min(4, round(span_min / 55.0)))
+    return su, min(11, su + units - 1)
+
+
+def extract_week1_monday(data: dict) -> str:
+    """从 datum.result.scheduleList 的 (date, weekIndex) 反推第 1 周周一的 ISO 日期。"""
+    if not isinstance(data, dict):
+        return ''
+    res = data.get('result') if isinstance(data.get('result'), dict) else data
+    if not isinstance(res, dict):
+        return ''
+    for sc in (res.get('scheduleList') or []):
+        if not isinstance(sc, dict):
+            continue
+        date_s = str(sc.get('date') or '').strip()
+        widx = sc.get('weekIndex')
+        if len(date_s) >= 10 and widx is not None and str(widx).isdigit():
+            try:
+                d = datetime.date.fromisoformat(date_s[:10])
+                w = int(widx)
+                if 1 <= w <= 30:
+                    mon_of_w = d - datetime.timedelta(days=d.weekday())
+                    w1_mon = mon_of_w - datetime.timedelta(weeks=w - 1)
+                    return w1_mon.isoformat()
+            except ValueError:
+                continue
+    return ''
+
+
+def parse_datum_json(data: dict) -> list[dict]:
+    """解析 ws/schedule-table/datum 返回的课表 JSON 为统一课程块列表。"""
+    if not isinstance(data, dict):
+        return []
+    res = data.get('result') if isinstance(data.get('result'), dict) else data
+    if not isinstance(res, dict):
+        return []
+
+    lessons_by_id: dict[str, dict] = {}
+    for item in (res.get('lessonList') or []):
+        if isinstance(item, dict) and item.get('id') is not None:
+            lessons_by_id[str(item['id'])] = item
+
+    # 兼容直接按 scheduleList（节次事件）或按 lessonList 嵌套返回
+    scheds = res.get('scheduleList') or []
+    grouped: dict[tuple, dict] = {}
+
+    for sc in scheds:
+        if not isinstance(sc, dict):
+            continue
+        lid = str(sc.get('lessonId') or '')
+        lesson = lessons_by_id.get(lid) or {}
+        name = str(lesson.get('courseName') or sc.get('courseName') or '未命名课程').strip()
+        code = str(lesson.get('courseCode') or lesson.get('code') or '').strip()
+        credit = lesson.get('credits') or lesson.get('credit') or ''
+        teachers_raw = sc.get('personName') or lesson.get('teacherAssignmentList') or lesson.get('teachers') or []
+        if isinstance(teachers_raw, str):
+            teachers = teachers_raw.strip()
+        elif isinstance(teachers_raw, list):
+            names = []
+            for t in teachers_raw:
+                if isinstance(t, str):
+                    names.append(t)
+                elif isinstance(t, dict):
+                    p = t.get('person') if isinstance(t.get('person'), dict) else t
+                    nm = str(p.get('nameZh') or p.get('name') or '').strip()
+                    if nm:
+                        names.append(nm)
+            teachers = '、'.join(dict.fromkeys(names))
+        else:
+            teachers = ''
+
+        room_obj = sc.get('room') if isinstance(sc.get('room'), dict) else {}
+        room = str(
+            room_obj.get('nameZh') or room_obj.get('name')
+            or sc.get('roomName') or sc.get('place') or ''
+        ).strip()
+        weekday = int(sc.get('weekday') or sc.get('weekDay') or 0)
+        if weekday < 1 or weekday > 7:
+            date_s = str(sc.get('date') or '').strip()
+            if len(date_s) >= 10:
+                try:
+                    weekday = datetime.date.fromisoformat(date_s[:10]).isoweekday()
+                except ValueError:
+                    weekday = 1
+            else:
+                weekday = 1
+        st_str = _fmt_hhmm(sc.get('startTime'))
+        et_str = _fmt_hhmm(sc.get('endTime'))
+        # 优先按真实上下课时间推断节次（HFUT eams5 部分接口返回的 startUnit 恒为 1，直接信它会全挤到早八）
+        if st_str:
+            start_u, end_u = _infer_units_from_time(st_str, et_str)
+        else:
+            raw_su = sc.get('startUnit') or sc.get('startPeriod')
+            raw_eu = sc.get('endUnit') or sc.get('endPeriod')
+            start_u = int(raw_su or 1)
+            end_u = int(raw_eu or start_u)
+        week_idx = sc.get('weekIndex')
+        weeks_raw = sc.get('weeks') if isinstance(sc.get('weeks'), list) else (
+            [int(week_idx)] if week_idx is not None and str(week_idx).isdigit() else []
+        )
+
+        key = (lid or name, weekday, start_u, end_u, room, st_str)
+        entry = grouped.get(key)
+        if entry is None:
+            grouped[key] = {
+                'lessonId': lid,
+                'name': name,
+                'code': code,
+                'credit': str(credit),
+                'teachers': teachers,
+                'room': room,
+                'weekday': weekday,
+                'startUnit': start_u,
+                'endUnit': end_u,
+                'startTime': st_str,
+                'endTime': et_str,
+                'weeks': list(weeks_raw),
+            }
+        else:
+            entry['weeks'].extend(weeks_raw)
+            if not entry['teachers'] and teachers:
+                entry['teachers'] = teachers
+
+    courses = []
+    for entry in grouped.values():
+        ws = sorted({int(w) for w in entry['weeks'] if isinstance(w, int) or str(w).isdigit()})
+        entry['weeks'] = ws
+        entry['weekText'] = _compress_weeks(ws)
+        courses.append(entry)
+    courses.sort(key=lambda c: (c['weekday'], c['startUnit'], c.get('startTime', ''), c['name']))
+    return courses
+
+
+class _SimpleTableParser(HTMLParser):
+    """从教务 HTML 提取所有 <table> 的表头与行单元格纯文本。"""
+
+    def __init__(self):
+        super().__init__()
+        self.tables: list[list[list[str]]] = []
+        self._in_table = 0
+        self._rows: list[list[str]] = []
+        self._row: list[str] | None = None
+        self._cell: list[str] | None = None
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t == 'table':
+            self._in_table += 1
+            if self._in_table == 1:
+                self._rows = []
+        elif self._in_table == 1 and t == 'tr':
+            self._row = []
+        elif self._in_table == 1 and t in ('td', 'th') and self._row is not None:
+            self._cell = []
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t == 'table' and self._in_table > 0:
+            if self._in_table == 1 and self._rows:
+                self.tables.append(self._rows)
+            self._in_table -= 1
+        elif self._in_table == 1 and t in ('td', 'th') and self._cell is not None:
+            text = re.sub(r'\s+', ' ', ''.join(self._cell)).strip()
+            if self._row is not None:
+                self._row.append(text)
+            self._cell = None
+        elif self._in_table == 1 and t == 'tr' and self._row is not None:
+            if any(c for c in self._row):
+                self._rows.append(self._row)
+            self._row = None
+
+    def handle_data(self, data):
+        if self._cell is not None:
+            self._cell.append(data)
+
+
+class _ProfileHtmlParser(HTMLParser):
+    """按 <dt>/<dd> 与 li.list-group-item 提取键值对，不依赖硬编码索引。"""
+
+    def __init__(self):
+        super().__init__()
+        self.pairs: list[tuple[str, str]] = []
+        self._cur_tag = ''
+        self._buf: list[str] = []
+        self._last_dt = ''
+        self._in_li = False
+        self._li_buf: list[str] = []
+        self._li_span_buf: list[str] = []
+        self._in_li_span = False
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        attr_map = dict(attrs)
+        if t in ('dt', 'dd'):
+            self._cur_tag = t
+            self._buf = []
+        elif t == 'li' and 'list-group-item' in (attr_map.get('class') or ''):
+            self._in_li = True
+            self._li_buf = []
+            self._li_span_buf = []
+        elif self._in_li and t == 'span':
+            self._in_li_span = True
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t == 'dt' and self._cur_tag == 'dt':
+            self._last_dt = re.sub(r'\s+', ' ', ''.join(self._buf)).strip().rstrip(':：')
+            self._cur_tag = ''
+        elif t == 'dd' and self._cur_tag == 'dd':
+            val = re.sub(r'\s+', ' ', ''.join(self._buf)).strip()
+            if self._last_dt:
+                self.pairs.append((self._last_dt, val))
+                self._last_dt = ''
+            self._cur_tag = ''
+        elif self._in_li and t == 'span':
+            self._in_li_span = False
+        elif t == 'li' and self._in_li:
+            span_val = re.sub(r'\s+', ' ', ''.join(self._li_span_buf)).strip()
+            full_txt = re.sub(r'\s+', ' ', ''.join(self._li_buf)).strip()
+            label = full_txt.replace(span_val, '').strip().rstrip(':：') if span_val else ''
+            if label and span_val:
+                self.pairs.append((label, span_val))
+            self._in_li = False
+            self._in_li_span = False
+
+    def handle_data(self, data):
+        if self._cur_tag in ('dt', 'dd'):
+            self._buf.append(data)
+        if self._in_li:
+            self._li_buf.append(data)
+            if self._in_li_span:
+                self._li_span_buf.append(data)
+
+
+def _mask_id_no(raw: str) -> str:
+    s = (raw or '').strip()
+    if len(s) >= 12:
+        return s[:4] + '*' * (len(s) - 8) + s[-4:]
+    return s
+
+
+def parse_exams_html(html_text: str, today: datetime.date | None = None) -> list[dict]:
+    """解析 for-std/exam-arrange/info/{id} 返回的考试安排 HTML。"""
+    p = _SimpleTableParser()
+    p.feed(html_text or '')
+    ref_day = today or datetime.date.today()
+    exams: list[dict] = []
+
+    for rows in p.tables:
+        if len(rows) < 2:
+            continue
+        header = rows[0]
+        # 动态定位列索引，兼容不同学期/版本表头差异
+        col_name = col_time = col_place = col_type = col_seat = col_status = -1
+        for i, h in enumerate(header):
+            if any(k in h for k in ('课程名称', '科目', '课程')):
+                if col_name < 0:
+                    col_name = i
+            elif any(k in h for k in ('考试时间', '时间')):
+                if col_time < 0:
+                    col_time = i
+            elif any(k in h for k in ('考场', '地点', '教室')):
+                if col_place < 0:
+                    col_place = i
+            elif any(k in h for k in ('考试类型', '类型', '形式')):
+                if col_type < 0:
+                    col_type = i
+            elif '座位' in h:
+                col_seat = i
+            elif '状态' in h:
+                col_status = i
+        if col_name < 0 and col_time < 0:
+            # 兜底按标准 4 列：科目 / 时间 / 地点 / 类型
+            if len(header) >= 4:
+                col_name, col_time, col_place, col_type = 0, 1, 2, 3
+            else:
+                continue
+
+        def _cell(row: list[str], idx: int) -> str:
+            return row[idx].strip() if 0 <= idx < len(row) else ''
+
+        for row in rows[1:]:
+            name = _cell(row, col_name)
+            dt = _cell(row, col_time)
+            place = _cell(row, col_place)
+            etype = _cell(row, col_type)
+            seat = _cell(row, col_seat)
+            status = _cell(row, col_status)
+            if not name or name in ('暂无数据', '没有找到匹配的记录'):
+                continue
+            if seat and seat not in place:
+                place = f'{place}（{seat}号）' if place else f'{seat}号'
+            days_left = None
+            m_date = re.search(r'(\d{4})-(\d{1,2})-(\d{1,2})', dt)
+            if m_date:
+                try:
+                    ex_date = datetime.date(int(m_date.group(1)), int(m_date.group(2)), int(m_date.group(3)))
+                    days_left = (ex_date - ref_day).days
+                except ValueError:
+                    pass
+            exams.append({
+                'name': name,
+                'dateTime': dt,
+                'place': place,
+                'type': etype,
+                'status': status,
+                'daysLeft': days_left,
+            })
+
+    # 未考的按倒计时升序排在最前面，已结束的放后面
+    def _sort_key(e: dict):
+        dl = e.get('daysLeft')
+        if dl is None:
+            return (2, 0, e.get('name', ''))
+        if dl >= 0:
+            return (0, dl, e.get('dateTime', ''))
+        return (1, -dl, e.get('dateTime', ''))
+
+    exams.sort(key=_sort_key)
+    return exams
+
+
+_PROFILE_LABEL_MAP = {
+    '学号': 'studentNo',
+    '中文姓名': 'name',
+    '姓名': 'name',
+    '证件号': 'idNo',
+    '身份证号': 'idNo',
+    '学生类别': 'type',
+    '培养层次': 'type',
+    '院系': 'department',
+    '学院': 'department',
+    '专业': 'major',
+    '专业方向': 'direction',
+    '方向': 'direction',
+    '班级': 'className',
+    '行政班': 'className',
+    '校区': 'campus',
+    '学籍状态': 'status',
+    '培养方案': 'programTitle',
+    '学制': 'duration',
+    '入学时间': 'enrollDate',
+    '入学日期': 'enrollDate',
+    '生源地': 'origin',
+    '预计毕业': 'graduateDate',
+    '预计毕业时间': 'graduateDate',
+    '毕业时间': 'graduateDate',
+}
+
+
+def parse_profile_html(html_text: str) -> dict:
+    """按中文标签名容错解析 for-std/student-info/info/{id}，不依赖固定索引。"""
+    p = _ProfileHtmlParser()
+    p.feed(html_text or '')
+    profile: dict = {
+        'studentNo': '', 'name': '', 'idNo': '', 'type': '',
+        'department': '', 'major': '', 'direction': '', 'className': '',
+        'campus': '', 'status': '', 'programTitle': '', 'duration': '',
+        'enrollDate': '', 'origin': '', 'graduateDate': '',
+    }
+    extras: list[dict] = []
+    seen_labels: set[str] = set()
+    for raw_label, val in p.pairs:
+        if not raw_label or not val:
+            continue
+        # 跳过「证件类型」避免误匹配到培养层次
+        if '证件类型' in raw_label:
+            continue
+        # 清洗值前面可能黏连的标签前缀（如「中文姓名张三」->「张三」）
+        clean_val = val
+        for prefix in (raw_label, '中文姓名', '学号', '证件号', '身份证号'):
+            if clean_val.startswith(prefix) and len(clean_val) > len(prefix):
+                clean_val = clean_val[len(prefix):].lstrip(':： ')
+        mapped = _PROFILE_LABEL_MAP.get(raw_label)
+        if not mapped:
+            for k, field in _PROFILE_LABEL_MAP.items():
+                if k in raw_label:
+                    mapped = field
+                    break
+        if mapped:
+            if not profile[mapped]:
+                profile[mapped] = _mask_id_no(clean_val) if mapped == 'idNo' else clean_val
+        elif raw_label not in seen_labels and len(extras) < 12:
+            seen_labels.add(raw_label)
+            extras.append({'label': raw_label, 'value': clean_val})
+    profile['extra'] = extras
+    return profile
+
+
+def _num_float(v, default: float = 0.0) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_program_json(completion_data: dict | list | None,
+                       root_data: dict | list | None = None) -> tuple[dict, dict[str, list[dict]]]:
+    """将培养方案 / 完成度嵌套 JSON 压缩为轻量摘要 + 按模块分片课程表。
+
+    原接口 root-module-json 可达 7-9MB，前端绝不整包下发，而是先给 summary，
+    用户点开具体模块再按 moduleId 懒加载该模块的课程。
+    """
+    modules_summary: list[dict] = []
+    modules_map: dict[str, list[dict]] = {}
+
+    def _collect_courses(node: dict, out: list[dict]) -> None:
+        raw_list = (
+            node.get('planCourses')
+            or node.get('courseList')
+            or node.get('courses')
+            or []
+        )
+        if isinstance(raw_list, list):
+            for c in raw_list:
+                if not isinstance(c, dict):
+                    continue
+                course_obj = c.get('course') if isinstance(c.get('course'), dict) else c
+                name = str(course_obj.get('nameZh') or course_obj.get('name') or c.get('courseName') or '').strip()
+                if not name:
+                    continue
+                code = str(course_obj.get('code') or c.get('courseCode') or '').strip()
+                credits = _num_float(course_obj.get('credits') if course_obj.get('credits') is not None else c.get('credits'))
+                comp = c.get('compulsory')
+                if comp is None:
+                    comp = str(c.get('courseType') or '').strip() in ('必修', '学位课')
+                score = str(c.get('score') or c.get('grade') or c.get('gaGrade') or '').strip()
+                ar = c.get('auditResult') if isinstance(c.get('auditResult'), dict) else {}
+                passed = bool(
+                    c.get('passed')
+                    or c.get('isPassed')
+                    or c.get('coursePassed')
+                    or c.get('pass')
+                    or c.get('completed')
+                    or ar.get('passed')
+                    or ar.get('isPassed')
+                    or _num_float(c.get('passedCredits') or c.get('actualCredits') or ar.get('passedCredits')) > 0
+                    or str(c.get('result') or ar.get('result') or '').upper() in ('PASSED', 'PASS', 'COMPLETED', 'TRUE')
+                    or str(c.get('status') or c.get('passState') or '').lower() in ('passed', 'pass', 'completed', '已通过', '通过', '已修')
+                    or (score and score not in ('0', '不及格', 'F', '未通过', '不通过', '缺考', '--', '-'))
+                )
+                term = str(c.get('terms') or c.get('suggestTerms') or c.get('term') or '').strip()
+                out.append({
+                    'code': code,
+                    'name': name,
+                    'credits': round(credits, 2),
+                    'compulsory': bool(comp),
+                    'passed': passed,
+                    'score': score,
+                    'term': term,
+                })
+        for child in (node.get('children') or node.get('childModules') or []):
+            if isinstance(child, dict):
+                _collect_courses(child, out)
+
+    def _extract_top_nodes(blob) -> list[dict]:
+        if isinstance(blob, list):
+            return [x for x in blob if isinstance(x, dict)]
+        if not isinstance(blob, dict):
+            return []
+        for key in ('children', 'childModules', 'modules', 'moduleList'):
+            val = blob.get(key)
+            if isinstance(val, list) and val:
+                return [x for x in val if isinstance(x, dict)]
+        if isinstance(blob.get('result'), (dict, list)):
+            return _extract_top_nodes(blob['result'])
+        if isinstance(blob.get('data'), (dict, list)):
+            return _extract_top_nodes(blob['data'])
+        return [blob] if blob.get('nameZh') or blob.get('name') or blob.get('planCourses') else []
+
+    primary = completion_data if completion_data else root_data
+    top_nodes = _extract_top_nodes(primary)
+
+    # 若 completion_data 没有课程明细，用 root_data 按模块名补齐
+    root_courses_by_name: dict[str, list[dict]] = {}
+    if root_data and root_data is not primary:
+        for rn in _extract_top_nodes(root_data):
+            rname = str(rn.get('nameZh') or rn.get('name') or '').strip()
+            if rname:
+                rc: list[dict] = []
+                _collect_courses(rn, rc)
+                root_courses_by_name[rname] = rc
+
+    total_req = 0.0
+    total_done = 0.0
+    for idx, node in enumerate(top_nodes, 1):
+        mod_id = str(node.get('id') or node.get('code') or f'mod_{idx}')
+        type_obj = node.get('type') if isinstance(node.get('type'), dict) else {}
+        ct_obj = node.get('courseType') if isinstance(node.get('courseType'), dict) else {}
+        mod_name = str(
+            node.get('nameZh') or node.get('name') or node.get('moduleName')
+            or type_obj.get('nameZh') or type_obj.get('name')
+            or ct_obj.get('nameZh') or ct_obj.get('name')
+            or node.get('courseTypeName')
+            or f'模块 {idx}'
+        ).strip()
+        req_info = node.get('requireInfo') if isinstance(node.get('requireInfo'), dict) else {}
+        stat_info = node.get('info') if isinstance(node.get('info'), dict) else {}
+        req_cr = _num_float(
+            node.get('requiredCredits') if node.get('requiredCredits') is not None
+            else (
+                req_info.get('requiredCredits') if req_info.get('requiredCredits') is not None
+                else (stat_info.get('requiredCredits') if stat_info.get('requiredCredits') is not None else node.get('credits'))
+            )
+        )
+        def _find_done_credits(obj: dict) -> float:
+            if not isinstance(obj, dict):
+                return 0.0
+            for k, v in obj.items():
+                kl = str(k).lower()
+                if isinstance(v, (int, float, str)) and any(
+                    tok in kl for tok in (
+                        'passedcredit', 'completedcredit', 'actualcredit',
+                        'earnedcredit', 'finishedcredit', 'passcredit',
+                        'creditspassed', 'creditscompleted', 'creditactual',
+                    )
+                ):
+                    fv = _num_float(v)
+                    if fv > 0:
+                        return fv
+            for sub_k in ('auditResult', 'result', 'statistic', 'info', 'requireInfo', 'actual', 'completed', 'summary'):
+                sub = obj.get(sub_k)
+                if isinstance(sub, dict):
+                    fv = _find_done_credits(sub)
+                    if fv > 0:
+                        return fv
+            return 0.0
+
+        done_cr = _find_done_credits(node)
+        if done_cr <= 0:
+            # 递归累加子模块里的已修学分
+            def _sum_child_done(nd: dict) -> float:
+                s = 0.0
+                for ch in (nd.get('children') or nd.get('childModules') or []):
+                    if not isinstance(ch, dict):
+                        continue
+                    v = _find_done_credits(ch)
+                    s += v if v > 0 else _sum_child_done(ch)
+                return s
+            done_cr = _sum_child_done(node)
+        courses: list[dict] = []
+        _collect_courses(node, courses)
+        if not courses and mod_name in root_courses_by_name:
+            courses = root_courses_by_name[mod_name]
+        passed_cnt = sum(1 for c in courses if c.get('passed'))
+        if done_cr <= 0 and courses:
+            done_cr = round(sum(c['credits'] for c in courses if c.get('passed')), 2)
+        total_req += req_cr
+        total_done += done_cr
+        modules_summary.append({
+            'id': mod_id,
+            'name': mod_name,
+            'required': round(req_cr, 2),
+            'completed': round(done_cr, 2),
+            'totalCourses': len(courses),
+            'passedCourses': passed_cnt,
+        })
+        modules_map[mod_id] = courses
+
+    # 顶部汇总字段若服务端已直接给出，优先采用
+    if isinstance(primary, dict):
+        top_req = _num_float(primary.get('requiredCredits') or primary.get('totalRequiredCredits'))
+        top_done = _num_float(primary.get('completedCredits') or primary.get('totalCompletedCredits'))
+        if top_req > 0:
+            total_req = top_req
+        if top_done > 0:
+            total_done = top_done
+
+    pct = round(min(100.0, (total_done / total_req) * 100.0), 1) if total_req > 0 else 0.0
+    summary = {
+        'totalRequired': round(total_req, 2),
+        'totalCompleted': round(total_done, 2),
+        'percent': pct,
+        'modules': modules_summary,
+    }
+    return summary, modules_map
+
+
+class JwClient:
+    """HFUT 教务系统客户端（线程安全，支持缓存与 3h 自动续期）。"""
+
+    def __init__(self, cache_path: Path | None = None,
+                 get_credentials=None,
+                 clock=time.time):
+        self.lock = threading.RLock()
+        self._cache_path = cache_path or (core.CONFIG_DIR / 'jw-cache.json')
+        self._program_path = self._cache_path.with_name('jw-program.json')
+        self._get_credentials = get_credentials
+        self._clock = clock
+
+        self.use_webvpn = False
+        self._channel_checked_at = 0.0
+        self.session_cookie = ''
+        self.webvpn_cookie = ''
+        self.session_at = 0.0
+        self.student_id = ''
+        self.biz_type_id = ''
+        self.layout_id = 0
+        self.semester_id = guess_current_semester_id()
+        self.week1_monday = ''
+        self.semesters: list[dict] = recent_semesters(self.semester_id)
+        self.layout: list[dict] = list(DEFAULT_LAYOUT)
+        self.courses: list[dict] = []
+        self.exams: list[dict] = []
+        self.profile: dict = {}
+        self.program_summary: dict = {}
+        self._program_modules: dict[str, list[dict]] = {}
+        self.updated_at = 0.0
+        self.exams_updated_at = 0.0
+        self.profile_updated_at = 0.0
+        self.program_updated_at = 0.0
+        self._pending_cas: dict | None = None
+
+        self._load_cache()
+        self._load_program_cache()
+
+    # ------------------------------------------------------------ 缓存持久化
+
+    def _load_cache(self) -> None:
+        if not self._cache_path.is_file():
+            return
+        try:
+            d = json.loads(self._cache_path.read_text('utf-8'))
+        except (OSError, ValueError):
+            return
+        if not isinstance(d, dict):
+            return
+        self.student_id = str(d.get('studentId') or '')
+        self.biz_type_id = str(d.get('bizTypeId') or '')
+        self.layout_id = int(d.get('layoutId') or 0)
+        if d.get('semesterId'):
+            self.semester_id = int(d['semesterId'])
+        self.week1_monday = str(d.get('week1Monday') or '')
+        if isinstance(d.get('semesters'), list) and d['semesters']:
+            self.semesters = d['semesters']
+        if isinstance(d.get('layout'), list) and d['layout']:
+            self.layout = d['layout']
+        if isinstance(d.get('courses'), list):
+            self.courses = d['courses']
+        if isinstance(d.get('exams'), list):
+            self.exams = d['exams']
+        if isinstance(d.get('profile'), dict):
+            self.profile = d['profile']
+        self.updated_at = float(d.get('updatedAt') or 0.0)
+        self.exams_updated_at = float(d.get('examsUpdatedAt') or 0.0)
+        self.profile_updated_at = float(d.get('profileUpdatedAt') or 0.0)
+        self.session_cookie = str(d.get('sessionCookie') or '')
+        self.webvpn_cookie = str(d.get('webvpnCookie') or '')
+        self.session_at = float(d.get('sessionAt') or 0.0)
+
+    def _save_cache(self) -> None:
+        try:
+            self._cache_path.parent.mkdir(parents=True, exist_ok=True)
+            self._cache_path.write_text(json.dumps({
+                'studentId': self.student_id,
+                'bizTypeId': self.biz_type_id,
+                'layoutId': self.layout_id,
+                'semesterId': self.semester_id,
+                'week1Monday': self.week1_monday,
+                'semesters': self.semesters,
+                'layout': self.layout,
+                'courses': self.courses,
+                'exams': self.exams,
+                'profile': self.profile,
+                'updatedAt': self.updated_at,
+                'examsUpdatedAt': self.exams_updated_at,
+                'profileUpdatedAt': self.profile_updated_at,
+                'sessionCookie': self.session_cookie,
+                'webvpnCookie': self.webvpn_cookie,
+                'sessionAt': self.session_at,
+            }, ensure_ascii=False, indent=2), 'utf-8')
+        except OSError:
+            pass
+
+    def detect_channel(self, force: bool = False) -> bool:
+        """智能探测当前网络：直连 jxglstu.hfut.edu.cn:80 通则走校内直连，不通自动走校外 WebVPN。"""
+        now = self._clock()
+        if not force and (now - self._channel_checked_at) < 180.0:
+            return self.use_webvpn
+        direct_ok = False
+        try:
+            with socket.create_connection(('jxglstu.hfut.edu.cn', 80), timeout=1.8):
+                direct_ok = True
+        except OSError:
+            direct_ok = False
+        self._channel_checked_at = now
+        want_vpn = not direct_ok
+        if want_vpn != self.use_webvpn:
+            core.log(f'[教务] 自动网络探测：{"校外 WebVPN" if want_vpn else "校园网直连"}')
+            self.use_webvpn = want_vpn
+            self._pending_cas = None
+            # 切换通道后若目标通道没有有效凭据，清掉旧会话时间以触发重新认证
+            if (want_vpn and not self.webvpn_cookie) or ((not want_vpn) and not self.session_cookie):
+                self.session_at = 0.0
+        return self.use_webvpn
+
+    def _base_url(self, use_webvpn: bool | None = None) -> str:
+        flag = self.use_webvpn if use_webvpn is None else bool(use_webvpn)
+        return webvpn.to_webvpn(JXGLSTU_BASE) if flag else JXGLSTU_BASE
+
+    def _make_opener(self, follow_redirects: bool = True):
+        jar = http.cookiejar.CookieJar()
+        handlers = [urllib.request.HTTPCookieProcessor(jar)]
+        if not follow_redirects:
+            handlers.append(_NoRedirect())
+        return urllib.request.build_opener(*handlers), jar
+
+    def _http(self, opener, method: str, url: str,
+              data: bytes | None = None,
+              headers: dict | None = None,
+              timeout: int = 20) -> tuple[int, dict, bytes, str]:
+        hdrs = {'User-Agent': PC_UA, **(headers or {})}
+        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+        try:
+            resp = opener.open(req, timeout=timeout)
+            return resp.status, dict(resp.headers.items()), resp.read(), resp.geturl()
+        except urllib.error.HTTPError as e:
+            body = b''
+            try:
+                body = e.read()
+            except Exception:
+                pass
+            return e.code, dict(e.headers.items()), body, e.geturl()
+
+    def _cookie_header(self, use_webvpn: bool | None = None) -> str:
+        flag = self.use_webvpn if use_webvpn is None else bool(use_webvpn)
+        seen: dict[str, str] = {}
+        if flag and self.webvpn_cookie:
+            for part in self.webvpn_cookie.split(';'):
+                if '=' in part:
+                    k, v = part.strip().split('=', 1)
+                    if k:
+                        seen[k.strip()] = v.strip()
+        if self.session_cookie:
+            # 兼容整串 Cookie（含 SESSION + SRVID 粘性会话）以及旧版单值 SESSION
+            if '=' in self.session_cookie:
+                for part in self.session_cookie.split(';'):
+                    if '=' in part:
+                        k, v = part.strip().split('=', 1)
+                        if k:
+                            seen[k.strip()] = v.strip()
+            else:
+                seen['SESSION'] = self.session_cookie
+        return '; '.join(f'{k}={v}' for k, v in seen.items() if v)
+
+    def _session_valid(self) -> bool:
+        if (self._clock() - self.session_at) >= SESSION_TTL_SEC:
+            return False
+        if self.use_webvpn:
+            return bool(self.webvpn_cookie or self.session_cookie)
+        return bool(self.session_cookie)
+
+    # ------------------------------------------------------------ CAS 登录
+
+    def _extract_cookie_from_jar(self, jar, name: str) -> str:
+        for c in jar:
+            if c.name == name and c.value:
+                return c.value
+        return ''
+
+    def _cookie_str_from_jar(self, jar, host_contains: str = '') -> str:
+        pairs = []
+        for c in jar:
+            if host_contains and host_contains not in (c.domain or ''):
+                continue
+            pairs.append(f'{c.name}={c.value}')
+        return '; '.join(pairs)
+
+    def login(self, username: str = '', password: str = '',
+              captcha: str = '', use_webvpn: bool | None = None,
+              force: bool = False) -> dict:
+        """执行 HFUT CAS 登录并换取教务 SESSION Cookie。
+
+        若 CAS 要求图形验证码且未提供 captcha，返回
+        {'ok': False, 'needCaptcha': True, 'captchaImage': 'data:image/jpeg;base64,...'}。
+        """
+        with self.lock:
+            if use_webvpn is not None:
+                self.use_webvpn = bool(use_webvpn)
+                self._channel_checked_at = self._clock()
+            elif not captcha:
+                # 未显式指定通道时，自动探测校园网直连 vs 校外 WebVPN
+                self.detect_channel()
+            if not force and not captcha and self._session_valid():
+                return {'ok': True, 'cached': True, 'studentId': self.student_id, 'useWebvpn': self.use_webvpn}
+
+            if (not username or not password) and self._get_credentials:
+                u, p = self._get_credentials()
+                username = username or u
+                password = password or p
+            if not username or not password:
+                return {'ok': False, 'needCreds': True, 'error': '请先填写工大学号与统一认证密码'}
+
+            service_url = WEBVPN_CAS_SERVICE if self.use_webvpn else f'{JXGLSTU_BASE}/neusoft-sso/login'
+            # 校外 WebVPN 必须走 WebVPN 代理后的 CAS 地址，才能把 TGC 与 wengine_vpn_ticket 种在同一会话里
+            cas_base = (
+                webvpn.to_webvpn('http://cas.hfut.edu.cn').rstrip('/')
+                if self.use_webvpn else CAS_ORIGIN
+            )
+
+            # 如果用户正在提交上一步返回的图形验证码，复用同一 CAS 会话与 LOGIN_FLAVORING
+            if captcha and self._pending_cas and self._pending_cas.get('service') == service_url:
+                opener = self._pending_cas['opener']
+                jar = self._pending_cas['jar']
+                flavoring = self._pending_cas['flavoring']
+                execution = self._pending_cas['execution']
+                cas_base = self._pending_cas.get('cas_base') or cas_base
+                self._pending_cas = None
+            else:
+                opener, jar = self._make_opener(follow_redirects=False)
+                if self.use_webvpn:
+                    # 先访问 WebVPN 登录页拿初始 wengine_vpn_ticketwebvpn_hfut_edu_cn
+                    self._http(opener, 'GET', f'{webvpn.WEBVPN_ORIGIN}/login')
+                # 1. checkInitParams -> LOGIN_FLAVORING + vercode 开关
+                code1, _, body1, _ = self._http(
+                    opener, 'GET', f'{cas_base}/cas/checkInitParams',
+                    headers={'Accept': 'application/json, */*'},
+                )
+                if code1 == 0:
+                    return {'ok': False, 'error': '无法连接统一身份认证 cas.hfut.edu.cn'}
+                flavoring = self._extract_cookie_from_jar(jar, 'LOGIN_FLAVORING')
+                need_vercode = False
+                try:
+                    init_obj = json.loads(body1.decode('utf-8', 'replace'))
+                    need_vercode = bool(init_obj.get('vercode'))
+                except ValueError:
+                    pass
+
+                # 2. GET /cas/login?service=... -> execution + JSESSIONID
+                cas_login_url = f'{cas_base}/cas/login?service=' + urllib.parse.quote(service_url, safe='')
+                code2, _, body2, _ = self._http(opener, 'GET', cas_login_url)
+                html2 = body2.decode('utf-8', 'replace')
+                m_exec = (
+                    re.search(r'name=["\']execution["\']\s+value=["\']([^"\']+)["\']', html2)
+                    or re.search(r'value=["\']([^"\']+)["\']\s+name=["\']execution["\']', html2)
+                )
+                execution = m_exec.group(1) if m_exec else 'e1s1'
+
+                if need_vercode and not captcha:
+                    _, hdr_v, img_bytes, _ = self._http(
+                        opener, 'GET', f'{cas_base}/cas/vercode?t={int(self._clock() * 1000)}',
+                        headers={
+                            'Referer': cas_login_url,
+                            'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+                        },
+                    )
+                    ct_raw = ''
+                    for hk, hv in hdr_v.items():
+                        if hk.lower() == 'content-type':
+                            ct_raw = hv
+                            break
+                    ct = (ct_raw.split(';')[0].strip() if ct_raw else '') or 'image/jpeg'
+                    if not ct.startswith('image/'):
+                        ct = 'image/jpeg'
+                    b64 = base64.b64encode(img_bytes).decode('ascii') if img_bytes else ''
+                    self._pending_cas = {
+                        'opener': opener,
+                        'jar': jar,
+                        'flavoring': flavoring,
+                        'execution': execution,
+                        'service': service_url,
+                        'cas_base': cas_base,
+                    }
+                    return {
+                        'ok': False,
+                        'needCaptcha': True,
+                        'captchaImage': f'data:{ct};base64,{b64}' if b64 else '',
+                        'error': '统一认证要求输入图形验证码' if b64 else '未能获取到图形验证码图片，请点击刷新重试',
+                    }
+
+            # 3. POST /cas/login（密码用 AES-128-ECB + LOGIN_FLAVORING 加密）
+            enc_pwd = cc.aes_ecb_encrypt(password, flavoring) if len(flavoring) == 16 else password
+            form = urllib.parse.urlencode({
+                'username': username,
+                'password': enc_pwd,
+                'execution': execution,
+                '_eventId': 'submit',
+                'capcha': captcha or '',
+            }).encode('utf-8')
+            cas_post_url = f'{cas_base}/cas/login?service=' + urllib.parse.quote(service_url, safe='')
+            code3, hdr3, body3, _ = self._http(
+                opener, 'POST', cas_post_url,
+                data=form,
+                headers={'Content-Type': 'application/x-www-form-urlencoded'},
+            )
+            loc = hdr3.get('Location') or hdr3.get('location') or ''
+            if loc.startswith('/'):
+                loc = f'{webvpn.WEBVPN_ORIGIN}{loc}' if self.use_webvpn else f'{CAS_ORIGIN}{loc}'
+            if code3 not in (301, 302, 303) or 'ticket=' not in loc:
+                html3 = body3.decode('utf-8', 'replace')
+                if '验证码' in html3:
+                    return {'ok': False, 'error': '图形验证码错误，请重试'}
+                if '密码' in html3 or '用户名' in html3:
+                    return {'ok': False, 'error': '学号或统一认证密码错误'}
+                return {'ok': False, 'error': f'统一认证未返回登录票据（HTTP {code3}）'}
+
+            # 4. 用 ticket 换取教务 SESSION（直连模式用干净 jar 隔离 cas.hfut.edu.cn 的同名 Cookie，
+            #    并保留 jxglstu 全部 Cookie 含 SESSION + SRVID 粘性负载节点）
+            follow_opener, follow_jar = self._make_opener(follow_redirects=True)
+            if self.use_webvpn:
+                for c in jar:
+                    follow_jar.set_cookie(c)
+            try:
+                self._http(follow_opener, 'GET', loc)
+            except Exception as e:
+                hint = '；如在校外请先打开「校外 WebVPN」开关' if not self.use_webvpn else ''
+                return {'ok': False, 'error': f'教务系统连接失败：{e}{hint}'}
+
+            if self.use_webvpn:
+                self.webvpn_cookie = self._cookie_str_from_jar(follow_jar, 'webvpn.hfut.edu.cn')
+                sso_via_vpn = f'{self._base_url(True)}/neusoft-sso/login'
+                try:
+                    self._http(follow_opener, 'GET', sso_via_vpn)
+                except Exception as e:
+                    return {'ok': False, 'error': f'通过 WebVPN 进入教务失败：{e}'}
+                refreshed_vpn = self._cookie_str_from_jar(follow_jar, 'webvpn.hfut.edu.cn')
+                if refreshed_vpn:
+                    self.webvpn_cookie = refreshed_vpn
+
+            jw_cookies = self._cookie_str_from_jar(follow_jar, 'jxglstu.hfut.edu.cn')
+            sess = self._extract_cookie_from_jar(follow_jar, 'SESSION')
+            if not jw_cookies and not sess and not (self.use_webvpn and self.webvpn_cookie):
+                hint = '（如在校外请开启「校外 WebVPN」开关）' if not self.use_webvpn else ''
+                return {'ok': False, 'error': f'未获取到教务会话凭据{hint}'}
+
+            if jw_cookies:
+                self.session_cookie = jw_cookies
+            elif sess:
+                self.session_cookie = f'SESSION={sess}'
+            self.session_at = self._clock()
+            self._save_cache()
+            core.log(f'[教务] CAS 登录成功（webvpn={self.use_webvpn}）')
+            return {'ok': True, 'studentId': self.student_id, 'useWebvpn': self.use_webvpn}
+
+    # ------------------------------------------------------------ 课表四步链路
+
+    def _jw_request(self, method: str, path: str,
+                    data: bytes | None = None,
+                    headers: dict | None = None,
+                    follow_redirects: bool = True,
+                    _retry: bool = True) -> tuple[int, dict, bytes, str]:
+        if not self._session_valid():
+            res = self.login()
+            if not res.get('ok'):
+                raise JwError(res.get('error') or '教务登录失败')
+        opener, _ = self._make_opener(follow_redirects=follow_redirects)
+        url = f'{self._base_url()}{path}'
+        hdrs = {'Cookie': self._cookie_header(), **(headers or {})}
+        code, resp_hdrs, body, final_url = self._http(opener, method, url, data=data, headers=hdrs)
+        # 检测到被踢回 CAS 登录页且允许重试 -> 刷新 SESSION 后重来一次
+        loc = resp_hdrs.get('Location') or resp_hdrs.get('location') or ''
+        if _retry and ('cas.hfut.edu.cn' in loc or 'cas.hfut.edu.cn' in final_url or code in (401, 403)):
+            res = self.login(force=True)
+            if res.get('ok'):
+                return self._jw_request(method, path, data=data, headers=headers,
+                                        follow_redirects=follow_redirects, _retry=False)
+        return code, resp_hdrs, body, final_url
+
+    def _ensure_student_meta(self) -> tuple[str, str]:
+        """步① 跟随中间跳转并在 302 Location 剥 studentId；步② 解析 info 页拿 bizTypeId / timeTableLayoutId / 学期。"""
+        if not self.student_id:
+            cur_path = '/for-std/course-table'
+            cur_url = f'{self._base_url()}{cur_path}'
+            last_code = 0
+            last_loc = ''
+            opener, jar = self._make_opener(follow_redirects=False)
+            for hop in range(8):
+                hdrs = {'Cookie': self._cookie_header()}
+                code, resp_hdrs, body, final_url = self._http(opener, 'GET', cur_url, headers=hdrs)
+                last_code = code
+                # 吸收这一跳新种下的 SESSION / webvpn cookie
+                new_sess = self._extract_cookie_from_jar(jar, 'SESSION')
+                if new_sess:
+                    self.session_cookie = new_sess
+                if self.use_webvpn:
+                    new_vpn = self._cookie_str_from_jar(jar, 'webvpn.hfut.edu.cn')
+                    if new_vpn:
+                        self.webvpn_cookie = new_vpn
+
+                loc = resp_hdrs.get('Location') or resp_hdrs.get('location') or ''
+                last_loc = loc or final_url or cur_url
+                for cand in (loc, final_url, body.decode('utf-8', 'replace')):
+                    m = re.search(r'/course-table/info/(\d+)', cand or '')
+                    if m:
+                        self.student_id = m.group(1)
+                        break
+                if self.student_id:
+                    break
+                if code in (301, 302, 303, 307, 308) and loc:
+                    cur_url = urllib.parse.urljoin(cur_url, loc)
+                    continue
+                break
+
+            if not self.student_id:
+                if '/eams5-student/login' in last_loc or '/cas/login' in last_loc:
+                    # 旧会话已失效，清掉缓存以便下次直接走重新登录
+                    self.session_cookie = ''
+                    self.session_at = 0.0
+                    self._save_cache()
+                    raise JwError('教务会话已过期或未生效，请再点一次「同步课表」重新认证')
+                safe_loc = re.sub(r'ticket=[^&\s]+', 'ticket=***', last_loc)[:90]
+                raise JwError(f'未能解析教务 studentId（HTTP {last_code} -> {safe_loc}）')
+
+        if not self.biz_type_id or not self.layout_id:
+            code2, _, body2, _ = self._jw_request(
+                'GET', f'/for-std/course-table/info/{self.student_id}',
+            )
+            html = body2.decode('utf-8', 'replace')
+            m_biz = re.search(r'bizTypeId\s*[:=]\s*["\']?(\d+)', html)
+            if m_biz:
+                self.biz_type_id = m_biz.group(1)
+            elif not self.biz_type_id:
+                self.biz_type_id = '2'
+            m_lay = re.search(r'timeTableLayoutId\s*[:=]\s*["\']?(\d+)', html)
+            if m_lay:
+                self.layout_id = int(m_lay.group(1))
+            # 顺手尝试抠页面里的学期选项
+            found_sems = re.findall(r'<option[^>]*value=["\'](\d{3,4})["\'][^>]*>([^<]+)</option>', html)
+            if found_sems:
+                parsed = []
+                for sid_s, label in found_sems:
+                    if sid_s.isdigit() and sid_s.endswith('4'):
+                        parsed.append({'id': int(sid_s), 'name': label.strip()})
+                if parsed:
+                    self.semesters = parsed
+            if code2 >= 400 and not self.biz_type_id:
+                raise JwError(f'读取课表信息页失败（HTTP {code2}）')
+        return self.student_id, self.biz_type_id
+
+    def fetch_layout(self, layout_id: int | None = None) -> list[dict]:
+        """拉取分校区作息时间（ws/schedule-table/timetable-layout）。"""
+        lid = int(layout_id or self.layout_id or 0)
+        if lid <= 0:
+            return list(self.layout or DEFAULT_LAYOUT)
+        payload = json.dumps({'timeTableLayoutId': lid}).encode('utf-8')
+        try:
+            code, _, body, _ = self._jw_request(
+                'POST', '/ws/schedule-table/timetable-layout',
+                data=payload,
+                headers={'Content-Type': 'application/json'},
+            )
+            if code == 200:
+                data = json.loads(body.decode('utf-8', 'replace'))
+                self.layout = parse_layout_json(data)
+        except Exception as e:
+            core.log(f'[教务] 拉取作息时间失败，使用默认作息：{e}')
+        return list(self.layout)
+
+    def fetch_timetable(self, semester_id: int | None = None,
+                        force: bool = False) -> dict:
+        """执行完整四步链路拉取课表与作息时间，并写入本地缓存。"""
+        with self.lock:
+            target_sem = int(semester_id or self.semester_id or guess_current_semester_id())
+            if not force and self.courses and target_sem == self.semester_id and (self._clock() - self.updated_at) < 3600:
+                return self.cached_payload(cached=True)
+
+            try:
+                sid, biz = self._ensure_student_meta()
+                # 步③ get-data 拿 lessonIds
+                qs = urllib.parse.urlencode({
+                    'bizTypeId': biz,
+                    'semesterId': target_sem,
+                    'dataId': sid,
+                })
+                code3, _, body3, _ = self._jw_request('GET', f'/for-std/course-table/get-data?{qs}')
+                if code3 != 200:
+                    raise JwError(f'获取课程列表失败（HTTP {code3}）')
+                d3 = json.loads(body3.decode('utf-8', 'replace'))
+                lesson_ids = d3.get('lessonIds') if isinstance(d3, dict) else None
+                if not isinstance(lesson_ids, list):
+                    raise JwError('课表 get-data 未返回 lessonIds')
+
+                # 步④ datum 拿完整课表（eams5 接收 {"lessonIds": [...], "studentId": ..., "weekIndex": ""}）
+                if lesson_ids:
+                    datum_payload = {
+                        'lessonIds': lesson_ids,
+                        'studentId': int(sid) if str(sid).isdigit() else sid,
+                        'weekIndex': '',
+                    }
+                    code4, _, body4, _ = self._jw_request(
+                        'POST', '/ws/schedule-table/datum',
+                        data=json.dumps(datum_payload).encode('utf-8'),
+                        headers={'Content-Type': 'application/json'},
+                    )
+                    if code4 != 200:
+                        # 兼容极少数版本直接收裸数组
+                        code4, _, body4, _ = self._jw_request(
+                            'POST', '/ws/schedule-table/datum',
+                            data=json.dumps(lesson_ids).encode('utf-8'),
+                            headers={'Content-Type': 'application/json'},
+                        )
+                    if code4 != 200:
+                        raise JwError(f'拉取课表详情失败（HTTP {code4}）')
+                    d4 = json.loads(body4.decode('utf-8', 'replace'))
+                    courses = parse_datum_json(d4)
+                    w1 = extract_week1_monday(d4)
+                    if w1:
+                        self.week1_monday = w1
+                else:
+                    courses = []
+
+                if self.layout_id:
+                    self.fetch_layout(self.layout_id)
+
+                self.semester_id = target_sem
+                if not any(int(s.get('id') or 0) == target_sem for s in self.semesters):
+                    self.semesters = recent_semesters(target_sem)
+                self.courses = courses
+                self.updated_at = self._clock()
+                self._save_cache()
+                return self.cached_payload(cached=False)
+            except JwError as e:
+                return {**self.cached_payload(cached=True), 'ok': False, 'error': str(e)}
+            except Exception as e:
+                hint = '（如在校外请打开「校外 WebVPN」开关）' if not self.use_webvpn else ''
+                return {**self.cached_payload(cached=True), 'ok': False, 'error': f'{e}{hint}'}
+
+    def fetch_exams(self, force: bool = False) -> dict:
+        """拉取考试安排（for-std/exam-arrange/info/{studentId}）并落盘缓存。"""
+        with self.lock:
+            if not force and self.exams and (self._clock() - self.exams_updated_at) < 1800:
+                return {'ok': True, 'cached': True, 'exams': list(self.exams), 'updatedAt': self.exams_updated_at}
+            try:
+                sid, _ = self._ensure_student_meta()
+                code, _, body, _ = self._jw_request('GET', f'/for-std/exam-arrange/info/{sid}')
+                if code != 200:
+                    raise JwError(f'拉取考试安排失败（HTTP {code}）')
+                self.exams = parse_exams_html(body.decode('utf-8', 'replace'))
+                self.exams_updated_at = self._clock()
+                self._save_cache()
+                return {'ok': True, 'cached': False, 'exams': list(self.exams), 'updatedAt': self.exams_updated_at}
+            except JwError as e:
+                return {'ok': False, 'cached': True, 'exams': list(self.exams), 'error': str(e)}
+            except Exception as e:
+                hint = '（如在校外请打开「校外 WebVPN」开关）' if not self.use_webvpn else ''
+                return {'ok': False, 'cached': True, 'exams': list(self.exams), 'error': f'{e}{hint}'}
+
+    def fetch_profile(self, force: bool = False) -> dict:
+        """拉取个人学籍档案（for-std/student-info/info/{studentId}）并落盘缓存。"""
+        with self.lock:
+            if not force and self.profile and (self._clock() - self.profile_updated_at) < 86400:
+                return {'ok': True, 'cached': True, 'profile': dict(self.profile), 'updatedAt': self.profile_updated_at}
+            try:
+                sid, _ = self._ensure_student_meta()
+                code, _, body, _ = self._jw_request('GET', f'/for-std/student-info/info/{sid}')
+                if code != 200:
+                    raise JwError(f'拉取个人信息失败（HTTP {code}）')
+                self.profile = parse_profile_html(body.decode('utf-8', 'replace'))
+                self.profile_updated_at = self._clock()
+                self._save_cache()
+                return {'ok': True, 'cached': False, 'profile': dict(self.profile), 'updatedAt': self.profile_updated_at}
+            except JwError as e:
+                return {'ok': False, 'cached': True, 'profile': dict(self.profile), 'error': str(e)}
+            except Exception as e:
+                hint = '（如在校外请打开「校外 WebVPN」开关）' if not self.use_webvpn else ''
+                return {'ok': False, 'cached': True, 'profile': dict(self.profile), 'error': f'{e}{hint}'}
+
+    def _load_program_cache(self) -> None:
+        if not self._program_path.is_file():
+            return
+        try:
+            d = json.loads(self._program_path.read_text('utf-8'))
+        except (OSError, ValueError):
+            return
+        if not isinstance(d, dict):
+            return
+        if isinstance(d.get('summary'), dict):
+            self.program_summary = d['summary']
+        if isinstance(d.get('modulesMap'), dict):
+            self._program_modules = d['modulesMap']
+        self.program_updated_at = float(d.get('updatedAt') or 0.0)
+
+    def _save_program_cache(self) -> None:
+        try:
+            self._program_path.parent.mkdir(parents=True, exist_ok=True)
+            self._program_path.write_text(json.dumps({
+                'summary': self.program_summary,
+                'modulesMap': self._program_modules,
+                'updatedAt': self.program_updated_at,
+            }, ensure_ascii=False), 'utf-8')
+        except OSError:
+            pass
+
+    def fetch_program_summary(self, force: bool = False) -> dict:
+        """拉取培养方案完成度与大 JSON，拆分为轻量摘要落盘到独立文件 jw-program.json。"""
+        with self.lock:
+            if not force and self.program_summary and (self._clock() - self.program_updated_at) < 86400:
+                return {'ok': True, 'cached': True, 'program': dict(self.program_summary),
+                        'updatedAt': self.program_updated_at}
+            try:
+                sid, _ = self._ensure_student_meta()
+                comp_data = None
+                for ep in (
+                    f'/for-std/program-completion-preview/json/{sid}',
+                    '/ws/student/home-page/programCompletionPreview',
+                ):
+                    c1, _, b1, _ = self._jw_request('GET', ep)
+                    if c1 == 200 and b1:
+                        try:
+                            comp_data = json.loads(b1.decode('utf-8', 'replace'))
+                            break
+                        except ValueError:
+                            continue
+                root_data = None
+                c2, _, b2, _ = self._jw_request('GET', f'/for-std/program/root-module-json/{sid}')
+                if c2 == 200 and b2:
+                    try:
+                        root_data = json.loads(b2.decode('utf-8', 'replace'))
+                    except ValueError:
+                        pass
+                if comp_data is None and root_data is None:
+                    raise JwError('未能获取培养方案数据（请确认当前教务会话有效，可先同步课表或重登账号）')
+                if isinstance(comp_data, dict):
+                    core.log(f'[教务] program-completion top keys: {list(comp_data.keys())[:15]}')
+                summary, mods = parse_program_json(comp_data, root_data)
+                self.program_summary = summary
+                self._program_modules = mods
+                self.program_updated_at = self._clock()
+                self._save_program_cache()
+                return {'ok': True, 'cached': False, 'program': dict(self.program_summary),
+                        'updatedAt': self.program_updated_at}
+            except JwError as e:
+                return {'ok': False, 'cached': True, 'program': dict(self.program_summary), 'error': str(e)}
+            except Exception as e:
+                hint = '（如在校外请打开「校外 WebVPN」开关）' if not self.use_webvpn else ''
+                return {'ok': False, 'cached': True, 'program': dict(self.program_summary), 'error': f'{e}{hint}'}
+
+    def get_program_module(self, module_id: str) -> dict:
+        """按模块 ID 懒加载单个培养方案模块下的课程列表。"""
+        with self.lock:
+            mid = str(module_id or '').strip()
+            if not self._program_modules:
+                self._load_program_cache()
+            courses = list(self._program_modules.get(mid) or [])
+            return {'ok': True, 'moduleId': mid, 'courses': courses}
+
+    def cached_payload(self, cached: bool = True) -> dict:
+        with self.lock:
+            return {
+                'ok': True,
+                'cached': cached,
+                'loggedIn': self._session_valid(),
+                'useWebvpn': self.use_webvpn,
+                'studentId': self.student_id,
+                'bizTypeId': self.biz_type_id,
+                'semesterId': self.semester_id,
+                'week1Monday': self.week1_monday,
+                'semesterName': parse_semester(self.semester_id),
+                'semesters': list(self.semesters or recent_semesters(self.semester_id)),
+                'layout': list(self.layout or DEFAULT_LAYOUT),
+                'courses': list(self.courses),
+                'exams': list(self.exams),
+                'profile': dict(self.profile),
+                'program': dict(self.program_summary),
+                'updatedAt': self.updated_at,
+                'examsUpdatedAt': self.exams_updated_at,
+                'profileUpdatedAt': self.profile_updated_at,
+                'programUpdatedAt': self.program_updated_at,
+            }
