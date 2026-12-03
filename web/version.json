@@ -1,6 +1,6 @@
 {
-  "version": "2.1.2",
-  "code": 42,
-  "notes": "全新「课表」与「工大教务」全局大板块上线：一屏7天周课表、考试倒计时与主界面提醒、多源通知、培养方案、学籍档案、智能校内外WebVPN通道、全窗口视图切换与安卓返回键逐级返回",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.1.2"
+  "version": "2.2.1",
+  "code": 43,
+  "notes": "AI 随堂题多协议流式解析（OpenAI / Anthropic / Gemini / Responses）与模型列表拉取、已作答题目默认折叠与待作答置顶、修复新题反复误弹窗与题图放大、教务 7 天滑动续期与签到战报补录",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.2.1"
 }
