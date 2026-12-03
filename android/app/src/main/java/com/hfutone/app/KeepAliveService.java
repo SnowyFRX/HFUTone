@@ -5,12 +5,19 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.util.Log;
 import android.widget.RemoteViews;
 
@@ -19,6 +26,7 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -57,15 +65,22 @@ public class KeepAliveService extends Service {
     /** 事件横幅用独立的 id 段，绝不能和常驻那条撞 */
     private static final int EVENT_ID_BASE = 100;
     /**
-     * 状态轮询间隔。
-     *
-     * 原来是 20 秒，但那意味着签到成功后最多要等 20 秒才弹横幅。本地回环请求
-     * 开销可以忽略，压到 5 秒，横幅基本是"签完就跳出来"。
+     * 三档自适应本地轮询间隔（只走 127.0.0.1，不碰蜂窝射频）：
+     *   - 亮屏 + 守护运行中：5 秒（保证悬浮横幅秒弹）
+     *   - 息屏 + 守护运行中：20 秒（砍掉 75% 息屏 CPU 唤醒，不影响后台秒签）
+     *   - 夜间休眠 / 守护未开启：60 秒（几乎零唤醒）
      */
-    private static final long TICK_MS = 5000;
+    private static final long TICK_ACTIVE_MS = 5000;
+    private static final long TICK_SCREEN_OFF_MS = 20000;
+    private static final long TICK_IDLE_MS = 60000;
 
     private Handler handler;
     private NotificationManager nm;
+    private volatile boolean screenOn = true;
+    private volatile boolean guardActive = false;
+    private volatile boolean sleeping = false;
+    private BroadcastReceiver screenReceiver;
+    private ConnectivityManager.NetworkCallback netCallback;
     /** 上次看到的事件 id；-1 表示还没初始化（第一次只记起点，不补弹历史） */
     private long lastEventId = -1;
 
@@ -129,6 +144,100 @@ public class KeepAliveService extends Service {
                 }
             }
         }
+        initPowerObservers();
+    }
+
+    /** 监听亮屏/息屏与网络通断，事件驱动自适应省电，无轮询开销。 */
+    private void initPowerObservers() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null) {
+                screenOn = pm.isInteractive();
+            }
+        } catch (Throwable ignored) {}
+
+        screenReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent == null) { return; }
+                String act = intent.getAction();
+                if (Intent.ACTION_SCREEN_ON.equals(act)) {
+                    screenOn = true;
+                    fetchState();
+                    scheduleTick();
+                } else if (Intent.ACTION_SCREEN_OFF.equals(act)) {
+                    screenOn = false;
+                    scheduleTick();
+                }
+            }
+        };
+        try {
+            IntentFilter f = new IntentFilter();
+            f.addAction(Intent.ACTION_SCREEN_ON);
+            f.addAction(Intent.ACTION_SCREEN_OFF);
+            registerReceiver(screenReceiver, f);
+        } catch (Throwable t) {
+            Log.w(TAG, "注册亮息屏监听失败：" + t);
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                final ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                    netCallback = new ConnectivityManager.NetworkCallback() {
+                        @Override
+                        public void onAvailable(Network network) {
+                            postLifecycle(null, Boolean.TRUE);
+                        }
+                        @Override
+                        public void onLost(Network network) {
+                            boolean stillOnline = false;
+                            try {
+                                Network active = cm.getActiveNetwork();
+                                NetworkCapabilities caps = active == null ? null : cm.getNetworkCapabilities(active);
+                                stillOnline = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+                            } catch (Throwable ignored) {}
+                            if (!stillOnline) {
+                                postLifecycle(null, Boolean.FALSE);
+                            }
+                        }
+                    };
+                    cm.registerDefaultNetworkCallback(netCallback);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "注册网络监听失败：" + t);
+            }
+        }
+    }
+
+    /** 异步向本地 Python 服务上报前后台与网络通断状态。 */
+    public static void postLifecycle(final Boolean foreground, final Boolean online) {
+        final String base = Boot.url();
+        if (base.isEmpty()) { return; }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject body = new JSONObject();
+                    if (foreground != null) { body.put("foreground", foreground); }
+                    if (online != null) { body.put("online", online); }
+                    HttpURLConnection c = (HttpURLConnection) new URL(base + "api/app/lifecycle").openConnection();
+                    c.setConnectTimeout(2000);
+                    c.setReadTimeout(3000);
+                    c.setRequestMethod("POST");
+                    c.setDoOutput(true);
+                    c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                    byte[] data = body.toString().getBytes(StandardCharsets.UTF_8);
+                    try (OutputStream out = c.getOutputStream()) {
+                        out.write(data);
+                    }
+                    c.getResponseCode();
+                    c.disconnect();
+                } catch (Throwable ignored) {
+                    // 后端还没就绪或正在重启时忽略
+                }
+            }
+        }, "hfutone-lifecycle").start();
     }
 
     @Override
@@ -222,10 +331,14 @@ public class KeepAliveService extends Service {
         boolean cx = o.optBoolean("cxAutoSign", false);
         boolean ykt = o.optBoolean("yktAutoSign", false);
         boolean im = o.optBoolean("imConnected", false);
+        boolean isSleep = o.optBoolean("sleeping", false);
         int eff = o.optInt("effectiveCxPollSec", 180);
         JSONObject st = o.optJSONObject("stats");
         int signed = st == null ? 0 : st.optInt("signed", 0);
         int need = st == null ? 0 : st.optInt("needAction", 0);
+
+        guardActive = running && (cx || ykt);
+        sleeping = isSleep;
 
         final String t;
         final String d;
@@ -235,6 +348,11 @@ public class KeepAliveService extends Service {
             t = "签到守护未开启";
             d = "去设置里打开学习通或雨课堂自动签到";
             tl = "";
+            dt = R.drawable.island_dot_idle;
+        } else if (isSleep) {
+            t = "签到守护 · 夜间休眠";
+            d = "23:30–07:00 暂停心跳省电 · 早上自动恢复";
+            tl = signed > 0 ? ("已签 " + signed) : "";
             dt = R.drawable.island_dot_idle;
         } else {
             t = "签到守护中";
@@ -369,10 +487,15 @@ public class KeepAliveService extends Service {
         }
     }
 
+    private long currentTickMs() {
+        if (sleeping || !guardActive) { return TICK_IDLE_MS; }
+        return screenOn ? TICK_ACTIVE_MS : TICK_SCREEN_OFF_MS;
+    }
+
     private void scheduleTick() {
         if (handler == null) { return; }
         handler.removeCallbacks(ticker);
-        handler.postDelayed(ticker, TICK_MS);
+        handler.postDelayed(ticker, currentTickMs());
     }
 
     private final Runnable ticker = new Runnable() {
@@ -420,6 +543,17 @@ public class KeepAliveService extends Service {
     @Override
     public void onDestroy() {
         if (handler != null) { handler.removeCallbacks(ticker); }
+        if (screenReceiver != null) {
+            try { unregisterReceiver(screenReceiver); } catch (Throwable ignored) {}
+            screenReceiver = null;
+        }
+        if (netCallback != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+                if (cm != null) { cm.unregisterNetworkCallback(netCallback); }
+            } catch (Throwable ignored) {}
+            netCallback = null;
+        }
         super.onDestroy();
     }
 

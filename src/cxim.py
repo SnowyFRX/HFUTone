@@ -53,7 +53,7 @@ DOMAIN = 'easemob.com'
 APP_KEY = cxchat.APP_KEY          # 'cx-dev#cxstudy'
 SDK_VERSION = '3.6.3'
 OS_TYPE_OTHER = 16
-HEARTBEAT_INTERVAL = 20.0
+HEARTBEAT_INTERVAL = 25.0
 RX_IDLE_TIMEOUT = 50.0
 SIGN_ATYPES = (2, 74, 54)
 WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
@@ -627,9 +627,11 @@ class BackendIMClient:
         self,
         get_cx_state: Callable[[], Any],
         on_activities: Callable[[list[dict], bool], None],
+        should_connect: Callable[[], tuple[bool, str]] | None = None,
     ):
         self._get_cx = get_cx_state
         self._on_activities = on_activities
+        self._should_connect = should_connect
 
         self.lock = threading.RLock()
         self._stop = threading.Event()
@@ -678,6 +680,27 @@ class BackendIMClient:
             ws.close()
         self._wake.set()
 
+    def notify_policy_changed(self) -> None:
+        """前后台切换、网络通断或夜间休眠状态变化时唤醒守护线程。"""
+        if self._should_connect is not None:
+            try:
+                allow, _ = self._should_connect()
+            except Exception:                            # noqa: BLE001
+                allow = True
+            if not allow:
+                ws = self._ws
+                if ws is not None:
+                    ws.close()
+        self._wake.set()
+
+    def _allow_now(self) -> tuple[bool, str]:
+        if self._should_connect is None:
+            return True, ''
+        try:
+            return self._should_connect()
+        except Exception:                                # noqa: BLE001
+            return True, ''
+
     def _set_state(self, connected: bool, state: str, detail: str, error: str = '') -> None:
         with self.lock:
             self._connected = connected
@@ -719,6 +742,11 @@ class BackendIMClient:
 
         while not self._stop.is_set():
             self._wake.clear()
+            allow, reason = self._allow_now()
+            if not allow:
+                self._set_state(False, 'paused', reason or '省电暂停')
+                self._wake.wait(timeout=30.0)
+                continue
             uid, pwd, err = self._credentials()
             if err:
                 self._set_state(False, 'idle', err)
@@ -818,9 +846,13 @@ class BackendIMClient:
             self._send_pb(ws, encode_sync_queue(q, key=key))
 
         while not self._stop.is_set():
-            # 检查登录态是否已退出
+            # 检查登录态是否已退出或进入省电暂停/断网
             if not getattr(self._get_cx(), 'logged_in', False):
                 self._set_state(False, 'idle', '学习通已退出')
+                return True
+            allow, reason = self._allow_now()
+            if not allow:
+                self._set_state(False, 'paused', reason or '省电暂停')
                 return True
 
             frame = ws.recv_text()

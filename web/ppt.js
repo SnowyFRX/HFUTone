@@ -72,6 +72,17 @@
     var acfg = (s.autoSign || {});
     if ($('setAutoPollSec')) { $('setAutoPollSec').value = String(acfg.pollIntervalSec || 180); }
     if ($('setAutoWebhook')) { $('setAutoWebhook').value = acfg.webhookUrl || ''; }
+    if ($('setNightSleep')) {
+      $('setNightSleep').checked = acfg.nightSleep !== false;
+      if (!$('setNightSleep').dataset.wired) {
+        $('setNightSleep').dataset.wired = '1';
+        $('setNightSleep').addEventListener('change', function () {
+          saveSettings({ autoSign: { nightSleep: this.checked } },
+                       this.checked ? '已开启深夜自动休眠（23:30~07:00）' : '已关闭深夜休眠');
+        });
+      }
+    }
+    renderCourseRules(acfg.courseRules || {});
 
     // 腾讯地图：key / 搜索城市 / 主次地点 / 已记忆的课程位置
     cxLocations = (s.cx || {}).locations || [];
@@ -80,12 +91,129 @@
     renderLocationMemory(cxcfg.locationMemory || {});
   }
 
+  var cachedCourseOpts = null;
+  function loadCourseOptions() {
+    var sel = $('setRuleCourse');
+    if (!sel) { return; }
+    if (cachedCourseOpts && cachedCourseOpts.length) { return; }
+    fetch('/api/cx/courses', { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        var list = (d && d.ok && d.courses) ? d.courses : [];
+        cachedCourseOpts = list;
+        while (sel.firstChild) { sel.removeChild(sel.firstChild); }
+        var ph = document.createElement('option');
+        ph.value = '';
+        ph.textContent = list.length ? '选择要定制策略的课程…' : '请先登录学习通以加载课程';
+        sel.appendChild(ph);
+        list.forEach(function (c) {
+          var opt = document.createElement('option');
+          opt.value = c.courseId;
+          opt.textContent = c.name + (c.teacher ? (' · ' + c.teacher) : '');
+          opt.dataset.name = c.name;
+          sel.appendChild(opt);
+        });
+      })
+      .catch(function () {});
+  }
+
+  function renderCourseRules(rules) {
+    var box = $('setRuleList');
+    var countEl = $('setCourseRuleCount');
+    var fold = $('setCourseRuleFold');
+    var modeSel = $('setRuleMode');
+    var delaySel = $('setRuleDelay');
+    var saveBtn = $('setRuleSave');
+    var courseSel = $('setRuleCourse');
+
+    if (fold && !fold.dataset.wired) {
+      fold.dataset.wired = '1';
+      fold.addEventListener('toggle', function () {
+        if (fold.open) { loadCourseOptions(); }
+      });
+    }
+    if (modeSel && delaySel && !modeSel.dataset.wired) {
+      modeSel.dataset.wired = '1';
+      var syncDelay = function () { delaySel.hidden = (modeSel.value !== 'delay'); };
+      modeSel.addEventListener('change', syncDelay);
+      syncDelay();
+    }
+    if (saveBtn && !saveBtn.dataset.wired) {
+      saveBtn.dataset.wired = '1';
+      saveBtn.addEventListener('click', function () {
+        var cid = courseSel ? courseSel.value : '';
+        if (!cid) { toast('先选择一门课程', 'warn'); return; }
+        var opt = courseSel.options[courseSel.selectedIndex];
+        var cname = (opt && opt.dataset && opt.dataset.name) || (opt ? opt.textContent : cid);
+        var mode = modeSel ? modeSel.value : 'instant';
+        var dsec = (mode === 'delay' && delaySel) ? Number(delaySel.value || 180) : 0;
+        if (mode === 'instant') {
+          saveSettings({ autoSign: { courseRulesDelete: [cid] } }, '已恢复该课默认（立即自动签）');
+        } else {
+          var patch = {};
+          patch[cid] = { mode: mode, delaySec: dsec, courseName: cname };
+          saveSettings({ autoSign: { courseRules: patch } }, '已保存课程策略：' + cname);
+        }
+      });
+    }
+
+    var keys = Object.keys(rules || {}).filter(function (k) {
+      return rules[k] && rules[k].mode && rules[k].mode !== 'instant';
+    });
+    if (countEl) {
+      countEl.textContent = keys.length ? ('已定制 ' + keys.length + ' 门') : '默认全立即签';
+    }
+    if (!box) { return; }
+    while (box.firstChild) { box.removeChild(box.firstChild); }
+    if (!keys.length) {
+      var empty = document.createElement('p');
+      empty.className = 'set-hint';
+      empty.style.padding = '0';
+      empty.textContent = '当前所有课程均按「立即自动签」执行。';
+      box.appendChild(empty);
+      return;
+    }
+    keys.forEach(function (cid) {
+      var r = rules[cid] || {};
+      var row = document.createElement('div');
+      row.className = 'loc-mem-row';
+      var info = document.createElement('div');
+      info.className = 'loc-mem-info';
+      var b = document.createElement('b');
+      b.textContent = r.courseName || ('课程 ' + cid);
+      var em = document.createElement('em');
+      if (r.mode === 'manual') {
+        em.textContent = '仅提醒（手动签到）';
+      } else {
+        var mins = Math.round((Number(r.delaySec) || 60) / 60);
+        em.textContent = '延迟约 ' + (mins >= 1 ? (mins + ' 分钟') : (r.delaySec + ' 秒')) + '后自动签';
+      }
+      info.appendChild(b);
+      info.appendChild(em);
+
+      var del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'loc-mem-del';
+      del.textContent = '恢复默认';
+      del.addEventListener('click', function () {
+        saveSettings({ autoSign: { courseRulesDelete: [cid] } }, '已恢复默认（立即自动签）');
+      });
+      row.appendChild(info);
+      row.appendChild(del);
+      box.appendChild(row);
+    });
+  }
+
   function renderLocationMemory(mem) {
     var box = $('setCxMemList');
     var clearBtn = $('setCxMemClear');
+    var countEl = $('setCxMemCount');
     if (!box) { return; }
     while (box.firstChild) { box.removeChild(box.firstChild); }
     var keys = Object.keys(mem || {});
+    if (countEl) {
+      countEl.textContent = keys.length ? ('已记 ' + keys.length + ' 门') : '暂无';
+    }
     if (clearBtn) {
       clearBtn.hidden = !keys.length;
       if (!clearBtn.dataset.wired) {
@@ -1178,8 +1306,26 @@
       });
     }
     refreshAutoSignState();
-    setInterval(refreshAutoSignState, 12000);
+    setInterval(function () {
+      if (!document.hidden) { refreshAutoSignState(); }
+    }, 12000);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) { refreshAutoSignState(); }
+    });
   }
+
+  // 桌面端 QtWebEngine / 浏览器网络状态同步：断网退避、恢复联网瞬间重连
+  function reportOnlineState() {
+    try {
+      fetch('/api/app/lifecycle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ online: navigator.onLine !== false })
+      }).catch(function () {});
+    } catch (_) {}
+  }
+  window.addEventListener('online', reportOnlineState);
+  window.addEventListener('offline', reportOnlineState);
 
   window.refreshAutoSignState = refreshAutoSignState;
   window.HFUTLivePpt = { openSettings: openSettings, poll: poll };

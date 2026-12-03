@@ -125,13 +125,38 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def _sync_tray_interval(self, st: dict | None = None) -> None:
+        timer = getattr(self, '_ev_timer', None)
+        if not timer:
+            return
+        sleeping = bool((st or {}).get('sleeping'))
+        enabled = bool((st or {}).get('enabled')) if st is not None else True
+        if sleeping or not enabled:
+            want = 30000
+        elif self.isMinimized():
+            want = 8000
+        else:
+            want = 2500
+        if timer.interval() != want:
+            timer.setInterval(want)
+
     def _poll_autosign_notify(self) -> None:
         if not self._tray:
             return
         try:
-            evs = sv.AUTOSIGN.status_payload().get('events') or []
+            st = sv.AUTOSIGN.status_payload() or {}
         except Exception:                      # noqa: BLE001
             return
+        if st.get('sleeping'):
+            tip = 'HFUTone · 签到守护（夜间休眠）'
+        elif st.get('enabled'):
+            tip = 'HFUTone · 签到守护运行中'
+        else:
+            tip = 'HFUTone'
+        if self._tray.toolTip() != tip:
+            self._tray.setToolTip(tip)
+        self._sync_tray_interval(st)
+        evs = st.get('events') or []
         if not evs:
             return
         fresh = [e for e in evs if int(e.get('id') or 0) > self._last_ev_id]
@@ -185,7 +210,13 @@ class MainWindow(QMainWindow):
     def changeEvent(self, event):              # noqa: N802
         super().changeEvent(event)
         if event.type() == QEvent.WindowStateChange:
-            active = 'true' if not self.isMinimized() else 'false'
+            fg = not self.isMinimized()
+            active = 'true' if fg else 'false'
+            try:
+                sv._set_power_state(foreground=fg)
+            except Exception:                  # noqa: BLE001
+                pass
+            self._sync_tray_interval()
             self.view.page().runJavaScript(
                 f'window.HFUTLive && window.HFUTLive.setActive({active})')
 

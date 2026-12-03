@@ -434,6 +434,18 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        KeepAliveService.postLifecycle(Boolean.TRUE, null);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        KeepAliveService.postLifecycle(Boolean.FALSE, null);
+    }
+
+    @Override
     public void onBackPressed() {
         if (web != null && web.canGoBack()) {
             web.goBack();

@@ -143,6 +143,8 @@ DEFAULT_SETTINGS = {
     'autoSign': {
         'pollIntervalSec': autosign.DEFAULT_POLL_INTERVAL,
         'webhookUrl': '',
+        'nightSleep': True,
+        'courseRules': {},
     },
 }
 
@@ -214,6 +216,37 @@ def _clean_locations(items) -> list:
             'address': address, 'lat': lat, 'lng': lng,
         })
         if len(out) >= 20:
+            break
+    return out
+
+
+def _clean_course_rules(raw) -> dict:
+    """按课程定制自动签到策略：{courseId: {mode, delaySec, courseName}}。"""
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for key, val in raw.items():
+        if not isinstance(val, dict):
+            continue
+        cid = str(key or '').strip()[:48]
+        if not cid:
+            continue
+        mode = str(val.get('mode') or 'instant').strip()
+        if mode not in ('instant', 'delay', 'manual'):
+            mode = 'instant'
+        try:
+            dsec = int(val.get('delaySec') or 0)
+        except (TypeError, ValueError):
+            dsec = 0
+        dsec = max(0, min(1800, dsec))
+        if mode == 'delay' and dsec < 10:
+            dsec = 60
+        out[cid] = {
+            'mode': mode,
+            'delaySec': dsec if mode == 'delay' else 0,
+            'courseName': str(val.get('courseName') or '').strip()[:60],
+        }
+        if len(out) >= 100:
             break
     return out
 
@@ -325,6 +358,10 @@ def read_settings() -> dict:
                 wh = auto_cfg['webhookUrl'].strip()
                 if not wh or wh.startswith(('http://', 'https://')):
                     blob['autoSign']['webhookUrl'] = wh
+            if isinstance(auto_cfg.get('nightSleep'), bool):
+                blob['autoSign']['nightSleep'] = auto_cfg['nightSleep']
+            if isinstance(auto_cfg.get('courseRules'), dict):
+                blob['autoSign']['courseRules'] = _clean_course_rules(auto_cfg['courseRules'])
         cx = raw.get('cx')
         if isinstance(cx, dict):
             loc = cx.get('location')
@@ -466,6 +503,18 @@ def write_settings(patch: dict) -> dict:
             wh = auto_cfg['webhookUrl'].strip()
             if not wh or wh.startswith(('http://', 'https://')):
                 cfg['autoSign']['webhookUrl'] = wh
+        if isinstance(auto_cfg.get('nightSleep'), bool):
+            cfg['autoSign']['nightSleep'] = auto_cfg['nightSleep']
+        if isinstance(auto_cfg.get('courseRules'), dict):
+            cur_rules = cfg['autoSign'].setdefault('courseRules', {})
+            cur_rules.update(_clean_course_rules(auto_cfg['courseRules']))
+        rdel = auto_cfg.get('courseRulesDelete')
+        if rdel == '__all__':
+            cfg['autoSign']['courseRules'] = {}
+        elif isinstance(rdel, list):
+            cur_rules = cfg['autoSign'].setdefault('courseRules', {})
+            for rk in rdel:
+                cur_rules.pop(str(rk or '').strip(), None)
     cx = patch.get('cx') or {}
     if isinstance(cx, dict):
         loc = cx.get('location')
@@ -1074,11 +1123,26 @@ class YktState:
         self._monitor_on = True
 
         def loop():
+            last_bg_refresh = 0.0
             while True:
                 time.sleep(interval)
                 try:
-                    if self.logged_in and not self.busy:
-                        self.refresh()
+                    if not self.logged_in or self.busy:
+                        continue
+                    if not _POWER_STATE.get('online', True):
+                        continue
+                    if 'AUTOSIGN' in globals() and AUTOSIGN.is_sleeping():
+                        continue
+                    fg = bool(_POWER_STATE.get('foreground', True))
+                    if not fg:
+                        cfg = read_settings()
+                        if not bool((cfg.get('ykt') or {}).get('autoSign')):
+                            continue
+                        # 后台且开了雨课堂自动签到：放宽到 50s 一刷，砍半 5G 射频唤醒
+                        if time.time() - last_bg_refresh < 50.0:
+                            continue
+                        last_bg_refresh = time.time()
+                    self.refresh()
                 except Exception:            # noqa: BLE001  后台线程不能因为一次失败就死
                     pass
 
@@ -1277,9 +1341,63 @@ def _on_backend_im_activities(items: list[dict], realtime: bool) -> None:
         yktcore.log(f'[后端IM] {tag}：新增 {added} 条，入秒签队 {queued} 条')
 
 
+_POWER_STATE = {'foreground': True, 'online': True}
+
+
+def _cx_im_should_connect() -> tuple[bool, str]:
+    """根据网络、深夜休眠、前后台与自动签到开关决定是否维持环信长连接。"""
+    if not _POWER_STATE.get('online', True):
+        return False, '等待网络恢复'
+    cfg = read_settings()
+    if 'AUTOSIGN' in globals() and AUTOSIGN.is_sleeping(cfg):
+        return False, '夜间休眠（07:00 恢复）'
+    if not _POWER_STATE.get('foreground', True):
+        if not bool((cfg.get('cx') or {}).get('autoSign')):
+            return False, '后台省电暂停'
+    return True, ''
+
+
+def _on_autosign_location_used(item: dict, used_loc: dict) -> None:
+    """后台自动位置签到成功后，把所用坐标同步写入课程位置记忆。"""
+    cid = str(item.get('courseId') or '').strip()
+    if not cid or used_loc.get('lat') is None or used_loc.get('lng') is None:
+        return
+    stamp = time.strftime('%m-%d %H:%M', time.localtime())
+    entry = {
+        'address': str(used_loc.get('address') or '').strip()[:120],
+        'lat': float(used_loc['lat']),
+        'lng': float(used_loc['lng']),
+        'at': stamp,
+        'courseName': str(item.get('courseName') or '').strip()[:60],
+    }
+    write_settings({'cx': {'locationMemory': {cid: entry}}})
+
+
+def _set_power_state(foreground=None, online=None) -> dict:
+    prev_fg = bool(_POWER_STATE['foreground'])
+    if isinstance(foreground, bool):
+        _POWER_STATE['foreground'] = foreground
+    if isinstance(online, bool):
+        _POWER_STATE['online'] = online
+    try:
+        CX_IM.notify_policy_changed()
+    except Exception:                                  # noqa: BLE001
+        pass
+    try:
+        AUTOSIGN.notify_settings_changed()
+    except Exception:                                  # noqa: BLE001
+        pass
+    # 切回前台瞬间：若雨课堂已登录且有网，顺手后台补刷一次，零体感延迟
+    if (not prev_fg) and _POWER_STATE['foreground'] and _POWER_STATE['online']:
+        if YKT.logged_in and not YKT.busy:
+            threading.Thread(target=YKT.refresh, daemon=True).start()
+    return dict(_POWER_STATE)
+
+
 CX_IM = cxim.BackendIMClient(
     get_cx_state=lambda: CX,
     on_activities=_on_backend_im_activities,
+    should_connect=_cx_im_should_connect,
 )
 
 AUTOSIGN = autosign.AutoSignEngine(
@@ -1288,6 +1406,9 @@ AUTOSIGN = autosign.AutoSignEngine(
     get_ykt=lambda: YKT,
     qr_grabber=qr_from_relay,
     im_status_fn=CX_IM.status_payload,
+    on_location_used=_on_autosign_location_used,
+    is_foreground=lambda: bool(_POWER_STATE['foreground']),
+    is_online=lambda: bool(_POWER_STATE['online']),
 )
 
 
@@ -1489,6 +1610,37 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'ok': state == 'ok', 'state': state, 'message': msg,
                         'loggedIn': CX.logged_in,
                         'profile': CX.signer.profile() if CX.logged_in else {}})
+            return
+
+        if path == '/api/cx/courses':
+            # 返回已登录学习通的课程清单（走 15 分钟缓存），供「按课程定制签到策略」下拉选择
+            rows = []
+            seen_ids = set()
+            if CX.logged_in:
+                try:
+                    for c in (CX.signer.api.courses(include_rest=True) or []):
+                        cid = str(c.get('courseId') or '').strip()
+                        if cid and cid not in seen_ids:
+                            seen_ids.add(cid)
+                            rows.append({
+                                'courseId': cid,
+                                'name': str(c.get('name') or cid).strip(),
+                                'teacher': str(c.get('teacher') or '').strip(),
+                                'inactive': bool(c.get('inactive')),
+                            })
+                except Exception:                    # noqa: BLE001
+                    pass
+                for c in (getattr(CX.signer, 'extra_courses', None) or []):
+                    cid = str(c.get('courseId') or '').strip()
+                    if cid and cid not in seen_ids:
+                        seen_ids.add(cid)
+                        rows.append({
+                            'courseId': cid,
+                            'name': str(c.get('name') or cid).strip(),
+                            'teacher': '',
+                            'inactive': False,
+                        })
+            self._json({'ok': True, 'courses': rows})
             return
 
         if path == '/api/cx/face':
@@ -2511,7 +2663,21 @@ class Handler(BaseHTTPRequestHandler):
             cfg = write_settings(body or {})
             if isinstance(body, dict) and ('autoPlay' in body or 'streams' in body):
                 wake_autopilot()
+            try:
+                CX_IM.notify_policy_changed()
+            except Exception:                        # noqa: BLE001
+                pass
             self._json({'ok': True, 'settings': cfg})
+            return
+
+        if path == '/api/app/lifecycle':
+            fg = body.get('foreground') if isinstance(body, dict) else None
+            on = body.get('online') if isinstance(body, dict) else None
+            st = _set_power_state(
+                foreground=fg if isinstance(fg, bool) else None,
+                online=on if isinstance(on, bool) else None,
+            )
+            self._json({'ok': True, **st})
             return
 
         if path == '/api/update/download':

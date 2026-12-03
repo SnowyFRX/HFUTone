@@ -2292,3 +2292,39 @@ button.play {
   text-align: center;
   margin: 0;
 }
+
+/* 设置页：按课程定制签到策略编辑器（窄屏防溢出） */
+.rule-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 var(--s3) var(--s2);
+  min-width: 0;
+}
+.rule-editor select {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  font: inherit;
+  font-size: 13px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--hairline-strong);
+  background: var(--canvas);
+  color: var(--ink);
+  box-sizing: border-box;
+}
+.rule-editor-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+}
+.rule-editor-row select {
+  flex: 1 1 0;
+  width: 0;
+}
+.rule-editor-row button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}

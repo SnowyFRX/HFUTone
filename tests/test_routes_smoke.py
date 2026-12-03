@@ -79,6 +79,7 @@ GET_ROUTES = (
     '/api/autosign/report',
     '/api/update/status',
     '/api/cx/state',
+    '/api/cx/courses',
     '/api/cx/face',
     '/api/cx/place/search?kw=%E5%B7%A5%E5%A4%A7',
     '/api/cx/place/suggest?kw=%E5%B7%A5%E5%A4%A7',
@@ -124,6 +125,31 @@ check('c_101' not in mem2, '删除后 locationMemory 中不再包含 c_101')
 
 code, _ = req('POST', '/api/update/cancel', {})
 check(code == 200, 'POST /api/update/cancel -> HTTP 200')
+
+code, lc_txt = req('POST', '/api/app/lifecycle', {'foreground': False, 'online': False})
+check(code == 200 and json.loads(lc_txt).get('foreground') is False
+      and json.loads(lc_txt).get('online') is False,
+      'POST /api/app/lifecycle 更新前后台与断网状态成功')
+code, _ = req('POST', '/api/app/lifecycle', {'foreground': True, 'online': True})
+check(code == 200, 'POST /api/app/lifecycle 恢复前台与在线状态成功')
+
+code, _ = req('POST', '/api/settings', {
+    'autoSign': {
+        'nightSleep': True,
+        'courseRules': {
+            'c_delay': {'mode': 'delay', 'delaySec': 180, 'courseName': '大学物理'},
+            'c_man': {'mode': 'manual', 'delaySec': 0, 'courseName': '思政课'},
+        }
+    }
+})
+check(code == 200, 'POST /api/settings 写入 courseRules 与 nightSleep 成功')
+_, st_r = req('GET', '/api/settings')
+rules_got = json.loads(st_r)['settings']['autoSign']['courseRules']
+check(rules_got.get('c_delay', {}).get('mode') == 'delay'
+      and rules_got.get('c_man', {}).get('mode') == 'manual',
+      'courseRules 正确落盘并读回')
+code, _ = req('POST', '/api/settings', {'autoSign': {'courseRulesDelete': ['c_man']}})
+check(code == 200, '删除单条 courseRule 成功')
 
 srv.shutdown()
 
@@ -175,6 +201,78 @@ eng2 = autosign.AutoSignEngine(
 evs2 = eng2.status_payload().get('events') or []
 check(any(e.get('refId') == 'a99' and e.get('status') == 'signed' for e in evs2),
       '重启新建 AutoSignEngine 后成功恢复持久化事件')
+
+print('--- 5. 自动签到写入课程位置记忆 + 按课程延迟/手动策略 + 深夜休眠 ---')
+saved_locs = []
+fake_now = [1733076000.0]  # 2024-12-02 02:00:00 CST (in night sleep window)
+
+
+class DummyCx:
+    logged_in = True
+
+    def sync_location(self):
+        pass
+
+    class signer:
+        @staticmethod
+        def sign(item, **kw):
+            return {'ok': True, 'status': 'signed', 'detail': '签到成功',
+                    'usedLocation': {'address': '西二教', 'lat': 31.8447, 'lng': 117.2954}}
+
+
+cfg_rules = {
+    'cx': {'autoSign': True},
+    'ykt': {'autoSign': False},
+    'autoSign': {
+        'nightSleep': True,
+        'courseRules': {
+            'c_manual': {'mode': 'manual', 'delaySec': 0, 'courseName': '手签课'},
+            'c_delay': {'mode': 'delay', 'delaySec': 120, 'courseName': '延迟课'},
+        }
+    }
+}
+fg_flag = [False]
+eng3 = autosign.AutoSignEngine(
+    get_settings=lambda: cfg_rules,
+    get_cx=lambda: DummyCx(),
+    get_ykt=lambda: None,
+    clock=lambda: fake_now[0],
+    rng=lambda a, b: 1.0,
+    on_location_used=lambda it, loc: saved_locs.append((it.get('courseId'), loc)),
+    is_foreground=lambda: fg_flag[0],
+)
+check(eng3.is_sleeping() is True, '凌晨 2 点且后台时判定进入深夜休眠')
+fg_flag[0] = True
+check(eng3.is_sleeping() is False, '凌晨 2 点但在前台时不休眠（不拦截手动使用）')
+
+# 普通未定制课程：立即签并自动回写课程位置记忆
+r_inst = eng3._handle_cx_item(
+    {'activeId': 'a_inst', 'courseId': 'c_norm', 'courseName': '普通课',
+     'name': '位置签到', 'canAuto': True, 'signed': False},
+    trigger='IM秒签',
+)
+check(r_inst.get('status') == 'signed', '未定制课程立即自动签成功')
+check(len(saved_locs) == 1 and saved_locs[0][0] == 'c_norm',
+      '后台自动签成功后自动写入课程位置记忆')
+
+# 定制 manual 课程：仅提醒不自动签
+r_man = eng3._handle_cx_item(
+    {'activeId': 'a_man', 'courseId': 'c_manual', 'courseName': '手签课',
+     'name': '普通签到', 'canAuto': True, 'signed': False},
+    trigger='IM秒签',
+)
+check(r_man.get('status') == 'need_action', 'manual 策略课程不自动签，转为提醒')
+
+# 定制 delay 课程：首次进入延迟队列，到点后 _run_due_delayed 自动签上
+r_del = eng3._handle_cx_item(
+    {'activeId': 'a_del', 'courseId': 'c_delay', 'courseName': '延迟课',
+     'name': '普通签到', 'canAuto': True, 'signed': False},
+    trigger='IM秒签',
+)
+check(r_del.get('status') == 'delayed', 'delay 策略课程首次进入延迟队列')
+fake_now[0] += 130.0
+eng3._run_due_delayed(fake_now[0])
+check(eng3._cx_track['a_del'].get('done') is True, '到达延迟时间后自动完成签到')
 
 print()
 if fails:

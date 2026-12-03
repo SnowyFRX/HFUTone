@@ -673,13 +673,47 @@
         </div>
       </div>
 
+      <details class="set-group set-fold" id="setCourseRuleFold">
+        <summary class="set-fold-head">
+          <span>按课程定制签到策略</span>
+          <em class="set-fold-sub" id="setCourseRuleCount">默认全立即签</em>
+        </summary>
+        <div class="set-fold-body">
+          <p class="set-hint" style="margin-top:4px">未单独设置的课程默认立即自动签；延迟签到会自动在截止前 25 秒兜底提交。</p>
+          <div class="rule-editor">
+            <select id="setRuleCourse" aria-label="选择课程">
+              <option value="">加载课程列表中…</option>
+            </select>
+            <div class="rule-editor-row">
+              <select id="setRuleMode" aria-label="签到策略">
+                <option value="delay">延迟自动签</option>
+                <option value="manual">仅提醒（手动签）</option>
+                <option value="instant">立即自动签</option>
+              </select>
+              <select id="setRuleDelay" aria-label="延迟时间">
+                <option value="60">延迟 1 分钟</option>
+                <option value="180" selected>延迟 3 分钟</option>
+                <option value="300">延迟 5 分钟</option>
+                <option value="600">延迟 10 分钟</option>
+              </select>
+              <button type="button" id="setRuleSave">保存</button>
+            </div>
+          </div>
+          <div class="loc-mem-list" id="setRuleList"></div>
+        </div>
+      </details>
+
       <details class="set-group set-fold">
         <summary class="set-fold-head">
           <span>提醒音效与高级调度</span>
-          <em class="set-fold-sub">木鱼音效 · 轮询间隔 · Webhook</em>
+          <em class="set-fold-sub">省电休眠 · 音效 · 轮询 · Webhook</em>
         </summary>
         <div class="set-fold-body">
-          <p class="set-hint" style="margin-top:4px">签到成功反馈音效（纯本地合成，默认关闭）</p>
+          <label class="set-row">
+            <input type="checkbox" id="setNightSleep" checked>
+            <span><b>深夜自动休眠（23:30 ~ 07:00）</b><em>息屏夜间暂停公网心跳与轮询，早上 7 点自动恢复</em></span>
+          </label>
+          <p class="set-hint" style="margin-top:8px">签到成功反馈音效（纯本地合成，默认关闭）</p>
           <div class="cx-loc-manage">
             <select id="setSignSound" aria-label="签到成功提示音">
               <option value="off">关闭</option>
@@ -721,14 +755,19 @@
         <p class="set-hint" id="setCxPlaceDist">主地点：— · 次地点：—</p>
       </div>
 
-      <div class="set-group">
-        <div class="loc-mem-head">
-          <p class="set-title" style="margin:0">已记忆的课程位置</p>
-          <button type="button" class="cx-help" id="setCxMemClear" hidden>清空全部</button>
+      <details class="set-group set-fold" id="setCxMemFold">
+        <summary class="set-fold-head">
+          <span>已记忆的课程位置</span>
+          <em class="set-fold-sub" id="setCxMemCount">暂无</em>
+        </summary>
+        <div class="set-fold-body">
+          <div class="loc-mem-head" style="padding-top:4px">
+            <p class="set-hint" id="setCxMemHint" style="margin:0;padding:0">自动/手动签成功过的课程会记住坐标，记错可删除。</p>
+            <button type="button" class="cx-help" id="setCxMemClear" hidden>清空全部</button>
+          </div>
+          <div class="loc-mem-list" id="setCxMemList"></div>
         </div>
-        <p class="set-hint" id="setCxMemHint">签成功过的课程会自动记住坐标，记错可在此删除。</p>
-        <div class="loc-mem-list" id="setCxMemList"></div>
-      </div>
+      </details>
 
       <details class="set-group set-fold">
         <summary class="set-fold-head">

@@ -127,6 +127,9 @@ class AutoSignEngine:
         clock: Callable[[], float] = time.time,
         rng: Callable[[float, float], float] = random.uniform,
         im_status_fn: Callable[[], dict] | None = None,
+        on_location_used: Callable[[dict, dict], None] | None = None,
+        is_foreground: Callable[[], bool] | None = None,
+        is_online: Callable[[], bool] | None = None,
     ):
         self._get_settings = get_settings
         self._get_cx = get_cx
@@ -136,6 +139,9 @@ class AutoSignEngine:
         self._clock = clock
         self._rng = rng
         self._im_status_fn = im_status_fn
+        self._on_location_used = on_location_used
+        self._is_foreground = is_foreground
+        self._is_online = is_online
 
         self.lock = threading.RLock()
         self._stop = threading.Event()
@@ -613,6 +619,54 @@ class AutoSignEngine:
                              notify=True, ref_id=aid, item=item)
             return {'status': 'need_action', 'activeId': aid, 'detail': why}
 
+        # 按课程定制策略（instant / delay / manual），未配置默认立即自动签
+        rule = self._course_rule(item)
+        rmode = str(rule.get('mode') or 'instant')
+        if rmode == 'manual':
+            why = '已设该课仅提醒（手动签到）'
+            should_notify = False
+            with self.lock:
+                tr = self._cx_track[aid]
+                tr['attempts'] = MAX_ATTEMPTS
+                if not tr.get('notified_need') and allow_notify_need:
+                    tr['notified_need'] = True
+                    should_notify = True
+            if should_notify:
+                self._record('cx', 'need_action', label, why, trigger=trigger,
+                             notify=True, ref_id=aid, item=item)
+            return {'status': 'need_action', 'activeId': aid, 'detail': why}
+
+        if rmode == 'delay':
+            delay_sec = int(rule.get('delaySec') or 0)
+            if delay_sec > 0:
+                with self.lock:
+                    tr = self._cx_track[aid]
+                    due = float(tr.get('delayed_until') or 0.0)
+                    if due <= 0.0:
+                        jittered = float(delay_sec) * self._rng(0.85, 1.15)
+                        target = now + jittered
+                        end_ms = int(item.get('endTime') or 0)
+                        if end_ms > 0:
+                            # 距截止不足 25 秒时绝不因延迟错过签到，提前执行
+                            target = min(target, end_ms / 1000.0 - 25.0)
+                        if target > now + 3.0:
+                            tr['delayed_until'] = target
+                            tr['next_try'] = target
+                            tr['delayed_item'] = dict(item)
+                            wait_s = int(max(1, round(target - now)))
+                            self._wake.set()
+                            self._record('cx', 'info', label,
+                                         f'已设延迟，约 {wait_s} 秒后自动签到',
+                                         trigger=trigger, notify=False, ref_id=aid)
+                            return {'status': 'delayed', 'activeId': aid,
+                                    'delaySec': wait_s}
+                    elif now < due:
+                        tr['delayed_item'] = dict(item)
+                        return {'status': 'delayed', 'activeId': aid,
+                                'delaySec': int(max(1, round(due - now)))}
+                    else:
+                        tr.pop('delayed_item', None)
+
         # 全自动类型（普通 / 已配坐标的位置签到，且无验证码）
         cx_state = self._get_cx()
         cx_state.sync_location()
@@ -633,6 +687,16 @@ class AutoSignEngine:
             res = {'ok': False, 'status': 'failed', 'detail': str(exc)[:120], 'needs': []}
 
         if res.get('ok'):
+            # 后台自动签成功时同步把 usedLocation 写回课程位置记忆，不再只靠前端手动签才记
+            used_loc = res.get('usedLocation')
+            if (self._on_location_used is not None
+                    and isinstance(used_loc, dict)
+                    and used_loc.get('lat') is not None
+                    and used_loc.get('lng') is not None):
+                try:
+                    self._on_location_used(item, used_loc)
+                except Exception:                        # noqa: BLE001
+                    pass
             self.mark_resolved('cx', aid, detail=res.get('detail') or '签到成功', count_signed=False)
             self._record('cx', 'signed', label, res.get('detail') or '签到成功',
                          trigger=trigger, notify=True, ref_id=aid)
@@ -854,6 +918,60 @@ class AutoSignEngine:
                     removed += 1
         return removed
 
+    def _course_rule(self, item: dict) -> dict:
+        cid = str(item.get('courseId') or '').strip()
+        if not cid:
+            return {}
+        rules = ((self._cfg().get('autoSign') or {}).get('courseRules')) or {}
+        rule = rules.get(cid)
+        return rule if isinstance(rule, dict) else {}
+
+    def _night_sleep_enabled(self, cfg: dict | None = None) -> bool:
+        c = cfg if cfg is not None else self._cfg()
+        val = (c.get('autoSign') or {}).get('nightSleep')
+        return True if val is None else bool(val)
+
+    def is_sleeping(self, cfg: dict | None = None) -> bool:
+        """是否处于深夜省电休眠（默认 23:30 ~ 07:00，且仅当页面在后台时生效）。"""
+        if not self._night_sleep_enabled(cfg):
+            return False
+        if self._is_foreground is None:
+            return False
+        try:
+            if self._is_foreground():
+                return False
+        except Exception:                                # noqa: BLE001
+            return False
+        lt = time.localtime(self._clock())
+        mins = lt.tm_hour * 60 + lt.tm_min
+        return mins >= 23 * 60 + 30 or mins < 7 * 60
+
+    def _run_due_delayed(self, now: float) -> float | None:
+        """执行已到点的延迟签到任务，返回最近一个未到点任务的剩余秒数。"""
+        due_items: list[dict] = []
+        nearest: float | None = None
+        with self.lock:
+            for tr in self._cx_track.values():
+                if tr.get('done'):
+                    tr.pop('delayed_item', None)
+                    continue
+                it = tr.get('delayed_item')
+                due = float(tr.get('delayed_until') or 0.0)
+                if not it or due <= 0.0:
+                    continue
+                if now >= due:
+                    due_items.append(it)
+                else:
+                    rem = due - now
+                    if nearest is None or rem < nearest:
+                        nearest = rem
+        for it in due_items:
+            try:
+                self._handle_cx_item(it, trigger='延迟签到', allow_notify_need=True)
+            except Exception as exc:                     # noqa: BLE001
+                core.log(f'[自动签到] 延迟签到执行异常：{exc}')
+        return nearest
+
     def _poll_loop(self) -> None:
         # 启动后稍等 5 秒，等登录态/IM 连接预热
         self._wake.wait(timeout=5.0)
@@ -864,7 +982,17 @@ class AutoSignEngine:
             cfg = self._cfg()
             cx_on = self._cx_enabled(cfg)
             ykt_on = self._ykt_enabled(cfg)
+
+            # 断网或深夜后台休眠：暂停外网轮询，把射频和 CPU 唤醒压到最低
+            offline = (self._is_online is not None and not self._is_online())
+            sleeping = self.is_sleeping(cfg)
+            if offline or sleeping:
+                self._wake.wait(timeout=60.0)
+                continue
+
             cx_interval = self._effective_cx_interval(cfg)
+            # 先处理已到点的按课程延迟签到
+            next_delay = self._run_due_delayed(now) if cx_on else None
 
             if ykt_on and now >= self._next_ykt_poll:
                 try:
@@ -882,7 +1010,9 @@ class AutoSignEngine:
 
             # 计算下次唤醒等待时间
             now2 = self._clock()
-            waits = [15.0]
+            waits = [30.0 if (not cx_on and not ykt_on) else 15.0]
+            if next_delay is not None and next_delay > 0:
+                waits.append(next_delay)
             if ykt_on and self._next_ykt_poll > now2:
                 waits.append(self._next_ykt_poll - now2)
             if cx_on and self._next_cx_poll > now2:
@@ -895,6 +1025,7 @@ class AutoSignEngine:
     def status_payload(self) -> dict:
         cfg = self._cfg()
         im_ok = self._im_connected()
+        sleeping = self.is_sleeping(cfg)
         with self.lock:
             events = list(reversed(self._events))
             stats = dict(self._stats)
@@ -904,6 +1035,8 @@ class AutoSignEngine:
             'running': running,
             'cxAutoSign': self._cx_enabled(cfg),
             'yktAutoSign': self._ykt_enabled(cfg),
+            'nightSleep': self._night_sleep_enabled(cfg),
+            'sleeping': sleeping,
             'pollIntervalSec': self._poll_interval(cfg),
             'effectiveCxPollSec': int(self._effective_cx_interval(cfg)),
             'imConnected': im_ok,

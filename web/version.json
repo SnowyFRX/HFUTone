@@ -1,6 +1,6 @@
 {
-  "version": "1.6.4",
-  "code": 39,
-  "notes": "应用内多镜像一键更新与更新日志展示、全站暖纸面 UI 精修、位置签到与扫描提速、事件落盘与桌面系统通知",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v1.6.4"
+  "version": "1.6.5",
+  "code": 40,
+  "notes": "按课程定制自动签到策略（立即/延迟/仅提醒）、自动签到位置记忆补全与折叠管理、双端后台节电调度与夜间休眠窗",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v1.6.5"
 }
