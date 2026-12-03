@@ -1583,8 +1583,13 @@ button.play {
 }
 .update-sheet {
   width: min(480px, calc(100vw - 28px));
+  max-height: min(86vh, 680px);
+  max-height: min(86dvh, 680px);
+  display: flex;
+  flex-direction: column;
   padding: 0;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
   border-radius: 18px;
   border: 1px solid rgba(28, 28, 28, 0.08);
   background:
@@ -1604,10 +1609,11 @@ button.play {
 }
 
 .update-hero {
+  flex: 0 0 auto;
   display: flex;
   align-items: flex-start;
   gap: 14px;
-  padding: 22px 22px 16px;
+  padding: 20px 22px 14px;
 }
 .update-orb {
   flex: 0 0 44px;
@@ -1721,13 +1727,20 @@ button.play {
 
 /* 更新日志纸面卡片 */
 .update-changelog-wrap {
-  padding: 0 22px 14px;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 0 22px 12px;
 }
 .update-changelog {
+  flex: 1 1 auto;
+  min-height: 72px;
   margin: 0;
   padding: 14px 16px;
-  max-height: 40vh;
-  overflow: auto;
+  max-height: 36vh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   border-radius: 12px;
   border: 1px solid rgba(28, 28, 28, 0.07);
   background: rgba(255, 255, 255, 0.72);
@@ -1802,7 +1815,8 @@ button.play {
 
 /* 灵动流光下载进度条 */
 .update-dl-box {
-  margin: 0 22px 14px;
+  flex: 0 0 auto;
+  margin: 0 22px 12px;
   padding: 12px 14px;
   border-radius: 12px;
   background: rgba(255, 255, 255, 0.65);
@@ -1866,7 +1880,8 @@ button.play {
 }
 
 .update-tip {
-  margin: 0 22px 14px;
+  flex: 0 0 auto;
+  margin: 0 22px 12px;
   padding: 10px 12px;
   border-radius: 10px;
   background: var(--live-soft);
@@ -1877,10 +1892,11 @@ button.play {
 }
 
 .update-modal-actions {
+  flex: 0 0 auto;
   margin: 0;
-  padding: 12px 22px 18px;
+  padding: 12px 22px calc(16px + env(safe-area-inset-bottom, 0px));
   border-top: 1px solid var(--hairline);
-  background: rgba(247, 244, 237, 0.65);
+  background: rgba(247, 244, 237, 0.92);
   display: flex;
   align-items: center;
   justify-content: flex-end;
