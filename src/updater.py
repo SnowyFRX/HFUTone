@@ -46,9 +46,23 @@ REPO_SLUG = 'SnowyFRX/HFUTone'
 DOWNLOAD_MIRRORS = (
     ('gh-proxy', 'https://gh-proxy.com/{url}'),
     ('ghfast', 'https://ghfast.top/{url}'),
+    ('ghproxy-net', 'https://ghproxy.net/{url}'),
+    ('llkk', 'https://gh.llkk.cc/{url}'),
+    ('moeyy', 'https://github.moeyy.xyz/{url}'),
     ('ghproxy', 'https://mirror.ghproxy.com/{url}'),
     ('github', '{url}'),
 )
+
+# 慢速切源：连续 12 秒平均低于 30KB/s，且还没下到一半，就换下一个镜像
+SLOW_WINDOW = 12.0
+MIN_AVG_SPEED = 30 * 1024
+
+# 下载前测速：每个镜像并发拉前 128KB，按实测速度排序；结果缓存 10 分钟
+_PROBE_BYTES = 128 * 1024
+_PROBE_TIMEOUT = 6.0
+_SPEED_TTL = 600.0
+_speed_cache: dict[str, tuple[float, list[tuple[str, str]]]] = {}
+_speed_lock = threading.Lock()
 
 _MIN_PACKAGE_BYTES = 512 * 1024        # 真实 APK / win64.zip 至少数十 MB；<512KB 必为错误页
 _ZIP_MAGIC = b'PK\x03\x04'
@@ -349,29 +363,48 @@ def _cleanup_old_updates(directory: Path, keep_name: str) -> None:
         pass
 
 
-def _stream_urllib(url: str, part: Path, mirror: str) -> tuple[bool, str]:
-    req = urllib.request.Request(
-        url,
-        headers={
-            'User-Agent': 'HFUTone-Updater/1.0',
-            'Accept': 'application/octet-stream, */*',
-        },
-    )
-    with urllib.request.urlopen(req, timeout=20) as resp:
+def _has_zip_head(path: Path) -> bool:
+    try:
+        with path.open('rb') as f:
+            return f.read(4) == _ZIP_MAGIC
+    except OSError:
+        return False
+
+
+def _stream_urllib(url: str, part: Path, mirror: str,
+                   resume: int = 0) -> tuple[bool, str]:
+    """流式下载；支持 Range 续传，连续 12 秒低于 30KB/s 就主动放弃换源。"""
+    headers = {
+        'User-Agent': 'HFUTone-Updater/1.0',
+        'Accept': 'application/octet-stream, */*',
+    }
+    if resume > 0:
+        headers['Range'] = f'bytes={resume}-'
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=15) as resp:
         code = int(getattr(resp, 'status', 200) or 200)
-        if code != 200:
+        if code == 206:
+            offset = resume
+        elif code == 200:
+            offset = 0
+        else:
             return False, f'HTTP {code}'
         total_s = resp.headers.get('Content-Length') or ''
         total = int(total_s) if total_s.isdigit() else 0
+        if total:
+            total += offset
         if total and total < _MIN_PACKAGE_BYTES:
             return False, f'文件过小（{total} B）'
 
-        downloaded = 0
+        downloaded = offset
         t0 = time.monotonic()
         last_tick = t0
-        last_bytes = 0
-        first_chunk = True
-        with part.open('wb') as out:
+        last_bytes = offset
+        slow_at = t0
+        slow_bytes = offset
+        first_chunk = offset == 0
+        mode = 'ab' if offset else 'wb'
+        with part.open(mode) as out:
             while True:
                 if _dl_cancel.is_set():
                     return False, '已取消'
@@ -393,6 +426,12 @@ def _stream_urllib(url: str, part: Path, mirror: str) -> tuple[bool, str]:
                             percent=min(99, pct), speed=spd, mirror=mirror)
                     last_tick = now
                     last_bytes = downloaded
+                if now - slow_at >= SLOW_WINDOW:
+                    avg = (downloaded - slow_bytes) / max(0.1, now - slow_at)
+                    if avg < MIN_AVG_SPEED and (not total or downloaded < total * 0.5):
+                        return False, f'速度过慢（{int(avg / 1024)} KB/s），换源'
+                    slow_at = now
+                    slow_bytes = downloaded
         if total and downloaded < total:
             return False, f'下载不完整（{downloaded}/{total}）'
     if not _is_valid_package(part):
@@ -403,7 +442,7 @@ def _stream_urllib(url: str, part: Path, mirror: str) -> tuple[bool, str]:
 def _stream_curl(url: str, part: Path, mirror: str) -> tuple[bool, str]:
     """兜底下载：本机 Python 缺少 _ssl 时改走系统 curl 流式落盘，并轮询文件大小回报进度。"""
     cmd = [
-        'curl', '-sSL', '--fail', '--connect-timeout', '12',
+        'curl', '-sSL', '--fail', '-C', '-', '--connect-timeout', '12',
         '-A', 'HFUTone-Updater/1.0',
         '-o', str(part),
         url,
@@ -444,22 +483,89 @@ def _stream_curl(url: str, part: Path, mirror: str) -> tuple[bool, str]:
     return True, ''
 
 
+def _probe_mirror(item: tuple[str, str]) -> tuple[str, float, str]:
+    """拉前 128KB 测速，返回 (镜像名, 字节/秒, 错误)。"""
+    mirror, url = item
+    headers = {
+        'User-Agent': 'HFUTone-Updater/1.0',
+        'Accept': 'application/octet-stream, */*',
+        'Range': f'bytes=0-{_PROBE_BYTES - 1}',
+    }
+    req = urllib.request.Request(url, headers=headers)
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=_PROBE_TIMEOUT) as resp:
+            code = int(getattr(resp, 'status', 200) or 200)
+            if code not in (200, 206):
+                return mirror, 0.0, f'HTTP {code}'
+            head = resp.read(_PROBE_BYTES)
+            dt = max(0.001, time.monotonic() - t0)
+            if not head:
+                return mirror, 0.0, '无数据'
+            if not head.startswith(_ZIP_MAGIC):
+                return mirror, 0.0, '非安装包'
+            return mirror, len(head) / dt, ''
+    except Exception as exc:                           # noqa: BLE001
+        return mirror, 0.0, str(exc)[:60]
+
+
+def _rank_mirrors(ver: str, plat: str) -> list[tuple[str, str]]:
+    """下载前并发测速，按实测速度排序；全挂时退回原顺序。"""
+    key = f'{ver}:{plat}'
+    now = time.time()
+    with _speed_lock:
+        hit = _speed_cache.get(key)
+    if hit and (now - hit[0]) < _SPEED_TTL:
+        return list(hit[1])
+
+    cands = list(download_candidates(ver, plat))
+    if len(cands) <= 1:
+        return cands
+
+    speeds: list[tuple[str, float]] = []
+    with ThreadPoolExecutor(max_workers=len(cands)) as pool:
+        for mirror, spd, err in pool.map(_probe_mirror, cands):
+            if spd > 0:
+                speeds.append((mirror, spd))
+            elif err:
+                core.log(f'[更新] 测速跳过 {mirror}：{err}')
+    if not speeds:
+        core.log('[更新] 全部镜像测速失败，按默认顺序尝试')
+        return cands
+
+    by_name = dict(cands)
+    speeds.sort(key=lambda x: -x[1])
+    ordered = [(m, by_name[m]) for m, _ in speeds]
+    core.log('[更新] 测速排序：' + ', '.join(
+        f'{m}={int(s / 1024)}KB/s' for m, s in speeds))
+    with _speed_lock:
+        _speed_cache[key] = (now, list(ordered))
+    return ordered
+
+
 def _download_worker(ver: str, plat: str, dest: Path) -> None:
     part = dest.with_suffix(dest.suffix + '.part')
+    # 残留的 .part 只有在文件头是 ZIP 时才允许续传；错误页残留直接丢掉
+    if part.exists() and not _has_zip_head(part):
+        try:
+            part.unlink()
+        except OSError:
+            pass
     last_err = '所有下载源均不可用'
-    for mirror, url in download_candidates(ver, plat):
+    _set_dl(state='downloading', mirror='', downloaded=0, total=0,
+            percent=0, speed=0, error='')
+    for mirror, url in _rank_mirrors(ver, plat):
         if _dl_cancel.is_set():
             _set_dl(state='cancelled', speed=0, error='已取消')
             return
-        _set_dl(state='downloading', mirror=mirror, downloaded=0, total=0,
+        try:
+            resume = part.stat().st_size if part.exists() else 0
+        except OSError:
+            resume = 0
+        _set_dl(state='downloading', mirror=mirror, downloaded=resume, total=0,
                 percent=0, speed=0, error='')
         try:
-            if part.exists():
-                part.unlink()
-        except OSError:
-            pass
-        try:
-            ok, err = _stream_urllib(url, part, mirror)
+            ok, err = _stream_urllib(url, part, mirror, resume)
         except urllib.error.URLError as exc:
             if 'unknown url type: https' in str(exc):
                 ok, err = _stream_curl(url, part, mirror)
@@ -491,11 +597,7 @@ def _download_worker(ver: str, plat: str, dest: Path) -> None:
                 break
         last_err = f'{mirror}: {err}'
         core.log(f'[更新] 下载源 {mirror} 失败：{err}')
-        try:
-            if part.exists():
-                part.unlink()
-        except OSError:
-            pass
+        # 保留 .part：下一个镜像用 Range 续传，不从头再来
 
     _set_dl(state='error', speed=0, error=last_err)
 
