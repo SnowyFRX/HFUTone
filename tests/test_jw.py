@@ -307,6 +307,24 @@ check(cli4.session_at > 0, 'sessionAt 已落盘并在重启后读回')
 check(cli4._session_valid(), '1 小时前的会话在 7 天信任窗口内仍有效')
 check(cli4.session_cookie == 'SESSION=demo; SRVID=s1', '重启后 cookie 原样读回')
 
+print('--- 5. 考试缓存隔夜重算与登录页保护 ---')
+import datetime as _dt
+_ex = [{'name': '高数', 'dateTime': (_dt.date.today() + _dt.timedelta(days=3)).strftime('%Y-%m-%d 09:00'),
+        'daysLeft': 99}]
+_ref = jwapi.refresh_exam_days(_ex)
+check(_ref[0]['daysLeft'] == 3, '按当前日期重算 daysLeft')
+
+cli5 = jwapi.JwClient(cache_path=cache_file)
+cli5.exams = [{'name': '旧考试', 'dateTime': '2026-12-20 09:00', 'daysLeft': 10}]
+cli5.session_cookie = 'SESSION=x'
+cli5.session_at = cli5._clock()
+cli5._ensure_student_meta = lambda: ('123', '2')
+cli5._jw_request = lambda *a, **kw: (200, {}, '<html>统一身份认证 登录</html>'.encode(), '')
+_r = cli5.fetch_exams(force=True)
+check(_r.get('ok') is False and len(_r.get('exams') or []) == 1,
+      '登录页返回时保留旧考试缓存，不覆盖成 0 条')
+check(cli5.session_at == 0.0, '登录页判定为会话失效')
+
 print()
 if fails:
     print(f'{len(fails)} 条不通过：')

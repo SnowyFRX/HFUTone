@@ -252,7 +252,7 @@
     var sel = $('setRuleCourse');
     if (!sel) { return; }
     if (cachedCourseOpts && cachedCourseOpts.length) { return; }
-    fetch('/api/cx/courses', { cache: 'no-store' })
+    fetch('/api/cx/courses?force=1', { cache: 'no-store' })
       .then(function (r) { return r.json(); })
       .then(function (d) {
         var list = (d && d.ok && d.courses) ? d.courses : [];
@@ -265,7 +265,9 @@
         list.forEach(function (c) {
           var opt = document.createElement('option');
           opt.value = c.courseId;
-          opt.textContent = c.name + (c.teacher ? (' · ' + c.teacher) : '');
+          opt.textContent = c.name + (c.inactive ? '（未激活）' : '')
+            + (c.from === 'ykt' ? '（雨课堂）' : '')
+            + (c.teacher ? (' · ' + c.teacher) : '');
           opt.dataset.name = c.name;
           sel.appendChild(opt);
         });

@@ -317,21 +317,34 @@ class CxSigner:
         have: set[str] = set()
         ok_course_ids: set[str] = set()
         ok_course_names: set[str] = set()
+        # 每门课本次实际扫到的活动 id：用来判断群聊活动是不是真的结束，
+        # 而不是把「这门课这次没扫到（可能 joinclasstime 失败）」当成「没有活动」。
+        course_live: dict[str, set[str]] = {}
         name_counts: dict[str, int] = {}
         for c in courses:
             nm = str(c.get('name') or '').strip()
             if nm:
                 name_counts[nm] = name_counts.get(nm, 0) + 1
         for course, acts, ok_flag in results:
+            cid0 = str(course.get('courseId') or '').strip()
+            nm0 = str(course.get('name') or '').strip()
             if ok_flag:
-                cid0 = str(course.get('courseId') or '').strip()
-                nm0 = str(course.get('name') or '').strip()
                 if cid0:
                     ok_course_ids.add(cid0)
+                    course_live.setdefault(cid0, set())
                 if nm0 and name_counts.get(nm0) == 1:
                     ok_course_names.add(nm0)
             for a in acts or []:
-                if a['type'] not in SIGN_ACTIVE_TYPES or not a['status']:
+                if cid0:
+                    aid0 = str(a.get('activeId') or '').strip()
+                    if aid0:
+                        course_live.setdefault(cid0, set()).add(aid0)
+                # 常规签到 type 在 2/74/54；放宽后名称含「签到」的其它 type 也认。
+                # 投票等非签到活动（type 不在列表、名称也不含签到）仍要排除。
+                if not a['status']:
+                    continue
+                _nm = str(a.get('name') or '') + str(a.get('desc') or '')
+                if a['type'] not in SIGN_ACTIVE_TYPES and '签到' not in _nm:
                     continue
                 aid = str(a.get('activeId') or '').strip()
                 if not aid or aid in have:
@@ -341,7 +354,7 @@ class CxSigner:
                     continue
                 have.add(aid)
                 signs.append(item)
-        return signs, ok_course_ids, ok_course_names, have
+        return signs, ok_course_ids, ok_course_names, have, course_live
 
     def scan(self, force: bool = False, ttl: float = 90.0,
              fast: bool = False) -> dict:
@@ -415,13 +428,14 @@ class CxSigner:
         target = ([c for c in courses
                    if str(c.get('courseId') or '') not in skip_ids]
                   if skip_ids else courses)
-        signs, ok_course_ids, ok_course_names, have = self._scan_batch(target)
+        signs, ok_course_ids, ok_course_names, have, course_live = self._scan_batch(target)
 
         # 群聊里的签到通知并进同一份列表：只补「课程中心没收录的班」或「本次未扫到的进行中活动」，
         # 已经在 ok_course_ids 扫过但不在 have 里的旧群聊通知说明早已结束或已签，直接淘汰。
         for item in self._chat_signs(ok_course_ids=ok_course_ids,
                                      ok_course_names=ok_course_names,
-                                     known_live_ids=have):
+                                     known_live_ids=have,
+                                     known_live_by_course=course_live):
             aid = str(item.get('activeId') or '').strip()
             if not aid or aid in have:
                 continue
@@ -441,7 +455,7 @@ class CxSigner:
 
             def _fill_inactive():
                 try:
-                    extra, _, _, _ = self._scan_batch(pending_rest)
+                    extra, _, _, _, _ = self._scan_batch(pending_rest)
                     if extra:
                         with self._lock:
                             merged = {str(x.get('activeId')): x
@@ -493,7 +507,8 @@ class CxSigner:
     def _chat_signs(self, max_groups: int = 10, max_msgs: int = 15,
                     ok_course_ids: set[str] | None = None,
                     ok_course_names: set[str] | None = None,
-                    known_live_ids: set[str] | None = None) -> list[dict]:
+                    known_live_ids: set[str] | None = None,
+                    known_live_by_course: dict[str, set[str]] | None = None) -> list[dict]:
         """从班级群里捞签到通知。
 
         课程中心不收的班（教务后台直接排的）在活动列表里查不到，但群里会收到
@@ -541,9 +556,20 @@ class CxSigner:
                     except Exception:                      # noqa: BLE001
                         pass
                 # 如果这门课刚刚在课程中心成功扫过（按 ID 或唯一课名匹配），而不在存活列表里 -> 必然已结束或已签
-                if ((cid0 and cid0 in ok_cids) or (not cid0 and nm0 and nm0 in ok_names)) and aid0 not in live_aids:
-                    early_dead.append(aid0)
-                    continue
+                if (cid0 and cid0 in ok_cids) or (not cid0 and nm0 and nm0 in ok_names):
+                    if cid0:
+                        live_set = None
+                        if known_live_by_course is not None:
+                            live_set = known_live_by_course.get(cid0)
+                        # 只有这门课本次确实扫到了活动、且该 aid 不在其中，才判群聊通知已结束；
+                        # 扫到 0 个（可能 joinclasstime 失败漏检）时保留，别两路一起丢。
+                        if live_set and aid0 not in live_set:
+                            early_dead.append(aid0)
+                            continue
+                    elif aid0 not in live_aids:
+                        # 缺 courseId 的群聊消息只能按课程名匹配，用全局存活集合判死
+                        early_dead.append(aid0)
+                        continue
                 candidates.append(it)
 
             # 对课程中心未收录的群聊班级，按 (courseId, classId) 查一次 student/activelist 判存活

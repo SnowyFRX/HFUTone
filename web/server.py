@@ -1900,12 +1900,15 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == '/api/cx/courses':
-            # 返回已登录学习通的课程清单（走 15 分钟缓存），供「按课程定制签到策略」下拉选择
+            # 返回已登录学习通的课程清单，供「按课程定制签到策略」下拉选择。
+            # 未激活的班不一定在 backclazzdata 里，所以再合并班级群签到出现过的课程。
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            force = '1' in (qs.get('force') or [])
             rows = []
             seen_ids = set()
             if CX.logged_in:
                 try:
-                    for c in (CX.signer.api.courses(include_rest=True) or []):
+                    for c in (CX.signer.api.courses(include_rest=True, force=force) or []):
                         cid = str(c.get('courseId') or '').strip()
                         if cid and cid not in seen_ids:
                             seen_ids.add(cid)
@@ -1927,6 +1930,36 @@ class Handler(BaseHTTPRequestHandler):
                             'teacher': '',
                             'inactive': False,
                         })
+                # 班级群签到里出现过的课程（课程中心/未激活列表都不一定有）
+                try:
+                    for it in list(cxsign._CHAT_SIGNS):
+                        cid = str(it.get('courseId') or '').strip()
+                        nm = str(it.get('courseName') or '').strip()
+                        if cid and nm and cid not in seen_ids:
+                            seen_ids.add(cid)
+                            rows.append({
+                                'courseId': cid,
+                                'name': nm,
+                                'teacher': '',
+                                'inactive': False,
+                                'from': 'chat',
+                            })
+                except Exception:                    # noqa: BLE001
+                    pass
+            # 雨课堂课堂也纳入策略下拉（按雨课堂 courseId 匹配，标「雨课堂」）。
+            # 放在 CX.logged_in 外层：只登录雨课堂、没登学习通时也要能选。
+            try:
+                with YKT.lock:
+                    ykt_courses = [dict(r) for r in (YKT.lessons or [])]
+                for r in ykt_courses:
+                    cid = str(r.get('courseId') or '').strip()
+                    nm = str(r.get('courseName') or r.get('name') or '').strip()
+                    if cid and nm and cid not in seen_ids:
+                        seen_ids.add(cid)
+                        rows.append({'courseId': cid, 'name': nm, 'teacher': '',
+                                     'inactive': False, 'from': 'ykt'})
+            except Exception:                        # noqa: BLE001
+                pass
             self._json({'ok': True, 'courses': rows})
             return
 
@@ -2806,7 +2839,8 @@ class Handler(BaseHTTPRequestHandler):
                 bearer = cred.bearer
             except Exception:                    # noqa: BLE001
                 pass
-            out = YKT.ykt.submit_auto(pid, ptype, result, dt, bearer=bearer)
+            out = YKT.ykt.submit_auto(pid, ptype, result, dt, bearer=bearer,
+                                      lesson_id=lid)
             self._json(out)
             return
 

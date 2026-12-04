@@ -330,8 +330,8 @@ class AiYktApi(FakeYktApi):
     def questions(self, lid, wait=4.0):
         return list(self.questions_resp.get(lid) or []), ''
 
-    def submit_auto(self, pid, ptype, result, dt, bearer=''):
-        self.submitted.append((pid, ptype, result, dt))
+    def submit_auto(self, pid, ptype, result, dt, bearer='', lesson_id=''):
+        self.submitted.append((pid, ptype, result, dt, lesson_id))
         return {'ok': True}
 
     def creds_for(self, lid):
@@ -479,6 +479,39 @@ try:
     check(any(s[0] == 'P5' for s in ai_api.submitted), '60 秒题到点提交')
 finally:
     autosign.aihelper.explain_question = _orig_ai
+
+print('--- 12. 雨课堂按课程延迟 ---')
+
+
+class DelayYktApi(AiYktApi):
+    def rollcall(self, lid, cid):
+        return 1, '', False
+
+
+delay_api = DelayYktApi()
+delay_state = FakeYktState(delay_api)
+delay_state.lessons = [{'lessonId': 'L_D', 'courseId': 'C_YKT', 'name': '雨课堂课', 'checkedAt': ''}]
+settings_state['autoSign']['courseRules'] = {
+    'C_YKT': {'mode': 'delay', 'delaySec': 60, 'courseName': '雨课堂课'}}
+delay_api.responses['L_D'] = {'ok': True, 'status': 'checked', 'detail': '签到成功'}
+delay_engine = autosign.AutoSignEngine(
+    get_settings=lambda: settings_state,
+    get_cx=lambda: cx_state,
+    get_ykt=lambda: delay_state,
+    webhook_sender=lambda *a, **k: True,
+    clock=lambda: now_box[0],
+    rng=lambda a, b: 1.0,
+)
+_t0 = base + 3000
+now_box[0] = _t0
+delay_engine.poll_ykt_once()
+check(len(delay_api.calls) == 0, '雨课堂延迟期内不签')
+now_box[0] = _t0 + 30
+delay_engine.poll_ykt_once()
+check(len(delay_api.calls) == 0, '雨课堂 30s 仍未到点')
+now_box[0] = _t0 + 61
+delay_engine.poll_ykt_once()
+check(len(delay_api.calls) == 1, '雨课堂到点后自动签')
 
 if fails:
     print(f'\n共 {len(fails)} 项失败')

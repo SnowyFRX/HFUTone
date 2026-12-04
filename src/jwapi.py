@@ -515,6 +515,43 @@ def parse_exams_html(html_text: str, today: datetime.date | None = None) -> list
     return exams
 
 
+def _looks_like_login_page(text: str) -> bool:
+    """教务会话失效时，接口常返回 200 的 CAS/统一认证登录页。"""
+    low = (text or '')[:6000].lower()
+    return ('cas/login' in low or '/eams5-student/login' in low
+            or '统一身份认证' in low or '<title>登录' in low
+            or 'id="login"' in low)
+
+
+def refresh_exam_days(exams: list[dict]) -> list[dict]:
+    """按当前日期重算 daysLeft：缓存里的值是拉取那天算的，隔夜会过期。"""
+    today = datetime.date.today()
+    out: list[dict] = []
+    for e in exams or []:
+        if not isinstance(e, dict):
+            continue
+        d = dict(e)
+        m = re.search(r'(\d{4})-(\d{1,2})-(\d{1,2})', str(d.get('dateTime') or ''))
+        if m:
+            try:
+                ex = datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                d['daysLeft'] = (ex - today).days
+            except ValueError:
+                pass
+        out.append(d)
+
+    def _sort_key(e: dict):
+        dl = e.get('daysLeft')
+        if dl is None:
+            return (2, 0, e.get('name', ''))
+        if dl >= 0:
+            return (0, dl, e.get('dateTime', ''))
+        return (1, -dl, e.get('dateTime', ''))
+
+    out.sort(key=_sort_key)
+    return out
+
+
 _PROFILE_LABEL_MAP = {
     '学号': 'studentNo',
     '中文姓名': 'name',
@@ -939,6 +976,12 @@ class JwClient:
                 seen['SESSION'] = self.session_cookie
         return '; '.join(f'{k}={v}' for k, v in seen.items() if v)
 
+    def _invalidate_session(self) -> None:
+        """会话确认失效：清掉时间，让前端下次提示重新认证。"""
+        with self.lock:
+            self.session_at = 0.0
+            self._save_cache()
+
     def _session_valid(self) -> bool:
         if (self._clock() - self.session_at) >= SESSION_TTL_SEC:
             return False
@@ -1273,7 +1316,11 @@ class JwClient:
                 code3, _, body3, _ = self._jw_request('GET', f'/for-std/course-table/get-data?{qs}')
                 if code3 != 200:
                     raise JwError(f'获取课程列表失败（HTTP {code3}）')
-                d3 = json.loads(body3.decode('utf-8', 'replace'))
+                text3 = body3.decode('utf-8', 'replace')
+                if _looks_like_login_page(text3):
+                    self._invalidate_session()
+                    raise JwError('教务会话已失效，请重新登录统一身份认证')
+                d3 = json.loads(text3)
                 lesson_ids = d3.get('lessonIds') if isinstance(d3, dict) else None
                 if not isinstance(lesson_ids, list):
                     raise JwError('课表 get-data 未返回 lessonIds')
@@ -1299,7 +1346,11 @@ class JwClient:
                         )
                     if code4 != 200:
                         raise JwError(f'拉取课表详情失败（HTTP {code4}）')
-                    d4 = json.loads(body4.decode('utf-8', 'replace'))
+                    text4 = body4.decode('utf-8', 'replace')
+                    if _looks_like_login_page(text4):
+                        self._invalidate_session()
+                        raise JwError('教务会话已失效，请重新登录统一身份认证')
+                    d4 = json.loads(text4)
                     courses = parse_datum_json(d4)
                     w1 = extract_week1_monday(d4)
                     if w1:
@@ -1307,6 +1358,9 @@ class JwClient:
                 else:
                     courses = []
 
+                if not courses and self.courses and target_sem == self.semester_id:
+                    return {**self.cached_payload(cached=True), 'ok': False,
+                            'error': '这次没解析到课表，已保留上次结果'}
                 if self.layout_id:
                     self.fetch_layout(self.layout_id)
 
@@ -1333,15 +1387,30 @@ class JwClient:
                 code, _, body, _ = self._jw_request('GET', f'/for-std/exam-arrange/info/{sid}')
                 if code != 200:
                     raise JwError(f'拉取考试安排失败（HTTP {code}）')
-                self.exams = parse_exams_html(body.decode('utf-8', 'replace'))
+                text = body.decode('utf-8', 'replace')
+                if _looks_like_login_page(text):
+                    self._invalidate_session()
+                    raise JwError('教务会话已失效，请重新登录统一身份认证')
+                parsed = parse_exams_html(text)
+                if not parsed and self.exams:
+                    # 解析不到不等于真的没有考试：会话失效页/改版页都可能解析为空，
+                    # 这时保留上一次的有效结果，别把缓存覆盖成 0 条。
+                    return {'ok': False, 'cached': True,
+                            'exams': refresh_exam_days(self.exams),
+                            'error': '这次没解析到考试安排，已保留上次结果'}
+                self.exams = parsed
                 self.exams_updated_at = self._clock()
                 self._save_cache()
-                return {'ok': True, 'cached': False, 'exams': list(self.exams), 'updatedAt': self.exams_updated_at}
+                return {'ok': True, 'cached': False,
+                        'exams': refresh_exam_days(self.exams),
+                        'updatedAt': self.exams_updated_at}
             except JwError as e:
-                return {'ok': False, 'cached': True, 'exams': list(self.exams), 'error': str(e)}
+                return {'ok': False, 'cached': True,
+                        'exams': refresh_exam_days(self.exams), 'error': str(e)}
             except Exception as e:
                 hint = '（如在校外请打开「校外 WebVPN」开关）' if not self.use_webvpn else ''
-                return {'ok': False, 'cached': True, 'exams': list(self.exams), 'error': f'{e}{hint}'}
+                return {'ok': False, 'cached': True,
+                        'exams': refresh_exam_days(self.exams), 'error': f'{e}{hint}'}
 
     def fetch_profile(self, force: bool = False) -> dict:
         """拉取个人学籍档案（for-std/student-info/info/{studentId}）并落盘缓存。"""
@@ -1353,7 +1422,15 @@ class JwClient:
                 code, _, body, _ = self._jw_request('GET', f'/for-std/student-info/info/{sid}')
                 if code != 200:
                     raise JwError(f'拉取个人信息失败（HTTP {code}）')
-                self.profile = parse_profile_html(body.decode('utf-8', 'replace'))
+                text = body.decode('utf-8', 'replace')
+                if _looks_like_login_page(text):
+                    self._invalidate_session()
+                    raise JwError('教务会话已失效，请重新登录统一身份认证')
+                parsed = parse_profile_html(text)
+                if not parsed and self.profile:
+                    return {'ok': False, 'cached': True, 'profile': dict(self.profile),
+                            'error': '这次没解析到学籍信息，已保留上次结果'}
+                self.profile = parsed
                 self.profile_updated_at = self._clock()
                 self._save_cache()
                 return {'ok': True, 'cached': False, 'profile': dict(self.profile), 'updatedAt': self.profile_updated_at}
@@ -1457,7 +1534,7 @@ class JwClient:
                 'semesters': list(self.semesters or recent_semesters(self.semester_id)),
                 'layout': list(self.layout or DEFAULT_LAYOUT),
                 'courses': list(self.courses),
-                'exams': list(self.exams),
+                'exams': refresh_exam_days(self.exams),
                 'profile': dict(self.profile),
                 'program': dict(self.program_summary),
                 'updatedAt': self.updated_at,

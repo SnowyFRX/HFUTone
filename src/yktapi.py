@@ -334,6 +334,7 @@ class Ykt:
                                       'checked', 'isSignin'))
             rows.append({
                 'lessonId': str(lid),
+                'courseId': str(core.js(item, 'courseId') or ''),
                 'name': str(name),
                 'courseName': str(course),
                 'classroomName': str(room),
@@ -898,24 +899,34 @@ class Ykt:
 
     # -- 答题 -------------------------------------------------------------
     def submit(self, problem_id: str, problem_type: int, result, dt: int,
-               *, retry: bool = False, bearer: str = '') -> tuple[str | None, int]:
-        """返回 (错误文本|None, code)。code=-1 表示没走到服务端。"""
+               *, retry: bool = False, bearer: str = '',
+               lesson_id: str = '') -> tuple[str | None, int]:
+        """返回 (错误文本|None, code)。code=-1 表示没走到服务端。
+
+        `lessonId` 必须带上：两个答题接口都按课堂定位题目，缺了它大概率被拒。
+        """
         if not problem_id:
             return '题目 ID 不能为空', -1
+        item = {'problemId': problem_id, 'dt': int(dt),
+                'problemType': int(problem_type), 'result': result}
+        if lesson_id:
+            item['lessonId'] = lesson_id
         if retry:
-            payload = {'problems': [{'problemId': problem_id, 'dt': int(dt),
-                                     'problemType': int(problem_type),
-                                     'result': result, 'retry_times': None}]}
+            item['retry_times'] = None
+            payload = {'problems': [item]}
+            if lesson_id:
+                payload['lessonId'] = lesson_id
             path = '/api/v3/lesson/problem/retry'
         else:
-            payload = {'problemId': problem_id, 'dt': int(dt),
-                       'problemType': int(problem_type), 'result': result}
+            payload = item
             path = '/api/v3/lesson/problem/answer'
         hdr = {'Accept': 'application/json'}
         if bearer:
             hdr['Authorization'] = 'Bearer ' + bearer
+        referer = (f'{SERVER}/lesson/fullscreen/v3/{lesson_id}' if lesson_id
+                   else SERVER + '/')
         r = core.request('POST', SERVER + path, cookie=self.cookie,
-                         referer=SERVER + '/', data=payload, timeout=25,
+                         referer=referer, data=payload, timeout=25,
                          extra_headers=hdr, tag='answer' + ('-retry' if retry else ''))
         if r.status != 200:
             return f'HTTP {r.status}' + ('（网关拦截页）' if r.looks_like_html else ''), -1
@@ -928,9 +939,10 @@ class Ykt:
         return f'code={code} {msg or core.head(r.body, 200)}'.strip(), (code if code is not None else -1)
 
     def submit_auto(self, problem_id: str, problem_type: int, result, dt: int,
-                    bearer: str = '') -> dict:
+                    bearer: str = '', lesson_id: str = '') -> dict:
         """先走时限内通道；被拒（已收题/超时/500）就自动改走补交通道。"""
-        err, code = self.submit(problem_id, problem_type, result, dt, bearer=bearer)
+        err, code = self.submit(problem_id, problem_type, result, dt,
+                                bearer=bearer, lesson_id=lesson_id)
         if err is None:
             return {'ok': True, 'code': code, 'retried': False,
                     'note': '已作答过' if code == 50028 else '提交成功'}
@@ -938,7 +950,7 @@ class Ykt:
             return {'ok': False, 'code': code, 'retried': False, 'error': err}
         log(f'[答题] 时限内通道被拒(code={code})，改走补交通道 prob={problem_id}')
         err2, code2 = self.submit(problem_id, problem_type, result, dt,
-                                  retry=True, bearer=bearer)
+                                  retry=True, bearer=bearer, lesson_id=lesson_id)
         if err2 is None:
             return {'ok': True, 'code': code2, 'retried': True, 'note': '已走补交通道'}
         return {'ok': False, 'code': code2, 'retried': True, 'error': err2}

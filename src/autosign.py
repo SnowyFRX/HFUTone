@@ -907,7 +907,55 @@ class AutoSignEngine:
             name = str(row.get('name') or row.get('courseName') or f'课堂 {lid}')
             if row.get('checkedAt') or row.get('signinStatus'):
                 self.mark_resolved('ykt', lid, detail='已签到（状态已同步）', count_signed=False)
+                with self.lock:
+                    tr = self._ykt_track.get(lid)
+                    if tr is not None:
+                        tr['first_seen'] = 0.0
                 continue
+            # 按课程策略：manual = 只提醒；delay = 检测到活动后延迟 N 秒再签
+            rule = self._course_rule(row, cfg)
+            mode = str(rule.get('mode') or '')
+            if mode == 'manual':
+                with self.lock:
+                    tr = self._ykt_track.setdefault(lid, {
+                        'done': False, 'attempts': 0, 'next_try': 0.0,
+                        'notified_need': False, 'notified_manual': False,
+                        'updated_at': now,
+                    })
+                    tr['updated_at'] = now
+                    first = not tr.get('notified_manual')
+                    tr['notified_manual'] = True
+                if first:
+                    self._record('ykt', 'notice', name,
+                                 '按课程策略仅提醒，请手动签到',
+                                 trigger=trigger, notify=True, ref_id=lid)
+                continue
+            if mode == 'delay':
+                delay_sec = int(rule.get('delaySec') or 0)
+                if delay_sec > 0:
+                    # 只读探测有没有新活动（不签），避免"老师一发就秒签"
+                    try:
+                        n_act, _, _ = ykt_state.ykt.rollcall(
+                            lid, str(row.get('classroomId') or ''))
+                    except Exception:                # noqa: BLE001
+                        n_act = -1                    # 探测失败：不延迟，直接签，别永远等
+                    with self.lock:
+                        tr = self._ykt_track.setdefault(lid, {
+                            'done': False, 'attempts': 0, 'next_try': 0.0,
+                            'notified_need': False, 'first_seen': 0.0,
+                            'updated_at': now,
+                        })
+                        tr['updated_at'] = now
+                        if n_act == 0:
+                            tr['first_seen'] = 0.0
+                            continue
+                        if n_act > 0:
+                            if not tr.get('first_seen'):
+                                tr['first_seen'] = now
+                                core.log(f'[雨课堂] {name} 检测到活动，延迟 {delay_sec}s 再签')
+                            remain = delay_sec - (now - float(tr['first_seen']))
+                            if remain > 0:
+                                continue
 
             with self.lock:
                 tr = self._ykt_track.setdefault(lid, {
@@ -964,6 +1012,10 @@ class AutoSignEngine:
                         if str(item.get('lessonId') or '') == lid:
                             item['checkedAt'] = checked_at or _now_str(now)
                             item['signinStatus'] = 1
+                with self.lock:
+                    tr = self._ykt_track.get(lid)
+                    if tr is not None:
+                        tr['first_seen'] = 0.0
                 self._record('ykt', 'signed', name, detail or '签到成功',
                              trigger=trigger, notify=True, ref_id=lid)
                 signed += 1
@@ -971,6 +1023,7 @@ class AutoSignEngine:
                 # 老师尚未发起签到，不计失败，等待下次复查
                 with self.lock:
                     self._ykt_track[lid]['next_try'] = now + YKT_JOINED_COOLDOWN
+                    self._ykt_track[lid]['first_seen'] = 0.0
             elif st in ('need_scan', 'need_location'):
                 should_notify = False
                 with self.lock:
@@ -1229,7 +1282,8 @@ class AutoSignEngine:
         except Exception:                            # noqa: BLE001
             bearer = ''
         out = ykt_state.ykt.submit_auto(
-            pid, ptype, yktapi.normalize_result(ptype, answer), dt, bearer=bearer)
+            pid, ptype, yktapi.normalize_result(ptype, answer), dt,
+            bearer=bearer, lesson_id=str(row.get('lessonId') or ''))
         if out.get('ok'):
             with self.lock:
                 tr['answered'] = True
@@ -1447,11 +1501,12 @@ class AutoSignEngine:
                     removed += 1
         return removed
 
-    def _course_rule(self, item: dict) -> dict:
+    def _course_rule(self, item: dict, cfg: dict | None = None) -> dict:
         cid = str(item.get('courseId') or '').strip()
         if not cid:
             return {}
-        rules = ((self._cfg().get('autoSign') or {}).get('courseRules')) or {}
+        c = cfg if cfg is not None else self._cfg()
+        rules = ((c.get('autoSign') or {}).get('courseRules')) or {}
         rule = rules.get(cid)
         return rule if isinstance(rule, dict) else {}
 

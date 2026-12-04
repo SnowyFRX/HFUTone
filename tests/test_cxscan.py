@@ -56,7 +56,7 @@ class Signer(cxsign.CxSigner):
     def _scan_batch(self, courses):
         ids = [c['courseId'] for c in courses]
         self.batches.append(ids)
-        return [], set(ids), set(), set()
+        return [], set(ids), set(), set(), {}
 
     def _chat_signs(self, **kw):
         return []

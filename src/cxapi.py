@@ -581,23 +581,29 @@ class Cx:
         def _is_in_window(a: dict) -> bool:
             t = _int(a.get('activeType'), 0)
             if t not in (2, 74, 54):
-                return False
+                # 有些版本签到活动不在 2/74/54 里，名称含「签到」的也认
+                nm = str(a.get('nameOne') or a.get('nameTwo') or '')
+                if '签到' not in nm:
+                    return False
             start = _int(a.get('startTime'), 0)
             end = _int(a.get('endTime'), 0)
             st = _int(a.get('status'), 0)
-            if not start:
-                return False
-            if end:
+            if end and start:
                 return start <= now <= end
-            return (st == 1) and (start <= now)
+            if end:
+                return now <= end          # 缺开始时间：只要没结束就算进行中
+            if start:
+                return (st == 1) and (start <= now)
+            return st == 1                  # 时间都缺时看 status
 
         d1_list = d1.get('activeList') or [] if isinstance(d1, dict) else []
         d1_valid = isinstance(d1, dict) and ('activeList' in d1 or 'groupList' in d1)
         has_live_in_d1 = any(isinstance(a, dict) and _is_in_window(a) for a in d1_list)
 
-        # 只有第一路查到进行中签到（需补 Web 路 nameFour/endTime）或第一路异常时，
-        # 才补打第二路 student/activelist；绝大多数无签到的课直接省掉 1 次 RTT。
-        if has_live_in_d1 or not d1_valid:
+        # 第一路查到进行中签到（需补 Web 路 nameFour/endTime）、第一路异常、
+        # 或者第一路直接空（taskactivelist 强依赖 joinclasstime，偶尔拿不到就返回空列表，
+        # 这时必须靠第二路 student/activelist 兜底）都要补打第二路。
+        if has_live_in_d1 or not d1_valid or not d1_list:
             r2 = self._get(MOBILE + '/v2/apis/active/student/activelist', {
                 'fid': '0', 'courseId': course_id, 'classId': class_id,
                 'showNotStartedActive': '0',
@@ -642,7 +648,9 @@ class Cx:
                     row['endTime'] = end
             # otherId 判签到类型（0 普通/2 二维码/3 手势/4 位置/5 签到码）
             other = a.get('otherId')
-            if other is not None and t in (2, 74):
+            if other is not None:
+                # 不再限定 activeType 为 2/74：放宽类型后，其它版本签到的 otherId 也要解析，
+                # 否则会被当 normal 提交，二维码/手势/位置/签到码全签错。
                 st = _sign_type_from_index(_int(other))
                 if st and (not merged[aid]['signType'] or st == 'location'):
                     merged[aid]['signType'] = st
