@@ -74,7 +74,7 @@ python tools/namecheck.py
 
 - 发版一条命令：`python tools/release.py`。它按 `versionName` 建/更新 Release、
   传 `HFUTone-<版本>.apk` 与 `-win64.zip`、purge 两条 jsDelivr、再回读验证。
-  token 不在仓库里，读 `D:/hfutone-secret/hfutone-gh-token`（或环境变量
+  token 不在仓库里，读 `<本机秘密目录>/hfutone-gh-token`（或环境变量
   `HFUTONE_GH_TOKEN`），别把这个目录同步到任何公开位置。`--dry-run` 先看要做什么。
 
 - **发版前必须先提交 `version.json`，再打 tag / 跑 release.py。**
