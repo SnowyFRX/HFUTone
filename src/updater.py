@@ -4,8 +4,8 @@
 （匿名 60 次/小时/IP，校园网 NAT 后面几十个人共用出口，撑不住）。
 
 检查新版本走三路公开文件（不限流）：
-  jsdelivr      @latest/web/version.json（公共 CDN，国内可达，发版打 tag 立即可见）
-  jsdelivr-main @main/web/version.json（公共 CDN 兜底）
+  jsdelivr-main @main/web/version.json（主路：分支内容，发版后 purge 即可刷新）
+  jsdelivr      @latest/web/version.json（次路：tag 内容被 jsDelivr 按不可变强缓存）
   atom          GitHub Releases 的 atom feed（最终兜底，超时压短免卡死）
 
 检测到新版时额外从 jsDelivr 拉取 `docs/release-<ver>.md` 作为完整更新内容；
@@ -29,10 +29,12 @@ from pathlib import Path
 import yktcore as core
 
 SOURCES = (
-    # @latest 解析到最新的 tag，发版打完 tag 立即可见；@main 有 12 小时缓存，
-    # 发版后半小时内往往还返回旧版本，只能当兜底。
-    ('jsdelivr', 'https://cdn.jsdelivr.net/gh/SnowyFRX/HFUTone@latest/web/version.json'),
+    # @main 放第一路：分支内容每次提交都会变，发版后 purge 两条 jsDelivr 路径即可刷新。
+    # @latest 解析到最新 tag，但 jsDelivr 对 tag 名的内容按「不可变」强缓存——同一版本号
+    # 重新构建后再推 tag（移动 tag），@latest 会长期指向旧 commit，purge 文件路径也刷不掉。
+    # 所以 @latest 退为次路，atom 最终兜底。
     ('jsdelivr-main', 'https://cdn.jsdelivr.net/gh/SnowyFRX/HFUTone@main/web/version.json'),
+    ('jsdelivr', 'https://cdn.jsdelivr.net/gh/SnowyFRX/HFUTone@latest/web/version.json'),
     ('atom', 'https://github.com/SnowyFRX/HFUTone/releases.atom'),
 )
 TIMEOUT = 8
