@@ -77,6 +77,17 @@ python tools/namecheck.py
   token 不在仓库里，读 `D:/hfutone-secret/hfutone-gh-token`（或环境变量
   `HFUTONE_GH_TOKEN`），别把这个目录同步到任何公开位置。`--dry-run` 先看要做什么。
 
+- **发版前必须先提交 `version.json`，再打 tag / 跑 release.py。**
+  `web/version.json` 与 `android/app/build.gradle` 的版本号改完后，先
+  `git add -A && git commit && git push`，**确认远端默认分支已含新版本号**，
+  再执行 `tools/release.py`。原因：release 的 tag 由 GitHub 按「当时的默认分支
+  HEAD」创建；版本文件还没提交，tag 就指到旧 commit，`@latest` 会一直读到旧版本。
+  更麻烦的是 jsDelivr 对 **tag 名**做「不可变」强缓存——**移动 tag 也刷不掉**，
+  `@latest` 会长期停在旧版本（约 7 天）。2026-12-04 的 2.2.2 就踩过这个坑。
+  现在的补救：更新检查主路已改成 `@main`（分支内容，purge 可刷新），旧客户端靠
+  三路降级兜底；但发版流程仍必须遵守「先提交版本号，再打 tag」。发版后照常
+  purge `@latest` 与 `@main` 两条 `version.json`。
+
 - `1.x`（x 升级）：**新建**一个 Release。
 - `1.x.y`（y 升级）：**替换**上一个 Release——沿用同一个页面，改它的 tag、标题和
   说明，附件换成新版本，不要另开一页。
