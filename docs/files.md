@@ -124,5 +124,5 @@
 | 路径 | 说明 |
 |---|---|
 | `D:\hfutone-secret\hfutone-gh-token` | 发版 token，别同步到公开位置 |
-| `C:\Users\<user>\Desktop\HFUTone-1.6.1.apk` / `-win64.zip` | 桌面副本 |
-| `C:\Users\<user>\Desktop\HFUTone-说明.txt` | 说明草稿 |
+| `<桌面>\HFUTone-1.6.1.apk` / `-win64.zip` | 桌面副本 |
+| `<桌面>\HFUTone-说明.txt` | 说明草稿 |
