@@ -123,6 +123,43 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 跳各品牌的「自启动管理」页；找不到就退到应用详情页。 */
+    private void openAutoStartSettings() {
+        String[][] targets = {
+                {"com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"},
+                {"com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"},
+                {"com.huawei.systemmanager", "com.huawei.systemmanager.optimize.process.ProtectActivity"},
+                {"com.hihonor.systemmanager", "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity"},
+                {"com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"},
+                {"com.coloros.safecenter", "com.coloros.safecenter.startupapp.StartupAppListActivity"},
+                {"com.oppo.safe", "com.oppo.safe.permission.startup.StartupAppListActivity"},
+                {"com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"},
+                {"com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity"},
+                {"com.letv.android.letvsafe", "com.letv.android.letvsafe.AutobootManageActivity"},
+                {"com.samsung.android.lool", "com.samsung.android.sm.ui.battery.BatteryActivity"},
+        };
+        for (String[] t : targets) {
+            try {
+                Intent i = new Intent();
+                i.setComponent(new android.content.ComponentName(t[0], t[1]));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+                Log.i(TAG, "已打开自启动管理：" + t[0]);
+                return;
+            } catch (Exception ignored) {
+                // 这个品牌没有该页，继续试下一个
+            }
+        }
+        try {
+            Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName()));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception ignored) {
+            // 打不开就算了
+        }
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         if (requestCode == REQ_PICK_IMAGE) {
@@ -276,6 +313,11 @@ public class MainActivity extends Activity {
                 // 通道 id 与 KeepAliveService.EVENT_CHANNEL 保持一致。
                 if (url != null && url.startsWith("hfutone://notify")) {
                     openChannelSettings();
+                    return true;
+                }
+                // 「自启动管理」：跳各品牌的自启动/后台管理页（国产 ROM 必开一次）
+                if (url != null && url.startsWith("hfutone://autostart")) {
+                    openAutoStartSettings();
                     return true;
                 }
                 // 应用内更新：安装已下载的 APK（hfutone://install-apk?file=HFUTone-x.y.z.apk）
