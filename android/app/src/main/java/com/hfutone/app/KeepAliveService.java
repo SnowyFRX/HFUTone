@@ -10,6 +10,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
+import android.graphics.Color;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -74,6 +75,7 @@ public class KeepAliveService extends Service {
     private static final long TICK_SCREEN_OFF_MS = 20000;
     private static final long TICK_IDLE_MS = 60000;
 
+    private static volatile KeepAliveService instance;
     private Handler handler;
     private NotificationManager nm;
     private volatile boolean screenOn = true;
@@ -93,6 +95,7 @@ public class KeepAliveService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        instance = this;
         handler = new Handler(Looper.getMainLooper());
         nm = getSystemService(NotificationManager.class);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -210,6 +213,38 @@ public class KeepAliveService extends Service {
         }
     }
 
+    /** 立即触发一次本地状态拉取，保证测试通知或权限恢复后秒级生效。 */
+    public static void pollNow() {
+        final KeepAliveService svc = instance;
+        if (svc == null || svc.handler == null) { return; }
+        svc.handler.post(new Runnable() {
+            @Override
+            public void run() {
+                svc.fetchState();
+                svc.scheduleTick();
+            }
+        });
+    }
+
+    /** 权限刚获批时重发一次常驻胶囊（Android 13+ 授予 POST_NOTIFICATIONS 后立即显现）。 */
+    public static void repostOngoing() {
+        final KeepAliveService svc = instance;
+        if (svc == null || svc.handler == null) { return; }
+        svc.handler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (svc.nm != null) {
+                    try {
+                        svc.nm.notify(NOTIFY_ID, svc.buildNotification());
+                    } catch (Throwable t) {
+                        Log.w(TAG, "重发常驻通知失败：" + t);
+                    }
+                }
+                svc.fetchState();
+            }
+        });
+    }
+
     /** 异步向本地 Python 服务上报前后台与网络通断状态。 */
     public static void postLifecycle(final Boolean foreground, final Boolean online) {
         final String base = Boot.url();
@@ -280,11 +315,16 @@ public class KeepAliveService extends Service {
                 .setContentText(detail)
                 .setContentIntent(pi)
                 .setOngoing(true)
+                .setOnlyAlertOnce(true)
                 .setShowWhen(false)
                 // 归类成「服务」类，别让系统把它塞进「其他通知」
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
-                .setPriority(Notification.PRIORITY_LOW);
+                .setPriority(Notification.PRIORITY_LOW)
+                .setStyle(new Notification.BigTextStyle().bigText(detail));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+        }
 
         try {
             RemoteViews v = new RemoteViews(getPackageName(), R.layout.notify_island);
@@ -295,6 +335,7 @@ public class KeepAliveService extends Service {
             // 不给子控件单独绑 PendingIntent：整条通知已经有 setContentIntent，
             // 子控件再绑一次在某些 ROM 上会在点击时崩。
             b.setCustomContentView(v);
+            b.setCustomBigContentView(v);
         } catch (Throwable t) {
             // 个别 ROM 拦自定义布局，退回系统默认样式，别让服务起不来
             Log.w(TAG, "胶囊布局不可用，用默认通知：" + t);
@@ -332,37 +373,48 @@ public class KeepAliveService extends Service {
         boolean ykt = o.optBoolean("yktAutoSign", false);
         boolean im = o.optBoolean("imConnected", false);
         boolean isSleep = o.optBoolean("sleeping", false);
+        boolean remindersActive = o.optBoolean("remindersActive", false);
+        String schedLabel = o.optString("scheduleLabel", "").trim();
         int eff = o.optInt("effectiveCxPollSec", 180);
         JSONObject st = o.optJSONObject("stats");
         int signed = st == null ? 0 : st.optInt("signed", 0);
         int need = st == null ? 0 : st.optInt("needAction", 0);
 
-        guardActive = running && (cx || ykt);
+        guardActive = running && (cx || ykt || remindersActive);
         sleeping = isSleep;
 
         final String t;
         final String d;
         final String tl;
         final int dt;
-        if (!running || (!cx && !ykt)) {
-            t = "签到守护未开启";
-            d = "去设置里打开学习通或雨课堂自动签到";
-            tl = "";
-            dt = R.drawable.island_dot_idle;
-        } else if (isSleep) {
+        if (running && isSleep && (cx || ykt || remindersActive)) {
             t = "签到守护 · 夜间休眠";
             d = "23:30–07:00 暂停心跳省电 · 早上自动恢复";
             tl = signed > 0 ? ("已签 " + signed) : "";
             dt = R.drawable.island_dot_idle;
-        } else {
-            t = "签到守护中";
-            StringBuilder sb = new StringBuilder();
-            sb.append("学习通 ").append(cx ? "开" : "关");
-            sb.append(" · 雨课堂 ").append(ykt ? "开" : "关");
-            sb.append(im ? " · IM 在线" : (" · IM 重连 · 兜底 " + eff + "s"));
-            d = sb.toString();
+        } else if (running && (cx || ykt)) {
+            t = schedLabel.isEmpty() ? "签到守护中" : ("签到守护中 · " + schedLabel);
+            if (cx && ykt) {
+                d = "学习通 + 雨课堂 · " + (im ? "IM 在线" : ("兜底 " + eff + "s"));
+            } else if (cx) {
+                d = "学习通守护 · " + (im ? "IM 在线" : ("IM 重连 · 兜底 " + eff + "s"));
+            } else {
+                d = "雨课堂守护中" + (schedLabel.isEmpty() ? " · 自动监测课堂" : (" · " + schedLabel));
+            }
             tl = need > 0 ? (need + " 待办") : (signed > 0 ? ("已签 " + signed) : "");
-            dt = im ? R.drawable.island_dot_ok : R.drawable.island_dot_err;
+            // 仅开启雨课堂时不走学习通 IM，不应误亮红点
+            dt = cx ? (im ? R.drawable.island_dot_ok : R.drawable.island_dot_err)
+                    : R.drawable.island_dot_ok;
+        } else if (running && remindersActive) {
+            t = "课表与考前提醒中";
+            d = "本地离线守护 · 按教务课表准时提醒";
+            tl = "";
+            dt = R.drawable.island_dot_ok;
+        } else {
+            t = "签到守护待命";
+            d = "前往「设置 → 签到」开启自动签到";
+            tl = "";
+            dt = R.drawable.island_dot_idle;
         }
 
         if (handler == null || nm == null) { return; }
@@ -397,12 +449,16 @@ public class KeepAliveService extends Service {
      * 全部弹一遍，像刷屏。
      */
     private void checkEvents(JSONArray evs) {
-        if (evs == null || evs.length() == 0) { return; }
         if (lastEventId < 0) {
-            JSONObject newest = evs.optJSONObject(0);
-            lastEventId = newest == null ? 0 : newest.optLong("id", 0);
+            if (evs != null && evs.length() > 0) {
+                JSONObject newest = evs.optJSONObject(0);
+                lastEventId = newest == null ? 0 : newest.optLong("id", 0);
+            } else {
+                lastEventId = 0;
+            }
             return;
         }
+        if (evs == null || evs.length() == 0) { return; }
         // 倒序遍历：从最旧的往后走，保证连签几条时横幅按时间顺序弹
         for (int i = evs.length() - 1; i >= 0; i--) {
             JSONObject e = evs.optJSONObject(i);
@@ -412,30 +468,54 @@ public class KeepAliveService extends Service {
             lastEventId = id;
             String status = e.optString("status");
             if ("signed".equals(status)) {
-                alertEvent("已自动签到", e, false);
+                alertEvent("已自动签到", e, OverlayAlert.LEVEL_OK);
+            } else if ("answered".equals(status)) {
+                alertEvent("AI 已自动作答", e, OverlayAlert.LEVEL_OK);
             } else if ("need_action".equals(status)) {
                 // 验证码/手势/签到码/二维码/位置/人脸：明确用醒目标题提醒用户手动处理
-                alertEvent("需要手动处理", e, true);
+                alertEvent("需要手动处理", e, OverlayAlert.LEVEL_URGENT);
             } else if ("notice".equals(status)) {
-                // AI 只做题不代答主观题：提醒用户手动完成
-                alertEvent("新题提醒", e, true);
+                alertEvent(resolveNoticeTitle(e), e, OverlayAlert.LEVEL_NOTICE);
             }
         }
     }
 
+    /** 与后端 autosign._resolve_notice_title 一致：精准区分上课/考前/随堂题/手动签到/测试。 */
+    private static String resolveNoticeTitle(JSONObject e) {
+        String tr = e.optString("trigger", "");
+        String nm = e.optString("name", "");
+        String dt = e.optString("detail", "");
+        if (tr.contains("课表")) { return "上课提醒"; }
+        if (tr.contains("考试")) { return "考前提醒"; }
+        if (tr.contains("测试")) { return "通知测试"; }
+        if (tr.contains("按课程") || dt.contains("手动签到") || dt.contains("仅提醒")) {
+            return "手动签到提醒";
+        }
+        if (tr.contains("AI") || nm.contains("新题") || dt.contains("新题")
+                || dt.contains("主观题") || dt.contains("作答")) {
+            return "随堂题提醒";
+        }
+        return "课堂提醒";
+    }
+
     /**
-     * 事件提醒：亮屏时弹顶部悬浮横幅，同时一律下发系统通知（带震动/声音并留在通知栏），
-     * 避免息屏或短暂没看屏时悬浮窗 4 秒消失导致漏签。
+     * 事件提醒：亮屏且有悬浮窗权限时优先弹顶部灵动岛悬浮横幅（含排队与短震），同时在
+     * 通知栏静默留痕；若息屏、无悬浮权限或显式指定 banner 测试模式，则直接弹高优系统横幅。
      */
-    private void alertEvent(String title, JSONObject e, boolean urgent) {
+    private void alertEvent(String title, JSONObject e, int level) {
         if (nm == null) { return; }
         String name = e.optString("name", "签到");
         String detail = e.optString("detail", "");
         String timeStr = e.optString("time", "");
         String who = name + (detail.isEmpty() ? "" : " · " + detail);
+        String notifyMode = e.optString("notifyMode", "all");
 
-        // 亮屏时弹自绘悬浮横幅；若已弹出，通知栏改走静默留痕通道，避免屏幕上同时叠两个横幅
-        boolean overlayShown = OverlayAlert.show(this, title, who, timeStr, urgent);
+        boolean forceBanner = "banner".equals(notifyMode);
+        boolean overlayShown = false;
+        if (!forceBanner) {
+            boolean vibrateOverlay = (level != OverlayAlert.LEVEL_OK);
+            overlayShown = OverlayAlert.show(this, title, who, timeStr, level, vibrateOverlay);
+        }
 
         Notification.Builder b;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -452,14 +532,26 @@ public class KeepAliveService extends Service {
         int piFlag = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
                 ? PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                 : PendingIntent.FLAG_UPDATE_CURRENT;
-        PendingIntent pi = PendingIntent.getActivity(this, 1, open, piFlag);
+        int nid = EVENT_ID_BASE + (int) (Math.abs(e.optLong("id", 0)) % 900);
+        PendingIntent pi = PendingIntent.getActivity(this, nid, open, piFlag);
+
+        String cat = level == OverlayAlert.LEVEL_URGENT
+                ? Notification.CATEGORY_ALARM
+                : (level == OverlayAlert.LEVEL_NOTICE
+                    ? Notification.CATEGORY_REMINDER
+                    : Notification.CATEGORY_STATUS);
 
         //noinspection deprecation
         b.setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentTitle(title)
                 .setContentText(who)
                 .setContentIntent(pi)
-                .setAutoCancel(true);
+                .setAutoCancel(true)
+                .setCategory(cat)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setWhen(System.currentTimeMillis())
+                .setShowWhen(true)
+                .setStyle(new Notification.BigTextStyle().bigText(who));
         if (overlayShown) {
             //noinspection deprecation
             b.setPriority(Notification.PRIORITY_LOW);
@@ -472,10 +564,21 @@ public class KeepAliveService extends Service {
         // 横幅也用自定义布局，和常驻胶囊同一套视觉：深底、粗标题、灰副行、等宽时间
         try {
             RemoteViews v = new RemoteViews(getPackageName(), R.layout.notify_alert);
+            int barRes = level == OverlayAlert.LEVEL_URGENT
+                    ? R.drawable.alert_bar_urgent
+                    : (level == OverlayAlert.LEVEL_NOTICE
+                        ? R.drawable.alert_bar_notice
+                        : R.drawable.alert_bar);
+            int titleColor = level == OverlayAlert.LEVEL_URGENT
+                    ? Color.parseColor("#F0927A")
+                    : (level == OverlayAlert.LEVEL_NOTICE
+                        ? Color.parseColor("#F3C978")
+                        : Color.parseColor("#FCFBF8"));
+            v.setImageViewResource(R.id.alert_bar, barRes);
+            v.setTextColor(R.id.alert_title, titleColor);
             v.setTextViewText(R.id.alert_title, title);
             v.setTextViewText(R.id.alert_name, who);
-            v.setTextViewText(R.id.alert_time, e.optString("time", ""));
-            v.setOnClickPendingIntent(R.id.alert_name, pi);
+            v.setTextViewText(R.id.alert_time, timeStr);
             b.setCustomContentView(v);
             b.setCustomBigContentView(v);
         } catch (Throwable t) {
@@ -483,8 +586,7 @@ public class KeepAliveService extends Service {
         }
 
         try {
-            int id = EVENT_ID_BASE + (int) (e.optLong("id", 0) % 1000);
-            nm.notify(id, b.build());
+            nm.notify(nid, b.build());
         } catch (Throwable t) {
             Log.w(TAG, "弹签到横幅失败：" + t);
         }
@@ -545,6 +647,7 @@ public class KeepAliveService extends Service {
 
     @Override
     public void onDestroy() {
+        if (instance == this) { instance = null; }
         if (handler != null) { handler.removeCallbacks(ticker); }
         if (screenReceiver != null) {
             try { unregisterReceiver(screenReceiver); } catch (Throwable ignored) {}

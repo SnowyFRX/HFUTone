@@ -83,6 +83,36 @@
         });
       }
     }
+    if ($('setScheduleSmartPoll')) {
+      $('setScheduleSmartPoll').checked = acfg.scheduleSmartPoll !== false;
+      if (!$('setScheduleSmartPoll').dataset.wired) {
+        $('setScheduleSmartPoll').dataset.wired = '1';
+        $('setScheduleSmartPoll').addEventListener('change', function () {
+          saveSettings({ autoSign: { scheduleSmartPoll: this.checked } },
+                       this.checked ? '已开启课表驱动智能轮询（上课 15s / 课间 120s）' : '已关闭课表智能调频，固定 30s 轮询');
+        });
+      }
+    }
+    if ($('setClassRemind')) {
+      $('setClassRemind').checked = acfg.classRemind !== false;
+      if (!$('setClassRemind').dataset.wired) {
+        $('setClassRemind').dataset.wired = '1';
+        $('setClassRemind').addEventListener('change', function () {
+          saveSettings({ autoSign: { classRemind: this.checked } },
+                       this.checked ? '已开启课前 10 分钟教室提醒' : '已关闭课前教室提醒');
+        });
+      }
+    }
+    if ($('setExamRemind')) {
+      $('setExamRemind').checked = acfg.examRemind !== false;
+      if (!$('setExamRemind').dataset.wired) {
+        $('setExamRemind').dataset.wired = '1';
+        $('setExamRemind').addEventListener('change', function () {
+          saveSettings({ autoSign: { examRemind: this.checked } },
+                       this.checked ? '已开启考前自动提醒' : '已关闭考前自动提醒');
+        });
+      }
+    }
     renderCourseRules(acfg.courseRules || {});
 
     // AI 随堂题辅助配置
@@ -240,6 +270,109 @@
       });
     }
 
+    // 配置备份与迁移（电脑 ⇄ 手机）
+    function setCfgMsg(msg, cls) {
+      var el = $('setCfgStatus');
+      if (!el) { return; }
+      el.className = 'set-hint' + (cls ? (' ' + cls) : '');
+      el.textContent = msg;
+    }
+    function applyImportedCfgText(text) {
+      var parsed;
+      try {
+        parsed = JSON.parse(String(text || '').trim());
+      } catch (err) {
+        setCfgMsg('× JSON 格式有误：' + (err && err.message || '无法解析'), 'is-err');
+        return;
+      }
+      setCfgMsg('正在导入配置…', '');
+      api('/api/settings/import', parsed).then(function (d) {
+        if (!d || !d.ok) {
+          setCfgMsg('× ' + ((d && d.error) || '导入失败'), 'is-err');
+          return;
+        }
+        fillSettings(d.settings || {});
+        setCfgMsg('✓ 配置已导入并生效（脱敏备份不会覆盖本机已填密钥）', 'is-ok');
+        toast('配置已导入', 'ok');
+      });
+    }
+    if ($('btnCfgExportCopy') && !$('btnCfgExportCopy').dataset.wired) {
+      $('btnCfgExportCopy').dataset.wired = '1';
+      $('btnCfgExportCopy').addEventListener('click', function () {
+        var inc = ($('setCfgIncludeSecrets') && $('setCfgIncludeSecrets').checked) ? '1' : '0';
+        setCfgMsg('正在生成配置…', '');
+        api('/api/settings/export?secrets=' + inc).then(function (d) {
+          if (!d || !d.ok) { setCfgMsg('× 导出失败', 'is-err'); return; }
+          var text = JSON.stringify(d, null, 2);
+          if ($('setCfgJson')) { $('setCfgJson').value = text; }
+          var copied = false;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(function () {
+              setCfgMsg('✓ 配置 JSON 已复制到剪贴板', 'is-ok');
+              toast('配置已复制', 'ok');
+            }, function () {
+              setCfgMsg('已填入上方文本框，请全选复制', 'is-ok');
+            });
+            return;
+          }
+          if ($('setCfgJson')) {
+            $('setCfgJson').select();
+            try { copied = document.execCommand('copy'); } catch (e) { copied = false; }
+          }
+          setCfgMsg(copied ? '✓ 配置 JSON 已复制到剪贴板' : '已填入上方文本框，请全选复制', 'is-ok');
+          if (copied) { toast('配置已复制', 'ok'); }
+        });
+      });
+    }
+    if ($('btnCfgExportFile') && !$('btnCfgExportFile').dataset.wired) {
+      $('btnCfgExportFile').dataset.wired = '1';
+      $('btnCfgExportFile').addEventListener('click', function () {
+        var inc = ($('setCfgIncludeSecrets') && $('setCfgIncludeSecrets').checked) ? '1' : '0';
+        api('/api/settings/export?secrets=' + inc).then(function (d) {
+          if (!d || !d.ok) { setCfgMsg('× 导出失败', 'is-err'); return; }
+          var text = JSON.stringify(d, null, 2);
+          if ($('setCfgJson')) { $('setCfgJson').value = text; }
+          try {
+            var blob = new Blob([text], { type: 'application/json' });
+            var url = URL.createObjectURL(blob);
+            var a = document.createElement('a');
+            a.href = url;
+            a.download = 'hfutone-settings.json';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+            setCfgMsg('✓ 已导出 hfutone-settings.json（同时已填入上方文本框）', 'is-ok');
+          } catch (e) {
+            setCfgMsg('已填入上方文本框，可直接复制保存', 'is-ok');
+          }
+        });
+      });
+    }
+    if ($('btnCfgImportFile') && $('setCfgFile') && !$('btnCfgImportFile').dataset.wired) {
+      $('btnCfgImportFile').dataset.wired = '1';
+      $('btnCfgImportFile').addEventListener('click', function () {
+        $('setCfgFile').value = '';
+        $('setCfgFile').click();
+      });
+      $('setCfgFile').addEventListener('change', function () {
+        var f = this.files && this.files[0];
+        if (!f) { return; }
+        var reader = new FileReader();
+        reader.onload = function () {
+          if ($('setCfgJson')) { $('setCfgJson').value = String(reader.result || ''); }
+          applyImportedCfgText(reader.result);
+        };
+        reader.readAsText(f, 'utf-8');
+      });
+    }
+    if ($('btnCfgImportPaste') && !$('btnCfgImportPaste').dataset.wired) {
+      $('btnCfgImportPaste').dataset.wired = '1';
+      $('btnCfgImportPaste').addEventListener('click', function () {
+        applyImportedCfgText($('setCfgJson') ? $('setCfgJson').value : '');
+      });
+    }
+
     // 腾讯地图：key / 搜索城市 / 主次地点 / 已记忆的课程位置
     cxLocations = (s.cx || {}).locations || [];
     if ($('setCxMapKey')) { $('setCxMapKey').value = cxcfg.mapKey || ''; }
@@ -266,7 +399,7 @@
           var opt = document.createElement('option');
           opt.value = c.courseId;
           opt.textContent = c.name + (c.inactive ? '（未激活）' : '')
-            + (c.from === 'ykt' ? '（雨课堂）' : '')
+            + (c.from === 'ykt' ? '（雨课堂）' : (c.from === 'jw' ? '（教务课表）' : ''))
             + (c.teacher ? (' · ' + c.teacher) : '');
           opt.dataset.name = c.name;
           sel.appendChild(opt);
@@ -538,6 +671,7 @@
   function openSettings() {
     loadSettings();
     refreshFaceSetting();
+    refreshAndroidPerms();
     backdrop.classList.add('open');
     // 有未装的新版就落到「其他」档——「关于」在那儿，别让人自己翻
     if (window.__updatePending) {
@@ -783,6 +917,33 @@
         });
       });
     }
+
+    function wireNotifyTestBtn(btnId, mode) {
+      var b = $(btnId);
+      if (!b || b.dataset.wired) { return; }
+      b.dataset.wired = '1';
+      b.addEventListener('click', function () {
+        var msg = $('notifyTestMsg');
+        b.disabled = true;
+        if (msg) { msg.textContent = '发送中…'; }
+        api('/api/autosign/test_notify', { mode: mode }).then(function (d) {
+          b.disabled = false;
+          if (d && d.state) { renderAutoSign(d.state); }
+          if (window.HFUTAndroid && window.HFUTAndroid.pollNow) {
+            try { window.HFUTAndroid.pollNow(); } catch (_) {}
+          }
+          if (msg) {
+            msg.textContent = (d && d.ok)
+              ? (mode === 'banner'
+                  ? '已发送系统横幅测试（请看通知栏弹出提示）'
+                  : '已触发全端通知测试（留意悬浮窗 / 系统横幅 / 桌面托盘）')
+              : '测试发送失败';
+          }
+        });
+      });
+    }
+    wireNotifyTestBtn('btnTestNotifyAll', 'all');
+    wireNotifyTestBtn('btnTestNotifyBanner', 'banner');
 
     // 学习通位置坐标：三个字段一起存，输入停 500ms 再写盘，
     // 免得每敲一个数字就打一次请求
@@ -1287,14 +1448,68 @@
     });
   }
 
-  if (card) {
+  var isAndroidUa = document.body.classList.contains('is-android')
+    || /Android/i.test(navigator.userAgent || '');
+  if (card && !isAndroidUa) {
     poll();
-    setInterval(poll, 3000);
+    setInterval(function () {
+      if (!document.hidden) { poll(); }
+    }, 3000);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) { poll(); }
+    });
   }
+
+  /* ------------------------------------------------ 安卓通知/悬浮/保活自检 */
+  function refreshAndroidPerms() {
+    if (!window.HFUTAndroid || !window.HFUTAndroid.getPermissionState) { return; }
+    var p;
+    try {
+      p = JSON.parse(window.HFUTAndroid.getPermissionState() || '{}');
+    } catch (_) {
+      return;
+    }
+    function markChip(id, ok, okTxt, warnTxt) {
+      var el = $(id);
+      if (!el) { return; }
+      el.classList.toggle('is-ok', !!ok);
+      el.classList.toggle('is-warn', !ok);
+      el.textContent = ok ? ('✓ ' + okTxt) : ('! ' + warnTxt);
+    }
+    var notifyOk = !!(p.notificationsEnabled && p.postNotificationsGranted && p.eventChannelHigh);
+    markChip('permBattery', p.batteryIgnored, '电池优化已关闭', '建议关闭电池优化');
+    markChip('permOverlay', p.overlayGranted, '悬浮窗已授权', '点此开启悬浮窗');
+    markChip('permNotify', notifyOk, '横幅通知已就绪', '点此检查通知通道');
+
+    var sum = $('setPermSummary');
+    if (sum) {
+      var warns = [];
+      if (!p.notificationsEnabled || !p.postNotificationsGranted) {
+        warns.push('系统未授通知权限，常驻胶囊与横幅都无法显示');
+      } else if (!p.eventChannelHigh) {
+        warns.push('「签到提醒」通道重要性被调低，系统横幅可能不弹出');
+      }
+      if (!p.statusChannelVisible) {
+        warns.push('「签到守护」常驻通知通道被关闭或折叠');
+      }
+      if (!p.overlayGranted) {
+        warns.push('未开启悬浮窗权限（亮屏时将自动降级为系统横幅）');
+      }
+      if (!p.batteryIgnored) {
+        warns.push('未关闭电池优化，息屏长时间运行可能被系统杀后台');
+      }
+      sum.className = 'set-hint ' + (warns.length ? 'is-err' : 'is-ok');
+      sum.textContent = warns.length
+        ? ('待检查：' + warns.join('；') + '。')
+        : '✓ 通知权限、高优横幅通道、悬浮窗与电池白名单均已就绪。';
+    }
+  }
+  window.HFUTRefreshPerms = refreshAndroidPerms;
 
   /* ------------------------------------------------ 自动签到守护状态条 */
   var asPanel = $('autoSignPanel');
   var asLastId = 0;
+  var asInit = false;
   var asQuickEvent = null;
 
   function openNeedAction(ev) {
@@ -1340,6 +1555,7 @@
         d.imConnected ? ('后端IM在线 · 兜底 ' + effSec + 's') : ('IM重连中 · 降级 ' + effSec + 's'),
         '已签 ' + (st.signed || 0)
       ];
+      if (d.scheduleLabel) { parts.push(d.scheduleLabel); }
       if (st.imTriggered) { parts.push('IM 秒签 ' + st.imTriggered); }
       if (d.webhookConfigured) { parts.push('推送已配'); }
       meta.textContent = parts.join(' · ');
@@ -1364,17 +1580,31 @@
     }
 
     if (events.length && events[0].id > asLastId) {
-      if (asLastId > 0) {
+      if (asInit) {
         var latest = events[0];
         if (latest.status === 'signed') {
           toast('[' + latest.trigger + '] 已签到：' + latest.name, 'ok');
           if (window.HFUTFun && window.HFUTFun.playSignSound) { window.HFUTFun.playSignSound(); }
+        } else if (latest.status === 'answered') {
+          toast('[AI作答] ' + latest.name + (latest.detail ? (' · ' + latest.detail) : ''), 'ok');
         } else if (latest.status === 'need_action') {
           toast('需人工处理：' + latest.name + '（' + latest.detail + '）');
+        } else if (latest.status === 'notice') {
+          var nHead = '课堂提醒';
+          var nTr = String(latest.trigger || '');
+          var nDt = String(latest.detail || '');
+          var nNm = String(latest.name || '');
+          if (nTr.indexOf('课表') >= 0) { nHead = '上课提醒'; }
+          else if (nTr.indexOf('考试') >= 0) { nHead = '考前提醒'; }
+          else if (nTr.indexOf('测试') >= 0) { nHead = '通知测试'; }
+          else if (nTr.indexOf('按课程') >= 0 || nDt.indexOf('手动签到') >= 0 || nDt.indexOf('仅提醒') >= 0) { nHead = '手动签到提醒'; }
+          else if (nTr.indexOf('AI') >= 0 || nNm.indexOf('新题') >= 0 || nDt.indexOf('新题') >= 0 || nDt.indexOf('主观题') >= 0 || nDt.indexOf('作答') >= 0) { nHead = '随堂题提醒'; }
+          toast('[' + nHead + '] ' + nNm + (nDt ? (' · ' + nDt) : ''));
         }
       }
       asLastId = events[0].id;
     }
+    asInit = true;
 
     if (!box) { return; }
     box.textContent = '';
@@ -1388,7 +1618,9 @@
     var statusMap = {
       signed: ['已签', 'is-signed'],
       already: ['已签', 'is-signed'],
+      answered: ['AI答', 'is-signed'],
       need_action: ['需人工', 'is-need'],
+      notice: ['提醒', 'is-notice'],
       failed: ['失败', 'is-fail'],
       info: ['记录', '']
     };
@@ -1494,8 +1726,10 @@
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden) { reportOnlineState(); }
   });
-  // 安卓 WebView 切网时 online 事件经常不触发，定时补报一次兜底
-  setInterval(reportOnlineState, 30000);
+  // 安卓 WebView 切网时 online 事件经常不触发，前台定时补报一次兜底
+  setInterval(function () {
+    if (!document.hidden) { reportOnlineState(); }
+  }, 30000);
 
   window.refreshAutoSignState = refreshAutoSignState;
   window.HFUTLivePpt = { openSettings: openSettings, poll: poll };

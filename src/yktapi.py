@@ -151,6 +151,7 @@ class Ykt:
     def __init__(self, store: core.Store | None = None):
         self.store = store or core.Store()
         self._names_path = core.CONFIG_DIR / 'ykt-lessons.json'
+        self._courses_path = core.CONFIG_DIR / 'ykt-courses.json'
         self._names_saved_at = 0.0
         self._creds: dict[str, Cred] = {}
         self._lock = threading.RLock()
@@ -264,6 +265,17 @@ class Ykt:
             return {}
         return {str(k): str(v) for k, v in d.items() if v}
 
+    def known_courses(self) -> dict[str, str]:
+        """courseId -> 课程名缓存（下课后也能在策略设置里选到雨课堂课程）。"""
+        with self._lock:
+            try:
+                d = json.loads(self._courses_path.read_text('utf-8'))
+            except (OSError, ValueError):
+                return {}
+        if not isinstance(d, dict):
+            return {}
+        return {str(k): str(v) for k, v in d.items() if v}
+
     def _remember_lesson_names(self, rows: list[dict]) -> None:
         # 前端每 15 秒刷新一次课程列表，别每次都读盘 + 写盘；写盘与读盘共用一把锁
         now = time.time()
@@ -273,6 +285,7 @@ class Ykt:
             self._names_saved_at = now
             try:
                 names = self.lesson_names()
+                courses = self.known_courses()
                 for row in rows or []:
                     if not isinstance(row, dict):
                         continue
@@ -280,11 +293,19 @@ class Ykt:
                     nm = str(row.get('name') or row.get('courseName') or '')
                     if lid and nm:
                         names[lid] = nm
+                    cid = str(row.get('courseId') or '')
+                    cnm = str(row.get('courseName') or row.get('name') or '')
+                    if cid and cnm:
+                        courses[cid] = cnm
                 if len(names) > 500:
                     names = dict(list(names.items())[-500:])
+                if len(courses) > 200:
+                    courses = dict(list(courses.items())[-200:])
                 self._names_path.parent.mkdir(parents=True, exist_ok=True)
                 self._names_path.write_text(
                     json.dumps(names, ensure_ascii=False, indent=2), 'utf-8')
+                self._courses_path.write_text(
+                    json.dumps(courses, ensure_ascii=False, indent=2), 'utf-8')
             except OSError:
                 pass
 

@@ -2623,6 +2623,27 @@ body.is-side-drag .side > .side-shell { transition: none; }
   color: #b23c3c;
 }
 
+.autosign-badge.is-notice {
+  background: rgba(217, 154, 46, 0.16);
+  color: #9e6b14;
+}
+
+.set-perm-chips .btn-link {
+  gap: 6px;
+}
+
+.set-perm-chips .btn-link.is-ok {
+  border-color: rgba(47, 133, 90, 0.38);
+  background: rgba(47, 133, 90, 0.08);
+  color: #256f49;
+}
+
+.set-perm-chips .btn-link.is-warn {
+  border-color: rgba(204, 120, 92, 0.55);
+  background: rgba(204, 120, 92, 0.10);
+  color: #a84f32;
+}
+
 .autosign-row-body {
   min-width: 0;
   flex: 1;

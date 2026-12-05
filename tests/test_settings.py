@@ -60,6 +60,33 @@ check(cfg['cx']['location']['address'] == 'B', '地址没更新')
 check(abs(cfg['cx']['location']['lat'] - 1.5) < 1e-6, '纬度被抹掉了')
 check(abs(cfg['cx']['location']['lng'] - 2.5) < 1e-6, '经度被抹掉了')
 
+print('--- 导出与导入迁移 ---')
+server.write_settings({
+    'ai': {'provider': 'openai', 'protocol': 'openai', 'baseUrl': 'https://api.openai.com/v1', 'model': 'gpt-4o-mini', 'apiKey': 'sk-secret-1'},
+    'cx': {'mapKey': 'tx-map-secret', 'mapCity': '合肥'},
+    'autoSign': {'webhookUrl': 'https://example.com/hook', 'pollIntervalSec': 120},
+})
+exp_clean = server.export_settings(include_secrets=False)
+check(exp_clean['settings']['ai']['apiKey'] == '', '默认导出应擦除 AI apiKey')
+check(exp_clean['settings']['cx']['mapKey'] == '', '默认导出应擦除腾讯地图 mapKey')
+check(exp_clean['settings']['autoSign']['webhookUrl'] == '', '默认导出应擦除 webhookUrl')
+check(exp_clean['settings']['cx']['mapCity'] == '合肥', '非敏感配置应完整导出')
+
+exp_full = server.export_settings(include_secrets=True)
+check(exp_full['settings']['ai']['apiKey'] == 'sk-secret-1', '勾选含密钥后应导出 apiKey')
+
+# 用脱敏备份修改非敏感项，不应覆盖本机已有密钥
+exp_clean['settings']['autoSign']['pollIntervalSec'] = 90
+ok_imp, res_imp = server.import_settings(exp_clean)
+check(ok_imp is True, '合法备份应导入成功')
+check(res_imp['autoSign']['pollIntervalSec'] == 90, '导入字段应生效')
+check(res_imp['ai']['apiKey'] == 'sk-secret-1', '脱敏备份不应清空本机 apiKey')
+check(res_imp['cx']['mapKey'] == 'tx-map-secret', '脱敏备份不应清空本机 mapKey')
+check(res_imp['autoSign']['webhookUrl'] == 'https://example.com/hook', '脱敏备份不应清空本机 webhookUrl')
+
+ok_bad, err_bad = server.import_settings({'unrelated': 1})
+check(ok_bad is False and bool(err_bad), '无效配置应拒绝导入')
+
 print('--- 磁盘内容 ---')
 print(json.dumps(json.loads(server.SETTINGS_FILE.read_text('utf-8')),
                  ensure_ascii=False, indent=1))

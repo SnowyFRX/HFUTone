@@ -9,46 +9,82 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.LayoutInflater;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.TextView;
 
+import java.util.ArrayDeque;
+
 /**
- * 签到事件的「灵动岛」顶部悬浮横幅。
+ * 签到与提醒事件的「灵动岛」顶部悬浮横幅。
  *
- * 亮屏时从状态栏下方滑入，点它直接回到 App；同时由 KeepAliveService 保留
- * 通知栏记录与震动提醒，息屏或没看屏幕也不会漏签。
+ * 亮屏时从状态栏下方滑入，支持点按直达 App、上滑立即关闭，支持多事件排队顺序展示
+ * （不会在连签或课表+签到同时到达时互相顶掉）；同时 KeepAliveService 保留通知栏记录，
+ * 息屏或无悬浮权限时自动退回高优先级系统横幅，绝不漏提醒。
  */
 public class OverlayAlert {
     private static final String TAG = "HFUTone";
+
+    public static final int LEVEL_OK = 0;
+    public static final int LEVEL_NOTICE = 1;
+    public static final int LEVEL_URGENT = 2;
+
     private static final long SHOW_MS_NORMAL = 4500;
-    private static final long SHOW_MS_URGENT = 8000;
+    private static final long SHOW_MS_NOTICE = 6000;
+    private static final long SHOW_MS_URGENT = 8500;
+    private static final int MAX_QUEUE = 6;
+
+    private static final class AlertItem {
+        final Context app;
+        final String title;
+        final String detail;
+        final String time;
+        final int level;
+        final boolean vibrate;
+
+        AlertItem(Context app, String title, String detail, String time, int level, boolean vibrate) {
+            this.app = app;
+            this.title = title;
+            this.detail = detail;
+            this.time = time;
+            this.level = level;
+            this.vibrate = vibrate;
+        }
+    }
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final ArrayDeque<AlertItem> QUEUE = new ArrayDeque<>();
     private static final Runnable AUTO_HIDE = new Runnable() {
         @Override
         public void run() {
-            hide();
+            dismissCurrent(true);
         }
     };
 
     private static WindowManager wm;
     private static View view;
+    private static int currentGeneration = 0;
 
     /** 有没有悬浮窗权限。API 23 之前默认有。 */
     public static boolean canShow(Context ctx) {
+        if (ctx == null) { return false; }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) { return true; }
         return Settings.canDrawOverlays(ctx);
     }
 
     /** 跳到「显示在其他应用上层」的授权页。 */
     public static void requestPermission(Context ctx) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) { return; }
+        if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) { return; }
         try {
             Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION);
             i.setData(android.net.Uri.parse("package:" + ctx.getPackageName()));
@@ -59,12 +95,22 @@ public class OverlayAlert {
         }
     }
 
-    /** 弹一条悬浮横幅。息屏或无权限时返回 false（仍由通知栏兜底提醒）。 */
+    /** 兼容旧签名的五参入口。 */
     public static boolean show(Context ctx, String titleText, String detailText,
                                String timeText, boolean urgent) {
-        if (!canShow(ctx)) { return false; }
-        Context app = ctx.getApplicationContext();
-        // 息屏时不白弹 4 秒悬浮窗（亮屏早就消失了），直接交由通知栏留痕
+        return show(ctx, titleText, detailText, timeText,
+                urgent ? LEVEL_URGENT : LEVEL_OK, urgent);
+    }
+
+    /**
+     * 弹一条顶部悬浮横幅（支持排队与震动）。
+     * 息屏或无权限时返回 false（由调用方转为系统高优横幅提醒）。
+     */
+    public static boolean show(Context ctx, String titleText, String detailText,
+                               String timeText, int level, boolean vibrate) {
+        if (ctx == null || !canShow(ctx)) { return false; }
+        final Context app = ctx.getApplicationContext();
+        // 息屏时不白弹几秒悬浮窗（亮屏早就消失了），直接交由系统横幅与通知栏留痕
         try {
             PowerManager pm = (PowerManager) app.getSystemService(Context.POWER_SERVICE);
             if (pm != null && !pm.isInteractive()) {
@@ -74,12 +120,37 @@ public class OverlayAlert {
             // 读取屏幕状态失败不阻断弹出
         }
 
+        final AlertItem item = new AlertItem(app, titleText, detailText, timeText, level, vibrate);
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return enqueueOrDisplay(item);
+        }
+        MAIN.post(new Runnable() {
+            @Override
+            public void run() {
+                enqueueOrDisplay(item);
+            }
+        });
+        return true;
+    }
+
+    private static boolean enqueueOrDisplay(AlertItem item) {
+        if (view != null) {
+            if (QUEUE.size() >= MAX_QUEUE) {
+                QUEUE.pollFirst();
+            }
+            QUEUE.addLast(item);
+            return true;
+        }
+        return displayNow(item);
+    }
+
+    private static boolean displayNow(final AlertItem item) {
+        final Context app = item.app;
         try {
             if (wm == null) {
                 wm = (WindowManager) app.getSystemService(Context.WINDOW_SERVICE);
             }
             if (wm == null) { return false; }
-            hide();
 
             // 用外层 FrameLayout 给左右 12dp 边距，避免 lp.x + MATCH_PARENT 把右侧挤出屏幕
             FrameLayout wrap = new FrameLayout(app);
@@ -87,16 +158,34 @@ public class OverlayAlert {
             wrap.setPadding(padH, 0, padH, 0);
 
             LayoutInflater inf = LayoutInflater.from(app);
-            View card = inf.inflate(R.layout.notify_alert, wrap, false);
+            final View card = inf.inflate(R.layout.notify_alert, wrap, false);
+            ImageView bar = card.findViewById(R.id.alert_bar);
             TextView title = card.findViewById(R.id.alert_title);
             TextView name = card.findViewById(R.id.alert_name);
             TextView time = card.findViewById(R.id.alert_time);
-            if (title != null) {
-                title.setText(titleText != null ? titleText : "签到提醒");
-                title.setTextColor(Color.parseColor(urgent ? "#E89275" : "#FCFBF8"));
+
+            int barRes = R.drawable.alert_bar;
+            String titleColor = "#FCFBF8";
+            if (item.level == LEVEL_URGENT) {
+                barRes = R.drawable.alert_bar_urgent;
+                titleColor = "#F0927A";
+            } else if (item.level == LEVEL_NOTICE) {
+                barRes = R.drawable.alert_bar_notice;
+                titleColor = "#F3C978";
             }
-            if (name != null) { name.setText(detailText != null ? detailText : ""); }
-            if (time != null) { time.setText(timeText != null ? timeText : ""); }
+            if (bar != null) {
+                bar.setImageResource(barRes);
+            }
+            if (title != null) {
+                title.setText(item.title != null ? item.title : "签到提醒");
+                title.setTextColor(Color.parseColor(titleColor));
+            }
+            if (name != null) {
+                name.setText(item.detail != null ? item.detail : "");
+            }
+            if (time != null) {
+                time.setText(item.time != null ? item.time : "");
+            }
             wrap.addView(card);
 
             int type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
@@ -113,28 +202,121 @@ public class OverlayAlert {
             lp.gravity = Gravity.TOP;
             lp.y = dp(app, 10);
 
-            card.setOnClickListener(new View.OnClickListener() {
+            final int gen = ++currentGeneration;
+            final long durationMs = durationForLevel(item.level);
+            final float dismissThreshold = dp(app, 24);
+            final float tapSlop = dp(app, 10);
+            final float fadeRange = dp(app, 72);
+
+            card.setOnTouchListener(new View.OnTouchListener() {
+                private float downRawX;
+                private float downRawY;
+
                 @Override
-                public void onClick(View x) {
-                    hide();
-                    openApp(app);
+                public boolean onTouch(View v, MotionEvent ev) {
+                    int act = ev.getActionMasked();
+                    if (act == MotionEvent.ACTION_DOWN) {
+                        downRawX = ev.getRawX();
+                        downRawY = ev.getRawY();
+                        MAIN.removeCallbacks(AUTO_HIDE);
+                        return true;
+                    }
+                    if (act == MotionEvent.ACTION_MOVE) {
+                        float dy = ev.getRawY() - downRawY;
+                        if (dy < 0f) {
+                            card.setTranslationY(dy);
+                            card.setAlpha(Math.max(0.25f, 1f + dy / fadeRange));
+                        } else {
+                            card.setTranslationY(0f);
+                            card.setAlpha(1f);
+                        }
+                        return true;
+                    }
+                    if (act == MotionEvent.ACTION_UP) {
+                        float dx = ev.getRawX() - downRawX;
+                        float dy = ev.getRawY() - downRawY;
+                        if (dy < -dismissThreshold) {
+                            card.animate().alpha(0f).translationY(-dp(app, 48)).setDuration(150)
+                                    .withEndAction(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            if (gen == currentGeneration) {
+                                                dismissCurrent(true);
+                                            }
+                                        }
+                                    }).start();
+                            return true;
+                        }
+                        if (Math.abs(dx) < tapSlop && Math.abs(dy) < tapSlop) {
+                            QUEUE.clear();
+                            dismissCurrent(false);
+                            openApp(app);
+                            return true;
+                        }
+                        card.animate().alpha(1f).translationY(0f).setDuration(160).start();
+                        MAIN.removeCallbacks(AUTO_HIDE);
+                        MAIN.postDelayed(AUTO_HIDE, durationMs);
+                        return true;
+                    }
+                    if (act == MotionEvent.ACTION_CANCEL) {
+                        card.animate().alpha(1f).translationY(0f).setDuration(140).start();
+                        MAIN.removeCallbacks(AUTO_HIDE);
+                        MAIN.postDelayed(AUTO_HIDE, durationMs);
+                        return true;
+                    }
+                    return false;
                 }
             });
 
             // 轻微滑入动效
             card.setAlpha(0f);
-            card.setTranslationY(-dp(app, 16));
+            card.setTranslationY(-dp(app, 18));
             wm.addView(wrap, lp);
             view = wrap;
             card.animate().alpha(1f).translationY(0f).setDuration(220).start();
 
+            if (item.vibrate) {
+                triggerVibrate(app, item.level);
+            }
+
             MAIN.removeCallbacks(AUTO_HIDE);
-            MAIN.postDelayed(AUTO_HIDE, urgent ? SHOW_MS_URGENT : SHOW_MS_NORMAL);
+            MAIN.postDelayed(AUTO_HIDE, durationMs);
             return true;
         } catch (Throwable t) {
             Log.w(TAG, "悬浮横幅失败：" + t);
-            hide();
+            dismissCurrent(false);
             return false;
+        }
+    }
+
+    private static long durationForLevel(int level) {
+        if (level == LEVEL_URGENT) { return SHOW_MS_URGENT; }
+        if (level == LEVEL_NOTICE) { return SHOW_MS_NOTICE; }
+        return SHOW_MS_NORMAL;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void triggerVibrate(Context app, int level) {
+        try {
+            Vibrator vib = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                VibratorManager vm = (VibratorManager) app.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                if (vm != null) { vib = vm.getDefaultVibrator(); }
+            } else {
+                vib = (Vibrator) app.getSystemService(Context.VIBRATOR_SERVICE);
+            }
+            if (vib == null || !vib.hasVibrator()) { return; }
+
+            long[] pattern = level == LEVEL_URGENT
+                    ? new long[]{0, 110, 80, 140}
+                    : new long[]{0, 90};
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vib.vibrate(VibrationEffect.createWaveform(pattern, -1));
+            } else {
+                vib.vibrate(pattern, -1);
+            }
+        } catch (Throwable ignored) {
+            // 震动权限/硬件受限不影响悬浮窗显示
         }
     }
 
@@ -157,16 +339,42 @@ public class OverlayAlert {
         }
     }
 
-    /** 收掉当前这条并取消残留定时器，防止旧定时器误杀新横幅。 */
-    public static void hide() {
+    private static void dismissCurrent(boolean playNext) {
         MAIN.removeCallbacks(AUTO_HIDE);
         View v = view;
         view = null;
-        if (v == null || wm == null) { return; }
-        try {
-            wm.removeView(v);
-        } catch (Throwable ignored) {
-            // 已经被系统收掉了
+        if (v != null && wm != null) {
+            try {
+                wm.removeViewImmediate(v);
+            } catch (Throwable t) {
+                try {
+                    wm.removeView(v);
+                } catch (Throwable ignored) {
+                    // 已经被系统收掉了
+                }
+            }
+        }
+        if (playNext && !QUEUE.isEmpty()) {
+            AlertItem next = QUEUE.pollFirst();
+            if (next != null) {
+                displayNow(next);
+            }
+        }
+    }
+
+    /** 收掉当前横幅与排队任务，并取消定时器。 */
+    public static void hide() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            QUEUE.clear();
+            dismissCurrent(false);
+        } else {
+            MAIN.post(new Runnable() {
+                @Override
+                public void run() {
+                    QUEUE.clear();
+                    dismissCurrent(false);
+                }
+            });
         }
     }
 

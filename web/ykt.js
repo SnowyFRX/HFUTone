@@ -1621,8 +1621,13 @@
     bind();
     wireTabs();
     pull();
-    // 不管你停在哪个视图，后台都盯着——签到是有时间窗的，错过就没了
-    setInterval(pull, 15000);
+    // 前台保持状态同步；后台息屏由后端守护线程兜底，避免 WebView 空转耗电
+    setInterval(function () {
+      if (!document.hidden) { pull(); }
+    }, 15000);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) { pull(); }
+    });
   }
 
   if (document.readyState === 'loading') {

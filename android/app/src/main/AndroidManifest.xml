@@ -12,6 +12,8 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- Android 13 起通知是运行时权限：没有它，常驻胶囊和签到横幅都不会显示 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 紧急签到 / 悬浮窗提醒时允许短震动反馈 -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <!-- 签到成功的横幅走悬浮窗自绘，不依赖通知系统的「悬浮通知」开关 -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- 人脸签到现场捕获：仅在用户打开人脸捕获弹层时动态申请 -->
@@ -55,7 +57,8 @@
         <receiver
             android:name=".BootReceiver"
             android:enabled="true"
-            android:exported="true">
+            android:exported="true"
+            android:permission="android.permission.RECEIVE_BOOT_COMPLETED">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />

@@ -29,6 +29,7 @@ import threading
 import time
 
 import cxapi as cx
+import jwschedule
 import yktcore as core
 
 # 签到活动类型：2 签到 / 74 签退 / 54 定时签到
@@ -205,6 +206,8 @@ class CxSigner:
         self._cpi_cache: dict[str, str] = {}
         # 已确认过期或已签的群聊历史活动，后续扫描不再重复查 active_info + attend_info
         self._dead_chat_ids: set[str] = set()
+        # 教务当前时段正在上课的课程名列表提供器：scan 时把它们置顶优先并发扫描
+        self.priority_names_fn = None
 
     # -- 账号 --------------------------------------------------------------
 
@@ -418,16 +421,27 @@ class CxSigner:
 
         signs: list[dict] = []
 
-        # 27 门课串行请求要 15~17 秒，手机上感觉像卡死（点什么都排不上队）。
-        # 这里改成并发取活动：urllib 是 IO 阻塞，多线程能真正并行；线程数压到 6，
-        # 免得把服务端打得太狠反过来更慢。任一课失败不影响其它课。
-        # fast 模式：先只扫「已激活」的课，几秒就能出结果；未激活的课程
-        # 放后台补扫（教务排的课常常还没激活，但老师照样能发签到，不能漏）。
-        pending_rest = rest if (fast and rest) else []
+        # 按教务课表当前在上的课程置顶优先并发扫描（且在 fast 模式下也不跳过）
+        priority_ids: set[str] = set()
+        if callable(getattr(self, 'priority_names_fn', None)):
+            try:
+                active_names = [str(n) for n in (self.priority_names_fn() or []) if n]
+            except Exception:                              # noqa: BLE001
+                active_names = []
+            if active_names:
+                for c in courses:
+                    cname = str(c.get('name') or '')
+                    if cname and any(jwschedule.course_names_match(cname, an) for an in active_names):
+                        priority_ids.add(str(c.get('courseId') or ''))
+
+        # fast 模式：先只扫「已激活」及当前正在上课的课程，未激活且不在上的放后台补扫
+        pending_rest = [c for c in rest if str(c.get('courseId') or '') not in priority_ids] if (fast and rest) else []
         skip_ids = {str(c.get('courseId') or '') for c in pending_rest}
         target = ([c for c in courses
                    if str(c.get('courseId') or '') not in skip_ids]
-                  if skip_ids else courses)
+                  if skip_ids else list(courses))
+        if priority_ids and target:
+            target.sort(key=lambda c: 0 if str(c.get('courseId') or '') in priority_ids else 1)
         signs, ok_course_ids, ok_course_names, have, course_live = self._scan_batch(target)
 
         # 群聊里的签到通知并进同一份列表：只补「课程中心没收录的班」或「本次未扫到的进行中活动」，

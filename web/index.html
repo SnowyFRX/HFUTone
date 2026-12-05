@@ -43,10 +43,11 @@
   window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
 })();
 </script>
-<link rel="stylesheet" href="app.css?v=2026.12.04.1917">
-<link rel="stylesheet" href="ykt.css?v=2026.12.04.1917">
-<link rel="stylesheet" href="mobile.css?v=2026.12.04.1917">
-<link rel="stylesheet" href="jw.css?v=2026.12.04.1917">
+<link rel="stylesheet" href="app.css?v=2026.12.05.1342">
+<link rel="stylesheet" href="ykt.css?v=2026.12.05.1342">
+<link rel="stylesheet" href="mobile.css?v=2026.12.05.1342">
+<link rel="stylesheet" href="jw.css?v=2026.12.05.1342">
+<link rel="stylesheet" href="motion.css?v=2026.12.05.1342">
 </head>
 <body>
 
@@ -288,7 +289,8 @@
   </aside>
   </div>
 
-  <!-- 主界面下端：即将到来的考试提醒（仅当本地缓存有尚未开始的考试时展示） -->
+  <!-- 主界面下端：今日教务课程节奏 + 即将到来的考试提醒（仅当本地有教务缓存时展示） -->
+  <section class="jw-home-today" id="homeTodaySchedule" aria-label="今日课表" hidden></section>
   <section class="jw-home-exams" id="homeUpcomingExams" aria-label="即将到来的考试" hidden></section>
 
   <!-- HFUT 教务全局大板块（与课堂工作区同级切换，非弹窗） -->
@@ -862,6 +864,18 @@
             <input type="checkbox" id="setNightSleep" checked>
             <span><b>深夜自动休眠（23:30 ~ 07:00）</b><em>息屏夜间暂停公网心跳与轮询，早上 7 点自动恢复</em></span>
           </label>
+          <label class="set-row">
+            <input type="checkbox" id="setScheduleSmartPoll" checked>
+            <span><b>课表驱动智能轮询（工大教务）</b><em>仅导入课表后生效；未登录教务的外校同学保持标准轮询</em></span>
+          </label>
+          <label class="set-row">
+            <input type="checkbox" id="setClassRemind" checked>
+            <span><b>课前 10 分钟教室提醒（工大教务）</b><em>导入课表后本地准时提醒，未登录教务时自动静默</em></span>
+          </label>
+          <label class="set-row">
+            <input type="checkbox" id="setExamRemind" checked>
+            <span><b>考前自动提醒（工大教务）</b><em>导入考试信息后于前一天与当天早上提醒，未登录自动静默</em></span>
+          </label>
           <p class="set-hint" style="margin-top:8px">签到成功反馈音效（纯本地合成，默认关闭）</p>
           <div class="cx-loc-manage">
             <select id="setSignSound" aria-label="签到成功提示音">
@@ -944,14 +958,25 @@
       </div>
 
       <div class="set-pane" data-pane="misc" hidden>
-      <div class="set-group set-android-only">
+      <div class="set-group set-android-only" id="setAndroidPermGroup">
         <p class="set-title">安卓后台与提醒权限</p>
-        <p class="set-hint">防止息屏被省电策略清掉，并开启签到悬浮横幅。</p>
+        <p class="set-hint">常驻胶囊、顶部悬浮窗、系统横幅三层兜底，建议下面几项均保持绿色。</p>
         <div class="set-perm-chips">
-          <a class="btn-link" href="hfutone://battery">电池优化</a>
-          <a class="btn-link" href="hfutone://autostart">自启动管理</a>
-          <a class="btn-link" href="hfutone://overlay">悬浮提醒</a>
-          <a class="btn-link" href="hfutone://notify">通知设置</a>
+          <a class="btn-link" id="permBattery" href="hfutone://battery">电池优化</a>
+          <a class="btn-link" id="permAutostart" href="hfutone://autostart">自启动管理</a>
+          <a class="btn-link" id="permOverlay" href="hfutone://overlay">悬浮提醒</a>
+          <a class="btn-link" id="permNotify" href="hfutone://notify">通知设置</a>
+        </div>
+        <p class="set-hint" id="setPermSummary"></p>
+      </div>
+
+      <div class="set-group">
+        <p class="set-title">通知提醒测试</p>
+        <p class="set-hint">无需等上课，一键检验常驻守护、悬浮窗、系统横幅与桌面托盘。</p>
+        <div class="autosign-test-row" style="padding:0 var(--s3) var(--s3);display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+          <button type="button" id="btnTestNotifyAll">发送测试提醒</button>
+          <button type="button" class="set-android-only" id="btnTestNotifyBanner">测试系统横幅</button>
+          <span class="autosign-test-msg" id="notifyTestMsg"></span>
         </div>
       </div>
 
@@ -1025,6 +1050,33 @@
             <button type="button" id="setAiTest">测试连通</button>
           </div>
           <p class="set-hint" id="setAiStatus" role="status"></p>
+        </div>
+      </details>
+
+      <details class="set-group set-fold" id="setBackupGroup">
+        <summary class="set-fold-head">
+          <span>配置备份与迁移</span>
+          <em class="set-fold-sub">电脑 ⇄ 手机同步策略与地点</em>
+        </summary>
+        <div class="set-fold-body">
+          <label class="set-row">
+            <input type="checkbox" id="setCfgIncludeSecrets">
+            <span><b>导出时包含 API Key / 地图 Key / Webhook</b><em>仅本人跨设备迁移时勾选；默认脱敏</em></span>
+          </label>
+          <div class="cx-loc-manage" style="padding-top:4px;flex-wrap:wrap;gap:6px;">
+            <button type="button" id="btnCfgExportCopy">复制配置 JSON</button>
+            <button type="button" id="btnCfgExportFile">下载 JSON</button>
+            <button type="button" id="btnCfgImportFile">从文件导入</button>
+            <input type="file" id="setCfgFile" accept=".json,application/json" hidden>
+          </div>
+          <div class="cx-field">
+            <label for="setCfgJson">配置 JSON 内容</label>
+            <textarea id="setCfgJson" rows="4" placeholder="粘贴另一台设备导出的配置 JSON…" spellcheck="false" style="width:100%;font-family:var(--font-mono);font-size:11.5px;padding:8px;border:1px solid var(--hairline);border-radius:var(--r-md);background:var(--canvas);color:var(--body-strong);resize:vertical;box-sizing:border-box;"></textarea>
+          </div>
+          <div class="cx-loc-manage">
+            <button type="button" class="primary" id="btnCfgImportPaste">导入上方 JSON</button>
+          </div>
+          <p class="set-hint" id="setCfgStatus" role="status"></p>
         </div>
       </details>
 
@@ -1202,15 +1254,15 @@
 
 <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 
-<script src="ascii-sharks.bundle.js?v=2026.12.04.1917"></script>
-<script src="app.js?v=2026.12.04.1917"></script>
-<script src="ykt.js?v=2026.12.04.1917"></script>
-<script src="cxgap.js?v=2026.12.04.1917"></script>
-<script src="gesture.js?v=2026.12.04.1917"></script>
-<script src="location.js?v=2026.12.04.1917"></script>
-<script src="cx.js?v=2026.12.04.1917"></script>
-<script src="im.js?v=2026.12.04.1917"></script>
-<script src="ppt.js?v=2026.12.04.1917"></script>
+<script src="ascii-sharks.bundle.js?v=2026.12.05.1342"></script>
+<script src="app.js?v=2026.12.05.1342"></script>
+<script src="ykt.js?v=2026.12.05.1342"></script>
+<script src="cxgap.js?v=2026.12.05.1342"></script>
+<script src="gesture.js?v=2026.12.05.1342"></script>
+<script src="location.js?v=2026.12.05.1342"></script>
+<script src="cx.js?v=2026.12.05.1342"></script>
+<script src="im.js?v=2026.12.05.1342"></script>
+<script src="ppt.js?v=2026.12.05.1342"></script>
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
@@ -1252,9 +1304,10 @@
   </div>
 </div>
 
-<script src="mobile.js?v=2026.12.04.1917"></script>
-<script src="update.js?v=2026.12.04.1917"></script>
-<script src="fun.js?v=2026.12.04.1917"></script>
-<script src="jw.js?v=2026.12.04.1917"></script>
+<script src="mobile.js?v=2026.12.05.1342"></script>
+<script src="update.js?v=2026.12.05.1342"></script>
+<script src="fun.js?v=2026.12.05.1342"></script>
+<script src="jw.js?v=2026.12.05.1342"></script>
+<script src="motion.js?v=2026.12.05.1342"></script>
 </body>
 </html>

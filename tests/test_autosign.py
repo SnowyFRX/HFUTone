@@ -513,6 +513,58 @@ now_box[0] = _t0 + 61
 delay_engine.poll_ykt_once()
 check(len(delay_api.calls) == 1, '雨课堂到点后自动签')
 
+print('--- 13. 教务课表联动：提醒去重与跨平台课名策略 ---')
+import datetime as _dt_jw
+_jw_day = _dt_jw.datetime(2026, 9, 7, 7, 52)
+_jw_ts = time.mktime(_jw_day.timetuple())
+_jw_payload = {
+    'week1Monday': '2026-09-07',
+    'layout': [{'index': 1, 'startTime': '08:00', 'endTime': '08:50'}],
+    'courses': [
+        {'name': '高等数学(1)', 'room': '翡翠科教楼A101', 'teachers': '陈老师',
+         'weekday': 1, 'startUnit': 1, 'endUnit': 1, 'startTime': '08:00', 'endTime': '08:50', 'weeks': [1]},
+    ],
+    'exams': [
+        {'name': '线性代数期末', 'dateTime': '2026-09-08 09:00', 'place': '西二201', 'seatNo': '12'},
+    ],
+}
+settings_state['autoSign']['courseRules'] = {
+    'jw:高等数学': {'mode': 'manual', 'delaySec': 0, 'courseName': '高等数学'},
+}
+_jw_engine = autosign.AutoSignEngine(
+    get_settings=lambda: settings_state,
+    get_cx=lambda: cx_state,
+    get_ykt=lambda: delay_state,
+    get_jw=lambda: _jw_payload,
+    webhook_sender=lambda *a, **k: True,
+    clock=lambda: _jw_ts,
+)
+_emitted_1 = _jw_engine.check_jw_reminders_once(_jw_ts)
+_emitted_2 = _jw_engine.check_jw_reminders_once(_jw_ts)
+check(_emitted_1 == 2, f'应发出 1 条课前提醒 + 1 条考前提醒，实际 {_emitted_1}')
+check(_emitted_2 == 0, f'同一天重复检查不应重复提醒，实际 {_emitted_2}')
+_matched_rule = _jw_engine._course_rule({'courseId': 'OTHER_PLATFORM_ID', 'name': '高等数学（实验）'})
+check(_matched_rule.get('mode') == 'manual', '按教务课名配置的策略应跨平台匹配生效')
+
+print('--- 14. 通知语义路由与外校空教务降级 ---')
+check(autosign._resolve_notice_title('教务课表') == '上课提醒', '课表触发应归类为上课提醒')
+check(autosign._resolve_notice_title('教务考试') == '考前提醒', '考试触发应归类为考前提醒')
+check(autosign._resolve_notice_title('通知测试') == '通知测试', '测试触发应归类为通知测试')
+check(autosign._resolve_notice_title('轮询', detail='按课程策略仅提醒，请手动签到') == '手动签到提醒', '仅提醒策略应归类为手动签到提醒')
+check(autosign._resolve_notice_title('AI监测', name='高数', detail='主观题已发布') == '随堂题提醒', 'AI 主观题应归类为随堂题提醒')
+_test_ev = _jw_engine.emit_test_notice(mode='banner')
+check(_test_ev.get('status') == 'notice' and _test_ev.get('notifyMode') == 'banner', 'emit_test_notice 应写入 notifyMode=banner 的 notice 事件')
+check(_jw_engine.status_payload().get('remindersActive') is True, '有教务缓存且开启提醒时 remindersActive 应为 True')
+_no_jw_engine = autosign.AutoSignEngine(
+    get_settings=lambda: settings_state,
+    get_cx=lambda: cx_state,
+    get_ykt=lambda: delay_state,
+    get_jw=lambda: {'courses': [], 'exams': []},
+    clock=lambda: _jw_ts,
+)
+check(_no_jw_engine.check_jw_reminders_once(_jw_ts) == 0, '外校空教务应安静返回 0 条提醒')
+check(_no_jw_engine.status_payload().get('remindersActive') is False, '无教务缓存时 remindersActive 应为 False')
+
 if fails:
     print(f'\n共 {len(fails)} 项失败')
     raise SystemExit(1)

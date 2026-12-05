@@ -3,6 +3,8 @@ package com.hfutone.app;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -18,12 +20,15 @@ import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Log;
 import android.widget.Toast;
+import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.WebSettings;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+
+import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -186,6 +191,19 @@ public class MainActivity extends Activity {
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        if (requestCode == 1001) {
+            boolean ok = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (ok) {
+                KeepAliveService.repostOngoing();
+            } else {
+                KeepAliveService.pollNow();
+            }
+            if (web != null) {
+                web.evaluateJavascript(
+                        "window.HFUTRefreshPerms && window.HFUTRefreshPerms()", null);
+            }
+            return;
+        }
         if (requestCode == REQ_CAMERA && pendingWebPermission != null) {
             PermissionRequest req = pendingWebPermission;
             pendingWebPermission = null;
@@ -343,6 +361,7 @@ public class MainActivity extends Activity {
                 return false;
             }
         });
+        web.addJavascriptInterface(new NativeBridge(), "HFUTAndroid");
         setContentView(web);
 
         // 电池白名单提示放在首屏之后：web 已就绪，postDelayed 才有意义
@@ -479,6 +498,63 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         KeepAliveService.postLifecycle(Boolean.TRUE, null);
+        KeepAliveService.pollNow();
+        if (web != null) {
+            web.evaluateJavascript(
+                    "window.HFUTRefreshPerms && window.HFUTRefreshPerms()", null);
+        }
+    }
+
+    /** 只读权限自检与即时唤醒桥：仅向本地页面暴露系统权限布尔值，不收外部输入。 */
+    private final class NativeBridge {
+        @JavascriptInterface
+        public String getPermissionState() {
+            JSONObject o = new JSONObject();
+            try {
+                boolean notifyOn = true;
+                boolean postOk = true;
+                boolean evHigh = true;
+                boolean stVis = true;
+                NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && nm != null) {
+                    notifyOn = nm.areNotificationsEnabled();
+                }
+                if (Build.VERSION.SDK_INT >= 33) {
+                    postOk = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                            == PackageManager.PERMISSION_GRANTED;
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
+                    NotificationChannel ev = nm.getNotificationChannel("hfutone_event_v2");
+                    if (ev != null) {
+                        evHigh = ev.getImportance() >= NotificationManager.IMPORTANCE_HIGH;
+                    }
+                    NotificationChannel st = nm.getNotificationChannel("hfutone_status_v2");
+                    if (st != null) {
+                        stVis = st.getImportance() >= NotificationManager.IMPORTANCE_LOW;
+                    }
+                }
+                boolean overlayOk = OverlayAlert.canShow(MainActivity.this);
+                boolean batteryOk = true;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                    batteryOk = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+                }
+                o.put("notificationsEnabled", notifyOn);
+                o.put("postNotificationsGranted", postOk);
+                o.put("overlayGranted", overlayOk);
+                o.put("batteryIgnored", batteryOk);
+                o.put("eventChannelHigh", evHigh);
+                o.put("statusChannelVisible", stVis);
+            } catch (Throwable ignored) {
+                // 不因权限检测抛给 WebView
+            }
+            return o.toString();
+        }
+
+        @JavascriptInterface
+        public void pollNow() {
+            KeepAliveService.pollNow();
+        }
     }
 
     @Override

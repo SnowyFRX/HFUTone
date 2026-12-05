@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 紧急/需人工处理事件的左侧色条：珊瑚红 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="#E87058" />
+    <corners android:radius="2dp" />
+</shape>

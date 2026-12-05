@@ -23,7 +23,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import yktcore as core
@@ -386,6 +386,9 @@ def _stream_urllib(url: str, part: Path, mirror: str,
     with urllib.request.urlopen(req, timeout=15) as resp:
         code = int(getattr(resp, 'status', 200) or 200)
         if code == 206:
+            cr = str(resp.headers.get('Content-Range') or '').strip()
+            if resume > 0 and not cr.lower().startswith(f'bytes {resume}-'):
+                return False, f'断点续传范围不匹配（{cr[:48] or "缺 Content-Range"}）'
             offset = resume
         elif code == 200:
             offset = 0
@@ -525,12 +528,28 @@ def _rank_mirrors(ver: str, plat: str) -> list[tuple[str, str]]:
         return cands
 
     speeds: list[tuple[str, float]] = []
-    with ThreadPoolExecutor(max_workers=len(cands)) as pool:
-        for mirror, spd, err in pool.map(_probe_mirror, cands):
+    pool = ThreadPoolExecutor(max_workers=len(cands))
+    futs = {pool.submit(_probe_mirror, c): c for c in cands}
+    t_start = time.monotonic()
+    try:
+        for fut in as_completed(futs, timeout=_PROBE_TIMEOUT + 0.5):
+            try:
+                mirror, spd, err = fut.result()
+            except Exception as exc:                 # noqa: BLE001
+                mirror, spd, err = futs[fut][0], 0.0, str(exc)[:60]
             if spd > 0:
                 speeds.append((mirror, spd))
+                # 已有 >=2 个快源，或 2.5 秒后已有可用源，不等死挂的慢镜像
+                if len(speeds) >= 2 and (time.monotonic() - t_start) >= 1.2:
+                    break
+                if len(speeds) >= 1 and (time.monotonic() - t_start) >= 2.5:
+                    break
             elif err:
                 core.log(f'[更新] 测速跳过 {mirror}：{err}')
+    except TimeoutError:
+        pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     if not speeds:
         core.log('[更新] 全部镜像测速失败，按默认顺序尝试')
         return cands
@@ -538,6 +557,10 @@ def _rank_mirrors(ver: str, plat: str) -> list[tuple[str, str]]:
     by_name = dict(cands)
     speeds.sort(key=lambda x: -x[1])
     ordered = [(m, by_name[m]) for m, _ in speeds]
+    seen_m = {m for m, _ in ordered}
+    for m, u in cands:
+        if m not in seen_m:
+            ordered.append((m, u))
     core.log('[更新] 测速排序：' + ', '.join(
         f'{m}={int(s / 1024)}KB/s' for m, s in speeds))
     with _speed_lock:

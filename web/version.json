@@ -1,6 +1,6 @@
 {
-  "version": "2.2.2",
-  "code": 44,
-  "notes": "安卓各品牌适配（开机自启 + 自启动管理直达）、雨课堂按课程策略（延迟/仅提醒）、AI 自动作答与共享缓存、学习通签到漏检修复、教务考试缓存与答题通道修复",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.2.2"
+  "version": "2.2.3",
+  "code": 45,
+  "notes": "外校免工大账号与教务即可直接畅用学习通/雨课堂/AI随堂题；安卓常驻胶囊+队列化上滑悬浮窗+系统横幅+权限自检+一键测试全面升级；教务课表智能调频、课前教室与考前提醒及首页今日课表；前端弹性物理动效与设置配置一键备份迁移",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.2.3"
 }

@@ -309,7 +309,7 @@
       var emp = document.createElement('div');
       emp.className = 'jw-empty';
       var p = document.createElement('p');
-      p.textContent = '当前还没有本地课表缓存。点击右上角「同步课表」即可自动识别校内直连 / 校外 WebVPN 并拉取本学期课表。';
+      p.textContent = '教务课表与成绩为合工大专属功能；外校同学可忽略此页，直接返回使用雨课堂、学习通签到与 AI 随堂题。工大同学点下方按钮即可拉取本学期课表（自动识别校内直连 / WebVPN）。';
       emp.appendChild(p);
       var btn = document.createElement('button');
       btn.type = 'button';
@@ -420,6 +420,121 @@
     }
 
     wrap.appendChild(grid);
+    renderHomeTodaySchedule(state);
+  }
+
+  function hhmmToMin(s) {
+    var m = /^(\d{1,2}):(\d{2})$/.exec(String(s || '').trim());
+    return m ? (Number(m[1]) * 60 + Number(m[2])) : -1;
+  }
+
+  function renderHomeTodaySchedule(d) {
+    var box = $('homeTodaySchedule');
+    if (!box) { return; }
+    var data = d || state || {};
+    var courses = data.courses || [];
+    while (box.firstChild) { box.removeChild(box.firstChild); }
+    box.classList.remove('is-live');
+    if (!courses.length) { box.hidden = true; return; }
+
+    var now = new Date();
+    var todayDow = (now.getDay() === 0) ? 7 : now.getDay();
+    var curWeek = computeCurrentWeek(data.week1Monday, data.semesterId);
+    var layout = (data.layout && data.layout.length) ? data.layout : [];
+    var curMin = now.getHours() * 60 + now.getMinutes();
+
+    var todays = courses.filter(function (c) {
+      if (Number(c.weekday) !== todayDow) { return false; }
+      if (Array.isArray(c.weeks) && c.weeks.length && c.weeks.indexOf(curWeek) < 0) { return false; }
+      return true;
+    }).map(function (c) {
+      var su = Number(c.startUnit) || 1;
+      var eu = Number(c.endUnit) || su;
+      var u1 = layout[su - 1] || {};
+      var u2 = layout[eu - 1] || {};
+      var st = c.startTime || u1.startTime || '';
+      var et = c.endTime || u2.endTime || '';
+      var sMin = hhmmToMin(st);
+      var eMin = hhmmToMin(et);
+      if (sMin >= 0 && eMin < sMin) { eMin = sMin + 50; }
+      return { name: c.name || '课程', room: c.room || '', teachers: c.teachers || '',
+               st: st, et: et, sMin: sMin, eMin: eMin };
+    }).filter(function (c) {
+      return c.sMin >= 0;
+    }).sort(function (a, b) {
+      return a.sMin - b.sMin;
+    });
+
+    if (!todays.length) { box.hidden = true; return; }
+
+    var ongoing = null, nextC = null;
+    for (var i = 0; i < todays.length; i++) {
+      var c = todays[i];
+      if (!ongoing && curMin >= c.sMin && curMin <= c.eMin) { ongoing = c; }
+      if (!nextC && c.sMin > curMin) { nextC = c; }
+    }
+
+    var hd = document.createElement('div');
+    hd.className = 'jw-home-today-hd';
+    var tl = document.createElement('span');
+    tl.className = 'jw-home-today-title';
+    var mr = document.createElement('span');
+    mr.className = 'jw-home-exams-more';
+    mr.textContent = '完整课表 →';
+
+    if (ongoing) {
+      box.classList.add('is-live');
+      var leftMin = Math.max(1, ongoing.eMin - curMin);
+      tl.textContent = '正在上课 · 第 ' + curWeek + ' 周 · 距下课 ' + leftMin + ' 分钟';
+    } else if (nextC) {
+      var waitMin = nextC.sMin - curMin;
+      tl.textContent = waitMin >= 60
+        ? ('今日课表 · ' + Math.floor(waitMin / 60) + ' 小时 ' + (waitMin % 60) + ' 分后上课')
+        : ('即将上课 · 还有 ' + waitMin + ' 分钟');
+    } else {
+      tl.textContent = '今日课表 · 共 ' + todays.length + ' 节已全部结束';
+    }
+    hd.appendChild(tl);
+    hd.appendChild(mr);
+    box.appendChild(hd);
+
+    var focus = ongoing || nextC;
+    if (focus) {
+      var nowRow = document.createElement('div');
+      nowRow.className = 'jw-home-today-now';
+      var nm = document.createElement('span');
+      nm.className = 'jw-home-today-name';
+      nm.textContent = focus.name;
+      var mt = document.createElement('span');
+      mt.className = 'jw-home-today-meta';
+      mt.textContent = [focus.st + (focus.et ? ('-' + focus.et) : ''), focus.room, focus.teachers].filter(Boolean).join(' · ');
+      nowRow.appendChild(nm);
+      nowRow.appendChild(mt);
+      box.appendChild(nowRow);
+
+      if (ongoing && ongoing.eMin > ongoing.sMin) {
+        var pct = Math.max(4, Math.min(100, Math.round(((curMin - ongoing.sMin) / (ongoing.eMin - ongoing.sMin)) * 100)));
+        var prog = document.createElement('div');
+        prog.className = 'jw-home-today-prog';
+        var bar = document.createElement('div');
+        bar.className = 'jw-home-today-bar';
+        bar.style.width = pct + '%';
+        prog.appendChild(bar);
+        box.appendChild(prog);
+      }
+    }
+
+    var chips = document.createElement('div');
+    chips.className = 'jw-home-today-chips';
+    todays.forEach(function (c) {
+      var sp = document.createElement('span');
+      sp.className = 'jw-home-today-chip'
+        + (c === ongoing ? ' is-now' : (curMin > c.eMin ? ' is-done' : ''));
+      sp.textContent = c.st + ' ' + c.name + (c.room ? (' · ' + c.room) : '');
+      chips.appendChild(sp);
+    });
+    box.appendChild(chips);
+    box.hidden = false;
   }
 
   function renderHomeUpcomingExams(list) {
@@ -1269,6 +1384,12 @@
     var capImg = $('jwCaptchaImg');
     if (capImg) { capImg.addEventListener('click', refreshCaptcha); }
 
+    var homeToday = $('homeTodaySchedule');
+    if (homeToday) {
+      homeToday.addEventListener('click', function () {
+        openJw('timetable');
+      });
+    }
     var homeEx = $('homeUpcomingExams');
     if (homeEx) {
       homeEx.addEventListener('click', function () {
@@ -1276,10 +1397,19 @@
         openJw('academic');
       });
     }
-    // 启动时静默读一次本地缓存，把即将到来的考试卡片挂到主界面下端
+    // 启动时静默读一次本地缓存，把今日课表进度与即将到来的考试卡片挂到主界面下端
     jwApi('/api/jw/state').then(function (d) {
-      if (d && d.exams) { renderHomeUpcomingExams(d.exams); }
+      if (d) {
+        state = d;
+        if (d.courses) { renderHomeTodaySchedule(d); }
+        if (d.exams) { renderHomeUpcomingExams(d.exams); }
+      }
     });
+    setInterval(function () {
+      if (!document.hidden && state && state.courses) {
+        renderHomeTodaySchedule(state);
+      }
+    }, 60000);
 
     window.HFUTJw = { open: openJw, close: closeJw, toggle: toggleAcademic, openTimetable: toggleTimetable };
 

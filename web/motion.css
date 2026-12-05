@@ -1,0 +1,255 @@
+/* ============================================================================
+   motion.css —— HFUTone 高阶物理动效与触感微交互层
+   兼容 Chromium 83/87（QtWebEngine）与 Android WebView：
+   - 仅动画化 transform / opacity（手风琴仅在开合瞬间过渡 max-height）
+   - 不用 inset: 简写、不用 @starting-style、不用固定层 backdrop-filter
+   - 完整响应 prefers-reduced-motion: reduce
+   ========================================================================== */
+
+:root {
+  --mo-spring: cubic-bezier(0.22, 1.12, 0.36, 1);
+  --mo-silk: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* ------------------------------------------------------------ 1. 滑动弹性指示器 */
+.mo-track {
+  position: relative;
+}
+
+.mo-track > button,
+.mo-track > .jw-tab,
+.mo-track > .set-tab,
+.mo-track > .cx-login-tab {
+  position: relative;
+  z-index: 1;
+}
+
+.mo-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  pointer-events: none;
+  border-radius: var(--r-full, 9999px);
+  background: var(--canvas, #f7f4ed);
+  box-shadow:
+    0 1px 4px rgba(28, 28, 28, 0.10),
+    0 0 0 0.5px rgba(28, 28, 28, 0.05);
+  transition:
+    transform 280ms var(--mo-spring),
+    width 260ms var(--mo-silk),
+    height 260ms var(--mo-silk),
+    opacity 160ms ease;
+  will-change: transform, width;
+  opacity: 0;
+}
+
+.mo-pill.is-instant {
+  transition: none !important;
+}
+
+/* 教务大标签栏：暖珊瑚玻璃胶囊（保留 .jw-tab.is-active 的深陶红字色对比） */
+.jw-tabs.mo-track .mo-pill {
+  background: rgba(204, 120, 92, 0.14);
+  border: 1px solid rgba(204, 120, 92, 0.30);
+  box-shadow: none;
+}
+
+/* 深墨底座轨道（如 .seg 登录方式切换） */
+.mo-track-ink .mo-pill {
+  background: var(--ink, #1c1c1c);
+  box-shadow: 0 2px 10px -2px rgba(28, 28, 28, 0.28);
+}
+
+.seg.mo-track-ink .mo-pill {
+  border-radius: 8px;
+}
+
+/* 指示器就绪后，原按钮隐藏自己的静态底色，把视觉焦点交接给滑动胶囊 */
+.mo-track.mo-ready > button.is-on,
+.mo-track.mo-ready > button.is-active,
+.mo-track.mo-ready > button.on,
+.mo-track.mo-ready > button[aria-selected="true"] {
+  background: transparent !important;
+  box-shadow: none !important;
+  border-color: transparent !important;
+}
+
+/* ------------------------------------------------------------ 2. 平滑手风琴折叠 */
+.set-fold > .set-fold-body,
+.q-fold > .q-fold-body {
+  overflow: hidden;
+}
+
+.mo-fold-animating {
+  transition:
+    max-height 260ms var(--mo-silk),
+    opacity 220ms ease,
+    transform 260ms var(--mo-silk);
+  will-change: max-height, opacity, transform;
+}
+
+.set-fold-head::after {
+  transition: transform 240ms var(--mo-silk);
+}
+
+/* ------------------------------------------------------------ 3. 触感水墨涟漪 */
+/* 排除带角标微红点溢出的 #btnYkt，避免 corner badge 被 overflow:hidden 裁掉 */
+button.primary,
+.head-actions button:not(#btnYkt),
+.q-opt-btn,
+.q-ai-btn,
+.q-body button,
+.ykt-row-btns button,
+.sheet-actions button {
+  position: relative;
+  overflow: hidden;
+}
+
+.mo-ripple {
+  position: absolute;
+  border-radius: 50%;
+  pointer-events: none;
+  background: rgba(28, 28, 28, 0.14);
+  transform: translate(-50%, -50%) scale(0);
+  opacity: 0.24;
+  animation: moRipple 460ms var(--mo-silk) forwards;
+  will-change: transform, opacity;
+}
+
+button.primary .mo-ripple,
+.q-body button .mo-ripple,
+.head-actions button.is-nav-active .mo-ripple {
+  background: rgba(255, 255, 255, 0.28);
+}
+
+.q-ai-btn .mo-ripple {
+  background: rgba(204, 120, 92, 0.28);
+}
+
+@keyframes moRipple {
+  to {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 0;
+  }
+}
+
+/* ------------------------------------------------------------ 4. 悬停浮起与按压反馈 */
+@media (hover: hover) {
+  .q-card:not(.is-pending),
+  .jw-exam-card,
+  .jw-news-item,
+  .ykt-row,
+  .autosign-panel,
+  .jw-home-exam-chip {
+    transition:
+      transform 200ms var(--mo-silk),
+      box-shadow 220ms var(--mo-silk),
+      border-color 180ms ease;
+  }
+
+  .q-card:not(.is-pending):hover,
+  .jw-exam-card:hover,
+  .jw-news-item:hover,
+  .ykt-row:hover,
+  .jw-home-exam-chip:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 8px 22px -14px rgba(28, 28, 28, 0.18);
+  }
+}
+
+.q-opt-btn:active,
+.q-body button:active,
+.sheet-actions button:active,
+.ykt-row-btns button:active {
+  transform: scale(0.98);
+}
+
+.q-opt-btn.is-picked {
+  animation: moPop 230ms var(--mo-spring) both;
+}
+
+@keyframes moPop {
+  0%   { transform: scale(0.985); }
+  55%  { transform: scale(1.012); }
+  100% { transform: scale(1); }
+}
+
+/* AI 解析按钮流式请求期间的暖纸面微光扫过 */
+.q-ai-btn:disabled::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -60%;
+  width: 55%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.65), transparent);
+  animation: moSweep 1.3s ease-in-out infinite;
+  pointer-events: none;
+}
+
+@keyframes moSweep {
+  from { transform: translateX(0); }
+  to   { transform: translateX(320%); }
+}
+
+/* ------------------------------------------------------------ 5. 列表阶梯入场 & 弹层 & 顶栏阴影 */
+.mo-stagger {
+  animation: moCardIn 300ms var(--mo-silk) both;
+  animation-delay: var(--mo-d, 0ms);
+}
+
+@keyframes moCardIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.backdrop:not(.inline-subpage).open .sheet {
+  animation: moModalIn 260ms var(--mo-silk) both;
+}
+
+@keyframes moModalIn {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.pres-head {
+  transition: box-shadow 200ms ease;
+}
+
+.pres-head.mo-scrolled {
+  box-shadow: 0 6px 18px -12px rgba(28, 28, 28, 0.18);
+}
+
+/* ------------------------------------------------------------ 6. 减弱动效兜底 */
+@media (prefers-reduced-motion: reduce) {
+  .mo-pill,
+  .mo-ripple,
+  .mo-fold-animating,
+  .mo-stagger,
+  .q-opt-btn.is-picked,
+  .q-ai-btn:disabled::after,
+  .backdrop:not(.inline-subpage).open .sheet {
+    animation: none !important;
+    transition: none !important;
+  }
+  .q-card:hover,
+  .jw-exam-card:hover,
+  .jw-news-item:hover,
+  .ykt-row:hover,
+  .jw-home-exam-chip:hover {
+    transform: none !important;
+  }
+}

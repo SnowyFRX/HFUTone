@@ -45,6 +45,7 @@ import diag                                                         # noqa: E402
 import webvpn                                                       # noqa: E402
 import jwapi                                                        # noqa: E402
 import jwnews                                                       # noqa: E402
+import jwschedule                                                   # noqa: E402
 import aihelper                                                     # noqa: E402
 import aicache                                                      # noqa: E402
 
@@ -151,6 +152,9 @@ DEFAULT_SETTINGS = {
         'pollIntervalSec': autosign.DEFAULT_POLL_INTERVAL,
         'webhookUrl': '',
         'nightSleep': True,
+        'scheduleSmartPoll': True,
+        'classRemind': True,
+        'examRemind': True,
         'courseRules': {},
     },
     'jw': {
@@ -480,6 +484,9 @@ def read_settings() -> dict:
                     blob['autoSign']['webhookUrl'] = wh
             if isinstance(auto_cfg.get('nightSleep'), bool):
                 blob['autoSign']['nightSleep'] = auto_cfg['nightSleep']
+            for ak in ('scheduleSmartPoll', 'classRemind', 'examRemind'):
+                if isinstance(auto_cfg.get(ak), bool):
+                    blob['autoSign'][ak] = auto_cfg[ak]
             if isinstance(auto_cfg.get('courseRules'), dict):
                 blob['autoSign']['courseRules'] = _clean_course_rules(auto_cfg['courseRules'])
         jw_cfg = raw.get('jw')
@@ -644,6 +651,9 @@ def write_settings(patch: dict) -> dict:
                 cfg['autoSign']['webhookUrl'] = wh
         if isinstance(auto_cfg.get('nightSleep'), bool):
             cfg['autoSign']['nightSleep'] = auto_cfg['nightSleep']
+        for ak in ('scheduleSmartPoll', 'classRemind', 'examRemind'):
+            if isinstance(auto_cfg.get(ak), bool):
+                cfg['autoSign'][ak] = auto_cfg[ak]
         if isinstance(auto_cfg.get('courseRules'), dict):
             cur_rules = cfg['autoSign'].setdefault('courseRules', {})
             cur_rules.update(_clean_course_rules(auto_cfg['courseRules']))
@@ -746,12 +756,56 @@ def write_settings(patch: dict) -> dict:
                         break
     try:
         CRED_DIR.mkdir(parents=True, exist_ok=True)
-        SETTINGS_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), 'utf-8')
+        tmp = SETTINGS_FILE.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), 'utf-8')
+        os.replace(tmp, SETTINGS_FILE)
     except OSError:
         pass
     if 'AUTOSIGN' in globals():
         AUTOSIGN.notify_config_changed()
     return cfg
+
+
+def export_settings(include_secrets: bool = False) -> dict:
+    """导出当前设置供跨设备迁移；默认擦除 API Key / 地图 Key / Webhook。"""
+    cfg = read_settings()
+    try:
+        _enrich_location_memory_names(cfg)
+    except Exception:                                  # noqa: BLE001
+        pass
+    if not include_secrets:
+        if isinstance(cfg.get('ai'), dict):
+            cfg['ai']['apiKey'] = ''
+        if isinstance(cfg.get('cx'), dict):
+            cfg['cx']['mapKey'] = ''
+        if isinstance(cfg.get('autoSign'), dict):
+            cfg['autoSign']['webhookUrl'] = ''
+    return {
+        'hfutoneConfig': 1,
+        'includeSecrets': bool(include_secrets),
+        'exportedAt': time.strftime('%Y-%m-%dT%H:%M:%S'),
+        'settings': cfg,
+    }
+
+
+def import_settings(payload: dict) -> tuple[bool, dict | str]:
+    """导入另一台设备导出的设置；空敏感字段不会覆盖本机已填写的密钥。"""
+    if not isinstance(payload, dict):
+        return False, '配置格式必须是 JSON 对象'
+    raw = payload.get('settings') if ('settings' in payload and isinstance(payload.get('settings'), dict)) else payload
+    if not isinstance(raw, dict):
+        return False, '缺少 settings 对象'
+    if not any(k in raw for k in DEFAULT_SETTINGS):
+        return False, '未识别到有效的 HFUTone 配置项'
+    patch = json.loads(json.dumps(raw))
+    # 若导出时选择脱敏（密钥为空字符串），导入时不抹掉本机已有密钥
+    if isinstance(patch.get('ai'), dict) and not str(patch['ai'].get('apiKey') or '').strip():
+        patch['ai'].pop('apiKey', None)
+    if isinstance(patch.get('cx'), dict) and not str(patch['cx'].get('mapKey') or '').strip():
+        patch['cx'].pop('mapKey', None)
+    if isinstance(patch.get('autoSign'), dict) and not str(patch['autoSign'].get('webhookUrl') or '').strip():
+        patch['autoSign'].pop('webhookUrl', None)
+    return True, write_settings(patch)
 
 
 LIVE_WORDS = ('正在直播', '直播中', '直播', '进行中')
@@ -1067,6 +1121,7 @@ class State:
         self.courses: list[dict] = []
         self.loaded = False
         self.loading = False
+        self.no_account = False
         self.error = ''
         self.status = '正在初始化…'
         self.username = ''
@@ -1109,6 +1164,23 @@ class State:
             pending.wait(timeout=30)          # 已经有一轮在跑，等它结束再返回
             return
 
+        # 未登录合工大账号（外校同学或暂不用工大直播）时，若有本地缓存可离线读，
+        # 否则直接进入「免工大账号模式」，不花 4 秒探校内网、不报错也不轮询 30 次。
+        u, p = read_creds()
+        cached_early = _read_courses_cache() if (not u or not p) else None
+        if (not u or not p) and not cached_early:
+            with self.lock:
+                self.username = u or ''
+                self.courses = []
+                self.no_account = True
+                self.loaded = True
+                self.offline = False
+                self.error = ''
+                self.status = '免工大账号模式 · 可直接使用雨课堂 / 学习通'
+                self.loading = False
+                self._done.set()
+            return
+
         # 先花 ~4 秒探测校内可达性。校外宽带下 CAS 能过、内网必超时，
         # 直接走离线缓存，省掉 30 秒的登录等待。
         net = check_intranet()
@@ -1120,6 +1192,7 @@ class State:
                 with self.lock:
                     self.courses = cached['courses']
                     self.cached_at = cached['ts']
+                    self.no_account = not bool(u and p)
                     self.offline = True
                     self.loaded = True
                     self.error = ''
@@ -1138,6 +1211,7 @@ class State:
             with self.lock:
                 self.courses = courses
                 self.loaded = True
+                self.no_account = False
                 self.offline = False
                 self.status = f'就绪 · {len(courses)} 场直播'
             try:
@@ -1151,6 +1225,8 @@ class State:
             cached = _read_courses_cache()
             with self.lock:
                 self.net = net
+                self.no_account = False
+                self.loaded = True
                 self.error = friendly_error(e)
                 if cached and not self.courses:
                     self.courses = cached['courses']
@@ -1230,6 +1306,7 @@ class YktState:
         self.lessons: list[dict] = []
         self.loaded = False
         self.loading = False
+        self.no_account = False
         self.error = ''
         self.busy = False
 
@@ -1509,12 +1586,14 @@ _LAST_NET_PROBE = 0.0
 
 
 def _probe_network() -> bool:
-    """轻量探测外网；只用于纠正前端漏报的联网状态。"""
-    try:
-        with socket.create_connection(('www.baidu.com', 443), timeout=2.0):
-            return True
-    except OSError:
-        return False
+    """轻量探测业务域名与外网；只用于纠正前端漏报的联网状态。"""
+    for host in ('mobilelearn.chaoxing.com', 'im-api-v2.easemob.com', 'www.baidu.com'):
+        try:
+            with socket.create_connection((host, 443), timeout=1.5):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _cx_im_should_connect() -> tuple[bool, str]:
@@ -1589,6 +1668,19 @@ CX_IM = cxim.BackendIMClient(
     should_connect=_cx_im_should_connect,
 )
 
+JW = jwapi.JwClient(get_credentials=read_creds)
+try:
+    JW.use_webvpn = bool((read_settings().get('jw') or {}).get('webVpn'))
+except Exception:                                            # noqa: BLE001
+    pass
+
+# 学习通并发扫描优先扫教务当前正在上的课程
+try:
+    CX.signer.priority_names_fn = lambda: jwschedule.schedule_context(
+        JW.cached_payload(cached=True)).get('activeNames') or []
+except Exception:                                            # noqa: BLE001
+    pass
+
 AUTOSIGN = autosign.AutoSignEngine(
     get_settings=read_settings,
     get_cx=lambda: CX,
@@ -1598,13 +1690,8 @@ AUTOSIGN = autosign.AutoSignEngine(
     on_location_used=_on_autosign_location_used,
     is_foreground=lambda: bool(_POWER_STATE['foreground']),
     is_online=lambda: bool(_POWER_STATE['online']),
+    get_jw=lambda: JW.cached_payload(cached=True),
 )
-
-JW = jwapi.JwClient(get_credentials=read_creds)
-try:
-    JW.use_webvpn = bool((read_settings().get('jw') or {}).get('webVpn'))
-except Exception:                                            # noqa: BLE001
-    pass
 
 
 def _num(v):
@@ -1624,6 +1711,7 @@ def state_payload() -> dict:
             'error': STATE.error,
             'username': STATE.username,
             'loaded': STATE.loaded,
+            'noAccount': STATE.no_account,
             'offline': STATE.offline,
             'cachedAt': STATE.cached_at,
             'net': STATE.net,
@@ -1947,7 +2035,8 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:                    # noqa: BLE001
                     pass
             # 雨课堂课堂也纳入策略下拉（按雨课堂 courseId 匹配，标「雨课堂」）。
-            # 放在 CX.logged_in 外层：只登录雨课堂、没登学习通时也要能选。
+            # 放在 CX.logged_in 外层：只登录雨课堂、没登学习通时也要能选；
+            # 同时合并历史缓存（ykt-courses.json），下课后也能提前配置策略。
             try:
                 with YKT.lock:
                     ykt_courses = [dict(r) for r in (YKT.lessons or [])]
@@ -1958,6 +2047,37 @@ class Handler(BaseHTTPRequestHandler):
                         seen_ids.add(cid)
                         rows.append({'courseId': cid, 'name': nm, 'teacher': '',
                                      'inactive': False, 'from': 'ykt'})
+                for cid, nm in (YKT.ykt.known_courses() or {}).items():
+                    cid = str(cid or '').strip()
+                    nm = str(nm or '').strip()
+                    if cid and nm and cid not in seen_ids:
+                        seen_ids.add(cid)
+                        rows.append({'courseId': cid, 'name': nm, 'teacher': '',
+                                     'inactive': False, 'from': 'ykt'})
+            except Exception:                        # noqa: BLE001
+                pass
+            # 教务课表里的课程也纳入策略下拉（哪怕还没在学习通/雨课堂开课，也能提前按课名设延迟或仅提醒）
+            try:
+                existing_names = {jwschedule.normalize_course_name(r.get('name') or '')
+                                  for r in rows if r.get('name')}
+                jw_data = JW.cached_payload(cached=True)
+                for c in (jw_data.get('courses') or []):
+                    nm = str(c.get('name') or '').strip()
+                    norm = jwschedule.normalize_course_name(nm)
+                    if not nm or not norm or norm in existing_names:
+                        continue
+                    cid = f'jw:{norm}'
+                    if cid in seen_ids:
+                        continue
+                    seen_ids.add(cid)
+                    existing_names.add(norm)
+                    rows.append({
+                        'courseId': cid,
+                        'name': nm,
+                        'teacher': str(c.get('teachers') or '').strip(),
+                        'inactive': False,
+                        'from': 'jw',
+                    })
             except Exception:                        # noqa: BLE001
                 pass
             self._json({'ok': True, 'courses': rows})
@@ -2900,6 +3020,11 @@ class Handler(BaseHTTPRequestHandler):
             _enrich_location_memory_names(cfg)
             self._json({'ok': True, 'settings': cfg})
             return
+        if path == '/api/settings/export':
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            inc = '1' in (qs.get('secrets') or []) or 'true' in (qs.get('secrets') or [])
+            self._json({'ok': True, **export_settings(include_secrets=inc)})
+            return
         if path == '/api/update/check':
             # force=1 是用户手动点「检查更新」，否则走 30 分钟缓存
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -3032,6 +3157,19 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:                        # noqa: BLE001
                 pass
             self._json({'ok': True, 'settings': cfg})
+            return
+
+        if path == '/api/settings/import':
+            ok, out = import_settings(body or {})
+            if not ok:
+                self._json({'ok': False, 'error': str(out)}, status=400)
+                return
+            wake_autopilot()
+            try:
+                CX_IM.notify_policy_changed()
+            except Exception:                        # noqa: BLE001
+                pass
+            self._json({'ok': True, 'settings': out})
             return
 
         if path == '/api/app/lifecycle':
@@ -3185,6 +3323,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'ok': ok, 'detail': msg})
             return
 
+        if path == '/api/autosign/test_notify':
+            mode = str(body.get('mode') or 'all')
+            ev = AUTOSIGN.emit_test_notice(mode=mode)
+            self._json({'ok': True, 'event': ev, 'state': AUTOSIGN.status_payload()})
+            return
+
         if path == '/api/autosign/clear':
             AUTOSIGN.clear_events()
             self._json({'ok': True, 'state': AUTOSIGN.status_payload()})
@@ -3332,12 +3476,14 @@ class Handler(BaseHTTPRequestHandler):
                 with STATE.lock:
                     STATE.api = api
                     STATE.username = u
+                    STATE.no_account = False
                     STATE.loaded = False
                     STATE.error = ''
                     STATE.status = '正在获取最新课表…'
                 courses = api.list_lives()           # 复用刚登录的会话
                 with STATE.lock:
                     STATE.courses = courses
+                    STATE.no_account = False
                     STATE.loaded = True
                     STATE.status = f'就绪 · {len(courses)} 场直播'
                 self._json({'ok': True, 'saved': where})

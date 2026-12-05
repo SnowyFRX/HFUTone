@@ -6,11 +6,13 @@
 body.mode-jw .bar,
 body.mode-jw .notice,
 body.mode-jw .split,
+body.mode-jw .jw-home-today,
 body.mode-jw .jw-home-exams,
 body.mode-jw .foot,
 body.mode-subpage .bar,
 body.mode-subpage .notice,
 body.mode-subpage .split,
+body.mode-subpage .jw-home-today,
 body.mode-subpage .jw-home-exams,
 body.mode-subpage .foot {
   display: none !important;
@@ -180,6 +182,91 @@ body.mode-subpage .foot {
   .backdrop.inline-subpage.open {
     animation: none !important;
   }
+}
+
+/* 主界面下端：今日课表节奏卡片 */
+.jw-home-today {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  padding: 12px 15px;
+  border-radius: 15px;
+  border: 1px solid rgba(74, 106, 138, 0.22);
+  background: linear-gradient(135deg, rgba(74, 106, 138, 0.075), rgba(255, 255, 255, 0.88));
+  cursor: pointer;
+  transition: border-color 160ms ease, transform 160ms ease;
+}
+.jw-home-today:hover {
+  border-color: rgba(74, 106, 138, 0.44);
+}
+.jw-home-today.is-live {
+  border-color: rgba(74, 124, 89, 0.28);
+  background: linear-gradient(135deg, rgba(74, 124, 89, 0.085), rgba(255, 255, 255, 0.88));
+}
+.jw-home-today-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.jw-home-today-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--soon, #4a6a8a);
+}
+.jw-home-today.is-live .jw-home-today-title {
+  color: var(--live, #4a7c59);
+}
+.jw-home-today-now {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.jw-home-today-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink, #1c1c1c);
+}
+.jw-home-today-meta {
+  font-size: 12px;
+  color: var(--body-strong, #3d3d3a);
+}
+.jw-home-today-prog {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(28, 28, 28, 0.08);
+  overflow: hidden;
+  margin: 8px 0 6px;
+}
+.jw-home-today-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--live, #4a7c59);
+  transition: width 300ms ease;
+}
+.jw-home-today-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 7px;
+}
+.jw-home-today-chip {
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.82);
+  border: 1px solid rgba(28, 28, 28, 0.07);
+  color: var(--body, #5f5f5d);
+}
+.jw-home-today-chip.is-done {
+  opacity: 0.58;
+}
+.jw-home-today-chip.is-now {
+  border-color: rgba(74, 124, 89, 0.35);
+  color: var(--live, #4a7c59);
+  font-weight: 600;
 }
 
 /* 主界面下端：即将到来的考试提醒卡片 */

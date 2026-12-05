@@ -32,3 +32,20 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
         run: python tools/dump_routes.py --check
+
+      - name: 全局命名检查
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tools/namecheck.py
+
+      - name: 前端静态自检（HTML / 指纹 / DOM ID / 版本对齐）
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tools/check_web.py
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 前端 Node 单元测试
+        run: node --test tests/test_web.mjs

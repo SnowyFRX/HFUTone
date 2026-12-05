@@ -39,8 +39,11 @@
     activeCard: 0,
     busy: false,
     loaded: false,
+    noAccount: false,
     username: '',
   };
+
+  let autoOpenedSide = false;
 
   let oceanEngine = null;
   let pageActive = !document.hidden;
@@ -408,6 +411,31 @@
     const courses = orderCourses(input || []);
     rowsEl.innerHTML = '';
     if (!courses.length) {
+      if (state.noAccount) {
+        const emp = document.createElement('div');
+        emp.className = 'empty';
+        const st = document.createElement('strong');
+        st.textContent = '未登录合工大账号（免教务模式）';
+        const desc = document.createElement('span');
+        desc.textContent = '外校同学可直接点击右上角「在线课堂」使用雨课堂、学习通签到与 AI 随堂题，无需登录此账号。';
+        const acts = document.createElement('div');
+        acts.className = 'empty-actions';
+        const bSide = document.createElement('button');
+        bSide.type = 'button';
+        bSide.className = 'btn-accent';
+        bSide.textContent = '打开在线课堂';
+        bSide.addEventListener('click', () => {
+          if (window.HFUTYkt && window.HFUTYkt.setSide) window.HFUTYkt.setSide(true);
+        });
+        const bLogin = document.createElement('button');
+        bLogin.type = 'button';
+        bLogin.textContent = '登录工大账号';
+        bLogin.addEventListener('click', () => openLogin({}));
+        acts.append(bSide, bLogin);
+        emp.append(st, desc, acts);
+        rowsEl.appendChild(emp);
+        return;
+      }
       rowsEl.innerHTML = '<div class="empty"><strong>没有拿到课程</strong>' +
         '检查是否连上校园网或 VPN，然后点右上角刷新。</div>';
       return;
@@ -546,6 +574,35 @@
     }
     if (!state.upcoming.length) {
       const hasCourses = state.courses.length > 0;
+      if (!hasCourses && state.noAccount) {
+        const box = document.createElement('div');
+        box.className = 'empty-deck';
+        const mark = document.createElement('div');
+        mark.className = 'empty-mark';
+        mark.textContent = '✦';
+        const strong = document.createElement('strong');
+        strong.textContent = '免合工大账号即可使用';
+        const p = document.createElement('p');
+        p.textContent = '外校同学或暂不看工大直播，无需登录统一认证；通过右侧「在线课堂」即可使用学习通自动签到、雨课堂自动签到、课件查看与 AI 随堂题。';
+        const acts = document.createElement('div');
+        acts.className = 'empty-actions';
+        const bSide = document.createElement('button');
+        bSide.type = 'button';
+        bSide.className = 'btn-accent';
+        bSide.textContent = '打开在线课堂';
+        bSide.addEventListener('click', () => {
+          if (window.HFUTYkt && window.HFUTYkt.setSide) window.HFUTYkt.setSide(true);
+        });
+        const bLogin = document.createElement('button');
+        bLogin.type = 'button';
+        bLogin.textContent = '我是工大同学，去登录';
+        bLogin.addEventListener('click', () => openLogin({}));
+        acts.append(bSide, bLogin);
+        box.append(mark, strong, p, acts);
+        deckEl.appendChild(box);
+        updateDeck();
+        return;
+      }
       deckEl.innerHTML = '<div class="empty-deck"><div class="empty-mark">✓</div>' +
         `<strong>${hasCourses ? '最近没有课程' : '还没有拿到课程'}</strong>` +
         `<p>${hasCourses ? '可展开下方「全部课程」查看历史记录。' : '检查校园网或 VPN 连接，然后点右上角刷新。'}</p></div>`;
@@ -726,6 +783,7 @@
       pollCount = 0;
       retryCount = 0;
       state.loaded = true;
+      state.noAccount = Boolean(data.noAccount);
       state.username = data.username || state.username || '';
       state.hidden = readHiddenCourses();
       renderCourses(data.courses || [], { animate: true });
@@ -734,7 +792,16 @@
       offlineMode = Boolean(data.offline);
       if (offlineMode) scheduleOfflineProbe();
       else clearTimeout(offlineTimer);
-      if (data.offline) {
+      if (state.noAccount && !n) {
+        setStatus(data.status || '免工大账号模式 · 可直接使用雨课堂 / 学习通', '');
+        hideNotice();
+        if (!autoOpenedSide) {
+          autoOpenedSide = true;
+          if (window.HFUTYkt && window.HFUTYkt.setSide) {
+            window.HFUTYkt.setSide(true);
+          }
+        }
+      } else if (data.offline) {
         setStatus(data.status || '离线数据', 'offline');
         showNotice(
           `当前连不上校内服务器，显示的是 ${data.cachedAt || '上次'} 缓存的课表。` +

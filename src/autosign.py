@@ -28,6 +28,7 @@ from typing import Callable
 
 import aicache
 import aihelper
+import jwschedule
 import yktapi
 import yktcore as core
 
@@ -36,8 +37,11 @@ MAX_ATTEMPTS = 3
 RETRY_BACKOFF = (60.0, 180.0, 600.0)
 # 雨课堂「已进班·待签到」时的复查间隔（秒）
 YKT_JOINED_COOLDOWN = 45.0
-# 雨课堂轮询基础间隔（秒）
+# 雨课堂轮询基础间隔（秒），以及接入教务课表后的上课高频/课间省电间隔
 YKT_POLL_BASE = 30.0
+YKT_POLL_ACTIVE = 15.0
+YKT_POLL_IDLE = 120.0
+JW_REMIND_CHECK_SEC = 60.0
 # 学习通低频兜底轮询默认间隔（秒）
 DEFAULT_POLL_INTERVAL = 180
 MIN_POLL_INTERVAL = 60
@@ -72,6 +76,24 @@ AI_ANSWER_CACHE_MAX = 500
 
 def _now_str(ts: float | None = None) -> str:
     return datetime.fromtimestamp(ts or time.time()).strftime('%H:%M:%S')
+
+
+def _resolve_notice_title(trigger: str, name: str = '', detail: str = '') -> str:
+    """根据触发来源与文案精确归类 notice 事件标题（与 Android/桌面端保持一致）。"""
+    tr = str(trigger or '')
+    nm = str(name or '')
+    dt = str(detail or '')
+    if '课表' in tr:
+        return '上课提醒'
+    if '考试' in tr:
+        return '考前提醒'
+    if '测试' in tr:
+        return '通知测试'
+    if '按课程' in tr or '手动签到' in dt or '仅提醒' in dt:
+        return '手动签到提醒'
+    if 'AI' in tr or '新题' in nm or '新题' in dt or '主观题' in dt or '作答' in dt:
+        return '随堂题提醒'
+    return '课堂提醒'
 
 
 def _build_webhook_payload(url: str, title: str, content: str,
@@ -157,6 +179,7 @@ class AutoSignEngine:
         on_location_used: Callable[[dict, dict], None] | None = None,
         is_foreground: Callable[[], bool] | None = None,
         is_online: Callable[[], bool] | None = None,
+        get_jw: Callable[[], dict] | None = None,
     ):
         self._get_settings = get_settings
         self._get_cx = get_cx
@@ -169,6 +192,7 @@ class AutoSignEngine:
         self._on_location_used = on_location_used
         self._is_foreground = is_foreground
         self._is_online = is_online
+        self._get_jw = get_jw
 
         self.lock = threading.RLock()
         self._stop = threading.Event()
@@ -206,6 +230,10 @@ class AutoSignEngine:
         self._next_cx_poll = 0.0
         self._next_ykt_poll = 0.0
         self._next_q_poll = 0.0
+        self._last_jw_remind = 0.0
+        self._jw_reminded: set[str] = set()
+        self._jw_reminded_day = ''
+        self._last_sched_ctx: dict = {}
         self._stats = {
             'signed': 0,
             'needAction': 0,
@@ -509,7 +537,8 @@ class AutoSignEngine:
 
     def _record(self, platform: str, status: str, name: str, detail: str,
                 trigger: str = '轮询', notify: bool = False,
-                ref_id: str = '', item: dict | None = None) -> dict:
+                ref_id: str = '', item: dict | None = None,
+                extra: dict | None = None) -> dict:
         now = self._clock()
         ref = str(ref_id or '')
         with self.lock:
@@ -519,12 +548,16 @@ class AutoSignEngine:
                 'ts': int(now),
                 'time': _now_str(now),
                 'platform': platform,       # 'cx' | 'ykt' | 'system'
-                'status': status,           # 'signed' | 'already' | 'need_action' | 'failed' | 'info'
+                'status': status,           # 'signed' | 'already' | 'need_action' | 'failed' | 'info' | 'notice' | 'answered'
                 'name': name,
                 'detail': detail,
                 'trigger': trigger,
                 'refId': ref,
             }
+            if isinstance(extra, dict):
+                for ek, ev_val in extra.items():
+                    if ek not in ev and ev_val is not None:
+                        ev[ek] = ev_val
             if status == 'need_action' and isinstance(item, dict):
                 ev['item'] = {
                     'activeId': str(item.get('activeId') or ref),
@@ -558,7 +591,7 @@ class AutoSignEngine:
                     'signed': '签到成功',
                     'need_action': '需要人工介入',
                     'failed': '签到失败',
-                    'notice': '新题提醒',
+                    'notice': _resolve_notice_title(trigger, name, detail),
                     'answered': 'AI 已作答',
                 }.get(status, status)
                 title = f'[HFUTone] {plat_label}{st_label}：{name}'
@@ -583,6 +616,27 @@ class AutoSignEngine:
             '[HFUTone] 自动签到推送测试',
             f'如果你看到这条消息，说明 Webhook 推送已连通（{_now_str(self._clock())}）。',
             'info',
+        )
+
+    def emit_test_notice(self, mode: str = 'all') -> dict:
+        """发送一条本地测试提醒，用于立即检验常驻守护、悬浮窗、系统横幅与桌面托盘。"""
+        m = str(mode or 'all').strip().lower()
+        if m not in ('all', 'banner', 'overlay'):
+            m = 'all'
+        detail_map = {
+            'banner': '系统横幅测试：请确认通知栏顶部弹出横幅并有震动/声音提示',
+            'overlay': '悬浮窗测试：请确认屏幕顶部弹出灵动岛悬浮横幅（支持上滑关闭）',
+            'all': '如果你看到这条提示，说明常驻守护、顶部悬浮窗、系统横幅/托盘与页面提醒均已连通',
+        }
+        return self._record(
+            'system',
+            'notice',
+            '本地通知测试',
+            detail_map[m],
+            trigger='通知测试',
+            notify=False,
+            ref_id=f'test:{m}:{int(self._clock())}',
+            extra={'notifyMode': m},
         )
 
     # ------------------------------------------------------------ IM 事件入口
@@ -911,6 +965,7 @@ class AutoSignEngine:
                     tr = self._ykt_track.get(lid)
                     if tr is not None:
                         tr['first_seen'] = 0.0
+                        tr['due_at'] = 0.0
                 continue
             # 按课程策略：manual = 只提醒；delay = 检测到活动后延迟 N 秒再签
             rule = self._course_rule(row, cfg)
@@ -948,14 +1003,18 @@ class AutoSignEngine:
                         tr['updated_at'] = now
                         if n_act == 0:
                             tr['first_seen'] = 0.0
+                            tr['due_at'] = 0.0
                             continue
                         if n_act > 0:
                             if not tr.get('first_seen'):
                                 tr['first_seen'] = now
                                 core.log(f'[雨课堂] {name} 检测到活动，延迟 {delay_sec}s 再签')
-                            remain = delay_sec - (now - float(tr['first_seen']))
+                            due = float(tr['first_seen']) + delay_sec
+                            remain = due - now
                             if remain > 0:
+                                tr['due_at'] = due
                                 continue
+                            tr['due_at'] = 0.0
 
             with self.lock:
                 tr = self._ykt_track.setdefault(lid, {
@@ -1016,6 +1075,7 @@ class AutoSignEngine:
                     tr = self._ykt_track.get(lid)
                     if tr is not None:
                         tr['first_seen'] = 0.0
+                        tr['due_at'] = 0.0
                 self._record('ykt', 'signed', name, detail or '签到成功',
                              trigger=trigger, notify=True, ref_id=lid)
                 signed += 1
@@ -1024,6 +1084,7 @@ class AutoSignEngine:
                 with self.lock:
                     self._ykt_track[lid]['next_try'] = now + YKT_JOINED_COOLDOWN
                     self._ykt_track[lid]['first_seen'] = 0.0
+                    self._ykt_track[lid]['due_at'] = 0.0
             elif st in ('need_scan', 'need_location'):
                 should_notify = False
                 with self.lock:
@@ -1503,12 +1564,109 @@ class AutoSignEngine:
 
     def _course_rule(self, item: dict, cfg: dict | None = None) -> dict:
         cid = str(item.get('courseId') or '').strip()
-        if not cid:
-            return {}
         c = cfg if cfg is not None else self._cfg()
         rules = ((c.get('autoSign') or {}).get('courseRules')) or {}
-        rule = rules.get(cid)
-        return rule if isinstance(rule, dict) else {}
+        if cid:
+            rule = rules.get(cid)
+            if isinstance(rule, dict):
+                return rule
+        # 跨平台课程名兜底：教务课表(jw:xxx)或另一平台设定的策略按归一化课名同步生效
+        nm = str(item.get('courseName') or item.get('name') or '').strip()
+        if nm and isinstance(rules, dict):
+            for rk, rv in rules.items():
+                if not isinstance(rv, dict):
+                    continue
+                rname = str(rv.get('courseName') or '').strip()
+                if not rname and str(rk).startswith('jw:'):
+                    rname = str(rk)[3:]
+                if rname and jwschedule.course_names_match(nm, rname):
+                    return rv
+        return {}
+
+    def _has_jw_cache(self) -> bool:
+        if self._get_jw is None:
+            return False
+        try:
+            data = self._get_jw()
+        except Exception:                                  # noqa: BLE001
+            return False
+        if not isinstance(data, dict):
+            return False
+        return bool((data.get('courses') or []) or (data.get('exams') or []))
+
+    def _jw_context(self, now: float | None = None) -> dict:
+        if self._get_jw is None:
+            return {'hasSchedule': False, 'mode': 'unknown', 'inWindow': False,
+                    'activeNames': [], 'label': '', 'nextWindowSec': None}
+        try:
+            data = self._get_jw()
+        except Exception:                                  # noqa: BLE001
+            data = None
+        ts = self._clock() if now is None else now
+        ctx = jwschedule.schedule_context(data, datetime.fromtimestamp(ts))
+        with self.lock:
+            self._last_sched_ctx = dict(ctx)
+        return ctx
+
+    def check_jw_reminders_once(self, now: float | None = None) -> int:
+        """纯本地读取教务课表与考试缓存，触发课前 10 分钟与考前 1 天/当天提醒。"""
+        if self._get_jw is None:
+            return 0
+        ts = self._clock() if now is None else now
+        self._last_jw_remind = ts
+        dt = datetime.fromtimestamp(ts)
+        today_iso = dt.date().isoformat()
+        with self.lock:
+            if self._jw_reminded_day != today_iso:
+                self._jw_reminded.clear()
+                self._jw_reminded_day = today_iso
+        try:
+            data = self._get_jw()
+        except Exception:                                  # noqa: BLE001
+            return 0
+        if not isinstance(data, dict):
+            return 0
+
+        cfg = self._cfg()
+        acfg = cfg.get('autoSign') or {}
+        class_on = True if acfg.get('classRemind') is None else bool(acfg.get('classRemind'))
+        exam_on = True if acfg.get('examRemind') is None else bool(acfg.get('examRemind'))
+        emitted = 0
+
+        if class_on:
+            for c in jwschedule.due_class_reminders(data, dt, lead_min=10):
+                key = str(c['key'])
+                with self.lock:
+                    if key in self._jw_reminded:
+                        continue
+                    self._jw_reminded.add(key)
+                room_s = c['room'] or '教室见课表'
+                self._record(
+                    'system', 'notice',
+                    f'即将上课：{c["name"]}',
+                    f'{c["startTime"]} · {room_s}（还有 {c["minutesUntil"]} 分钟）',
+                    trigger='教务课表', notify=True, ref_id=key,
+                )
+                emitted += 1
+
+        if exam_on:
+            for ex in jwschedule.due_exam_reminders(data, dt, days_ahead=1, start_hour=7):
+                key = str(ex['key'])
+                with self.lock:
+                    if key in self._jw_reminded:
+                        continue
+                    self._jw_reminded.add(key)
+                day_tag = '今天' if ex['daysLeft'] == 0 else '明天'
+                place_s = ex['place'] or '考场见教务'
+                seat_s = f' · 座号 {ex["seatNo"]}' if ex.get('seatNo') else ''
+                self._record(
+                    'system', 'notice',
+                    f'考前提醒：{ex["name"]}',
+                    f'{day_tag} {ex["dateTime"]} · {place_s}{seat_s}',
+                    trigger='教务考试', notify=True, ref_id=key,
+                )
+                emitted += 1
+        return emitted
 
     def _night_sleep_enabled(self, cfg: dict | None = None) -> bool:
         c = cfg if cfg is not None else self._cfg()
@@ -1556,6 +1714,20 @@ class AutoSignEngine:
                 core.log(f'[自动签到] 延迟签到执行异常：{exc}')
         return nearest
 
+    def _next_ykt_delay(self, now: float) -> float | None:
+        """返回最近一个雨课堂延迟签到的剩余等待秒数（无则返回 None）。"""
+        nearest: float | None = None
+        with self.lock:
+            for tr in self._ykt_track.values():
+                if tr.get('done'):
+                    continue
+                due = float(tr.get('due_at') or 0.0)
+                if due > 0.0:
+                    rem = max(0.0, due - now)
+                    if nearest is None or rem < nearest:
+                        nearest = rem
+        return nearest
+
     def _poll_loop(self) -> None:
         # 启动后稍等 5 秒，等登录态/IM 连接预热
         self._wake.wait(timeout=5.0)
@@ -1571,9 +1743,18 @@ class AutoSignEngine:
             # 断网或深夜后台休眠：暂停外网轮询，把射频和 CPU 唤醒压到最低
             offline = (self._is_online is not None and not self._is_online())
             sleeping = self.is_sleeping(cfg)
+            if not sleeping and self._get_jw is not None and (now - self._last_jw_remind) >= JW_REMIND_CHECK_SEC:
+                try:
+                    self.check_jw_reminders_once(now)
+                except Exception as exc:                 # noqa: BLE001
+                    core.log(f'[教务提醒] 检查异常：{exc}')
             if offline or sleeping:
                 self._wake.wait(timeout=60.0)
                 continue
+
+            acfg = cfg.get('autoSign') or {}
+            smart_on = True if acfg.get('scheduleSmartPoll') is None else bool(acfg.get('scheduleSmartPoll'))
+            sched = self._jw_context(now) if self._get_jw is not None else {'hasSchedule': False, 'inWindow': False}
 
             cx_interval = self._effective_cx_interval(cfg)
             # 先处理已到点的按课程延迟签到
@@ -1591,7 +1772,19 @@ class AutoSignEngine:
                     self.poll_ykt_once()
                 except Exception as exc:                 # noqa: BLE001
                     core.log(f'[自动签到] 雨课堂轮询异常：{exc}')
-                self._next_ykt_poll = self._clock() + self._jitter(YKT_POLL_BASE)
+                t_after = self._clock()
+                ykt_base = YKT_POLL_BASE
+                if smart_on and sched.get('hasSchedule'):
+                    ykt_base = YKT_POLL_ACTIVE if sched.get('inWindow') else YKT_POLL_IDLE
+                self._next_ykt_poll = t_after + self._jitter(ykt_base)
+                if smart_on and sched.get('hasSchedule') and not sched.get('inWindow') and sched.get('nextWindowSec'):
+                    self._next_ykt_poll = min(
+                        self._next_ykt_poll,
+                        t_after + max(5.0, float(sched['nextWindowSec'])),
+                    )
+                ykt_rem = self._next_ykt_delay(t_after)
+                if ykt_rem is not None:
+                    self._next_ykt_poll = min(self._next_ykt_poll, t_after + max(1.0, ykt_rem))
 
             if ai_on and now >= self._next_q_poll:
                 qres = {}
@@ -1632,6 +1825,12 @@ class AutoSignEngine:
         cfg = self._cfg()
         im_ok = self._im_connected()
         sleeping = self.is_sleeping(cfg)
+        sched = self._jw_context() if (self._get_jw is not None and not self._last_sched_ctx) else dict(self._last_sched_ctx or {})
+        acfg = cfg.get('autoSign') or {}
+        smart_on = True if acfg.get('scheduleSmartPoll') is None else bool(acfg.get('scheduleSmartPoll'))
+        class_rem = True if acfg.get('classRemind') is None else bool(acfg.get('classRemind'))
+        exam_rem = True if acfg.get('examRemind') is None else bool(acfg.get('examRemind'))
+        reminders_active = bool((class_rem or exam_rem) and self._has_jw_cache())
         with self.lock:
             events = list(reversed(self._events))
             stats = dict(self._stats)
@@ -1641,8 +1840,12 @@ class AutoSignEngine:
             'running': running,
             'cxAutoSign': self._cx_enabled(cfg),
             'yktAutoSign': self._ykt_enabled(cfg),
+            'remindersActive': reminders_active,
             'nightSleep': self._night_sleep_enabled(cfg),
             'sleeping': sleeping,
+            'scheduleSmartPoll': smart_on,
+            'scheduleMode': sched.get('mode') or 'unknown',
+            'scheduleLabel': sched.get('label') if smart_on else '',
             'pollIntervalSec': self._poll_interval(cfg),
             'effectiveCxPollSec': int(self._effective_cx_interval(cfg)),
             'imConnected': im_ok,

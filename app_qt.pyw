@@ -130,7 +130,16 @@ class MainWindow(QMainWindow):
         if not timer:
             return
         sleeping = bool((st or {}).get('sleeping'))
-        enabled = bool((st or {}).get('enabled')) if st is not None else True
+        if st is None:
+            enabled = True
+        else:
+            enabled = bool(
+                st.get('running') and (
+                    st.get('cxAutoSign')
+                    or st.get('yktAutoSign')
+                    or st.get('remindersActive')
+                )
+            )
         if sleeping or not enabled:
             want = 30000
         elif self.isMinimized():
@@ -140,6 +149,32 @@ class MainWindow(QMainWindow):
         if timer.interval() != want:
             timer.setInterval(want)
 
+    @staticmethod
+    def _tray_event_meta(ev: dict) -> tuple[str, QSystemTrayIcon.MessageIcon, int]:
+        status = str(ev.get('status') or '')
+        if status == 'need_action':
+            return '需要手动处理签到', QSystemTrayIcon.Warning, 7000
+        if status == 'notice':
+            tr = str(ev.get('trigger') or '')
+            nm = str(ev.get('name') or '')
+            dt = str(ev.get('detail') or '')
+            if '课表' in tr:
+                title = '上课提醒'
+            elif '考试' in tr:
+                title = '考前提醒'
+            elif '测试' in tr:
+                title = '通知测试'
+            elif '按课程' in tr or '手动签到' in dt or '仅提醒' in dt:
+                title = '手动签到提醒'
+            elif 'AI' in tr or '新题' in nm or '新题' in dt or '主观题' in dt or '作答' in dt:
+                title = '随堂题提醒'
+            else:
+                title = '课堂提醒'
+            return title, QSystemTrayIcon.Information, 6000
+        if status == 'answered':
+            return 'AI 已自动作答', QSystemTrayIcon.Information, 4500
+        return '已自动签到', QSystemTrayIcon.Information, 4500
+
     def _poll_autosign_notify(self) -> None:
         if not self._tray:
             return
@@ -147,10 +182,16 @@ class MainWindow(QMainWindow):
             st = sv.AUTOSIGN.status_payload() or {}
         except Exception:                      # noqa: BLE001
             return
-        if st.get('sleeping'):
+        running = bool(st.get('running'))
+        active = bool(running and (st.get('cxAutoSign') or st.get('yktAutoSign')))
+        reminders = bool(running and st.get('remindersActive'))
+        sched = str(st.get('scheduleLabel') or '').strip()
+        if st.get('sleeping') and (active or reminders):
             tip = 'HFUTone · 签到守护（夜间休眠）'
-        elif st.get('enabled'):
-            tip = 'HFUTone · 签到守护运行中'
+        elif active:
+            tip = f'HFUTone · 签到守护（{sched}）' if sched else 'HFUTone · 签到守护运行中'
+        elif reminders:
+            tip = 'HFUTone · 课表与考前提醒中'
         else:
             tip = 'HFUTone'
         if self._tray.toolTip() != tip:
@@ -163,29 +204,17 @@ class MainWindow(QMainWindow):
         if not fresh:
             return
         self._last_ev_id = max(int(e.get('id') or 0) for e in fresh)
-        # 仅在有新事件时提示最新一条，避免短时间连弹刷屏
-        top = fresh[0]
-        status = str(top.get('status') or '')
+        # 仅在有新事件时按重要程度挑一条提示，避免短时间连弹刷屏或被 info 掩盖
+        prio = {'need_action': 4, 'notice': 3, 'signed': 2, 'answered': 1}
+        alert_evs = [e for e in fresh if str(e.get('status') or '') in prio]
+        if not alert_evs:
+            return
+        top = max(alert_evs, key=lambda e: (prio.get(str(e.get('status') or ''), 0), int(e.get('id') or 0)))
+        title, icon, ms = self._tray_event_meta(top)
         name = str(top.get('name') or '签到')
         detail = str(top.get('detail') or '')
-        if status == 'need_action':
-            self._tray.showMessage(
-                '需要手动处理签到',
-                f'{name}：{detail}' if detail else name,
-                QSystemTrayIcon.Warning, 6000,
-            )
-        elif status == 'notice':
-            self._tray.showMessage(
-                '雨课堂新题提醒',
-                f'{name}：{detail}' if detail else name,
-                QSystemTrayIcon.Information, 6000,
-            )
-        elif status == 'signed':
-            self._tray.showMessage(
-                '已自动签到',
-                f'{name}（{detail}）' if detail else name,
-                QSystemTrayIcon.Information, 4500,
-            )
+        body = f'{name}：{detail}' if detail else name
+        self._tray.showMessage(title, body, icon, ms)
 
     @staticmethod
     def _log(msg: str) -> None:

@@ -894,6 +894,28 @@ button.pager-dot.active { width: 28px; background: var(--accent); }
 
 .empty-deck p { margin: 0; font-size: 12.5px; line-height: 1.7; }
 
+.empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 16px;
+}
+.empty-actions button {
+  padding: 7px 14px;
+  font-size: 12.5px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  color: var(--body-strong);
+  cursor: pointer;
+}
+.empty-actions button.btn-accent {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
 /* 骨架卡不经过 updateDeck()，显式居中，避免加载时跑到舞台右下角 */
 .course-card.card-skeleton {
   --x: 0%;
