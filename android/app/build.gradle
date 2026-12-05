@@ -24,8 +24,8 @@ android {
         // 每次发版都要动这两个数：同版本号的两个包装在手机上完全看不出来，
         // 装没装新包就成了猜谜（2026-11-24 实际踩过：APK 里代码是新的，
         // 手机上那份是旧的，版本号一样，分不清）。
-        versionCode 45
-        versionName '2.2.3'
+        versionCode 47
+        versionName '2.2.5'
         ndk {
             // 雷电是 x86_64；真机是 arm64；传 -Pabi=arm64 可打纯真机瘦身包
             if (project.hasProperty('abi') && project.property('abi') == 'arm64') {
@@ -78,9 +78,11 @@ android {
     }
 }
 
-/** 把桌面版 web/ 复制成 assets/web/ */
-tasks.register('copyWebAssets', Copy) {
-    from rootProject.file('../web')
+/** 把桌面版 web/ 同步成 assets/web/（Sync 避免残留临时目录被反复打包进 APK） */
+tasks.register('copyWebAssets', Sync) {
+    from(rootProject.file('../web')) {
+        exclude '__pycache__/**', 'tmp*/**', '.tmp-*'
+    }
     into new File(webOut, 'webassets/web')
 }
 

@@ -11,6 +11,7 @@ import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -19,20 +20,35 @@ import android.os.PowerManager;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Log;
-import android.widget.Toast;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
-import android.webkit.WebSettings;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
+import android.webkit.WebBackForwardList;
 import android.webkit.WebChromeClient;
+import android.webkit.WebHistoryItem;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.OutputStream;
+import java.lang.ref.WeakReference;
+import java.nio.charset.StandardCharsets;
 
 /**
  * 原生外壳。
@@ -47,6 +63,16 @@ import java.io.OutputStream;
 public class MainActivity extends Activity {
     private static final String TAG = "HFUTone";
     private WebView web;
+    private View splashView;
+    private volatile boolean pageLoaded = false;
+    private volatile boolean clearHistoryOnLoad = true;
+    private volatile String loadedBootUrl = "";
+    private volatile boolean booting = false;
+
+    private static boolean isLocalAppUrl(String url) {
+        return url != null
+                && (url.startsWith("http://127.0.0.1") || url.startsWith("http://localhost"));
+    }
 
     /** 二维码/人脸弹层「选图片」的回调：WebView 不会自己拉文件选择器，得在这儿接住。 */
     private ValueCallback<Uri[]> filePathCallback;
@@ -198,7 +224,7 @@ public class MainActivity extends Activity {
             } else {
                 KeepAliveService.pollNow();
             }
-            if (web != null) {
+            if (web != null && pageLoaded) {
                 web.evaluateJavascript(
                         "window.HFUTRefreshPerms && window.HFUTRefreshPerms()", null);
             }
@@ -232,13 +258,12 @@ public class MainActivity extends Activity {
         web = new WebView(this);
         // 防止 Android 15 / 国产 ROM 全面屏下 WebView 顶进状态栏把顶栏文字裁掉一半；
         // 同时将状态栏设为与奶油纸面一致的 #F7F4ED 浅底深字，视觉浑然一体。
-        web.setFitsSystemWindows(true);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             getWindow().setStatusBarColor(Color.parseColor("#F7F4ED"));
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 int flags = getWindow().getDecorView().getSystemUiVisibility();
                 getWindow().getDecorView().setSystemUiVisibility(
-                        flags | android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+                        flags | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
             }
         }
         WebSettings s = web.getSettings();
@@ -317,6 +342,13 @@ public class MainActivity extends Activity {
              */
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                if (isLocalAppUrl(url)) {
+                    return false;
+                }
+                if (url != null && url.startsWith("hfutone://retry-boot")) {
+                    startBootThread();
+                    return true;
+                }
                 // 设置页的「关闭电池优化」走这个内部 scheme，不经过系统浏览器
                 if (url != null && url.startsWith("hfutone://battery")) {
                     openBatterySettings();
@@ -360,9 +392,55 @@ public class MainActivity extends Activity {
                 }
                 return false;
             }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                if (isLocalAppUrl(url)) {
+                    pageLoaded = true;
+                    hideLoadingSplash();
+                    if (clearHistoryOnLoad) {
+                        clearHistoryOnLoad = false;
+                        view.clearHistory();
+                    }
+                    view.evaluateJavascript(
+                            "window.HFUTRefreshPerms && window.HFUTRefreshPerms()", null);
+                }
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
+                super.onReceivedError(view, req, err);
+                if (req == null || !req.isForMainFrame()) { return; }
+                pageLoaded = false;
+                String desc = err != null && err.getDescription() != null
+                        ? String.valueOf(err.getDescription())
+                        : "页面加载失败";
+                showBootErrorPage("本地页面连接失败", desc + "\nURL: " + req.getUrl());
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                pageLoaded = false;
+                Log.e(TAG, "WebView 渲染进程退出，重建或提示重试");
+                showBootErrorPage("渲染进程意外退出", "系统内存紧张导致网页渲染进程被回收，请点击下方按钮重新加载。");
+                return true;
+            }
         });
-        web.addJavascriptInterface(new NativeBridge(), "HFUTAndroid");
-        setContentView(web);
+        web.addJavascriptInterface(new NativeBridge(this), "HFUTAndroid");
+        // 原生启动遮罩叠加在 WebView 上，避免向 WebView 历史栈写入 about:blank（否则按返回键会退回启动提示页）
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.parseColor("#F7F4ED"));
+        root.setFitsSystemWindows(true);
+        root.addView(web, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        splashView = buildSplashView();
+        root.addView(splashView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        setContentView(root);
+
+        // 先显示暖纸面启动页，避免 Python 启动或首次解压期间白屏无反馈
+        showLoadingSplash();
 
         // 电池白名单提示放在首屏之后：web 已就绪，postDelayed 才有意义
         ensureBatteryWhitelist();
@@ -381,30 +459,135 @@ public class MainActivity extends Activity {
             startService(svc);
         }
 
+        startBootThread();
+    }
+
+    private View buildSplashView() {
+        float density = getResources().getDisplayMetrics().density;
+        int pad = Math.round(24 * density);
+        int gap = Math.round(10 * density);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER);
+        box.setBackgroundColor(Color.parseColor("#F7F4ED"));
+        box.setPadding(pad, pad, pad, pad);
+        box.setClickable(true);
+        box.setFocusable(true);
+
+        TextView title = new TextView(this);
+        title.setText("HFUTone");
+        title.setTextColor(Color.parseColor("#1C1C1C"));
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER);
+        box.addView(title);
+
+        TextView sub = new TextView(this);
+        sub.setText("正在启动本地服务与界面…");
+        sub.setTextColor(Color.parseColor("#8A8578"));
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        sub.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = gap;
+        box.addView(sub, subLp);
+        return box;
+    }
+
+    private void showLoadingSplash() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (splashView != null) {
+                    splashView.setVisibility(View.VISIBLE);
+                }
+            }
+        });
+    }
+
+    private void hideLoadingSplash() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (splashView != null) {
+                    splashView.setVisibility(View.GONE);
+                }
+            }
+        });
+    }
+
+    private void loadLocalApp(final String url) {
+        if (web == null || url == null || url.isEmpty()) { return; }
+        pageLoaded = false;
+        loadedBootUrl = url;
+        web.loadUrl(url);
+    }
+
+    private void showBootErrorPage(final String heading, final String detail) {
+        if (web == null || isFinishing()) { return; }
+        final String safeH = String.valueOf(heading).replace("&", "&amp;").replace("<", "&lt;");
+        final String safeD = String.valueOf(detail).replace("&", "&amp;").replace("<", "&lt;");
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (web == null || isFinishing()) { return; }
+                pageLoaded = false;
+                clearHistoryOnLoad = true;
+                hideLoadingSplash();
+                String html = "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+                        + "<body style='margin:0;padding:24px;background:#F7F4ED;color:#1C1C1C;font-family:sans-serif'>"
+                        + "<h3 style='margin:0 0 12px;color:#B23C3C'>" + safeH + "</h3>"
+                        + "<a href='hfutone://retry-boot' style='display:inline-block;padding:10px 18px;background:#1C1C1C;"
+                        + "color:#FCFBF8;border-radius:8px;text-decoration:none;font-size:14px;margin-bottom:14px'>重新加载</a>"
+                        + "<pre style='white-space:pre-wrap;word-break:break-word;background:#EFECE4;padding:12px;"
+                        + "border-radius:8px;font-size:11.5px;line-height:1.5;color:#3D3D3A'>" + safeD + "</pre></body>";
+                web.loadDataWithBaseURL("hfutone://boot-error/", html, "text/html", "utf-8", null);
+            }
+        });
+    }
+
+    private void appendBootCrashLog(Throwable t) {
+        try {
+            File dir = getExternalFilesDir(null);
+            if (dir == null) { dir = getFilesDir(); }
+            if (dir != null) {
+                File f = new File(dir, "crash.log");
+                String msg = "=== BootError " + System.currentTimeMillis() + "\n"
+                        + Log.getStackTraceString(t) + "\n";
+                try (FileOutputStream out = new FileOutputStream(f, true)) {
+                    out.write(msg.getBytes(StandardCharsets.UTF_8));
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void startBootThread() {
+        if (booting) { return; }
+        booting = true;
+        clearHistoryOnLoad = true;
+        showLoadingSplash();
         new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
                     Boot.ensure(MainActivity.this);
                     final String url = Boot.url();
+                    if (url == null || url.isEmpty()) {
+                        throw new IllegalStateException("本地服务端口为空");
+                    }
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
-                            web.loadUrl(url);
+                            loadLocalApp(url);
                         }
                     });
                 } catch (Throwable t) {
                     Log.e(TAG, "启动失败", t);
-                    final String msg = String.valueOf(t);
-                    runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            web.loadData("<meta name=viewport content='width=device-width'>"
-                                    + "<h3>启动失败</h3><pre style='white-space:pre-wrap'>"
-                                    + msg.replace("&", "&amp;").replace("<", "&lt;")
-                                    + "</pre>", "text/html", "utf-8");
-                        }
-                    });
+                    appendBootCrashLog(t);
+                    showBootErrorPage("启动失败", Log.getStackTraceString(t));
+                } finally {
+                    booting = false;
                 }
             }
         }, "hfutone-boot").start();
@@ -500,27 +683,42 @@ public class MainActivity extends Activity {
         KeepAliveService.postLifecycle(Boolean.TRUE, null);
         KeepAliveService.pollNow();
         if (web != null) {
-            web.evaluateJavascript(
-                    "window.HFUTRefreshPerms && window.HFUTRefreshPerms()", null);
+            if (pageLoaded) {
+                web.evaluateJavascript(
+                        "window.HFUTRefreshPerms && window.HFUTRefreshPerms()", null);
+            } else if (!booting) {
+                String u = Boot.url();
+                if (!u.isEmpty() && loadedBootUrl.isEmpty()) {
+                    loadLocalApp(u);
+                }
+            }
         }
     }
 
     /** 只读权限自检与即时唤醒桥：仅向本地页面暴露系统权限布尔值，不收外部输入。 */
-    private final class NativeBridge {
+    public static final class NativeBridge {
+        private final WeakReference<MainActivity> actRef;
+
+        NativeBridge(MainActivity act) {
+            this.actRef = new WeakReference<>(act);
+        }
+
         @JavascriptInterface
         public String getPermissionState() {
             JSONObject o = new JSONObject();
+            MainActivity act = actRef.get();
+            if (act == null) { return o.toString(); }
             try {
                 boolean notifyOn = true;
                 boolean postOk = true;
                 boolean evHigh = true;
                 boolean stVis = true;
-                NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                NotificationManager nm = (NotificationManager) act.getSystemService(NOTIFICATION_SERVICE);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && nm != null) {
                     notifyOn = nm.areNotificationsEnabled();
                 }
                 if (Build.VERSION.SDK_INT >= 33) {
-                    postOk = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    postOk = act.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                             == PackageManager.PERMISSION_GRANTED;
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
@@ -533,11 +731,11 @@ public class MainActivity extends Activity {
                         stVis = st.getImportance() >= NotificationManager.IMPORTANCE_LOW;
                     }
                 }
-                boolean overlayOk = OverlayAlert.canShow(MainActivity.this);
+                boolean overlayOk = OverlayAlert.canShow(act);
                 boolean batteryOk = true;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-                    batteryOk = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+                    PowerManager pm = (PowerManager) act.getSystemService(POWER_SERVICE);
+                    batteryOk = pm != null && pm.isIgnoringBatteryOptimizations(act.getPackageName());
                 }
                 o.put("notificationsEnabled", notifyOn);
                 o.put("postNotificationsGranted", postOk);
@@ -563,28 +761,39 @@ public class MainActivity extends Activity {
         KeepAliveService.postLifecycle(Boolean.FALSE, null);
     }
 
+    private boolean canGoBackToLocalPage(WebView view) {
+        if (view == null || !view.canGoBack()) { return false; }
+        WebBackForwardList list = view.copyBackForwardList();
+        if (list == null) { return false; }
+        int prevIdx = list.getCurrentIndex() - 1;
+        if (prevIdx < 0) { return false; }
+        WebHistoryItem prev = list.getItemAtIndex(prevIdx);
+        return prev != null && isLocalAppUrl(prev.getUrl());
+    }
+
     @Override
     public void onBackPressed() {
-        if (web != null) {
-            web.evaluateJavascript(
-                    "(function(){try{return window.HFUTBack?!!window.HFUTBack():false;}catch(e){return false;}})()",
-                    new ValueCallback<String>() {
-                        @Override
-                        public void onReceiveValue(String value) {
-                            if ("true".equals(value)) {
-                                return;
-                            }
-                            if (web != null && web.canGoBack()) {
-                                web.goBack();
-                                return;
-                            }
-                            // 已在主界面：退到后台保活，不直接销毁页面
-                            moveTaskToBack(true);
-                        }
-                    });
+        if (web == null || !pageLoaded
+                || (splashView != null && splashView.getVisibility() == View.VISIBLE)) {
+            moveTaskToBack(true);
             return;
         }
-        super.onBackPressed();
+        web.evaluateJavascript(
+                "(function(){try{return window.HFUTBack?!!window.HFUTBack():false;}catch(e){return false;}})()",
+                new ValueCallback<String>() {
+                    @Override
+                    public void onReceiveValue(String value) {
+                        if ("true".equals(value)) {
+                            return;
+                        }
+                        if (canGoBackToLocalPage(web)) {
+                            web.goBack();
+                            return;
+                        }
+                        // 已在主界面：退到后台保活，不直接销毁页面
+                        moveTaskToBack(true);
+                    }
+                });
     }
 
     @Override

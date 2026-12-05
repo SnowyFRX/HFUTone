@@ -31,9 +31,26 @@
     return track.querySelector('button.is-on, button.is-active, button.on, button[aria-selected="true"]');
   }
 
+  function hasClass(el, cls) {
+    if (!el) { return false; }
+    if (el.classList && el.classList.contains && el.classList.contains(cls)) { return true; }
+    return typeof el.className === 'string' && (' ' + el.className + ' ').indexOf(' ' + cls + ' ') >= 0;
+  }
+
+  function findPill(track) {
+    var kids = track && track.children;
+    if (!kids) { return null; }
+    for (var i = 0; i < kids.length; i++) {
+      if (hasClass(kids[i], 'mo-pill')) {
+        return kids[i];
+      }
+    }
+    return null;
+  }
+
   function syncTrack(track, instant) {
     if (!track) { return; }
-    var pill = track.querySelector(':scope > .mo-pill');
+    var pill = findPill(track);
     if (!pill) { return; }
     var active = findActiveBtn(track);
     if (!active || active.offsetWidth <= 0 || active.offsetHeight <= 0) {
@@ -86,7 +103,15 @@
         syncTrack(track, true);
 
         if (typeof MutationObserver !== 'undefined') {
-          var mo = new MutationObserver(function () { syncTrack(track, false); });
+          var mo = new MutationObserver(function (muts) {
+            var relevant = muts.some(function (m) {
+              var tgt = m.target;
+              if (!tgt || tgt === track) { return false; }
+              if (tgt.classList && tgt.classList.contains('mo-pill')) { return false; }
+              return true;
+            });
+            if (relevant) { syncTrack(track, false); }
+          });
           mo.observe(track, {
             subtree: true,
             attributes: true,

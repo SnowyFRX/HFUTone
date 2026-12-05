@@ -277,17 +277,40 @@ public class KeepAliveService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            // API 34 起三参版本要求类型与 manifest 里的 foregroundServiceType 一致
-            startForeground(NOTIFY_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-        } else {
-            startForeground(NOTIFY_ID, buildNotification());
+        Notification fg = null;
+        try {
+            fg = buildNotification();
+        } catch (Throwable t) {
+            Log.w(TAG, "构建常驻通知失败，使用兜底通知：" + t);
+            fg = buildMinimalNotification();
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                // API 34 起三参版本要求类型与 manifest 里的 foregroundServiceType 一致
+                startForeground(NOTIFY_ID, fg, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            } else {
+                startForeground(NOTIFY_ID, fg);
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "startForeground 异常：" + t);
         }
 
         ensurePython();
         scheduleTick();
         // 被系统杀掉后自动重建，保证上课期间不静默退出
         return START_STICKY;
+    }
+
+    private Notification buildMinimalNotification() {
+        Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(this, CHANNEL)
+                : new Notification.Builder(this);
+        //noinspection deprecation
+        return b.setSmallIcon(android.R.drawable.stat_notify_sync)
+                .setContentTitle(title)
+                .setContentText(detail)
+                .setOngoing(true)
+                .build();
     }
 
     /** 胶囊本体。折叠态高度固定，四个元素必须都在一行内。 */
@@ -320,8 +343,7 @@ public class KeepAliveService extends Service {
                 // 归类成「服务」类，别让系统把它塞进「其他通知」
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
-                .setPriority(Notification.PRIORITY_LOW)
-                .setStyle(new Notification.BigTextStyle().bigText(detail));
+                .setPriority(Notification.PRIORITY_LOW);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         }
@@ -339,6 +361,7 @@ public class KeepAliveService extends Service {
         } catch (Throwable t) {
             // 个别 ROM 拦自定义布局，退回系统默认样式，别让服务起不来
             Log.w(TAG, "胶囊布局不可用，用默认通知：" + t);
+            b.setStyle(new Notification.BigTextStyle().bigText(detail));
         }
         return b.build();
     }
@@ -550,8 +573,7 @@ public class KeepAliveService extends Service {
                 .setCategory(cat)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setWhen(System.currentTimeMillis())
-                .setShowWhen(true)
-                .setStyle(new Notification.BigTextStyle().bigText(who));
+                .setShowWhen(true);
         if (overlayShown) {
             //noinspection deprecation
             b.setPriority(Notification.PRIORITY_LOW);
@@ -583,6 +605,7 @@ public class KeepAliveService extends Service {
             b.setCustomBigContentView(v);
         } catch (Throwable t) {
             Log.w(TAG, "横幅布局不可用，用默认样式：" + t);
+            b.setStyle(new Notification.BigTextStyle().bigText(who));
         }
 
         try {

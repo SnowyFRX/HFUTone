@@ -1,6 +1,6 @@
 {
-  "version": "2.2.3",
-  "code": 45,
-  "notes": "外校免工大账号与教务即可直接畅用学习通/雨课堂/AI随堂题；安卓常驻胶囊+队列化上滑悬浮窗+系统横幅+权限自检+一键测试全面升级；教务课表智能调频、课前教室与考前提醒及首页今日课表；前端弹性物理动效与设置配置一键备份迁移",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.2.3"
+  "version": "2.2.5",
+  "code": 47,
+  "notes": "修复安卓端启动白屏与主界面按返回键卡在启动提示页的问题（改用原生启动遮罩并清空非本地历史栈）、强化前台保活与更新器防 404 回退、外校免工大账号与教务直达、全链路通知升级",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.2.5"
 }
