@@ -231,29 +231,24 @@ def check(web_dir: Path, force: bool = False) -> dict:
     seen: list[tuple[str, dict]] = []
     cur_t = ver_tuple(cur['version'])
 
-    # 第一路 jsdelivr@latest 先查：正常情况 200ms 内返回；若已经比本地新直接短路，
-    # 否则把剩余两路（jsdelivr-main + atom）并发查完，避免串行卡满 8 秒超时。
-    first_name, first_url = SOURCES[0]
-    try:
-        got0 = _fetch(first_name, first_url)
-    except Exception as exc:                               # noqa: BLE001
-        got0 = None
-        errors.append(f'{first_name}:{str(exc)[:40]}')
-    if got0:
-        seen.append((first_name, got0))
-    elif not errors:
-        errors.append(f'{first_name}:无数据')
+    # 必须并发查完 @main / @latest / atom，避免仅 @main 领先（如已合入代码但尚未发版）
+    # 时误报未发布的版本；再按版本号从高到低筛选，对「仅来自 @main」的高版本先探测
+    # 对应 Release 附件是否存在，若返回 404 则自动回退到已发布的次高版本。
+    def _probe(item: tuple[str, str]):
+        nm, u = item
+        try:
+            g = _fetch(nm, u)
+            return nm, g, '' if g else f'{nm}:无数据'
+        except Exception as exc:                           # noqa: BLE001
+            return nm, None, f'{nm}:{str(exc)[:40]}'
 
-    need_rest = not (got0 and ver_tuple(got0['version']) > cur_t)
-    if need_rest and len(SOURCES) > 1:
-        def _probe(item: tuple[str, str]):
-            nm, u = item
-            try:
-                g = _fetch(nm, u)
-                return nm, g, '' if g else f'{nm}:无数据'
-            except Exception as exc:                       # noqa: BLE001
-                return nm, None, f'{nm}:{str(exc)[:40]}'
-
+    # 先查第一路（保证请求顺序确定性，约 100ms），再并发查其余两路
+    nm0, g0, err0 = _probe(SOURCES[0])
+    if g0:
+        seen.append((nm0, g0))
+    elif err0:
+        errors.append(err0)
+    if len(SOURCES) > 1:
         with ThreadPoolExecutor(max_workers=len(SOURCES) - 1) as pool:
             for nm, g, err in pool.map(_probe, SOURCES[1:]):
                 if g:
@@ -265,9 +260,39 @@ def check(web_dir: Path, force: bool = False) -> dict:
         return {'ok': False, 'current': cur['version'], 'error': '检查失败',
                 'detail': '; '.join(errors)[:200]}
 
-    # 取最高版本而不是「第一路成功的」：jsDelivr 的 @main 有 12 小时缓存，
-    # 发版后一段时间它还返回旧版本，直接信它就会误报「已是最新」。
-    name, got = max(seen, key=lambda x: ver_tuple(x[1]['version']))
+    # 汇总每个版本号对应的来源（@latest / atom 说明确实已发 tag/release）
+    by_ver: dict[tuple, tuple[set[str], str, dict]] = {}
+    for nm, g in seen:
+        vt = ver_tuple(g['version'])
+        if vt not in by_ver:
+            by_ver[vt] = (set(), nm, g)
+        srcs, first_nm, first_g = by_ver[vt]
+        srcs.add(nm)
+        # 优先选带 notes/release 完整信息的 JSON 源描述
+        if first_nm == 'atom' and nm != 'atom':
+            by_ver[vt] = (srcs, nm, g)
+
+    sorted_cands = sorted(by_ver.items(), key=lambda kv: kv[0], reverse=True)
+    name, got = sorted_cands[0][1][1], sorted_cands[0][1][2]
+    for vt, (srcs, cand_name, cand_got) in sorted_cands:
+        if vt <= cur_t:
+            name, got = cand_name, cand_got
+            break
+        # @latest 或 atom 已收录，直接采纳；仅来自 @main 时先轻量探测该版本附件是否已发布
+        if 'jsdelivr' in srcs or 'atom' in srcs:
+            name, got = cand_name, cand_got
+            break
+        avail = _probe_release_asset(cand_got['version'], plat)
+        if avail is False:
+            core.log(f'[更新] 跳过尚未发布安装包的分支版本 v{cand_got["version"]}')
+            continue
+        name, got = cand_name, cand_got
+        break
+    else:
+        # 全部高版本均尚未发布安装包：回落至当前版本，不误报可下载新版
+        name = sorted_cands[-1][1][1]
+        got = {'version': cur['version'], 'release': f'{REPO}/releases', 'notes': ''}
+
     remote_t = ver_tuple(got['version'])
     # 远端比本地旧：cdn 缓存滞后就会这样。latest 一律回落到本地版本，
     # 免得接口对外报一个比已装版本还低的「最新版」。
@@ -488,6 +513,74 @@ def _stream_curl(url: str, part: Path, mirror: str) -> tuple[bool, str]:
     return True, ''
 
 
+def _probe_asset_mirror(url: str) -> bool | None:
+    """用 urllib 发极轻 Range 请求检查镜像附件状态：PK 头->True，404->False，其他->None。"""
+    headers = {
+        'User-Agent': 'HFUTone-Updater/1.0',
+        'Accept': 'application/octet-stream, */*',
+        'Range': 'bytes=0-3',
+    }
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=4.0) as resp:
+            code = int(getattr(resp, 'status', 200) or 200)
+            if code == 404:
+                return False
+            if code in (200, 206):
+                head = resp.read(4)
+                return True if head.startswith(_ZIP_MAGIC) else None
+            return None
+    except urllib.error.HTTPError as exc:
+        return False if exc.code == 404 else None
+    except Exception:                                      # noqa: BLE001
+        return None
+
+
+def _probe_release_asset(ver: str, plat: str) -> bool | None:
+    """轻量探测某版本目标平台的 Release 附件是否已发布：
+    True=确定存在；False=确定尚未发布(404)；None=网络异常无法判定（不误拦截）。
+    """
+    v = str(ver or '').strip().lstrip('vV')
+    if not v or not _VER_RE.match(v):
+        return False
+    raw = f'{REPO}/releases/download/v{v}/{asset_name(v, plat)}'
+    mirrors = [u for _, u in download_candidates(v, plat)[:2]]
+
+    def _check_raw() -> bool | None:
+        try:
+            r = core.request('GET', raw, timeout=4, tag='update', follow=False,
+                             extra_headers={'Range': 'bytes=0-3'})
+            if r.status in (301, 302, 303, 307, 308):
+                return True
+            if r.status == 404:
+                return False
+            if r.status in (200, 206) and str(r.body or '').startswith('PK'):
+                return True
+            return None
+        except Exception:                                  # noqa: BLE001
+            return None
+
+    tasks = [_check_raw] + [lambda u=u: _probe_asset_mirror(u) for u in mirrors]
+    seen_404 = False
+    pool = ThreadPoolExecutor(max_workers=len(tasks))
+    futs = [pool.submit(fn) for fn in tasks]
+    try:
+        for fut in as_completed(futs, timeout=4.5):
+            try:
+                res = fut.result()
+            except Exception:                              # noqa: BLE001
+                res = None
+            if res is True:
+                return True
+            if res is False:
+                seen_404 = True
+    except TimeoutError:
+        pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return False if seen_404 else None
+
+
 def _probe_mirror(item: tuple[str, str]) -> tuple[str, float, str]:
     """拉前 128KB 测速，返回 (镜像名, 字节/秒, 错误)。"""
     mirror, url = item
@@ -510,6 +603,8 @@ def _probe_mirror(item: tuple[str, str]) -> tuple[str, float, str]:
             if not head.startswith(_ZIP_MAGIC):
                 return mirror, 0.0, '非安装包'
             return mirror, len(head) / dt, ''
+    except urllib.error.HTTPError as exc:
+        return mirror, 0.0, f'HTTP {exc.code}'
     except Exception as exc:                           # noqa: BLE001
         return mirror, 0.0, str(exc)[:60]
 
@@ -577,6 +672,7 @@ def _download_worker(ver: str, plat: str, dest: Path) -> None:
         except OSError:
             pass
     last_err = '所有下载源均不可用'
+    not_found_hits = 0
     _set_dl(state='downloading', mirror='', downloaded=0, total=0,
             percent=0, speed=0, error='')
     for mirror, url in _rank_mirrors(ver, plat):
@@ -591,6 +687,8 @@ def _download_worker(ver: str, plat: str, dest: Path) -> None:
                 percent=0, speed=0, error='')
         try:
             ok, err = _stream_urllib(url, part, mirror, resume)
+        except urllib.error.HTTPError as exc:
+            ok, err = False, f'HTTP {exc.code}'
         except urllib.error.URLError as exc:
             if 'unknown url type: https' in str(exc):
                 ok, err = _stream_curl(url, part, mirror)
@@ -620,8 +718,16 @@ def _download_worker(ver: str, plat: str, dest: Path) -> None:
             except OSError as exc:
                 last_err = f'保存安装包失败：{exc}'
                 break
+        if '404' in str(err or '') or 'Not Found' in str(err or ''):
+            not_found_hits += 1
         last_err = f'{mirror}: {err}'
         core.log(f'[更新] 下载源 {mirror} 失败：{err}')
+        if resume == 0 and (
+            (mirror == 'github' and not_found_hits >= 1)
+            or not_found_hits >= 2
+        ):
+            last_err = f'v{ver} 的 {dest.name} 尚未发布到 GitHub Release（404），请稍后再试或点左下角前往发布页查看'
+            break
         # 保留 .part：下一个镜像用 Range 续传，不从头再来
 
     _set_dl(state='error', speed=0, error=last_err)

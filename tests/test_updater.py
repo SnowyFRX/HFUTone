@@ -237,6 +237,34 @@ check(opened.get('ok') is True
       and opened.get('scheme') == f'hfutone://install-apk?file=HFUTone-{NEXT}.apk',
       '安卓 open_downloaded 返回安装 scheme')
 
+print('--- 7. @main 领先于已发布 Release 且附件 404 时自动回退到已发布版本 ---')
+NEXT2 = bump(LOCAL, +2)
+_orig_probe_asset = updater._probe_release_asset
+
+
+def _main_ahead_req(method, url, **kw):
+    if '@main/web/version.json' in url:
+        return Resp(200, json.dumps({'version': NEXT2, 'release': f'https://x/v{NEXT2}'}))
+    if '@latest/web/version.json' in url:
+        return Resp(200, json.dumps({'version': NEXT, 'release': f'https://x/v{NEXT}'}))
+    if 'releases.atom' in url:
+        return Resp(200, f'<feed><entry><link href="https://github.com/SnowyFRX/HFUTone/releases/tag/v{NEXT}"/></entry></feed>')
+    return Resp(404, '')
+
+
+updater.core.request = _main_ahead_req
+updater._probe_release_asset = lambda ver, plat: (False if ver == NEXT2 else True)
+try:
+    fb = updater.check(WEB, force=True)
+    check(fb.get('ok') is True and fb.get('latest') == NEXT,
+          f'@main 的 {NEXT2} 尚未上传附件(404)时应回退到已发布的 {NEXT}，实际 {fb.get("latest")}')
+    updater._probe_release_asset = lambda ver, plat: True
+    ok_new = updater.check(WEB, force=True)
+    check(ok_new.get('ok') is True and ok_new.get('latest') == NEXT2,
+          f'{NEXT2} 附件已就绪时应正常提示 {NEXT2}，实际 {ok_new.get("latest")}')
+finally:
+    updater._probe_release_asset = _orig_probe_asset
+
 print()
 if fails:
     print(f'{len(fails)} 条不通过')
