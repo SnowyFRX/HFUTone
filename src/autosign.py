@@ -69,6 +69,8 @@ AI_ANSWER_PREP_SEC = 8.0
 AI_ANSWER_CACHE_PREP = 2.0
 # 题目提交失败退避：比签到短，短时限题也来得及重试
 AI_ANSWER_RETRY = (5.0, 10.0, 20.0)
+# 教务 SESSION 真实探活间隔（秒）：cached_payload.loggedIn 只看本地时间窗会假在线
+JW_PROBE_SEC = 600.0
 # 课件里的题（未发布）先让 AI 解析好；每节课最多多久拉一次课件
 PRES_REFRESH_SEC = 120.0
 AI_ANSWER_CACHE_MAX = 500
@@ -76,6 +78,25 @@ AI_ANSWER_CACHE_MAX = 500
 
 def _now_str(ts: float | None = None) -> str:
     return datetime.fromtimestamp(ts or time.time()).strftime('%H:%M:%S')
+
+
+def _event_category(status: str, trigger: str = '', name: str = '', detail: str = '') -> str:
+    """把事件分成签到记录与系统提醒，前端据此分组，别让上课/考前提醒冒充签到。"""
+    s = str(status or '')
+    if s in ('signed', 'already', 'need_action', 'failed', 'answered', 'info'):
+        return 'signin'
+    tr = str(trigger or '')
+    dt = str(detail or '')
+    nm = str(name or '')
+    if '课表' in tr or '上课' in nm:
+        return 'class'
+    if '考试' in tr or '考前' in nm:
+        return 'exam'
+    if 'AI' in tr or '新题' in nm or '新题' in dt or '主观题' in dt or '作答' in dt:
+        return 'question'
+    if '测试' in tr:
+        return 'test'
+    return 'system'
 
 
 def _resolve_notice_title(trigger: str, name: str = '', detail: str = '') -> str:
@@ -180,6 +201,7 @@ class AutoSignEngine:
         is_foreground: Callable[[], bool] | None = None,
         is_online: Callable[[], bool] | None = None,
         get_jw: Callable[[], dict] | None = None,
+        get_jw_raw: Callable[[], object] | None = None,
     ):
         self._get_settings = get_settings
         self._get_cx = get_cx
@@ -193,6 +215,7 @@ class AutoSignEngine:
         self._is_foreground = is_foreground
         self._is_online = is_online
         self._get_jw = get_jw
+        self._get_jw_raw = get_jw_raw
 
         self.lock = threading.RLock()
         self._stop = threading.Event()
@@ -230,6 +253,7 @@ class AutoSignEngine:
         self._next_cx_poll = 0.0
         self._next_ykt_poll = 0.0
         self._next_q_poll = 0.0
+        self._next_jw_probe = 0.0
         self._last_jw_remind = 0.0
         self._jw_reminded: set[str] = set()
         self._jw_reminded_day = ''
@@ -271,6 +295,10 @@ class AutoSignEngine:
             for rec in loaded[-60:]:
                 self._event_seq += 1
                 rec['id'] = self._event_seq
+                if not rec.get('category'):
+                    rec['category'] = _event_category(
+                        rec.get('status', ''), rec.get('trigger', ''),
+                        rec.get('name', ''), rec.get('detail', ''))
                 self._events.append(rec)
                 if rec.get('status') == 'signed':
                     self._stats['signed'] += 1
@@ -290,6 +318,7 @@ class AutoSignEngine:
             'detail': ev.get('detail', ''),
             'trigger': ev.get('trigger', ''),
             'refId': ev.get('refId', ''),
+            'category': ev.get('category', ''),
         }
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -549,6 +578,7 @@ class AutoSignEngine:
                 'time': _now_str(now),
                 'platform': platform,       # 'cx' | 'ykt' | 'system'
                 'status': status,           # 'signed' | 'already' | 'need_action' | 'failed' | 'info' | 'notice' | 'answered'
+                'category': _event_category(status, trigger, name, detail),
                 'name': name,
                 'detail': detail,
                 'trigger': trigger,
@@ -1594,6 +1624,34 @@ class AutoSignEngine:
             return False
         return bool((data.get('courses') or []) or (data.get('exams') or []))
 
+    # ------------------------------------------------------------ 教务会话保活
+
+    def probe_jw_session(self, force: bool = False) -> dict:
+        """真实探活教务 SESSION；失效时清会话并记录一条 notice。
+
+        前端 cached_payload.loggedIn 只看本地时间窗，会假在线；
+        这里每隔 JW_PROBE_SEC 发一次轻量请求验证服务端是否仍认这个 SESSION。
+        """
+        get_jw = getattr(self, '_get_jw_raw', None)
+        jw = get_jw() if get_jw else None
+        if jw is None or not getattr(jw, 'session_at', 0.0):
+            return {'ok': True, 'skipped': 'no_session'}
+        now = self._clock()
+        if not force and now < self._next_jw_probe:
+            return {'ok': True, 'skipped': 'throttled'}
+        self._next_jw_probe = now + JW_PROBE_SEC
+        try:
+            alive = jw.probe_alive()
+        except Exception as exc:                         # noqa: BLE001
+            core.log(f'[教务保活] 探活异常：{exc}')
+            alive = False
+        if not alive:
+            core.log('[教务保活] SESSION 已失效，已清会话并提醒重登')
+            self._record('system', 'notice', '教务登录已失效',
+                         '统一认证会话过期，教务数据无法同步；请到「工大教务」重新登录',
+                         trigger='教务保活', notify=True, ref_id='jw-session')
+        return {'ok': True, 'alive': alive}
+
     def _jw_context(self, now: float | None = None) -> dict:
         if self._get_jw is None:
             return {'hasSchedule': False, 'mode': 'unknown', 'inWindow': False,
@@ -1748,6 +1806,12 @@ class AutoSignEngine:
                     self.check_jw_reminders_once(now)
                 except Exception as exc:                 # noqa: BLE001
                     core.log(f'[教务提醒] 检查异常：{exc}')
+            # 教务 SESSION 真实探活：防前端假在线（loggedIn 只看本地时间窗）
+            if not sleeping and self._get_jw_raw is not None and now >= self._next_jw_probe:
+                try:
+                    self.probe_jw_session()
+                except Exception as exc:                 # noqa: BLE001
+                    core.log(f'[教务保活] 异常：{exc}')
             if offline or sleeping:
                 self._wake.wait(timeout=60.0)
                 continue

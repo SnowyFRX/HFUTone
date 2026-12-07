@@ -421,6 +421,10 @@ body.mode-jw:not(.mode-tt) #viewJw .jw-tab[data-jw-tab="timetable"] {
   background: rgba(74, 124, 89, 0.14);
   color: #2f5b3d;
 }
+.jw-status-pill.is-bad {
+  background: rgba(178, 60, 60, 0.14);
+  color: #8f2f2f;
+}
 .jw-hero-actions {
   display: flex;
   align-items: center;

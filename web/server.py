@@ -1691,6 +1691,7 @@ AUTOSIGN = autosign.AutoSignEngine(
     is_foreground=lambda: bool(_POWER_STATE['foreground']),
     is_online=lambda: bool(_POWER_STATE['online']),
     get_jw=lambda: JW.cached_payload(cached=True),
+    get_jw_raw=lambda: JW,
 )
 
 

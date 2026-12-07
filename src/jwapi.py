@@ -843,6 +843,8 @@ class JwClient:
         self.profile_updated_at = 0.0
         self.program_updated_at = 0.0
         self._pending_cas: dict | None = None
+        self._last_probe_ok: bool | None = None
+        self._last_probe_at: float = 0.0
 
         self._load_cache()
         self._load_program_cache()
@@ -981,6 +983,38 @@ class JwClient:
         with self.lock:
             self.session_at = 0.0
             self._save_cache()
+
+    def probe_alive(self, timeout: int = 8) -> bool:
+        """真实探活：轻量请求教务，验证 SESSION 是否仍被服务端接受。
+
+        与 _session_valid()（纯本地时间窗判断）不同，这个会真的发请求，
+        且不触发自动重登；失效时清掉 session_at，让前端提示重新认证。
+        """
+        ok = self._probe_alive_inner(timeout)
+        with self.lock:
+            self._last_probe_ok = ok
+            self._last_probe_at = self._clock()
+        return ok
+
+    def _probe_alive_inner(self, timeout: int) -> bool:
+        if not self.session_cookie and not self.webvpn_cookie:
+            return False
+        opener, _jar = self._make_opener(follow_redirects=False)
+        try:
+            code, resp, body, final_url = self._http(
+                opener, 'GET', f'{self._base_url()}/for-std/course-table',
+                headers={'Cookie': self._cookie_header()}, timeout=timeout)
+        except Exception:                                # noqa: BLE001
+            return False
+        text = body.decode('utf-8', 'replace') if body else ''
+        loc = resp.get('Location') or resp.get('location') or ''
+        ok = (code == 200
+              and 'cas.hfut.edu.cn' not in (final_url or '')
+              and 'cas.hfut.edu.cn' not in loc
+              and not _looks_like_login_page(text))
+        if not ok:
+            self._invalidate_session()
+        return ok
 
     def _session_valid(self) -> bool:
         if (self._clock() - self.session_at) >= SESSION_TTL_SEC:
@@ -1525,6 +1559,8 @@ class JwClient:
                 'ok': True,
                 'cached': cached,
                 'loggedIn': self._session_valid(),
+                'sessionAlive': self._last_probe_ok,
+                'lastProbeAt': int(self._last_probe_at),
                 'useWebvpn': self.use_webvpn,
                 'studentId': self.student_id,
                 'bizTypeId': self.biz_type_id,

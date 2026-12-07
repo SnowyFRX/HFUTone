@@ -260,15 +260,31 @@
     state = d || state || {};
     var pill = $('jwStatusPill');
     if (pill) {
-      if (state.loggedIn) {
+      // loggedIn 只看本地时间窗，可能假在线；sessionAlive 是真实探活结果
+      var alive = state.sessionAlive;
+      var probeAt = Number(state.lastProbeAt) || 0;
+      var probeAge = probeAt ? Math.floor((Date.now() / 1000 - probeAt) / 60) : -1;
+      if (state.loggedIn && alive === false) {
+        pill.textContent = '已断连 · 请重新登录';
+        pill.classList.remove('is-ok');
+        pill.classList.add('is-bad');
+      } else if (state.loggedIn && alive === true) {
+        pill.textContent = (state.useWebvpn ? '已连接（WebVPN）' : '已连接教务')
+          + (probeAge >= 0 ? ' · ' + probeAge + ' 分钟前探活' : '');
+        pill.classList.add('is-ok');
+        pill.classList.remove('is-bad');
+      } else if (state.loggedIn) {
         pill.textContent = state.useWebvpn ? '已连接（WebVPN）' : '已连接教务';
         pill.classList.add('is-ok');
+        pill.classList.remove('is-bad');
       } else if ((state.courses || []).length) {
         pill.textContent = '离线缓存';
         pill.classList.remove('is-ok');
+        pill.classList.remove('is-bad');
       } else {
         pill.textContent = '未同步';
         pill.classList.remove('is-ok');
+        pill.classList.remove('is-bad');
       }
     }
     var vpnChk = $('jwWebvpnToggle');

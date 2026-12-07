@@ -2319,6 +2319,18 @@ button.play {
   border-top: 1px solid rgba(28, 28, 28, 0.06);
 }
 
+/* 签到守护事件分组：签到记录 / 其他提醒 */
+.autosign-group-head {
+  margin: 10px 0 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .04em;
+  color: var(--muted);
+}
+.autosign-group-head + .autosign-row {
+  margin-top: 2px;
+}
+
 /* AI 分组：字段紧凑、状态行分色 */
 #setAiGroup .set-fold-body { padding-bottom: 10px; }
 #setAiGroup .cx-field { gap: 5px; }

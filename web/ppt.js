@@ -1626,10 +1626,25 @@
     };
     var platMap = { cx: '学习通', ykt: '雨课堂', system: '系统' };
 
-    events.slice(0, 12).forEach(function (ev) {
+    // 签到记录与系统提醒分组：上课/考前/随堂题/测试不再混进签到记录里
+    var catLabel = { class: '上课', exam: '考前', question: '随堂题', test: '测试', system: '系统' };
+    var signinEvents = events.filter(function (ev) {
+      if (ev.category) { return ev.category === 'signin'; }
+      return ['signed', 'already', 'need_action', 'failed', 'answered', 'info'].indexOf(ev.status) >= 0;
+    });
+    var noticeEvents = events.filter(function (ev) {
+      return signinEvents.indexOf(ev) < 0;
+    });
+
+    function appendEvent(ev) {
       var row = document.createElement('div');
       row.className = 'autosign-row';
       var info = statusMap[ev.status] || ['记录', ''];
+      if (ev.status === 'notice') {
+        info = [catLabel[ev.category] || '提醒', 'is-notice'];
+      } else if (ev.status === 'info') {
+        info = ['签到记录', ''];
+      }
 
       var badge = document.createElement('span');
       badge.className = 'autosign-badge ' + info[1];
@@ -1665,7 +1680,19 @@
         row.appendChild(actBtn);
       }
       box.appendChild(row);
-    });
+    }
+
+    function appendGroup(title, list, limit) {
+      if (!list.length) { return; }
+      var gh = document.createElement('div');
+      gh.className = 'autosign-group-head';
+      gh.textContent = title + ' · ' + list.length;
+      box.appendChild(gh);
+      list.slice(0, limit).forEach(appendEvent);
+    }
+
+    appendGroup('签到记录', signinEvents, 8);
+    appendGroup('其他提醒', noticeEvents, 6);
   }
 
   function refreshAutoSignState() {
