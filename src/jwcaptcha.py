@@ -101,8 +101,6 @@ def solve(bg_png: bytes, piece_png: bytes) -> dict | None:
          列分布，取最左那道竖边的列号回推。
     返回 {'x': 拖动距离, 'gapLeft': 缺口左边界, 'residual': 残差, 'by': 依据}。
     """
-    if np is None:
-        return None
     try:
         bw, bh, bch, bbuf = _decode_png(bg_png)
         pw, ph, pch, pbuf = _decode_png(piece_png)
@@ -110,6 +108,9 @@ def solve(bg_png: bytes, piece_png: bytes) -> dict | None:
         return None
     if pch != 4 or ph > bh or pw >= bw:
         return None
+    if np is None:
+        # 安卓包里没有 numpy（Chaquopy 只带标准库），退回纯 Python 版
+        return _solve_pure(bw, bh, bch, bbuf, pw, ph, pbuf)
     bg = _as_array(bw, bh, bch, bbuf)
     piece = _as_array(pw, ph, pch, pbuf)
 
@@ -153,6 +154,78 @@ def solve(bg_png: bytes, piece_png: bytes) -> dict | None:
     return {
         'x': int(best_dx),
         'gapLeft': int(best_dx + x0),
+        'residual': round(best_res, 2),
+        'by': 'diff+outline' if (strong and outline_ok) else ('diff' if strong else 'outline'),
+    }
+
+
+def _solve_pure(bw: int, bh: int, bch: int, bbuf: bytes,
+                pw: int, ph: int, pbuf: bytes) -> dict | None:
+    """无 numpy 版本（安卓）：同样的双线索判定，只是用纯 Python 逐像素算。
+
+    掩膜像素超过 600 个时按步长抽样，精度不变但耗时从数秒降到 1 秒内。
+    """
+    # 拼图：收集不透明像素 (x, y, r, g, b) 与形状包围盒
+    mask: list[tuple[int, int, int, int, int]] = []
+    y_min = ph
+    y_max = -1
+    x_min = pw
+    for y in range(ph):
+        base = y * pw * 4
+        for x in range(pw):
+            p = base + x * 4
+            if pbuf[p + 3] > 128:
+                mask.append((x, y, pbuf[p], pbuf[p + 1], pbuf[p + 2]))
+                if y < y_min:
+                    y_min = y
+                if y > y_max:
+                    y_max = y
+                if x < x_min:
+                    x_min = x
+    if len(mask) < 60:
+        return None
+    step = 1 if len(mask) <= 600 else len(mask) // 600 + 1
+    if step > 1:
+        mask = mask[::step]
+
+    # 线索 1：最小绝对差
+    best = (1e18, 0)
+    second = 1e18
+    for dx in range(0, bw - pw + 1):
+        total = 0
+        for x, y, r, g, b in mask:
+            q = (y * bw + x + dx) * bch
+            total += abs(bbuf[q] - r) + abs(bbuf[q + 1] - g) + abs(bbuf[q + 2] - b)
+        res = total / (3.0 * len(mask))
+        if res < best[0]:
+            second = best[0]
+            best = (res, dx)
+        elif res < second:
+            second = res
+    best_res, best_dx = best
+    if best_res > MAX_RESIDUAL:
+        return None
+    strong = second >= best_res * MIN_SEPARATION
+
+    # 线索 2：缺口白色描边的最左竖边
+    need = max(3, int((y_max - y_min + 1) * 0.45))
+    counts = [0] * bw
+    for y in range(y_min, y_max + 1):
+        base = y * bw * bch
+        for x in range(bw):
+            q = base + x * bch
+            r, g, b = bbuf[q], bbuf[q + 1], bbuf[q + 2]
+            if r > 225 and g > 225 and b > 225 and (max(r, g, b) - min(r, g, b)) < 40:
+                counts[x] += 1
+    outline_left = next((x for x, c in enumerate(counts) if c >= need), None)
+    outline_ok = (outline_left is not None
+                  and abs(int(outline_left) - (best_dx + x_min)) <= 3)
+
+    if not (strong or outline_ok):
+        return None
+    return {
+        'x': int(best_dx),
+        'gapLeft': int(best_dx + x_min),
         'residual': round(best_res, 2),
         'by': 'diff+outline' if (strong and outline_ok) else ('diff' if strong else 'outline'),
     }

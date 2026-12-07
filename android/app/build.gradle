@@ -122,7 +122,9 @@ chaquopy {
     defaultConfig {
         // 目标 Python 与 buildPython 必须同 minor 版本
         version = '3.12'
-        buildPython 'D:/DSHSYBA/Python312/python.exe'
+        // 构建机上的 Python 3.12：优先读环境变量，其次才回落到固定路径，
+        // 换一台电脑不用改 build.gradle 就能打安卓包。
+        buildPython System.getenv('CHAQUOPY_BUILD_PYTHON') ?: 'D:/DSHSYBA/Python312/python.exe'
     }
 }
 
