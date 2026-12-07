@@ -108,6 +108,8 @@ def _resolve_notice_title(trigger: str, name: str = '', detail: str = '') -> str
         return '上课提醒'
     if '考试' in tr:
         return '考前提醒'
+    if '教务' in tr or '教务' in nm:
+        return '教务提醒'
     if '测试' in tr:
         return '通知测试'
     if '按课程' in tr or '手动签到' in dt or '仅提醒' in dt:
@@ -1644,8 +1646,11 @@ class AutoSignEngine:
             alive = jw.probe_alive()
         except Exception as exc:                         # noqa: BLE001
             core.log(f'[教务保活] 探活异常：{exc}')
-            alive = False
-        if not alive:
+            alive = None
+        if alive is None:
+            core.log('[教务保活] 网络异常或超时，本次跳过失效判定')
+            return {'ok': True, 'alive': None, 'skipped': 'network'}
+        if alive is False:
             core.log('[教务保活] SESSION 已失效，已清会话并提醒重登')
             self._record('system', 'notice', '教务登录已失效',
                          '统一认证会话过期，教务数据无法同步；请到「工大教务」重新登录',
@@ -1806,15 +1811,16 @@ class AutoSignEngine:
                     self.check_jw_reminders_once(now)
                 except Exception as exc:                 # noqa: BLE001
                     core.log(f'[教务提醒] 检查异常：{exc}')
-            # 教务 SESSION 真实探活：防前端假在线（loggedIn 只看本地时间窗）
-            if not sleeping and self._get_jw_raw is not None and now >= self._next_jw_probe:
+            if offline or sleeping:
+                self._wake.wait(timeout=60.0)
+                continue
+
+            # 教务 SESSION 真实探活：防前端假在线（仅在联网且非休眠时执行）
+            if self._get_jw_raw is not None and now >= self._next_jw_probe:
                 try:
                     self.probe_jw_session()
                 except Exception as exc:                 # noqa: BLE001
                     core.log(f'[教务保活] 异常：{exc}')
-            if offline or sleeping:
-                self._wake.wait(timeout=60.0)
-                continue
 
             acfg = cfg.get('autoSign') or {}
             smart_on = True if acfg.get('scheduleSmartPoll') is None else bool(acfg.get('scheduleSmartPoll'))

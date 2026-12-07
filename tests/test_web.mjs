@@ -245,3 +245,14 @@ test('ppt.js 与 ykt.css 覆盖 notice/answered 通知展示及测试按钮且�
   assert.doesNotMatch(motionCss, /:has\(/);
 });
 
+test('jw.js 教务探活状态分支正确处理断连红标与刚刚探活且无 Chromium 83 禁用语法', () => {
+  const jwSrc = fs.readFileSync(path.join(WEB, 'jw.js'), 'utf-8');
+  assert.match(jwSrc, /if\s*\(!st\.loggedIn\s*&&\s*alive\s*===\s*false\)/);
+  assert.match(jwSrc, /已断连 · 请重新登录/);
+  assert.match(jwSrc, /刚刚探活/);
+  assert.match(jwSrc, /getExplicitWebvpn/);
+  assert.match(jwSrc, /refreshJwStatusOnly/);
+  assert.doesNotMatch(jwSrc, /\?\?/);
+  assert.doesNotMatch(jwSrc, /\?\./);
+});
+

@@ -669,7 +669,7 @@ def write_settings(patch: dict) -> dict:
         if isinstance(jw_cfg.get('webVpn'), bool):
             cfg['jw']['webVpn'] = jw_cfg['webVpn']
             try:
-                JW.use_webvpn = jw_cfg['webVpn']
+                JW.set_use_webvpn(jw_cfg['webVpn'])
             except NameError:
                 pass
     ai_cfg = patch.get('ai') or {}
@@ -1798,8 +1798,6 @@ class Handler(BaseHTTPRequestHandler):
                 write_settings({'jw': {'webVpn': use_vpn}})
             u = str(body.get('username') or '').strip()
             p = str(body.get('password') or '')
-            if u and p:
-                write_creds(u, p)
             res = JW.login(
                 username=u,
                 password=p,
@@ -1807,13 +1805,16 @@ class Handler(BaseHTTPRequestHandler):
                 use_webvpn=use_vpn if isinstance(use_vpn, bool) else None,
                 force=bool(body.get('force')),
             )
+            # 仅在认证成功或需要继续提交验证码时保存凭据，避免输错密码覆盖原账号
+            if u and p and (res.get('ok') or res.get('needCaptcha')):
+                write_creds(u, p)
             self._json(res)
             return
         if path == '/api/jw/timetable':
             use_vpn = body.get('useWebvpn')
             if isinstance(use_vpn, bool):
                 write_settings({'jw': {'webVpn': use_vpn}})
-                JW.use_webvpn = use_vpn
+                JW.set_use_webvpn(use_vpn)
             sem_raw = body.get('semesterId')
             try:
                 sem_id = int(sem_raw) if sem_raw not in (None, '') else None
@@ -1826,21 +1827,21 @@ class Handler(BaseHTTPRequestHandler):
             use_vpn = body.get('useWebvpn')
             if isinstance(use_vpn, bool):
                 write_settings({'jw': {'webVpn': use_vpn}})
-                JW.use_webvpn = use_vpn
+                JW.set_use_webvpn(use_vpn)
             self._json(JW.fetch_exams(force=bool(body.get('force'))))
             return
         if path == '/api/jw/profile':
             use_vpn = body.get('useWebvpn')
             if isinstance(use_vpn, bool):
                 write_settings({'jw': {'webVpn': use_vpn}})
-                JW.use_webvpn = use_vpn
+                JW.set_use_webvpn(use_vpn)
             self._json(JW.fetch_profile(force=bool(body.get('force'))))
             return
         if path == '/api/jw/program':
             use_vpn = body.get('useWebvpn')
             if isinstance(use_vpn, bool):
                 write_settings({'jw': {'webVpn': use_vpn}})
-                JW.use_webvpn = use_vpn
+                JW.set_use_webvpn(use_vpn)
             self._json(JW.fetch_program_summary(force=bool(body.get('force'))))
             return
         if path == '/api/jw/program/module':

@@ -36,7 +36,13 @@
   var lastNewsItems = [];
   var selectedWeek = -1; // -1 表示自动定位到当前周；0 表示全部周次；1..22 表示指定周
   var userPickedWeek = false;
+  var userToggledWebvpn = false;
   var lastOpenedDate = '';
+
+  function getExplicitWebvpn() {
+    var vpnChk = $('jwWebvpnToggle');
+    return (userToggledWebvpn && vpnChk) ? !!vpnChk.checked : undefined;
+  }
 
   function inferUnitsFromTime(st, et, fallbackSu, fallbackEu) {
     function toMin(s) {
@@ -256,28 +262,29 @@
     return arr;
   }
 
-  function renderTimetable(d) {
-    state = d || state || {};
+  function updateStatusPill(d) {
+    var st = d || state || {};
     var pill = $('jwStatusPill');
     if (pill) {
       // loggedIn 只看本地时间窗，可能假在线；sessionAlive 是真实探活结果
-      var alive = state.sessionAlive;
-      var probeAt = Number(state.lastProbeAt) || 0;
+      // 探活确认失效时会清空 session_at（loggedIn=false, sessionAlive=false）
+      var alive = st.sessionAlive;
+      var probeAt = Number(st.lastProbeAt) || 0;
       var probeAge = probeAt ? Math.floor((Date.now() / 1000 - probeAt) / 60) : -1;
-      if (state.loggedIn && alive === false) {
+      if (!st.loggedIn && alive === false) {
         pill.textContent = '已断连 · 请重新登录';
         pill.classList.remove('is-ok');
         pill.classList.add('is-bad');
-      } else if (state.loggedIn && alive === true) {
-        pill.textContent = (state.useWebvpn ? '已连接（WebVPN）' : '已连接教务')
-          + (probeAge >= 0 ? ' · ' + probeAge + ' 分钟前探活' : '');
+      } else if (st.loggedIn && alive === true) {
+        var ageText = probeAge === 0 ? ' · 刚刚探活' : (probeAge > 0 ? ' · ' + probeAge + ' 分钟前探活' : '');
+        pill.textContent = (st.useWebvpn ? '已连接（WebVPN）' : '已连接教务') + ageText;
         pill.classList.add('is-ok');
         pill.classList.remove('is-bad');
-      } else if (state.loggedIn) {
-        pill.textContent = state.useWebvpn ? '已连接（WebVPN）' : '已连接教务';
+      } else if (st.loggedIn) {
+        pill.textContent = st.useWebvpn ? '已连接（WebVPN）' : '已连接教务';
         pill.classList.add('is-ok');
         pill.classList.remove('is-bad');
-      } else if ((state.courses || []).length) {
+      } else if ((st.courses || []).length) {
         pill.textContent = '离线缓存';
         pill.classList.remove('is-ok');
         pill.classList.remove('is-bad');
@@ -288,9 +295,23 @@
       }
     }
     var vpnChk = $('jwWebvpnToggle');
-    if (vpnChk && typeof state.useWebvpn === 'boolean') {
-      vpnChk.checked = state.useWebvpn;
+    if (vpnChk && typeof st.useWebvpn === 'boolean') {
+      vpnChk.checked = st.useWebvpn;
     }
+  }
+
+  function refreshJwStatusOnly() {
+    jwApi('/api/jw/state').then(function (st) {
+      if (st) {
+        state = st;
+        updateStatusPill(st);
+      }
+    });
+  }
+
+  function renderTimetable(d) {
+    state = d || state || {};
+    updateStatusPill(state);
     renderSemesters(state);
     var layout = (state.layout && state.layout.length) ? state.layout : [];
     renderLayoutFold(layout);
@@ -892,8 +913,7 @@
 
   function syncProgram(force) {
     var btn = $('jwProgSyncBtn');
-    var vpnChk = $('jwWebvpnToggle');
-    var useVpn = vpnChk ? !!vpnChk.checked : undefined;
+    var useVpn = getExplicitWebvpn();
     if (btn) { btn.disabled = true; btn.textContent = '同步中…'; }
 
     ensureJwLoginThen('program', useVpn, function () {
@@ -902,6 +922,8 @@
       if (!pr) { return; }
       renderProgram(pr.program);
       if (pr.ok) {
+        if (state) { state.program = pr.program; }
+        refreshJwStatusOnly();
         setMsg('培养方案已同步（共 ' + ((pr.program && pr.program.modules) || []).length + ' 个模块）', true);
       } else {
         setMsg(pr.error || '拉取培养方案失败');
@@ -959,8 +981,7 @@
       setMsg('请同时填写学号和统一认证密码');
       return;
     }
-    var vpnChk = $('jwWebvpnToggle');
-    var useVpn = vpnChk ? !!vpnChk.checked : undefined;
+    var useVpn = getExplicitWebvpn();
     if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '登录中…'; }
     setMsg('');
     jwApi('/api/jw/login', {
@@ -995,9 +1016,8 @@
   function syncTimetable(force) {
     var btn = $('jwSyncBtn');
     var semSel = $('jwSemesterSelect');
-    var vpnChk = $('jwWebvpnToggle');
     var semId = semSel && semSel.value ? Number(semSel.value) : null;
-    var useVpn = vpnChk ? !!vpnChk.checked : undefined;
+    var useVpn = getExplicitWebvpn();
     if (btn) { btn.disabled = true; btn.textContent = '同步中…'; }
 
     ensureJwLoginThen('timetable', useVpn, function () {
@@ -1021,8 +1041,7 @@
 
   function syncExams(force) {
     var btn = $('jwExamSyncBtn');
-    var vpnChk = $('jwWebvpnToggle');
-    var useVpn = vpnChk ? !!vpnChk.checked : undefined;
+    var useVpn = getExplicitWebvpn();
     if (btn) { btn.disabled = true; btn.textContent = '查询中…'; }
 
     ensureJwLoginThen('exams', useVpn, function () {
@@ -1031,6 +1050,9 @@
       if (!er) { return; }
       renderExams(er.exams);
       if (er.ok) {
+        if (state) { state.exams = er.exams || []; }
+        renderHomeUpcomingExams(er.exams || []);
+        refreshJwStatusOnly();
         setMsg('考试安排已更新（共 ' + (er.exams || []).length + ' 场）', true);
       } else {
         setMsg(er.error || '拉取考试安排失败');
@@ -1042,8 +1064,7 @@
 
   function syncProfile(force) {
     var btn = $('jwProfileSyncBtn');
-    var vpnChk = $('jwWebvpnToggle');
-    var useVpn = vpnChk ? !!vpnChk.checked : undefined;
+    var useVpn = getExplicitWebvpn();
     if (btn) { btn.disabled = true; btn.textContent = '查询中…'; }
 
     ensureJwLoginThen('profile', useVpn, function () {
@@ -1052,6 +1073,8 @@
       if (!pr) { return; }
       renderProfile(pr.profile);
       if (pr.ok) {
+        if (state) { state.profile = pr.profile || {}; }
+        refreshJwStatusOnly();
         setMsg('个人学籍档案已更新', true);
       } else {
         setMsg(pr.error || '拉取个人信息失败');
@@ -1066,11 +1089,10 @@
     var subBtn = $('jwCaptchaSubmit');
     var code = (inp && inp.value || '').trim();
     if (!code) { setMsg('请输入 4 位图形验证码'); return; }
-    var vpnChk = $('jwWebvpnToggle');
     if (subBtn) { subBtn.disabled = true; subBtn.textContent = '验证中…'; }
     jwApi('/api/jw/login', {
       captcha: code,
-      useWebvpn: vpnChk ? !!vpnChk.checked : undefined,
+      useWebvpn: getExplicitWebvpn(),
       force: true
     }).then(function (lr) {
       if (lr && lr.needCaptcha) {
@@ -1079,7 +1101,13 @@
         return;
       }
       if (!lr || !lr.ok) {
-        setMsg((lr && lr.error) || '登录失败');
+        var err = (lr && lr.error) || '登录失败';
+        if (err.indexOf('验证码') >= 0) {
+          // 后端已消费本次 CAS 会话，自动换新验证码避免二次提交撞空会话
+          refreshCaptcha('验证码错误，已自动刷新，请重新输入');
+        } else {
+          setMsg(err);
+        }
         return;
       }
       hideCaptcha();
@@ -1279,13 +1307,12 @@
   }
   window.HFUTBack = handleSystemBack;
 
-  function refreshCaptcha() {
-    var vpnChk = $('jwWebvpnToggle');
-    var useVpn = vpnChk ? !!vpnChk.checked : undefined;
+  function refreshCaptcha(customMsg) {
+    var useVpn = getExplicitWebvpn();
     jwApi('/api/jw/login', { useWebvpn: useVpn, force: true }).then(function (lr) {
       if (lr && lr.needCaptcha && lr.captchaImage) {
         showCaptcha(lr.captchaImage);
-        setMsg('已刷新图形验证码', true);
+        setMsg(typeof customMsg === 'string' && customMsg ? customMsg : '已刷新图形验证码', !(typeof customMsg === 'string' && customMsg));
       } else if (lr && lr.error) {
         setMsg(lr.error);
       }
@@ -1531,6 +1558,7 @@
     if (vpnChk) {
       vpnChk.addEventListener('change', function () {
         var on = !!vpnChk.checked;
+        userToggledWebvpn = true;
         jwApi('/api/settings', { jw: { webVpn: on } });
         // 同步切换已渲染通知列表的外链通道
         if (lastNewsItems.length) {

@@ -14,6 +14,7 @@ import base64
 import datetime
 import http.cookiejar
 import json
+import os
 import re
 import socket
 import threading
@@ -824,6 +825,7 @@ class JwClient:
         self._channel_checked_at = 0.0
         self.session_cookie = ''
         self.webvpn_cookie = ''
+        self.username = ''
         self.session_at = 0.0
         self._last_save_at = 0.0
         self.student_id = ''
@@ -881,12 +883,18 @@ class JwClient:
         self.profile_updated_at = float(d.get('profileUpdatedAt') or 0.0)
         self.session_cookie = str(d.get('sessionCookie') or '')
         self.webvpn_cookie = str(d.get('webvpnCookie') or '')
+        self.username = str(d.get('username') or '')
         self.session_at = float(d.get('sessionAt') or 0.0)
+
+    def _atomic_write_text(self, path: Path, text: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + '.tmp')
+        tmp.write_text(text, 'utf-8')
+        os.replace(tmp, path)
 
     def _save_cache(self) -> None:
         try:
-            self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-            self._cache_path.write_text(json.dumps({
+            self._atomic_write_text(self._cache_path, json.dumps({
                 'studentId': self.student_id,
                 'bizTypeId': self.biz_type_id,
                 'layoutId': self.layout_id,
@@ -902,10 +910,45 @@ class JwClient:
                 'profileUpdatedAt': self.profile_updated_at,
                 'sessionCookie': self.session_cookie,
                 'webvpnCookie': self.webvpn_cookie,
+                'username': self.username,
                 'sessionAt': self.session_at,
-            }, ensure_ascii=False, indent=2), 'utf-8')
+            }, ensure_ascii=False, indent=2))
         except OSError:
             pass
+
+    def _reset_user_data(self) -> None:
+        """切换学号后清空旧账号的全部教务业务缓存，防止串号。"""
+        self.student_id = ''
+        self.biz_type_id = ''
+        self.layout_id = 0
+        self.week1_monday = ''
+        self.courses = []
+        self.exams = []
+        self.profile = {}
+        self.program_summary = {}
+        self._program_modules = {}
+        self.updated_at = 0.0
+        self.exams_updated_at = 0.0
+        self.profile_updated_at = 0.0
+        self.program_updated_at = 0.0
+        try:
+            if self._program_path.is_file():
+                self._program_path.unlink()
+        except OSError:
+            pass
+
+    def set_use_webvpn(self, flag: bool) -> None:
+        """线程安全地切换校内直连 / 校外 WebVPN 通道。"""
+        want = bool(flag)
+        with self.lock:
+            self._channel_checked_at = self._clock()
+            if want != self.use_webvpn:
+                self.use_webvpn = want
+                self._pending_cas = None
+                if (want and not self.webvpn_cookie) or ((not want) and not self.session_cookie):
+                    self.session_at = 0.0
+                    self._last_probe_ok = None
+                    self._last_probe_at = 0.0
 
     def detect_channel(self, force: bool = False) -> bool:
         """智能探测当前网络：直连 jxglstu.hfut.edu.cn:80 通则走校内直连，不通自动走校外 WebVPN。"""
@@ -918,16 +961,19 @@ class JwClient:
                 direct_ok = True
         except OSError:
             direct_ok = False
-        self._channel_checked_at = now
         want_vpn = not direct_ok
-        if want_vpn != self.use_webvpn:
-            core.log(f'[教务] 自动网络探测：{"校外 WebVPN" if want_vpn else "校园网直连"}')
-            self.use_webvpn = want_vpn
-            self._pending_cas = None
-            # 切换通道后若目标通道没有有效凭据，清掉旧会话时间以触发重新认证
-            if (want_vpn and not self.webvpn_cookie) or ((not want_vpn) and not self.session_cookie):
-                self.session_at = 0.0
-        return self.use_webvpn
+        with self.lock:
+            self._channel_checked_at = now
+            if want_vpn != self.use_webvpn:
+                core.log(f'[教务] 自动网络探测：{"校外 WebVPN" if want_vpn else "校园网直连"}')
+                self.use_webvpn = want_vpn
+                self._pending_cas = None
+                # 切换通道后若目标通道没有有效凭据，清掉旧会话时间以触发重新认证
+                if (want_vpn and not self.webvpn_cookie) or ((not want_vpn) and not self.session_cookie):
+                    self.session_at = 0.0
+                    self._last_probe_ok = None
+                    self._last_probe_at = 0.0
+            return self.use_webvpn
 
     def _base_url(self, use_webvpn: bool | None = None) -> str:
         flag = self.use_webvpn if use_webvpn is None else bool(use_webvpn)
@@ -979,49 +1025,84 @@ class JwClient:
         return '; '.join(f'{k}={v}' for k, v in seen.items() if v)
 
     def _invalidate_session(self) -> None:
-        """会话确认失效：清掉时间，让前端下次提示重新认证。"""
+        """会话确认失效：清掉时间并标记探活失败，让前端提示重新认证。"""
         with self.lock:
             self.session_at = 0.0
+            self._last_probe_ok = False
+            self._last_probe_at = self._clock()
             self._save_cache()
 
-    def probe_alive(self, timeout: int = 8) -> bool:
+    def probe_alive(self, timeout: int = 8) -> bool | None:
         """真实探活：轻量请求教务，验证 SESSION 是否仍被服务端接受。
 
-        与 _session_valid()（纯本地时间窗判断）不同，这个会真的发请求，
-        且不触发自动重登；失效时清掉 session_at，让前端提示重新认证。
+        返回三态：
+          - True：服务端确认会话有效
+          - False：服务端确认会话失效（或缺少凭据），同时清掉 session_at
+          - None：网络异常/超时，无法判定，不清会话也不误报断连
         """
-        ok = self._probe_alive_inner(timeout)
+        res = self._probe_alive_inner(timeout)
+        if res is None:
+            return None
         with self.lock:
-            self._last_probe_ok = ok
+            self._last_probe_ok = res
             self._last_probe_at = self._clock()
-        return ok
+        return res
 
-    def _probe_alive_inner(self, timeout: int) -> bool:
-        if not self.session_cookie and not self.webvpn_cookie:
+    def _probe_alive_inner(self, timeout: int) -> bool | None:
+        cookie_hdr = self._cookie_header()
+        if not cookie_hdr:
+            self._invalidate_session()
             return False
+        path = (f'/for-std/course-table/info/{self.student_id}'
+                if self.student_id else '/for-std/course-table')
         opener, _jar = self._make_opener(follow_redirects=False)
         try:
             code, resp, body, final_url = self._http(
-                opener, 'GET', f'{self._base_url()}/for-std/course-table',
-                headers={'Cookie': self._cookie_header()}, timeout=timeout)
+                opener, 'GET', f'{self._base_url()}{path}',
+                headers={'Cookie': cookie_hdr}, timeout=timeout)
         except Exception:                                # noqa: BLE001
-            return False
+            return None
         text = body.decode('utf-8', 'replace') if body else ''
-        loc = resp.get('Location') or resp.get('location') or ''
-        ok = (code == 200
-              and 'cas.hfut.edu.cn' not in (final_url or '')
-              and 'cas.hfut.edu.cn' not in loc
-              and not _looks_like_login_page(text))
+        loc = (resp.get('Location') or resp.get('location') or '').lower()
+        final_low = (final_url or '').lower()
+        login_marks = ('cas.hfut.edu.cn', '/cas/login', '/eams5-student/login',
+                       '/users/sign_in', '/login?')
+        is_login_redir = any(k in loc for k in login_marks)
+        is_login_final = any(k in final_low for k in login_marks)
+        if code == 200:
+            ok = not is_login_final and not is_login_redir and not _looks_like_login_page(text)
+        elif code in (301, 302, 303, 307, 308):
+            # EAMS5 的 /for-std/course-table 在已登录状态下会 302 到 /course-table/info/<studentId>
+            ok = ('/course-table/info/' in loc) and not is_login_redir
+        else:
+            ok = False
         if not ok:
             self._invalidate_session()
         return ok
 
     def _session_valid(self) -> bool:
-        if (self._clock() - self.session_at) >= SESSION_TTL_SEC:
+        if self.session_at <= 0 or (self._clock() - self.session_at) >= SESSION_TTL_SEC:
             return False
         if self.use_webvpn:
-            return bool(self.webvpn_cookie or self.session_cookie)
+            return bool(self.webvpn_cookie)
         return bool(self.session_cookie)
+
+    def _merge_session_cookie(self, new_sess: str) -> None:
+        """更新 SESSION 值但保留 SRVID 等同域粘性负载 Cookie。"""
+        if not new_sess:
+            return
+        seen: dict[str, str] = {}
+        if self.session_cookie:
+            if '=' in self.session_cookie:
+                for part in self.session_cookie.split(';'):
+                    if '=' in part:
+                        k, v = part.strip().split('=', 1)
+                        if k:
+                            seen[k.strip()] = v.strip()
+            else:
+                seen['SESSION'] = self.session_cookie
+        seen['SESSION'] = new_sess
+        self.session_cookie = '; '.join(f'{k}={v}' for k, v in seen.items() if v)
 
     # ------------------------------------------------------------ CAS 登录
 
@@ -1049,8 +1130,7 @@ class JwClient:
         """
         with self.lock:
             if use_webvpn is not None:
-                self.use_webvpn = bool(use_webvpn)
-                self._channel_checked_at = self._clock()
+                self.set_use_webvpn(bool(use_webvpn))
             elif not captcha:
                 # 未显式指定通道时，自动探测校园网直连 vs 校外 WebVPN
                 self.detect_channel()
@@ -1199,8 +1279,16 @@ class JwClient:
             if jw_cookies:
                 self.session_cookie = jw_cookies
             elif sess:
-                self.session_cookie = f'SESSION={sess}'
-            self.session_at = self._clock()
+                self._merge_session_cookie(sess)
+            if self.username and username and self.username != username:
+                core.log('[教务] 检测到切换学号，已清理旧账号缓存')
+                self._reset_user_data()
+            if username:
+                self.username = username
+            now = self._clock()
+            self.session_at = now
+            self._last_probe_ok = True
+            self._last_probe_at = now
             self._save_cache()
             core.log(f'[教务] CAS 登录成功（webvpn={self.use_webvpn}）')
             return {'ok': True, 'studentId': self.student_id, 'useWebvpn': self.use_webvpn}
@@ -1224,6 +1312,8 @@ class JwClient:
         if code == 200 and 'cas.hfut.edu.cn' not in (final_url or ''):
             now = self._clock()
             self.session_at = now
+            self._last_probe_ok = True
+            self._last_probe_at = now
             if (now - self._last_save_at) > 300:
                 self._last_save_at = now
                 with self.lock:
@@ -1236,9 +1326,7 @@ class JwClient:
                 return self._jw_request(method, path, data=data, headers=headers,
                                         follow_redirects=follow_redirects, _retry=False)
             # 自动重登失败（没有保存账号密码）：清掉失效会话，让前端提示重新认证
-            with self.lock:
-                self.session_at = 0.0
-                self._save_cache()
+            self._invalidate_session()
         return code, resp_hdrs, body, final_url
 
     def _ensure_student_meta(self) -> tuple[str, str]:
@@ -1253,10 +1341,10 @@ class JwClient:
                 hdrs = {'Cookie': self._cookie_header()}
                 code, resp_hdrs, body, final_url = self._http(opener, 'GET', cur_url, headers=hdrs)
                 last_code = code
-                # 吸收这一跳新种下的 SESSION / webvpn cookie
+                # 吸收这一跳新种下的 SESSION / webvpn cookie（保留 SRVID 粘性节点）
                 new_sess = self._extract_cookie_from_jar(jar, 'SESSION')
                 if new_sess:
-                    self.session_cookie = new_sess
+                    self._merge_session_cookie(new_sess)
                 if self.use_webvpn:
                     new_vpn = self._cookie_str_from_jar(jar, 'webvpn.hfut.edu.cn')
                     if new_vpn:
@@ -1280,8 +1368,7 @@ class JwClient:
                 if '/eams5-student/login' in last_loc or '/cas/login' in last_loc:
                     # 旧会话已失效，清掉缓存以便下次直接走重新登录
                     self.session_cookie = ''
-                    self.session_at = 0.0
-                    self._save_cache()
+                    self._invalidate_session()
                     raise JwError('教务会话已过期或未生效，请再点一次「同步课表」重新认证')
                 safe_loc = re.sub(r'ticket=[^&\s]+', 'ticket=***', last_loc)[:90]
                 raise JwError(f'未能解析教务 studentId（HTTP {last_code} -> {safe_loc}）')
@@ -1415,7 +1502,9 @@ class JwClient:
         """拉取考试安排（for-std/exam-arrange/info/{studentId}）并落盘缓存。"""
         with self.lock:
             if not force and self.exams and (self._clock() - self.exams_updated_at) < 1800:
-                return {'ok': True, 'cached': True, 'exams': list(self.exams), 'updatedAt': self.exams_updated_at}
+                return {'ok': True, 'cached': True,
+                        'exams': refresh_exam_days(self.exams),
+                        'updatedAt': self.exams_updated_at}
             try:
                 sid, _ = self._ensure_student_meta()
                 code, _, body, _ = self._jw_request('GET', f'/for-std/exam-arrange/info/{sid}')
@@ -1491,12 +1580,11 @@ class JwClient:
 
     def _save_program_cache(self) -> None:
         try:
-            self._program_path.parent.mkdir(parents=True, exist_ok=True)
-            self._program_path.write_text(json.dumps({
+            self._atomic_write_text(self._program_path, json.dumps({
                 'summary': self.program_summary,
                 'modulesMap': self._program_modules,
                 'updatedAt': self.program_updated_at,
-            }, ensure_ascii=False), 'utf-8')
+            }, ensure_ascii=False))
         except OSError:
             pass
 

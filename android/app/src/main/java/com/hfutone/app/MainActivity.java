@@ -62,6 +62,7 @@ import java.nio.charset.StandardCharsets;
  */
 public class MainActivity extends Activity {
     private static final String TAG = "HFUTone";
+    private static volatile long lastRenderRecreateAt = 0L;
     private WebView web;
     private View splashView;
     private volatile boolean pageLoaded = false;
@@ -422,8 +423,21 @@ public class MainActivity extends Activity {
             @Override
             public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
                 pageLoaded = false;
-                Log.e(TAG, "WebView 渲染进程退出，重建或提示重试");
-                showBootErrorPage("渲染进程意外退出", "系统内存紧张导致网页渲染进程被回收，请点击下方按钮重新加载。");
+                Log.e(TAG, "WebView 渲染进程退出，重建 Activity 恢复页面");
+                long now = System.currentTimeMillis();
+                if (now - lastRenderRecreateAt > 5000L && !isFinishing()) {
+                    lastRenderRecreateAt = now;
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!isFinishing()) {
+                                Toast.makeText(MainActivity.this,
+                                        "页面渲染进程已重置，正在恢复…", Toast.LENGTH_SHORT).show();
+                                recreate();
+                            }
+                        }
+                    });
+                }
                 return true;
             }
         });

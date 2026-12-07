@@ -1,6 +1,6 @@
 {
-  "version": "2.2.5",
-  "code": 47,
-  "notes": "修复安卓端启动白屏与主界面按返回键卡在启动提示页的问题（改用原生启动遮罩并清空非本地历史栈）、强化前台保活与更新器防 404 回退、外校免工大账号与教务直达、全链路通知升级",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.2.5"
+  "version": "2.2.6",
+  "code": 48,
+  "notes": "教务系统深度加固：真实三态探活与 EAMS5 302 兼容、WebVPN/直连自动探测与线程安全切换、登录先校验后写凭据、切学号自动清缓存防串号、验证码输错自动刷新、签到记录与系统提醒分组、安卓 WebView 渲染崩溃自动恢复",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.2.6"
 }
