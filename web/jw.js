@@ -1202,6 +1202,8 @@
     if (btnTt) { btnTt.setAttribute('aria-pressed', isTt ? 'true' : 'false'); }
     if (titleEl) { titleEl.textContent = isTt ? '我的课表' : '工大教务'; }
     switchTab(isTt ? 'timetable' : (lastAcademicTab || 'exams'));
+    // 每次打开板块都重新拉 state：探活结果（sessionAlive）随时间变化，
+    // 只在启动时读一次会把「已断连」状态卡死在旧值上。
     loadCachedState();
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
