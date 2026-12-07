@@ -114,6 +114,13 @@ class JwProbeAliveTest(unittest.TestCase):
     def test_set_use_webvpn_requires_webvpn_cookie(self):
         with tempfile.TemporaryDirectory() as td:
             cli = self._make_logged_in(Path(td))
+            if jwapi.SCHOOL == 'ahu':
+                # 安大没有 WebVPN 网关，开关必须保持关闭，且不影响既有会话
+                cli.webvpn_cookie = ''
+                cli.set_use_webvpn(True)
+                self.assertFalse(cli.use_webvpn)
+                self.assertNotEqual(cli.session_at, 0.0)
+                return
             cli.webvpn_cookie = ''
             cli.set_use_webvpn(True)
             self.assertTrue(cli.use_webvpn)

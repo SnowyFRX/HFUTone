@@ -415,9 +415,9 @@
         const emp = document.createElement('div');
         emp.className = 'empty';
         const st = document.createElement('strong');
-        st.textContent = '未登录合工大账号（免教务模式）';
+        st.textContent = '未登录安大教务（免教务模式）';
         const desc = document.createElement('span');
-        desc.textContent = '外校同学可直接点击右上角「在线课堂」使用雨课堂、学习通签到与 AI 随堂题，无需登录此账号。';
+        desc.textContent = '不登录教务也能点击右上角「在线课堂」使用雨课堂、学习通签到与 AI 随堂题。';
         const acts = document.createElement('div');
         acts.className = 'empty-actions';
         const bSide = document.createElement('button');
@@ -429,7 +429,7 @@
         });
         const bLogin = document.createElement('button');
         bLogin.type = 'button';
-        bLogin.textContent = '登录工大账号';
+        bLogin.textContent = '登录安大教务';
         bLogin.addEventListener('click', () => openLogin({}));
         acts.append(bSide, bLogin);
         emp.append(st, desc, acts);
@@ -581,9 +581,9 @@
         mark.className = 'empty-mark';
         mark.textContent = '✦';
         const strong = document.createElement('strong');
-        strong.textContent = '免合工大账号即可使用';
+        strong.textContent = '免登录教务也能使用';
         const p = document.createElement('p');
-        p.textContent = '外校同学或暂不看工大直播，无需登录统一认证；通过右侧「在线课堂」即可使用学习通自动签到、雨课堂自动签到、课件查看与 AI 随堂题。';
+        p.textContent = '无需登录安大教务；通过右侧「在线课堂」即可使用学习通自动签到、雨课堂自动签到、课件查看与 AI 随堂题。';
         const acts = document.createElement('div');
         acts.className = 'empty-actions';
         const bSide = document.createElement('button');
@@ -595,7 +595,7 @@
         });
         const bLogin = document.createElement('button');
         bLogin.type = 'button';
-        bLogin.textContent = '我是工大同学，去登录';
+        bLogin.textContent = '登录安大教务';
         bLogin.addEventListener('click', () => openLogin({}));
         acts.append(bSide, bLogin);
         box.append(mark, strong, p, acts);
@@ -793,7 +793,7 @@
       if (offlineMode) scheduleOfflineProbe();
       else clearTimeout(offlineTimer);
       if (state.noAccount && !n) {
-        setStatus(data.status || '免工大账号模式 · 可直接使用雨课堂 / 学习通', '');
+        setStatus(data.status || '免登录模式 · 可直接使用雨课堂 / 学习通', '');
         hideNotice();
         if (!autoOpenedSide) {
           autoOpenedSide = true;

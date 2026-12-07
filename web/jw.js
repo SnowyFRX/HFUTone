@@ -346,7 +346,7 @@
       var emp = document.createElement('div');
       emp.className = 'jw-empty';
       var p = document.createElement('p');
-      p.textContent = '教务课表与成绩为合工大专属功能；外校同学可忽略此页，直接返回使用雨课堂、学习通签到与 AI 随堂题。工大同学点下方按钮即可拉取本学期课表（自动识别校内直连 / WebVPN）。';
+      p.textContent = '教务课表与成绩依赖本校教务系统；未登录时可直接返回使用雨课堂、学习通签到与 AI 随堂题。安大同学点下方按钮即可拉取本学期课表。';
       emp.appendChild(p);
       var btn = document.createElement('button');
       btn.type = 'button';
@@ -953,13 +953,13 @@
       if (lr && lr.needCreds) {
         pendingActionAfterCaptcha = actionName;
         showCredsBox(true);
-        setMsg(lr.error || '请先填写工大学号与统一认证密码');
+        setMsg(lr.error || '请先填写安大学号与教务密码');
         return null;
       }
       if (lr && lr.needCaptcha) {
         pendingActionAfterCaptcha = actionName;
         showCaptcha(lr.captchaImage);
-        setMsg(lr.error || '请输入统一认证图形验证码');
+        setMsg(lr.error || '请输入教务图形验证码');
         return null;
       }
       if (!lr || !lr.ok) {
@@ -978,7 +978,7 @@
     var u = (uInp && uInp.value || '').trim();
     var p = (pInp && pInp.value || '');
     if (!u || !p) {
-      setMsg('请同时填写学号和统一认证密码');
+      setMsg('请同时填写学号和教务密码');
       return;
     }
     var useVpn = getExplicitWebvpn();
@@ -1001,7 +1001,7 @@
         return;
       }
       hideCredsBox();
-      setMsg('统一认证登录成功，正在同步数据…', true);
+      setMsg('教务登录成功，正在同步数据…', true);
       var act = pendingActionAfterCaptcha || activeTab || 'timetable';
       pendingActionAfterCaptcha = '';
       if (act === 'exams') { syncExams(true); }
@@ -1228,7 +1228,7 @@
     view.hidden = false;
     if (btnJw) { btnJw.setAttribute('aria-pressed', isTt ? 'false' : 'true'); }
     if (btnTt) { btnTt.setAttribute('aria-pressed', isTt ? 'true' : 'false'); }
-    if (titleEl) { titleEl.textContent = isTt ? '我的课表' : '工大教务'; }
+    if (titleEl) { titleEl.textContent = isTt ? '我的课表' : '安大教务'; }
     switchTab(isTt ? 'timetable' : (lastAcademicTab || 'exams'));
     // 每次打开板块都重新拉 state：探活结果（sessionAlive）随时间变化，
     // 只在启动时读一次会把「已断连」状态卡死在旧值上。

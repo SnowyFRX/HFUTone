@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
-<title>HFUTone · 工大直播课堂与雨课堂</title>
-<meta name="description" content="合肥工业大学直播课堂 + 长江雨课堂的桌面控制台：拉课表、开直播、一键签到、看课件。">
+<title>HFUTone · 安大教务与雨课堂</title>
+<meta name="description" content="安徽大学教务 + 长江雨课堂的桌面控制台：拉课表、一键签到、看课件。">
 <meta name="theme-color" content="#f7f4ed">
 <meta name="hfutlive-ui" content="2026.11.16.7">
 <script>
@@ -294,20 +294,20 @@
   <section class="jw-home-exams" id="homeUpcomingExams" aria-label="即将到来的考试" hidden></section>
 
   <!-- HFUT 教务全局大板块（与课堂工作区同级切换，非弹窗） -->
-  <section class="jw-workspace" id="viewJw" aria-label="工大教务" hidden>
+  <section class="jw-workspace" id="viewJw" aria-label="安大教务" hidden>
     <div class="jw-hero">
       <div class="jw-hero-top">
         <div class="jw-hero-left">
           <span class="jw-kicker">HFUT ACADEMIC</span>
           <div class="jw-title-row">
-            <h2 id="jwModalTitle">工大教务</h2>
+            <h2 id="jwModalTitle">安大教务</h2>
             <span class="jw-status-pill" id="jwStatusPill">未同步</span>
           </div>
         </div>
         <button type="button" class="jw-back-btn" id="jwCloseBtn">← 返回课堂</button>
       </div>
       <div class="jw-hero-actions">
-        <button type="button" class="jw-acct-btn" id="jwAcctBtn">统一认证账号</button>
+        <button type="button" class="jw-acct-btn" id="jwAcctBtn">教务账号</button>
         <button type="button" class="primary jw-sync-btn" id="jwSyncBtn">同步课表</button>
       </div>
     </div>
@@ -315,10 +315,10 @@
     <nav class="jw-tabs" role="tablist" aria-label="教务功能切换">
       <button type="button" class="jw-tab is-active" data-jw-tab="timetable" role="tab" aria-selected="true">周课表</button>
       <button type="button" class="jw-tab" data-jw-tab="exams" role="tab" aria-selected="false">考试</button>
-      <button type="button" class="jw-tab" data-jw-tab="news" role="tab" aria-selected="false">通知</button>
+      <button type="button" class="jw-tab" data-jw-tab="news" role="tab" aria-selected="false" hidden>通知</button>
       <button type="button" class="jw-tab" data-jw-tab="program" role="tab" aria-selected="false">培养方案</button>
       <button type="button" class="jw-tab" data-jw-tab="profile" role="tab" aria-selected="false">档案</button>
-      <button type="button" class="jw-tab" data-jw-tab="webvpn" role="tab" aria-selected="false">WebVPN</button>
+      <button type="button" class="jw-tab" data-jw-tab="webvpn" role="tab" aria-selected="false" hidden>WebVPN</button>
     </nav>
 
     <div class="jw-body">
@@ -326,19 +326,19 @@
 
       <div class="jw-creds-box" id="jwCredsBox" hidden>
         <div class="jw-creds-hd">
-          <span>工大统一身份认证账号（仅保存在本机）</span>
+          <span>安徽大学教务账号（仅保存在本机）</span>
           <button type="button" class="jw-detail-close" id="jwCredsCancel">收起</button>
         </div>
         <div class="jw-creds-row">
           <input type="text" id="jwUserInput" placeholder="学号" autocomplete="username">
-          <input type="password" id="jwPassInput" placeholder="统一认证密码" autocomplete="current-password">
+          <input type="password" id="jwPassInput" placeholder="教务密码" autocomplete="current-password">
           <button type="button" class="primary" id="jwCredsSave">保存并同步</button>
         </div>
       </div>
 
       <div class="jw-captcha-box" id="jwCaptchaBox" hidden>
         <div class="jw-captcha-top">
-          <span class="jw-captcha-label">统一认证图形验证码（点图换一张）</span>
+          <span class="jw-captcha-label">教务图形验证码（点图换一张）</span>
           <img id="jwCaptchaImg" alt="图形验证码" title="点击刷新验证码">
         </div>
         <div class="jw-captcha-row">
@@ -866,15 +866,15 @@
           </label>
           <label class="set-row">
             <input type="checkbox" id="setScheduleSmartPoll" checked>
-            <span><b>课表驱动智能轮询（工大教务）</b><em>仅导入课表后生效；未登录教务的外校同学保持标准轮询</em></span>
+            <span><b>课表驱动智能轮询（安大教务）</b><em>仅导入课表后生效；未登录教务的外校同学保持标准轮询</em></span>
           </label>
           <label class="set-row">
             <input type="checkbox" id="setClassRemind" checked>
-            <span><b>课前 10 分钟教室提醒（工大教务）</b><em>导入课表后本地准时提醒，未登录教务时自动静默</em></span>
+            <span><b>课前 10 分钟教室提醒（安大教务）</b><em>导入课表后本地准时提醒，未登录教务时自动静默</em></span>
           </label>
           <label class="set-row">
             <input type="checkbox" id="setExamRemind" checked>
-            <span><b>考前自动提醒（工大教务）</b><em>导入考试信息后于前一天与当天早上提醒，未登录自动静默</em></span>
+            <span><b>考前自动提醒（安大教务）</b><em>导入考试信息后于前一天与当天早上提醒，未登录自动静默</em></span>
           </label>
           <p class="set-hint" style="margin-top:8px">签到成功反馈音效（纯本地合成，默认关闭）</p>
           <div class="cx-loc-manage">
@@ -1209,7 +1209,7 @@
 <!-- 账号弹层 -->
 <div class="backdrop" id="loginBackdrop" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
   <div class="sheet">
-    <h2 id="loginTitle">工大统一身份认证</h2>
+    <h2 id="loginTitle">安徽大学教务登录</h2>
     <p class="lead">仅本机保存。</p>
     <form id="loginForm" novalidate>
       <div class="field">

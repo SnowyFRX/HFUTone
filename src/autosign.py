@@ -1653,7 +1653,7 @@ class AutoSignEngine:
         if alive is False:
             core.log('[教务保活] SESSION 已失效，已清会话并提醒重登')
             self._record('system', 'notice', '教务登录已失效',
-                         '统一认证会话过期，教务数据无法同步；请到「工大教务」重新登录',
+                         '教务会话过期，教务数据无法同步；请到「安大教务」重新登录',
                          trigger='教务保活', notify=True, ref_id='jw-session')
         return {'ok': True, 'alive': alive}
 

@@ -1176,7 +1176,7 @@ class State:
                 self.loaded = True
                 self.offline = False
                 self.error = ''
-                self.status = '免工大账号模式 · 可直接使用雨课堂 / 学习通'
+                self.status = '免登录模式 · 可直接使用雨课堂 / 学习通'
                 self.loading = False
                 self._done.set()
             return

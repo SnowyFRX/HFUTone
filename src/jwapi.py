@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import hashlib
 import http.cookiejar
 import json
 import os
@@ -22,16 +23,25 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from html.parser import HTMLParser
 from pathlib import Path
 
 import cxcrypto as cc
+import jwcaptcha
 import webvpn
 import yktcore as core
 
 CAS_ORIGIN = 'https://cas.hfut.edu.cn'
 JXGLSTU_BASE = 'http://jxglstu.hfut.edu.cn/eams5-student'
 WEBVPN_CAS_SERVICE = 'https://webvpn.hfut.edu.cn/login?cas_login=true'
+
+# ---------------------------------------------------------------- 学校档案
+# AHU 分支默认走安徽大学教务（jw.ahu.edu.cn，同为 EAMS 系，但登录方式是本站账号
+# 登录：GET /login-salt 取盐 -> SHA1(salt-password) -> POST /login(JSON)）。
+# 没有统一身份认证 CAS，也没有 WebVPN 网关，校内校外同一个地址。
+SCHOOL = 'ahu'
+AHU_JW_BASE = 'https://jw.ahu.edu.cn/student'
 
 PC_UA = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
@@ -221,6 +231,125 @@ def extract_week1_monday(data: dict) -> str:
             except ValueError:
                 continue
     return ''
+
+
+_AHU_WEEKDAY = {'一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '日': 7, '天': 7}
+# 安大课表页给的排课描述形如：2~11周 星期一 6~9节 磬苑校区 笃行北楼物理实验中心2 王敏
+_AHU_SEG_RE = re.compile(
+    r'([0-9,，~\-－—]+)周\s*'
+    r'星期([一二三四五六日天])\s*'
+    r'第?(\d+)\s*[~\-－—至]\s*(\d+)\s*节\s*'
+    r'([^;；\n]*)'
+)
+_AHU_WEEKS_RE = re.compile(r'(\d+)\s*[~\-－—至]\s*(\d+)|(\d+)')
+
+
+def _ahu_parse_weeks(text: str) -> list[int]:
+    """解析 "1~3,5~18" 这类周次串，兼容单双周标注。"""
+    odd_only = '单' in text
+    even_only = '双' in text
+    weeks: list[int] = []
+    for a, b, single in _AHU_WEEKS_RE.findall(text):
+        if a and b:
+            lo, hi = int(a), int(b)
+            if lo > hi:
+                lo, hi = hi, lo
+            weeks.extend(range(lo, min(hi, 30) + 1))
+        elif single:
+            weeks.append(int(single))
+    if odd_only:
+        weeks = [w for w in weeks if w % 2 == 1]
+    if even_only:
+        weeks = [w for w in weeks if w % 2 == 0]
+    return [w for w in dict.fromkeys(weeks) if 1 <= w <= 30]
+
+
+def parse_ahu_lessons(data: dict, layout: list[dict] | None = None) -> list[dict]:
+    """解析安大 EAMS get-data 返回的 lessons 为统一课程块列表。
+
+    安大不返回节次事件列表，而是给每条 lesson 一段排课文本
+    （scheduleText.dateTimePlacePersonText），这里按文本还原成
+    星期 / 起止节 / 周次 / 地点 的课程块。
+    """
+    if not isinstance(data, dict):
+        return []
+    lessons = data.get('lessons')
+    if not isinstance(lessons, list):
+        return []
+    unit_time = {int(r.get('index') or 0): r for r in (layout or []) if isinstance(r, dict)}
+
+    courses: list[dict] = []
+    for ls in lessons:
+        if not isinstance(ls, dict):
+            continue
+        course = ls.get('course') if isinstance(ls.get('course'), dict) else {}
+        name = str(course.get('nameZh') or ls.get('nameZh') or '').strip()
+        if not name:
+            continue
+        code = str(course.get('code') or ls.get('code') or '').strip()
+        teachers = str(ls.get('teacherAssignmentString')
+                       or ls.get('teacherAssignmentStr') or '').strip()
+        teacher_names = [t.strip() for t in re.split(r'[,，、;；]', teachers) if t.strip()]
+        sched = ls.get('scheduleText') if isinstance(ls.get('scheduleText'), dict) else {}
+        text = ''
+        for key in ('dateTimePlacePersonText', 'dateTimePlaceText', 'dateTimeText'):
+            node = sched.get(key)
+            if isinstance(node, dict) and node.get('textZh'):
+                text = str(node['textZh'])
+                break
+            if isinstance(node, str) and node.strip():
+                text = node
+                break
+        if not text:
+            continue
+        grouped: dict[tuple, dict] = {}
+        for seg in re.split(r'[;；\n]+', text):
+            m = _AHU_SEG_RE.search(seg)
+            if not m:
+                continue
+            weeks_str, wd_cn, su_s, eu_s, tail = m.groups()
+            weekday = _AHU_WEEKDAY.get(wd_cn, 0)
+            if not weekday:
+                continue
+            start_u, end_u = int(su_s), int(eu_s)
+            if start_u > end_u:
+                start_u, end_u = end_u, start_u
+            place = tail.strip()
+            for tn in sorted(teacher_names, key=len, reverse=True):
+                if place.endswith(tn):
+                    place = place[: -len(tn)].strip()
+                    break
+            weeks = _ahu_parse_weeks(weeks_str)
+            if not weeks:
+                continue
+            st = str((unit_time.get(start_u) or {}).get('startTime') or '')
+            et = str((unit_time.get(end_u) or {}).get('endTime') or '')
+            key = (weekday, start_u, end_u, place)
+            entry = grouped.get(key)
+            if entry is None:
+                grouped[key] = {
+                    'lessonId': str(ls.get('id') or ''),
+                    'name': name,
+                    'code': code,
+                    'credit': '',
+                    'teachers': teachers,
+                    'room': place,
+                    'weekday': weekday,
+                    'startUnit': start_u,
+                    'endUnit': end_u,
+                    'startTime': st,
+                    'endTime': et,
+                    'weeks': list(weeks),
+                }
+            else:
+                entry['weeks'].extend(weeks)
+        for entry in grouped.values():
+            ws = sorted({int(w) for w in entry['weeks']})
+            entry['weeks'] = ws
+            entry['weekText'] = _compress_weeks(ws)
+            courses.append(entry)
+    courses.sort(key=lambda c: (c['weekday'], c['startUnit'], c['name']))
+    return courses
 
 
 def parse_datum_json(data: dict) -> list[dict]:
@@ -520,6 +649,8 @@ def _looks_like_login_page(text: str) -> bool:
     """教务会话失效时，接口常返回 200 的 CAS/统一认证登录页。"""
     low = (text or '')[:6000].lower()
     return ('cas/login' in low or '/eams5-student/login' in low
+            or 'jw.ahu.edu.cn/student/login' in low
+            or '>登入页面<' in low or '>登录页面<' in low
             or '统一身份认证' in low or '<title>登录' in low
             or 'id="login"' in low)
 
@@ -563,6 +694,8 @@ _PROFILE_LABEL_MAP = {
     '培养层次': 'type',
     '院系': 'department',
     '学院': 'department',
+    '管理部门': 'department',
+    '专业院系': 'department',
     '专业': 'major',
     '专业方向': 'direction',
     '方向': 'direction',
@@ -616,6 +749,115 @@ def parse_profile_html(html_text: str) -> dict:
         elif raw_label not in seen_labels and len(extras) < 12:
             seen_labels.add(raw_label)
             extras.append({'label': raw_label, 'value': clean_val})
+    profile['extra'] = extras
+    return profile
+
+
+def parse_exams_html_ahu(html_text: str, today: datetime.date | None = None) -> list[dict]:
+    """解析安大考试页：每行三格（时间+地点 / 课程+类型 / 状态），无表头。"""
+    p = _SimpleTableParser()
+    p.feed(html_text or '')
+    ref_day = today or datetime.date.today()
+    exams: list[dict] = []
+    type_words = ('期中', '期末', '补考', '重修', '缓考', '其他')
+    for rows in p.tables:
+        for row in rows:
+            if len(row) < 2:
+                continue
+            head = row[0] or ''
+            body = row[1] or ''
+            status = row[2] if len(row) > 2 else ''
+            m_dt = re.search(r'\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2}\s*[~\-]\s*\d{1,2}:\d{2})?', head)
+            if not m_dt or not body:
+                continue
+            dt = m_dt.group(0)
+            place = re.sub(r'\s+', ' ', head[m_dt.end():]).strip()
+            etype = next((w for w in type_words if w in body), '')
+            name = re.sub(r'\s+', ' ', body).strip()
+            if etype:
+                name = name.replace(etype, '').strip()
+            name = name.rstrip('->').strip()
+            if not name or '暂无' in name:
+                continue
+            days_left = None
+            try:
+                ex_date = datetime.date(*[int(x) for x in dt[:10].split('-')])
+                days_left = (ex_date - ref_day).days
+            except (TypeError, ValueError):
+                pass
+            exams.append({
+                'name': name,
+                'dateTime': dt,
+                'place': place,
+                'type': etype,
+                'status': status.strip(),
+                'daysLeft': days_left,
+            })
+
+    def _sort_key(e: dict):
+        dl = e.get('daysLeft')
+        if dl is None:
+            return (2, 0, e.get('name', ''))
+        if dl >= 0:
+            return (0, dl, e.get('dateTime', ''))
+        return (1, -dl, e.get('dateTime', ''))
+
+    exams.sort(key=_sort_key)
+    return exams
+
+
+def parse_profile_html_ahu(html_text: str) -> dict:
+    """解析安大学籍页：页头 studentName + 标签 td/值 td 成对出现。"""
+    profile: dict = {
+        'studentNo': '', 'name': '', 'idNo': '', 'type': '',
+        'department': '', 'major': '', 'direction': '', 'className': '',
+        'campus': '', 'status': '', 'programTitle': '', 'duration': '',
+        'enrollDate': '', 'origin': '', 'graduateDate': '',
+    }
+    html = html_text or ''
+    m_name = re.search(r'class="studentName"[^>]*>([^<]*)<', html)
+    if m_name:
+        profile['name'] = re.sub(r'\s+', ' ', m_name.group(1)).strip()
+
+    pairs: list[tuple[str, str]] = []
+    for raw in re.findall(r'class="student-info-wrap"[^>]*>(.*?)</span>', html, re.S):
+        text = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', raw)).strip()
+        for sep in ('：', ':'):
+            if sep in text:
+                k, v = text.split(sep, 1)
+                pairs.append((k.strip(), v.strip()))
+                break
+
+    p = _SimpleTableParser()
+    p.feed(html)
+    for rows in p.tables:
+        for row in rows:
+            if len(row) < 2:
+                continue
+            for i in range(0, len(row) - 1, 2):
+                pairs.append((row[i].strip(), row[i + 1].strip()))
+
+    extras: list[dict] = []
+    seen: set[str] = set()
+    for raw_label, val in pairs:
+        label = raw_label.rstrip(':：').strip()
+        val = (val or '').strip()
+        if not label or not val or val in ('--', '-'):
+            continue
+        if '证件类型' in label:
+            continue
+        mapped = _PROFILE_LABEL_MAP.get(label)
+        if not mapped:
+            for k, field in _PROFILE_LABEL_MAP.items():
+                if k in label and len(k) >= 2:
+                    mapped = field
+                    break
+        if mapped:
+            if not profile[mapped]:
+                profile[mapped] = _mask_id_no(val) if mapped == 'idNo' else val
+        elif label not in seen and len(extras) < 12:
+            seen.add(label)
+            extras.append({'label': label, 'value': val})
     profile['extra'] = extras
     return profile
 
@@ -829,11 +1071,15 @@ class JwClient:
         self.session_at = 0.0
         self._last_save_at = 0.0
         self.student_id = ''
+        self.person_id = ''
         self.biz_type_id = ''
         self.layout_id = 0
-        self.semester_id = guess_current_semester_id()
+        # 安大学期代号是教务自增 id（如 132），合工大是按年份编码的 4 位数，两者的默认值不能混用
+        self.semester_id = guess_current_semester_id() if SCHOOL != 'ahu' else 0
+        self.semester_name = ''
         self.week1_monday = ''
-        self.semesters: list[dict] = recent_semesters(self.semester_id)
+        self.semesters: list[dict] = (recent_semesters(self.semester_id)
+                                      if SCHOOL != 'ahu' else [])
         self.layout: list[dict] = list(DEFAULT_LAYOUT)
         self.courses: list[dict] = []
         self.exams: list[dict] = []
@@ -863,10 +1109,12 @@ class JwClient:
         if not isinstance(d, dict):
             return
         self.student_id = str(d.get('studentId') or '')
+        self.person_id = str(d.get('personId') or '')
         self.biz_type_id = str(d.get('bizTypeId') or '')
         self.layout_id = int(d.get('layoutId') or 0)
         if d.get('semesterId'):
             self.semester_id = int(d['semesterId'])
+        self.semester_name = str(d.get('semesterName') or '')
         self.week1_monday = str(d.get('week1Monday') or '')
         if isinstance(d.get('semesters'), list) and d['semesters']:
             self.semesters = d['semesters']
@@ -896,9 +1144,11 @@ class JwClient:
         try:
             self._atomic_write_text(self._cache_path, json.dumps({
                 'studentId': self.student_id,
+                'personId': self.person_id,
                 'bizTypeId': self.biz_type_id,
                 'layoutId': self.layout_id,
                 'semesterId': self.semester_id,
+                'semesterName': self.semester_name,
                 'week1Monday': self.week1_monday,
                 'semesters': self.semesters,
                 'layout': self.layout,
@@ -938,7 +1188,9 @@ class JwClient:
             pass
 
     def set_use_webvpn(self, flag: bool) -> None:
-        """线程安全地切换校内直连 / 校外 WebVPN 通道。"""
+        """线程安全地切换校内直连 / 校外 WebVPN 通道。安大没有 WebVPN，恒为直连。"""
+        if SCHOOL == 'ahu':
+            return
         want = bool(flag)
         with self.lock:
             self._channel_checked_at = self._clock()
@@ -951,7 +1203,12 @@ class JwClient:
                     self._last_probe_at = 0.0
 
     def detect_channel(self, force: bool = False) -> bool:
-        """智能探测当前网络：直连 jxglstu.hfut.edu.cn:80 通则走校内直连，不通自动走校外 WebVPN。"""
+        """智能探测当前网络：直连 jxglstu.hfut.edu.cn:80 通则走校内直连，不通自动走校外 WebVPN。
+
+        安大没有 WebVPN 网关，校内校外同一个 HTTPS 地址，直接固定为直连。
+        """
+        if SCHOOL == 'ahu':
+            return False
         now = self._clock()
         if not force and (now - self._channel_checked_at) < 180.0:
             return self.use_webvpn
@@ -976,6 +1233,8 @@ class JwClient:
             return self.use_webvpn
 
     def _base_url(self, use_webvpn: bool | None = None) -> str:
+        if SCHOOL == 'ahu':
+            return AHU_JW_BASE
         flag = self.use_webvpn if use_webvpn is None else bool(use_webvpn)
         return webvpn.to_webvpn(JXGLSTU_BASE) if flag else JXGLSTU_BASE
 
@@ -1066,6 +1325,7 @@ class JwClient:
         loc = (resp.get('Location') or resp.get('location') or '').lower()
         final_low = (final_url or '').lower()
         login_marks = ('cas.hfut.edu.cn', '/cas/login', '/eams5-student/login',
+                       '/student/login', 'auth.ahu.edu.cn',
                        '/users/sign_in', '/login?')
         is_login_redir = any(k in loc for k in login_marks)
         is_login_final = any(k in final_low for k in login_marks)
@@ -1123,12 +1383,17 @@ class JwClient:
     def login(self, username: str = '', password: str = '',
               captcha: str = '', use_webvpn: bool | None = None,
               force: bool = False) -> dict:
-        """执行 HFUT CAS 登录并换取教务 SESSION Cookie。
+        """登录教务并换取教务 SESSION Cookie。
 
+        安大（SCHOOL == 'ahu'）：本站账号登录，见 _login_ahu。
+        合工大：HFUT CAS 统一认证，密码用 AES-128-ECB + LOGIN_FLAVORING 加密，
         若 CAS 要求图形验证码且未提供 captcha，返回
         {'ok': False, 'needCaptcha': True, 'captchaImage': 'data:image/jpeg;base64,...'}。
         """
         with self.lock:
+            if SCHOOL == 'ahu':
+                return self._login_ahu(username=username, password=password,
+                                       captcha=captcha, force=force)
             if use_webvpn is not None:
                 self.set_use_webvpn(bool(use_webvpn))
             elif not captcha:
@@ -1293,6 +1558,193 @@ class JwClient:
             core.log(f'[教务] CAS 登录成功（webvpn={self.use_webvpn}）')
             return {'ok': True, 'studentId': self.student_id, 'useWebvpn': self.use_webvpn}
 
+    # ------------------------------------------------------------ 安大本站账号登录
+
+    def _login_ahu(self, username: str = '', password: str = '',
+                   captcha: str = '', force: bool = False) -> dict:
+        """安徽大学教务（jw.ahu.edu.cn）登录。
+
+        与网页端 /student/login 的 main.js 完全一致：
+          1. GET  /student/login       建会话（__pstsid__）
+          2. GET  /student/login-salt  取本次登录的一次性盐
+          3. 密码摘要 = SHA1(f'{salt}-{password}') 的小写十六进制
+          4. POST /student/login       JSON {username, password, captchaToken}
+          5. GET  /student/home        确认会话真的生效
+        """
+        if not force and not captcha and self._session_valid():
+            return {'ok': True, 'cached': True, 'studentId': self.student_id,
+                    'useWebvpn': False}
+        if (not username or not password) and self._get_credentials:
+            u, p = self._get_credentials()
+            username = username or u
+            password = password or p
+        if not username or not password:
+            return {'ok': False, 'needCreds': True, 'error': '请先填写安大学号与教务密码'}
+
+        base = AHU_JW_BASE
+        opener, jar = self._make_opener(follow_redirects=False)
+        try:
+            self._http(opener, 'GET', f'{base}/login')
+            code_s, _, body_s, _ = self._http(opener, 'GET', f'{base}/login-salt')
+        except Exception as e:                      # noqa: BLE001
+            return {'ok': False, 'error': f'无法连接教务 jw.ahu.edu.cn：{e}'}
+        salt = body_s.decode('utf-8', 'replace').strip()
+        if code_s != 200 or not salt:
+            return {'ok': False, 'error': f'未取到登录盐值（HTTP {code_s}）'}
+
+        digest = hashlib.sha1(f'{salt}-{password}'.encode('utf-8')).hexdigest()
+        captcha_token = captcha or ''
+        res: dict = {}
+        for round_i in range(3):
+            payload = json.dumps({
+                'username': username,
+                'password': digest,
+                'captchaToken': captcha_token,
+            }).encode('utf-8')
+            try:
+                code_l, _, body_l, _ = self._http(
+                    opener, 'POST', f'{base}/login', data=payload,
+                    headers={
+                        'Content-Type': 'application/json;charset=UTF-8',
+                        'X-Requested-With': 'XMLHttpRequest',
+                        'Referer': f'{base}/login',
+                        'Origin': 'https://jw.ahu.edu.cn',
+                    },
+                )
+            except Exception as e:                  # noqa: BLE001
+                return {'ok': False, 'error': f'登录请求失败：{e}'}
+            text = body_l.decode('utf-8', 'replace')
+            try:
+                res = json.loads(text)
+            except ValueError:
+                return {'ok': False, 'error': f'教务返回了非 JSON 响应（HTTP {code_l}）'}
+            if res.get('result'):
+                break
+            # 风控要滑块：本地识别一次再重试，识别不可信就不硬提交
+            if res.get('needCaptcha') and not captcha_token and round_i < 2:
+                captcha_token = self._ahu_captcha_token(opener)
+                if captcha_token:
+                    continue
+            break
+
+        if not res.get('result'):
+            msg = str(res.get('message') or '')
+            if msg == 'login_first':
+                return {'ok': False, 'error': '首次登录需先在教务网页端修改初始密码'}
+            if msg == 'weak_password':
+                return {'ok': False, 'error': '教务判定当前密码过弱，需先在网页端改密码'}
+            if res.get('needCaptcha'):
+                return {'ok': False, 'needCaptcha': True, 'captchaImage': '',
+                        'error': '教务要求滑块人机识别，自动识别未通过：请在浏览器登录一次后重试'}
+            if msg == '验证码错误':
+                return {'ok': False, 'error': '教务验证码已失效，请重试'}
+            return {'ok': False, 'error': msg or '学号或密码错误'}
+
+        cookie_str = self._cookie_str_from_jar(jar, 'jw.ahu.edu.cn')
+        sess = self._extract_cookie_from_jar(jar, 'SESSION')
+        if sess and 'SESSION=' not in cookie_str:
+            cookie_str = (cookie_str + '; ' if cookie_str else '') + f'SESSION={sess}'
+        if not cookie_str:
+            return {'ok': False, 'error': '未获取到教务会话凭据'}
+
+        # 用跟随跳转的干净 opener 复核一次会话（/home 失效时会 302 回 /login）
+        follow_opener, _follow_jar = self._make_opener(follow_redirects=True)
+        try:
+            code_h, _, body_h, final_h = self._http(
+                follow_opener, 'GET', f'{base}/home', headers={'Cookie': cookie_str})
+        except Exception:                           # noqa: BLE001
+            code_h, body_h, final_h = 0, b'', ''
+        if code_h and ('/login' in (final_h or '') or _looks_like_login_page(
+                body_h.decode('utf-8', 'replace'))):
+            return {'ok': False, 'error': '教务返回登录成功，但会话未生效，请稍后重试'}
+
+        if self.username and username and self.username != username:
+            core.log('[教务] 检测到切换学号，已清理旧账号缓存')
+            self._reset_user_data()
+        self.username = username
+        self.session_cookie = cookie_str
+        self.webvpn_cookie = ''
+        self.use_webvpn = False
+        now = self._clock()
+        self.session_at = now
+        self._last_probe_ok = True
+        self._last_probe_at = now
+        self._save_cache()
+        core.log('[教务] 安大教务登录成功')
+        return {'ok': True, 'studentId': self.student_id, 'useWebvpn': False}
+
+    # ------------------------------------------------------------ 安大滑块识别
+
+    def _ahu_captcha_token(self, opener, tries: int = 5) -> str:
+        """安大教务风控滑块：取图 -> 本地拟合缺口 -> 回传校验 -> 拿 captchaToken。
+
+        识别不可信（形状太小、残差过大、次优分不开、与描边互不印证）就直接换一张，
+        绝不硬提交。全部失败返回空串，由上层提示人工处理。
+        """
+        for _ in range(max(1, tries)):
+            client_id = str(uuid.uuid4())
+            data = json.dumps({
+                'ts': int(self._clock() * 1000),
+                'clientId': client_id,
+            }).encode('utf-8')
+            try:
+                code, _, body, _ = self._http(
+                    opener, 'POST', f'{AHU_JW_BASE}/login-captcha', data=data,
+                    headers={
+                        'Content-Type': 'application/json;charset=UTF-8',
+                        'X-Requested-With': 'XMLHttpRequest',
+                        'Referer': f'{AHU_JW_BASE}/login',
+                        'Origin': 'https://jw.ahu.edu.cn',
+                    },
+                )
+            except Exception as e:                  # noqa: BLE001
+                core.log(f'[教务] 取滑块失败：{e}')
+                return ''
+            if code != 200:
+                continue
+            try:
+                cap = json.loads(body.decode('utf-8', 'replace'))
+            except ValueError:
+                continue
+            if str(cap.get('code')) != '0000':
+                core.log(f"[教务] 滑块接口返回 {cap.get('code')} {cap.get('message')}")
+                continue
+            sol = jwcaptcha.solve_b64(cap.get('originalImageBase64') or '',
+                                      cap.get('jigsawImageBase64') or '')
+            if not sol:
+                core.log('[教务] 滑块识别不可信，换一张')
+                continue
+            check_payload = json.dumps({
+                'point': {'x': int(sol['x']), 'y': 5},
+                'token': cap.get('token') or '',
+                'ts': int(self._clock() * 1000),
+                'clientId': client_id,
+            }).encode('utf-8')
+            try:
+                code2, _, body2, _ = self._http(
+                    opener, 'POST', f'{AHU_JW_BASE}/login-captcha-check',
+                    data=check_payload,
+                    headers={
+                        'Content-Type': 'application/json;charset=UTF-8',
+                        'X-Requested-With': 'XMLHttpRequest',
+                        'Referer': f'{AHU_JW_BASE}/login',
+                        'Origin': 'https://jw.ahu.edu.cn',
+                    },
+                )
+            except Exception as e:                  # noqa: BLE001
+                core.log(f'[教务] 滑块校验请求失败：{e}')
+                continue
+            try:
+                chk = json.loads(body2.decode('utf-8', 'replace'))
+            except ValueError:
+                continue
+            if str(chk.get('code')) == '0000':
+                core.log(f"[教务] 滑块识别通过（依据 {sol.get('by')}，x={sol['x']}，"
+                         f"残差 {sol.get('residual')}）")
+                return str(cap.get('token') or '')
+            core.log(f"[教务] 滑块校验未通过：{chk.get('code')} {chk.get('message')}")
+        return ''
+
     # ------------------------------------------------------------ 课表四步链路
 
     def _jw_request(self, method: str, path: str,
@@ -1309,7 +1761,8 @@ class JwClient:
         hdrs = {'Cookie': self._cookie_header(), **(headers or {})}
         code, resp_hdrs, body, final_url = self._http(opener, method, url, data=data, headers=hdrs)
         # 成功请求即滑动续期：只要还在用，就别因为时间到了把人踢回登录页
-        if code == 200 and 'cas.hfut.edu.cn' not in (final_url or ''):
+        if code == 200 and 'cas.hfut.edu.cn' not in (final_url or '') \
+                and '/student/login' not in (final_url or ''):
             now = self._clock()
             self.session_at = now
             self._last_probe_ok = True
@@ -1318,9 +1771,11 @@ class JwClient:
                 self._last_save_at = now
                 with self.lock:
                     self._save_cache()
-        # 检测到被踢回 CAS 登录页且允许重试 -> 刷新 SESSION 后重来一次
+        # 检测到被踢回 CAS / 教务登录页且允许重试 -> 刷新 SESSION 后重来一次
         loc = resp_hdrs.get('Location') or resp_hdrs.get('location') or ''
-        if _retry and ('cas.hfut.edu.cn' in loc or 'cas.hfut.edu.cn' in final_url or code in (401, 403)):
+        if _retry and ('cas.hfut.edu.cn' in loc or 'cas.hfut.edu.cn' in final_url
+                       or '/student/login' in loc or '/student/login' in final_url
+                       or code in (401, 403)):
             res = self.login(force=True)
             if res.get('ok'):
                 return self._jw_request(method, path, data=data, headers=headers,
@@ -1331,6 +1786,8 @@ class JwClient:
 
     def _ensure_student_meta(self) -> tuple[str, str]:
         """步① 跟随中间跳转并在 302 Location 剥 studentId；步② 解析 info 页拿 bizTypeId / timeTableLayoutId / 学期。"""
+        if SCHOOL == 'ahu':
+            return self._ensure_student_meta_ahu()
         if not self.student_id:
             cur_path = '/for-std/course-table'
             cur_url = f'{self._base_url()}{cur_path}'
@@ -1365,7 +1822,8 @@ class JwClient:
                 break
 
             if not self.student_id:
-                if '/eams5-student/login' in last_loc or '/cas/login' in last_loc:
+                if '/eams5-student/login' in last_loc or '/cas/login' in last_loc \
+                        or '/student/login' in last_loc:
                     # 旧会话已失效，清掉缓存以便下次直接走重新登录
                     self.session_cookie = ''
                     self._invalidate_session()
@@ -1386,18 +1844,112 @@ class JwClient:
             m_lay = re.search(r'timeTableLayoutId\s*[:=]\s*["\']?(\d+)', html)
             if m_lay:
                 self.layout_id = int(m_lay.group(1))
-            # 顺手尝试抠页面里的学期选项
-            found_sems = re.findall(r'<option[^>]*value=["\'](\d{3,4})["\'][^>]*>([^<]+)</option>', html)
+            # 顺手尝试抠页面里的学期选项（不同学校学期代号编码不同，通用解析）
+            found_sems = re.findall(
+                r'<option[^>]*value=["\'](\d{2,6})["\'][^>]*>([^<]+)</option>', html)
             if found_sems:
                 parsed = []
                 for sid_s, label in found_sems:
-                    if sid_s.isdigit() and sid_s.endswith('4'):
-                        parsed.append({'id': int(sid_s), 'name': label.strip()})
+                    name = label.strip()
+                    if sid_s.isdigit() and name:
+                        parsed.append({'id': int(sid_s), 'name': name})
                 if parsed:
                     self.semesters = parsed
+                    # 页面默认选中的那个就是当前学期；没有 selected 时取列表首项
+                    m_sel = (
+                        re.search(r'<option[^>]*selected[^>]*value=["\'](\d{2,6})["\']', html)
+                        or re.search(r'<option[^>]*value=["\'](\d{2,6})["\'][^>]*selected', html)
+                    )
+                    cur = m_sel.group(1) if m_sel else str(parsed[0]['id'])
+                    hit = next((s for s in parsed if str(s['id']) == cur), parsed[0])
+                    if not self.courses or int(hit['id']) == self.semester_id:
+                        self.semester_id = int(hit['id'])
+                    self.semester_name = hit['name']
             if code2 >= 400 and not self.biz_type_id:
                 raise JwError(f'读取课表信息页失败（HTTP {code2}）')
         return self.student_id, self.biz_type_id
+
+    def _ensure_student_meta_ahu(self) -> tuple[str, str]:
+        """安大 EAMS：课表页不跳 info 页，直接读页面内嵌变量拿 studentId/personId/学期/作息。"""
+        if self.student_id and self.person_id and self.biz_type_id and self.semesters:
+            return self.student_id, self.biz_type_id
+        code, _, body, _ = self._jw_request('GET', '/for-std/course-table')
+        html = body.decode('utf-8', 'replace')
+        if _looks_like_login_page(html):
+            self._invalidate_session()
+            raise JwError('教务会话已过期或未生效，请再点一次「同步课表」重新认证')
+
+        m_ids = re.search(r'var\s+studentIds\s*=\s*\[([^\]]*)\]', html)
+        ids = re.findall(r'\d+', m_ids.group(1)) if m_ids else []
+        m_pid = re.search(r'var\s+personId\s*=\s*(\d+)', html)
+        if m_pid:
+            self.person_id = m_pid.group(1)
+        if ids:
+            self.student_id = ids[0]
+        if not self.student_id:
+            self.student_id = self.person_id
+        if not self.student_id:
+            if code >= 400:
+                raise JwError(f'读取课表页失败（HTTP {code}）')
+            raise JwError('未能解析安大教务 studentId（课表页结构可能已改版）')
+
+        m_biz = re.search(r'bizTypeId\s*[:=]\s*["\']?(\d+)', html)
+        if m_biz:
+            self.biz_type_id = m_biz.group(1)
+        elif not self.biz_type_id:
+            self.biz_type_id = '2'
+        m_lay = re.search(r'timeTableLayoutId\s*[:=]\s*["\']?(\d+)', html)
+        if m_lay:
+            self.layout_id = int(m_lay.group(1))
+        self._parse_semesters_ahu(html)
+        return self.student_id, self.biz_type_id
+
+    def _parse_semesters_ahu(self, html: str) -> None:
+        """从安大课表页解出学期列表（名/代号/开学日）与当前学期。"""
+        m = re.search(
+            r'var\s+semesters\s*=\s*JSON\.parse\(\s*([\'"])(.+?)\1\s*\)',
+            html, re.S)
+        parsed: list[dict] = []
+        if m:
+            raw = m.group(2)
+            try:
+                # 页面把 JSON 又转义了一层（\" → "），先还原再交给 json
+                if '\\"' in raw:
+                    raw = raw.replace('\\\\', '\x00').replace('\\"', '"').replace('\\\'', "'")
+                    raw = raw.replace('\x00', '\\')
+                arr = json.loads(raw)
+            except ValueError:
+                arr = []
+            for s in (arr if isinstance(arr, list) else []):
+                if not isinstance(s, dict) or s.get('id') is None:
+                    continue
+                name = str(s.get('nameZh') or s.get('name') or '').strip()
+                item = {'id': int(s['id']), 'name': name or str(s['id'])}
+                if s.get('code'):
+                    item['code'] = str(s['code'])
+                start = str(s.get('startDate') or '')
+                if len(start) >= 10:
+                    item['startDate'] = start[:10]
+                parsed.append(item)
+        if parsed:
+            self.semesters = parsed
+
+        # 当前学期：currentSemester 是 Joda 序列化大对象，用 code/name 去学期表里对
+        idx = html.find('currentSemester = {')
+        if idx >= 0:
+            seg = html[idx: idx + 8000]
+            m_code = re.search(r"'code':\s*'([^']*)'", seg)
+            m_name = re.search(r"'name':\s*'([^']*)'", seg)
+            code_s = m_code.group(1) if m_code else ''
+            name_s = m_name.group(1) if m_name else ''
+            hit = next((s for s in (self.semesters or [])
+                        if (code_s and str(s.get('code') or '') == code_s)
+                        or (name_s and s.get('name') == name_s)), None)
+            if hit:
+                self.semester_id = int(hit['id'])
+                self.semester_name = str(hit.get('name') or '')
+                if hit.get('startDate'):
+                    self.week1_monday = str(hit['startDate'])
 
     def fetch_layout(self, layout_id: int | None = None) -> list[dict]:
         """拉取分校区作息时间（ws/schedule-table/timetable-layout）。"""
@@ -1422,11 +1974,20 @@ class JwClient:
                         force: bool = False) -> dict:
         """执行完整四步链路拉取课表与作息时间，并写入本地缓存。"""
         with self.lock:
-            target_sem = int(semester_id or self.semester_id or guess_current_semester_id())
+            # 安大学期代号由教务自增分配，不能用合工大的年份反推，未知时留 0 交给页面解析
+            if SCHOOL == 'ahu':
+                target_sem = int(semester_id or self.semester_id or 0)
+            else:
+                target_sem = int(semester_id or self.semester_id or guess_current_semester_id())
+            if semester_id and int(semester_id) != self.semester_id:
+                hit = next((s for s in (self.semesters or []) if int(s.get('id') or 0) == int(semester_id)), None)
+                self.semester_name = str((hit or {}).get('name') or '')
             if not force and self.courses and target_sem == self.semester_id and (self._clock() - self.updated_at) < 3600:
                 return self.cached_payload(cached=True)
 
             try:
+                if SCHOOL == 'ahu':
+                    return self._fetch_timetable_ahu(target_sem)
                 sid, biz = self._ensure_student_meta()
                 # 步③ get-data 拿 lessonIds
                 qs = urllib.parse.urlencode({
@@ -1486,8 +2047,11 @@ class JwClient:
                     self.fetch_layout(self.layout_id)
 
                 self.semester_id = target_sem
-                if not any(int(s.get('id') or 0) == target_sem for s in self.semesters):
-                    self.semesters = recent_semesters(target_sem)
+                if not any(int(s.get('id') or 0) == target_sem for s in (self.semesters or [])):
+                    self.semesters = list(self.semesters or []) + [{
+                        'id': target_sem,
+                        'name': self.semester_name or parse_semester(target_sem),
+                    }]
                 self.courses = courses
                 self.updated_at = self._clock()
                 self._save_cache()
@@ -1497,6 +2061,66 @@ class JwClient:
             except Exception as e:
                 hint = '（如在校外请打开「校外 WebVPN」开关）' if not self.use_webvpn else ''
                 return {**self.cached_payload(cached=True), 'ok': False, 'error': f'{e}{hint}'}
+
+    def _fetch_timetable_ahu(self, target_sem: int) -> dict:
+        """安大链路：get-data 直接返回带排课文本的 lessons，无需再走 datum。"""
+        sid, biz = self._ensure_student_meta()
+        if not target_sem:
+            target_sem = int(self.semester_id or 0)
+        if not target_sem:
+            raise JwError('未能确定当前学期，请稍后重试或手动选择学期')
+        data_id = self.person_id or sid
+        qs = urllib.parse.urlencode({
+            'bizTypeId': biz,
+            'semesterId': target_sem,
+            'dataId': data_id,
+        })
+        code, _, body, _ = self._jw_request('GET', f'/for-std/course-table/get-data?{qs}')
+        if code != 200:
+            raise JwError(f'获取课程列表失败（HTTP {code}）')
+        text = body.decode('utf-8', 'replace')
+        if _looks_like_login_page(text):
+            self._invalidate_session()
+            raise JwError('教务会话已失效，请重新登录安大教务')
+        try:
+            data = json.loads(text)
+        except ValueError:
+            raise JwError('课表接口返回的不是 JSON，可能需要重新登录')
+
+        lay_id = int(data.get('timeTableLayoutId') or 0) if isinstance(data, dict) else 0
+        if lay_id:
+            self.layout_id = lay_id
+        layout = self.fetch_layout(self.layout_id) if self.layout_id else list(DEFAULT_LAYOUT)
+        courses = parse_ahu_lessons(data, layout)
+
+        if not courses and self.courses and target_sem == self.semester_id:
+            return {**self.cached_payload(cached=True), 'ok': False,
+                    'error': '这次没解析到课表，已保留上次结果'}
+
+        hit = next((s for s in (self.semesters or [])
+                    if int(s.get('id') or 0) == int(target_sem)), None)
+        self.semester_id = int(target_sem)
+        if hit:
+            self.semester_name = str(hit.get('name') or '')
+            if hit.get('startDate'):
+                self.week1_monday = str(hit['startDate'])
+        elif not self.semester_name:
+            self.semester_name = str(target_sem)
+        if not self.week1_monday:
+            # 学期开学日缺失时，用 currentWeek 反推第 1 周周一
+            try:
+                cw = int(data.get('currentWeek') or 0)
+                if cw > 0:
+                    today = datetime.date.today()
+                    mon = today - datetime.timedelta(days=today.weekday() + 7 * (cw - 1))
+                    self.week1_monday = mon.isoformat()
+            except (TypeError, ValueError):
+                pass
+
+        self.courses = courses
+        self.updated_at = self._clock()
+        self._save_cache()
+        return self.cached_payload(cached=False)
 
     def fetch_exams(self, force: bool = False) -> dict:
         """拉取考试安排（for-std/exam-arrange/info/{studentId}）并落盘缓存。"""
@@ -1514,7 +2138,8 @@ class JwClient:
                 if _looks_like_login_page(text):
                     self._invalidate_session()
                     raise JwError('教务会话已失效，请重新登录统一身份认证')
-                parsed = parse_exams_html(text)
+                parsed = (parse_exams_html_ahu(text) if SCHOOL == 'ahu'
+                          else parse_exams_html(text))
                 if not parsed and self.exams:
                     # 解析不到不等于真的没有考试：会话失效页/改版页都可能解析为空，
                     # 这时保留上一次的有效结果，别把缓存覆盖成 0 条。
@@ -1549,7 +2174,8 @@ class JwClient:
                 if _looks_like_login_page(text):
                     self._invalidate_session()
                     raise JwError('教务会话已失效，请重新登录统一身份认证')
-                parsed = parse_profile_html(text)
+                parsed = (parse_profile_html_ahu(text) if SCHOOL == 'ahu'
+                          else parse_profile_html(text))
                 if not parsed and self.profile:
                     return {'ok': False, 'cached': True, 'profile': dict(self.profile),
                             'error': '这次没解析到学籍信息，已保留上次结果'}
@@ -1654,7 +2280,7 @@ class JwClient:
                 'bizTypeId': self.biz_type_id,
                 'semesterId': self.semester_id,
                 'week1Monday': self.week1_monday,
-                'semesterName': parse_semester(self.semester_id),
+                'semesterName': self.semester_name or parse_semester(self.semester_id),
                 'semesters': list(self.semesters or recent_semesters(self.semester_id)),
                 'layout': list(self.layout or DEFAULT_LAYOUT),
                 'courses': list(self.courses),
