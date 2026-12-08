@@ -165,27 +165,33 @@ public class OverlayAlert {
             TextView time = card.findViewById(R.id.alert_time);
 
             int barRes = R.drawable.alert_bar;
-            String titleColor = "#FCFBF8";
+            int titleColorRes = R.color.alert_ok;
             if (item.level == LEVEL_URGENT) {
                 barRes = R.drawable.alert_bar_urgent;
-                titleColor = "#F0927A";
+                titleColorRes = R.color.alert_urgent;
             } else if (item.level == LEVEL_NOTICE) {
                 barRes = R.drawable.alert_bar_notice;
-                titleColor = "#F3C978";
+                titleColorRes = R.color.alert_notice;
             }
+            int titleColor = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                    ? app.getColor(titleColorRes)
+                    : app.getResources().getColor(titleColorRes);
             if (bar != null) {
                 bar.setImageResource(barRes);
             }
+            String titleStr = item.title != null ? item.title : "签到提醒";
+            String detailStr = item.detail != null ? item.detail : "";
             if (title != null) {
-                title.setText(item.title != null ? item.title : "签到提醒");
-                title.setTextColor(Color.parseColor(titleColor));
+                title.setText(titleStr);
+                title.setTextColor(titleColor);
             }
             if (name != null) {
-                name.setText(item.detail != null ? item.detail : "");
+                name.setText(detailStr);
             }
             if (time != null) {
                 time.setText(item.time != null ? item.time : "");
             }
+            card.setContentDescription(titleStr + (detailStr.isEmpty() ? "" : ("：" + detailStr)) + "，轻点打开应用");
             wrap.addView(card);
 
             int type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
@@ -205,7 +211,7 @@ public class OverlayAlert {
             final int gen = ++currentGeneration;
             final long durationMs = durationForLevel(item.level);
             final float dismissThreshold = dp(app, 24);
-            final float tapSlop = dp(app, 10);
+            final float tapSlop = dp(app, 16);
             final float fadeRange = dp(app, 72);
 
             card.setOnTouchListener(new View.OnTouchListener() {

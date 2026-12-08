@@ -1,6 +1,6 @@
 {
-  "version": "2.2.6",
-  "code": 48,
-  "notes": "教务系统深度加固：真实三态探活与 EAMS5 302 兼容、WebVPN/直连自动探测与线程安全切换、登录先校验后写凭据、切学号自动清缓存防串号、验证码输错自动刷新、签到记录与系统提醒分组、安卓 WebView 渲染崩溃自动恢复",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.2.6"
+  "version": "2.3.1",
+  "code": 49,
+  "notes": "安卓 3.0 暖纸朱砂视觉与常驻四栏底部导航全面升级：首页【课堂】五级智能优先卡（待签到/上课/考前大号倒计时/明日预告/校园黄历换签）、教室 PPT 直播校园网门控与安卓无 ffmpeg 后台自动截码、守护页专属看板与登录/退出原位替换、桌面轻量 WebView2 壳与低延迟 FLV/HLS 硬解",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.3.1"
 }

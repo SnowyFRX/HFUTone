@@ -67,6 +67,7 @@
     }
     if ($('setCxAutoScan')) { $('setCxAutoScan').checked = cxcfg.autoScan !== false; }
     if ($('setCxAutoSign')) { $('setCxAutoSign').checked = !!cxcfg.autoSign; }
+    if ($('setCxAutoLiveQr')) { $('setCxAutoLiveQr').checked = cxcfg.autoLiveQr !== false; }
     if ($('setCxScanInactive')) { $('setCxScanInactive').checked = cxcfg.scanInactive !== false; }
 
     // 自动签到调度与 Webhook 推送
@@ -871,6 +872,12 @@
         }
       });
     }
+    if ($('setCxAutoLiveQr')) {
+      $('setCxAutoLiveQr').addEventListener('change', function () {
+        saveSettings({ cx: { autoLiveQr: this.checked } },
+          this.checked ? '已开启学习通直播自动截码' : '已关闭学习通直播自动截码（仅提醒）');
+      });
+    }
 
     var autoCfgTimer = null;
     if ($('setAutoPollSec')) {
@@ -1195,6 +1202,9 @@
   var card = $('liveCard');
   var stage = $('liveStage');
   var canvas = $('liveCanvas');
+  var videoEl = $('liveVideo');
+  var channelsBar = $('liveChannels');
+  var liveTitleEl = $('liveTitle');
   var ctx = canvas ? canvas.getContext('2d') : null;
   var meta = $('liveMeta');
   var stat = $('liveStat');
@@ -1205,6 +1215,271 @@
   var zoomOn = false;
   var zoomCtx = ($('liveZoomCanvas') || {}).getContext
     ? $('liveZoomCanvas').getContext('2d') : null;
+
+  // WebView2 / 现代浏览器 / Android WebView 原生视频探测：
+  // 支持 H.264 MSE 或原生 HLS 则走 <video> + HTTP-FLV(mpegts.js) / HLS(hls.js)；
+  // 旧版 QtWebEngine(Chromium 83) 无 H.264 许可，自动保留原 WebSocket MJPEG canvas 兜底。
+  var canPlayH264Mse = !!(window.MediaSource && typeof window.MediaSource.isTypeSupported === 'function'
+    && window.MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E"'));
+  var canPlayNativeHls = !!(videoEl && videoEl.canPlayType
+    && videoEl.canPlayType('application/vnd.apple.mpegurl'));
+  var canPlayNativeVideo = canPlayH264Mse || canPlayNativeHls;
+  var NV = {
+    active: false,
+    mode: '',               // 'flv' | 'hls'
+    player: null,
+    hls: null,
+    channelKey: 'ppt',
+    courseTitle: '',
+    lastError: '',
+    hlsRetryTimer: 0,
+    streamUrl: '',
+    streams: [],
+    stoppedByUser: false,
+    scripts: {}
+  };
+
+  function formatLiveTitle(channelName) {
+    var ch = channelName || 'PPT';
+    var raw = String(NV.courseTitle || '').trim();
+    if (!raw) { return '直播画面 · ' + ch; }
+    // 去掉尾部「-第X周...」等冗长后缀，让手机端单行清楚展示「PPT · 课程名」
+    var clean = raw.replace(/[-－_\s]*第\d+周.*$/, '').trim() || raw;
+    if (clean.length > 20) { clean = clean.slice(0, 19) + '…'; }
+    return ch + ' · ' + clean;
+  }
+
+  function loadVendorScript(src, globalName, cb) {
+    if (window[globalName]) { cb(true); return; }
+    if (NV.scripts[src]) {
+      NV.scripts[src].push(cb);
+      return;
+    }
+    NV.scripts[src] = [cb];
+    var sc = document.createElement('script');
+    sc.src = src;
+    sc.async = true;
+    function finish(ok) {
+      var list = NV.scripts[src] || [];
+      delete NV.scripts[src];
+      list.forEach(function (fn) { try { fn(ok); } catch (_) {} });
+    }
+    sc.onload = function () { finish(!!window[globalName]); };
+    sc.onerror = function () { finish(false); };
+    document.head.appendChild(sc);
+  }
+
+  function teardownNativeVideo(keepChannels) {
+    if (NV.player) {
+      try { NV.player.pause(); } catch (_) {}
+      try { NV.player.unload(); } catch (_) {}
+      try { NV.player.detachMediaElement(); } catch (_) {}
+      try { NV.player.destroy(); } catch (_) {}
+      NV.player = null;
+    }
+    if (NV.hlsRetryTimer) {
+      clearTimeout(NV.hlsRetryTimer);
+      NV.hlsRetryTimer = 0;
+    }
+    if (NV.hls) {
+      try { NV.hls.destroy(); } catch (_) {}
+      NV.hls = null;
+    }
+    if (videoEl) {
+      try { videoEl.pause(); } catch (_) {}
+      videoEl.removeAttribute('src');
+      try { videoEl.load(); } catch (_) {}
+      videoEl.hidden = true;
+    }
+    if (canvas) { canvas.hidden = false; }
+    if (!keepChannels && channelsBar) { channelsBar.hidden = true; }
+    NV.active = false;
+    NV.mode = '';
+    NV.streamUrl = '';
+  }
+
+  function updateNativeMetrics() {
+    if (!NV.active || !videoEl || !videoEl.videoWidth) { return; }
+    if (!S.drew) {
+      S.drew = true;
+      if (stage) { stage.classList.add('is-live'); }
+      setEmpty('', false);
+    }
+    if (stat) {
+      var tag = NV.mode === 'flv' ? 'FLV 低延迟' : 'HLS 兜底';
+      stat.textContent = tag + ' · ' + videoEl.videoWidth + '×' + videoEl.videoHeight;
+    }
+    if (lagEl && videoEl.buffered && videoEl.buffered.length) {
+      var end = videoEl.buffered.end(videoEl.buffered.length - 1);
+      var lagMs = Math.max(0, Math.round((end - videoEl.currentTime) * 1000));
+      lagEl.hidden = false;
+      lagEl.textContent = '缓冲 ' + lagMs + ' ms';
+      window.__pptLatency = { ms: lagMs, n: 1, mode: NV.mode };
+    }
+  }
+
+  if (videoEl) {
+    videoEl.addEventListener('playing', updateNativeMetrics);
+    videoEl.addEventListener('timeupdate', updateNativeMetrics);
+  }
+
+  function renderChannelPills(streams) {
+    if (!channelsBar) { return; }
+    NV.streams = streams || [];
+    if (!canPlayNativeVideo || NV.streams.length <= 1) {
+      channelsBar.hidden = true;
+      return;
+    }
+    channelsBar.hidden = false;
+    while (channelsBar.firstChild) { channelsBar.removeChild(channelsBar.firstChild); }
+    NV.streams.forEach(function (st) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'live-ch-btn' + (st.key === NV.channelKey ? ' is-active' : '');
+      b.textContent = st.name + (st.withAudio ? ' 🔊' : '');
+      b.addEventListener('click', function () {
+        NV.channelKey = st.key;
+        NV.stoppedByUser = false;
+        renderChannelPills(NV.streams);
+        var hasFf = !!(S.st && S.st.hub && S.st.hub.hasFfmpeg);
+        startNativeStream(st, hasFf);
+      });
+      channelsBar.appendChild(b);
+    });
+  }
+
+  function startHlsFallback(st) {
+    if (!videoEl || !st || !st.hls) { return; }
+    teardownNativeVideo(true);
+    var proxyUrl = '/api/live/hls?url=' + encodeURIComponent(st.hls);
+    if (canvas) { canvas.hidden = true; }
+    videoEl.hidden = false;
+    videoEl.muted = !st.withAudio;
+    NV.active = true;
+    NV.mode = 'hls';
+    NV.streamUrl = st.hls;
+    if (channelsBar && NV.streams.length > 1) { channelsBar.hidden = false; }
+    if (btnStop) { btnStop.hidden = false; }
+    if (liveTitleEl) { liveTitleEl.textContent = formatLiveTitle(st.name || 'PPT'); }
+    loadVendorScript('vendor/hls.light.min.js', 'Hls', function (ok) {
+      if (!NV.active || NV.streamUrl !== st.hls) { return; }
+      if (ok && window.Hls && window.Hls.isSupported()) {
+        var hls = new window.Hls({
+          lowLatencyMode: true,
+          liveSyncDurationCount: 2,
+          liveMaxLatencyDurationCount: 4
+        });
+        var hlsRetries = 0;
+        NV.hls = hls;
+        hls.loadSource(proxyUrl);
+        hls.attachMedia(videoEl);
+        hls.on(window.Hls.Events.MANIFEST_PARSED, function () {
+          hlsRetries = 0;
+          NV.lastError = '';
+          videoEl.play().catch(function () {});
+        });
+        hls.on(window.Hls.Events.ERROR, function (_ev, data) {
+          if (!data || !data.fatal || NV.hls !== hls) { return; }
+          if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR && hlsRetries < 3) {
+            hlsRetries += 1;
+            if (!S.drew) { setEmpty('直播流连接波动，正在重试（' + hlsRetries + '/3）…', false); }
+            if (NV.hlsRetryTimer) { clearTimeout(NV.hlsRetryTimer); }
+            NV.hlsRetryTimer = setTimeout(function () {
+              NV.hlsRetryTimer = 0;
+              if (NV.hls === hls && NV.active) { hls.startLoad(); }
+            }, 1000);
+            return;
+          }
+          if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && hlsRetries < 3) {
+            hlsRetries += 1;
+            hls.recoverMediaError();
+            return;
+          }
+          NV.lastError = '直播流暂时中断，请点「手动拉取」重试';
+          teardownNativeVideo(true);
+          if (stage) { stage.classList.remove('is-live'); }
+          S.drew = false;
+          setEmpty(NV.lastError, true);
+        });
+      } else if (videoEl.canPlayType && videoEl.canPlayType('application/vnd.apple.mpegurl')) {
+        videoEl.src = proxyUrl;
+        videoEl.play().catch(function () {});
+      }
+    });
+  }
+
+  function startNativeStream(st, hasFfmpeg) {
+    if (!videoEl || !st || !canPlayNativeVideo) { return false; }
+    var target = (canPlayH264Mse && hasFfmpeg && st.rtmp) ? st.rtmp : (st.hls || '');
+    if (!target) { return false; }
+    if (NV.active && NV.streamUrl === target) { return true; }
+    teardown(true);
+    if (channelsBar && NV.streams.length > 1) { channelsBar.hidden = false; }
+    if (btnStop) { btnStop.hidden = false; }
+    if (canPlayH264Mse && hasFfmpeg && st.rtmp) {
+      var flvUrl = '/api/live/flv?channel=' + encodeURIComponent(st.key || 'ppt')
+        + '&audio=' + (st.withAudio ? '1' : '0')
+        + '&url=' + encodeURIComponent(st.rtmp);
+      if (canvas) { canvas.hidden = true; }
+      videoEl.hidden = false;
+      videoEl.muted = !st.withAudio;
+      NV.active = true;
+      NV.mode = 'flv';
+      NV.streamUrl = st.rtmp;
+      if (liveTitleEl) { liveTitleEl.textContent = formatLiveTitle(st.name || 'PPT'); }
+      loadVendorScript('vendor/mpegts.min.js', 'mpegts', function (ok) {
+        if (!NV.active || NV.streamUrl !== st.rtmp) { return; }
+        if (!ok || !window.mpegts || !window.mpegts.isSupported()) {
+          startHlsFallback(st);
+          return;
+        }
+        var p = window.mpegts.createPlayer({
+          type: 'flv',
+          isLive: true,
+          hasAudio: !!st.withAudio,
+          hasVideo: true,
+          url: flvUrl
+        }, {
+          enableWorker: false,
+          enableStashBuffer: false,
+          stashInitialSize: 128,
+          liveBufferLatencyChasing: true,
+          liveBufferLatencyMaxLatency: 1.8,
+          liveBufferLatencyMinRemain: 0.4
+        });
+        NV.player = p;
+        p.attachMediaElement(videoEl);
+        p.load();
+        var playPromise = p.play();
+        if (playPromise && playPromise.catch) {
+          playPromise.catch(function () {
+            videoEl.muted = true;
+            videoEl.play().catch(function () {});
+          });
+        }
+        p.on(window.mpegts.Events.ERROR, function () {
+          if (st.hls) { startHlsFallback(st); }
+        });
+      });
+      return true;
+    }
+    startHlsFallback(st);
+    return true;
+  }
+
+  // 供雨课堂/学习通动态码扫码直接从 GPU <video> 截帧上传解码
+  window.HFUTLiveGrabFrame = function () {
+    var src = (NV.active && videoEl && videoEl.videoWidth) ? videoEl : (canvas && S.drew ? canvas : null);
+    if (!src) { return ''; }
+    var w = src.videoWidth || src.width || 0;
+    var h = src.videoHeight || src.height || 0;
+    if (!w || !h) { return ''; }
+    var cv = document.createElement('canvas');
+    cv.width = w;
+    cv.height = h;
+    cv.getContext('2d').drawImage(src, 0, 0, w, h);
+    try { return cv.toDataURL('image/jpeg', 0.9); } catch (_) { return ''; }
+  };
 
   function sideOpen() {
     var el = $('viewYkt');
@@ -1222,8 +1497,23 @@
   var zoomCanvas = $('liveZoomCanvas');
 
   function setZoom(on) {
-    if (!canvas || !zoomLayer) { return; }
+    if (!zoomLayer) { return; }
     zoomOn = !!on;
+    if (NV.active && videoEl) {
+      if (zoomOn) {
+        if (zoomCanvas) { zoomCanvas.hidden = true; }
+        zoomLayer.hidden = false;
+        zoomLayer.appendChild(videoEl);
+        zoomLayer.classList.add('is-on');
+      } else {
+        if (stage && videoEl.parentNode !== stage) { stage.insertBefore(videoEl, stage.firstChild); }
+        if (zoomCanvas) { zoomCanvas.hidden = false; }
+        zoomLayer.hidden = true;
+        zoomLayer.classList.remove('is-on');
+      }
+      return;
+    }
+    if (!canvas) { return; }
     if (zoomOn) {
       zoomLayer.hidden = false;
       zoomCanvas.width = canvas.width;
@@ -1341,7 +1631,9 @@
     stat.textContent = S.fps.toFixed(0) + ' fps · ' + dim;
   }
 
-  function teardown() {
+  function teardown(keepChannels) {
+    if (zoomOn) { setZoom(false); }
+    teardownNativeVideo(keepChannels);
     if (S.ws) {
       try { S.ws.close(); } catch (err) { /* 已经在关了 */ }
       S.ws = null;
@@ -1356,7 +1648,7 @@
     if (lagEl) { lagEl.hidden = true; lagEl.textContent = '—'; }
     S.lag = 0;
     S.lagN = 0;
-    if (btnStop) { btnStop.hidden = true; }
+    if (!keepChannels && btnStop) { btnStop.hidden = true; }
   }
 
   function connect() {
@@ -1398,9 +1690,30 @@
     S.st = d;
     var ppt = d.ppt || {};
     var auto = d.auto || {};
+    var streams = d.streams || [];
+    var hasFf = !!(d.hub && d.hub.hasFfmpeg);
     var running = !!ppt.running;
+    if (auto.title) { NV.courseTitle = String(auto.title); }
+    var nativeAvailable = !!(canPlayNativeVideo && streams.length && auto.phase === 'playing' && !NV.stoppedByUser);
 
-    if (btnStop) { btnStop.hidden = !running; }
+    if (nativeAvailable) {
+      renderChannelPills(streams);
+      if (btnStop) { btnStop.hidden = false; }
+      if (meta) { meta.textContent = '直播中'; }
+      if (!S.drew) { setEmpty('正在接低延迟画面…', false); }
+      var chosen = streams.filter(function (x) { return x.key === NV.channelKey; })[0] || streams[0];
+      if (chosen) {
+        NV.channelKey = chosen.key;
+        startNativeStream(chosen, hasFf);
+      }
+      if (!S.wasRunning && !sideOpen() && window.HFUTYkt && window.HFUTYkt.setSide) {
+        window.HFUTYkt.setSide(true);
+      }
+      S.wasRunning = true;
+      return;
+    }
+
+    if (btnStop) { btnStop.hidden = !(running || NV.active); }
 
     if (running) {
       if (meta) { meta.textContent = '直播中'; }
@@ -1420,7 +1733,7 @@
       setEmpty(text, phase === 'waiting' || phase === 'off'
         || phase === 'no-ppt' || phase === 'external');
     }
-    S.wasRunning = running;
+    S.wasRunning = running || NV.active;
   }
 
   function poll() {
@@ -1429,24 +1742,114 @@
     });
   }
 
-  if (btnStart) {
-    btnStart.addEventListener('click', function () {
+  function requestStartLive() {
+    if (btnStart) {
       btnStart.disabled = true;
       btnStart.textContent = '拉取中…';
-      api('/api/live/ppt/start', {}).then(function (d) {
+    }
+    NV.stoppedByUser = false;
+    NV.lastError = '';
+    var payload = canPlayNativeVideo ? { mode: 'native' } : {};
+    api('/api/live/ppt/start', payload).then(function (d) {
+      if (btnStart) {
         btnStart.disabled = false;
         btnStart.textContent = '手动拉取';
-        if (d && d.ok) { poll(); }
-        else { toast((d && d.error) || '没有可拉取的画面'); }
-      });
+      }
+      if (NV.stoppedByUser) { return; }
+      if (d && d.ok) {
+        NV.lastError = '';
+        if (d.title) { NV.courseTitle = String(d.title); }
+        if (canPlayNativeVideo && d.streams && d.streams.length) {
+          renderChannelPills(d.streams);
+          var chosen = d.streams.filter(function (x) { return x.key === NV.channelKey; })[0] || d.streams[0];
+          startNativeStream(chosen, !!(d.hub && d.hub.hasFfmpeg));
+          if (btnStop) { btnStop.hidden = false; }
+          if (meta) { meta.textContent = '直播中'; }
+        }
+        if (!isAndroidUa) { poll(); }
+      } else {
+        var errMsg = (d && d.error) || '没有可拉取的画面';
+        NV.lastError = errMsg;
+        setEmpty(errMsg, true);
+        toast(errMsg);
+      }
     });
   }
 
-  if (btnStop) {
-    btnStop.addEventListener('click', function () {
-      api('/api/live/ppt/stop', {}).then(function () { poll(); });
+  function requestStopLive() {
+    NV.stoppedByUser = true;
+    teardown();
+    api('/api/live/ppt/stop', {}).then(function () {
+      if (!isAndroidUa) { poll(); }
     });
   }
+
+  if (btnStart) {
+    btnStart.addEventListener('click', requestStartLive);
+  }
+
+  if (btnStop) {
+    btnStop.addEventListener('click', requestStopLive);
+  }
+
+  function unlockOrientationIfExited() {
+    if (!document.fullscreenElement && !document.webkitFullscreenElement) {
+      if (screen.orientation && typeof screen.orientation.unlock === 'function') {
+        try { screen.orientation.unlock(); } catch (_) {}
+      }
+    }
+  }
+  document.addEventListener('fullscreenchange', unlockOrientationIfExited);
+  document.addEventListener('webkitfullscreenchange', unlockOrientationIfExited);
+
+  window.HFUTLivePlayer = {
+    openMobile: function () {
+      if (NV.active) { return; }
+      NV.lastError = '';
+      setEmpty('正在获取教室直播流…', false);
+      requestStartLive();
+    },
+    /* 安卓折叠条展开后进入确认态：出现「手动拉取」按钮，用户点了才真正拉流 */
+    confirmMobile: function () {
+      NV.lastError = '';
+      teardown(false);
+      setEmpty('已连校园网 · 点击下方「手动拉取」开始播放', true);
+      if (meta) { meta.textContent = '待手动拉取'; }
+    },
+    /* 在直播卡里显示一条纯提示信息（不出现拉流按钮） */
+    showCardMessage: function (text) {
+      NV.lastError = '';
+      teardown(false);
+      setEmpty(text, false);
+      if (meta) { meta.textContent = '未开始'; }
+    },
+    stop: requestStopLive,
+    isPlaying: function () { return NV.active; },
+    getLastError: function () { return NV.lastError || ''; },
+    enterFullscreen: function () {
+      var target = (NV.active && videoEl) ? videoEl : stage;
+      if (!target) { return; }
+      var req = target.requestFullscreen || target.webkitRequestFullscreen;
+      if (typeof req === 'function') {
+        try {
+          var p = req.call(target);
+          if (p && p.then) {
+            p.then(function () {
+              if (screen.orientation && screen.orientation.lock) {
+                screen.orientation.lock('landscape').catch(function () {});
+              }
+            }).catch(function () { setZoom(true); });
+            return;
+          }
+          if (screen.orientation && screen.orientation.lock) {
+            screen.orientation.lock('landscape').catch(function () {});
+          }
+          return;
+        } catch (_) {}
+      }
+      setZoom(true);
+    }
+  };
 
   var isAndroidUa = document.body.classList.contains('is-android')
     || /Android/i.test(navigator.userAgent || '');
@@ -1536,6 +1939,9 @@
 
     if (dot) {
       dot.className = 'dot' + (active ? ' ok' : '');
+    }
+    if (window.HFUTMobileSyncGuard) {
+      window.HFUTMobileSyncGuard(d);
     }
     if (title) {
       title.textContent = '';

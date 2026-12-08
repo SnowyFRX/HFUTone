@@ -10,17 +10,18 @@ App 客户端"。工小湖能签，是因为它用相机扫了码；而我们在
     鉴权过不了码校验。所以别再往"伪装 App 头"上使力。
   * 二维码里就是一个 URL，服务器（/api/v3/app/scan）负责解析出 lessonId。
 
-解码有两条路，谁在用谁：
-  * 桌面：OpenCV（cv2 >= 4.5 自带 QRCodeDetector），识别率最高。不引
-    pyzbar/zbar 原生库，打包时少一个 dll 依赖。小码/低对比度用放大 + 灰度 +
-    自适应阈值再试一轮。
+解码有三条路，谁在用谁（按序回退）：
+  * zxing-cpp：纯原生 wheel（约 2MB），配合 Pillow 解 JPEG/PNG。桌面瘦身
+    （WebView2 壳去掉 126M 的 cv2）的主力解码器，识别率不低于 cv2。
+  * OpenCV（cv2 >= 4.5 自带 QRCodeDetector）：旧桌面包的解码路，保留兜底。
   * 安卓：APK 里既没有 cv2 也没有 numpy（Chaquopy 只装标准库），所以走
     app 自带的 Java 解码器 android/app/src/main/java/.../QrDecode.java
     （ZXing core）。Python 与 Java 同进程，jclass(...).decode(buf) 即可。
-    两条都失败才返回空，由上层给"没有解码器"的提示。
+    三条都失败才返回空，由上层给"没有解码器"的提示。
 """
 from __future__ import annotations
 
+import io
 import os
 import sys
 from typing import Iterable
@@ -37,8 +38,47 @@ CX_HOSTS = ('mobilelearn.chaoxing.com',)
 _JAVA_QR_CLASS = 'com.hfutone.app.QrDecode'
 
 _cv2_ok = None                 # 三态：None 没探测过，True/False 探过了
+_zxing_ok = None               # 三态：None 没探测过，True/False 探过了
 _java_cls = None               # 取到的 Java 解码器类；取不到就一直 None
 _java_probed = False           # 只探测一次，别每个请求都 jclass
+
+
+def _zxing_available() -> bool:
+    """zxing-cpp + Pillow 是否可用（桌面瘦身的主力解码组合，约 12MB）。"""
+    global _zxing_ok
+    if _zxing_ok is None:
+        try:
+            import PIL.Image          # noqa: F401
+            import zxingcpp           # noqa: F401
+            _zxing_ok = True
+        except Exception:
+            _zxing_ok = False
+    return _zxing_ok
+
+
+def _decode_zxing(buf: bytes) -> list[str]:
+    """zxing-cpp 解码：PIL 解 JPEG/PNG，zxingcpp 读二维码。
+
+    未安装 zxingcpp/Pillow 时返回 []，由上层落回 cv2 / 安卓 Java——
+    与 _cv2_available() 同一套优雅降级约定，绝不让取码打断签到。
+    """
+    if not buf or not _zxing_available():
+        return []
+    try:
+        import PIL.Image
+        import zxingcpp
+        img = PIL.Image.open(io.BytesIO(buf))
+        img.load()
+        results = zxingcpp.read_barcodes(img)
+        texts = [str(r.text) for r in results if getattr(r, 'text', '')]
+        if not texts:
+            import PIL.ImageOps
+            padded = PIL.ImageOps.expand(img.convert('RGB'), border=24, fill='white')
+            results2 = zxingcpp.read_barcodes(padded)
+            texts = [str(r.text) for r in results2 if getattr(r, 'text', '')]
+        return texts
+    except Exception:                          # noqa: BLE001  兜底：绝不许往上抛
+        return []
 
 
 def _looks_android() -> bool:
@@ -134,8 +174,8 @@ def _decode_android(buf: bytes) -> list[str]:
 
 
 def decoder_available() -> bool:
-    """本机是否具备二维码图片解码能力：桌面 OpenCV，或安卓 Java/ZXing。"""
-    return _cv2_available() or _java_decoder() is not None
+    """本机是否具备二维码图片解码能力：zxing-cpp、桌面 OpenCV，或安卓 Java/ZXing。"""
+    return _zxing_available() or _cv2_available() or _java_decoder() is not None
 
 
 def _decode(img) -> list[str]:
@@ -218,12 +258,15 @@ def _decode_cv2(buf: bytes, scale: float = 1.0) -> list[str]:
 def decode_bytes(buf: bytes, scale: float = 1.0) -> list[str]:
     """从一张 JPEG/PNG 字节流里解出所有二维码文本。
 
-    先走 OpenCV（桌面，识别率最高）；没有 cv2 或者 cv2 解不出，再交给安卓端
-    的 Java/ZXing。两条都不行返回空，由上层给"没有解码器"的提示 —— 绝不能让
+    三级回退：zxing-cpp（瘦身高优先）→ OpenCV（识别率兜底）→ 安卓端
+    Java/ZXing。三条都不行返回空，由上层给"没有解码器"的提示 —— 绝不能让
     取码这一步把签到流程整个打断。
     """
     if not buf:
         return []
+    found = _decode_zxing(buf)
+    if found:
+        return found
     found = _decode_cv2(buf, scale)
     if found:
         return found
@@ -254,6 +297,28 @@ def pick_ykt(codes: Iterable[str]) -> list[str]:
 def pick_cx(codes: Iterable[str]) -> list[str]:
     """筛出学习通签到码，并去重保序。"""
     return _pick(codes, CX_HOSTS)
+
+
+def decode_video_file(file_path: str, hosts: tuple = CX_HOSTS,
+                      label: str = '学习通') -> dict:
+    """安卓端专用：直接调用系统 MediaMetadataRetriever + Java ZXing 从本地 .ts 分片解二维码。"""
+    if not file_path:
+        return {'ok': False, 'urls': [], 'all': [], 'note': '分片路径为空'}
+    raw: list[str] = []
+    try:
+        cls = _java_decoder()
+        if cls is not None:
+            raw = _java_texts(cls.decodeVideoFile(str(file_path)))
+    except Exception:                                  # noqa: BLE001
+        raw = []
+    urls = _pick(raw, hosts)
+    if urls:
+        return {'ok': True, 'urls': urls, 'all': raw, 'note': ''}
+    if raw:
+        return {'ok': False, 'urls': [], 'all': raw,
+                'note': f'画面里有二维码，但不是{label}的码'}
+    return {'ok': False, 'urls': [], 'all': [],
+            'note': '这一分片里没识别到二维码'}
 
 
 def decode_frame(buf: bytes, hosts: tuple = YKT_HOSTS,

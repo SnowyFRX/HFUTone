@@ -37,7 +37,7 @@
             android:letterSpacing="0.01"
             android:maxLines="1"
             android:text="已自动签到"
-            android:textColor="#FCFBF8"
+            android:textColor="@color/alert_ok"
             android:textSize="14sp"
             android:textStyle="bold" />
 
@@ -49,8 +49,8 @@
             android:ellipsize="end"
             android:maxLines="1"
             android:text=""
-            android:textColor="#A8A5A0"
-            android:textSize="11.5sp" />
+            android:textColor="@color/island_detail"
+            android:textSize="12sp" />
     </LinearLayout>
 
     <TextView
@@ -60,6 +60,6 @@
         android:layout_marginStart="10dp"
         android:fontFamily="monospace"
         android:text=""
-        android:textColor="#7A7873"
-        android:textSize="11sp" />
+        android:textColor="@color/island_tail"
+        android:textSize="12sp" />
 </LinearLayout>

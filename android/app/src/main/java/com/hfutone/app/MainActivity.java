@@ -258,14 +258,21 @@ public class MainActivity extends Activity {
 
         web = new WebView(this);
         // 防止 Android 15 / 国产 ROM 全面屏下 WebView 顶进状态栏把顶栏文字裁掉一半；
-        // 同时将状态栏设为与奶油纸面一致的 #F7F4ED 浅底深字，视觉浑然一体。
+        // 同时将状态栏与导航栏统一设为与暖纸底色一致的 @color/paper_bg 浅底深字。
+        int paperBg = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                ? getColor(R.color.paper_bg)
+                : getResources().getColor(R.color.paper_bg);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            getWindow().setStatusBarColor(Color.parseColor("#F7F4ED"));
+            getWindow().setStatusBarColor(paperBg);
+            getWindow().setNavigationBarColor(paperBg);
+            int flags = getWindow().getDecorView().getSystemUiVisibility();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                int flags = getWindow().getDecorView().getSystemUiVisibility();
-                getWindow().getDecorView().setSystemUiVisibility(
-                        flags | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            getWindow().getDecorView().setSystemUiVisibility(flags);
         }
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
@@ -275,8 +282,8 @@ public class MainActivity extends Activity {
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         // WebView 默认白底：Python 起服务的那几百毫秒会先闪一屏纯白。
-        // 设成页面自己的米色，冷启动看起来是一体的。
-        web.setBackgroundColor(Color.parseColor("#F7F4ED"));
+        // 设成页面自己的暖纸米色，冷启动看起来是一体的。
+        web.setBackgroundColor(paperBg);
         web.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onPermissionRequest(final PermissionRequest request) {

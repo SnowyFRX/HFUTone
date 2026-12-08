@@ -204,6 +204,7 @@ class AutoSignEngine:
         is_online: Callable[[], bool] | None = None,
         get_jw: Callable[[], dict] | None = None,
         get_jw_raw: Callable[[], object] | None = None,
+        campus_reachable: Callable[[], bool] | None = None,
     ):
         self._get_settings = get_settings
         self._get_cx = get_cx
@@ -218,6 +219,8 @@ class AutoSignEngine:
         self._is_online = is_online
         self._get_jw = get_jw
         self._get_jw_raw = get_jw_raw
+        self._campus_reachable = campus_reachable
+        self._jw_dead_notified = False
 
         self.lock = threading.RLock()
         self._stop = threading.Event()
@@ -803,24 +806,7 @@ class AutoSignEngine:
             if tr['attempts'] >= MAX_ATTEMPTS:
                 return {'status': 'exhausted', 'activeId': aid}
 
-        # 需要验证码或手势/签到码/二维码/坐标：绝不绕过，通知用户人工在界面完成
-        if not item.get('canAuto'):
-            missing = list(item.get('missing') or [])
-            if item.get('needCaptcha') and '验证码' not in missing:
-                missing.append('验证码')
-            why = '需人工完成：' + (' / '.join(missing) if missing else '不支持全自动')
-            should_notify = False
-            with self.lock:
-                tr = self._cx_track[aid]
-                if not tr.get('notified_need') and allow_notify_need:
-                    tr['notified_need'] = True
-                    should_notify = True
-            if should_notify:
-                self._record('cx', 'need_action', label, why, trigger=trigger,
-                             notify=True, ref_id=aid, item=item)
-            return {'status': 'need_action', 'activeId': aid, 'detail': why}
-
-        # 按课程定制策略（instant / delay / manual），未配置默认立即自动签
+        # 若该课程被显式设为「仅提醒（手动签到）」，优先立即提醒，不再白跑直播截码或延迟等待
         rule = self._course_rule(item)
         rmode = str(rule.get('mode') or 'instant')
         if rmode == 'manual':
@@ -836,6 +822,109 @@ class AutoSignEngine:
                 self._record('cx', 'need_action', label, why, trigger=trigger,
                              notify=True, ref_id=aid, item=item)
             return {'status': 'need_action', 'activeId': aid, 'detail': why}
+
+        # 二维码签到且无验证码/人脸限制时，自动从正在播的 PPT 直播流截码并直接对当前活动使用
+        qr_enc = ''
+        qr_code = ''
+        qr_grab_tried = False
+        qr_retryable = False
+        qr_grab_note = ''
+        # 校园网门控：直播截码只在校园网可达时进行（校外/断网不发无意义请求）
+        campus_ok = True
+        if self._campus_reachable is not None:
+            try:
+                campus_ok = bool(self._campus_reachable())
+            except Exception:                        # noqa: BLE001
+                campus_ok = True
+        auto_live_qr = ((self._get_settings() or {}).get('cx') or {}).get('autoLiveQr', True) is not False
+        is_auto_qr_candidate = (
+            not item.get('canAuto')
+            and str(item.get('signType') or '') == 'qrcode'
+            and not item.get('needCaptcha')
+            and not item.get('needFace')
+            and auto_live_qr
+        )
+        if is_auto_qr_candidate and self._qr_grabber is not None and campus_ok:
+            qr_grab_tried = True
+            try:
+                import yktqr
+                grab = self._qr_grabber(
+                    tries=3,
+                    hosts=yktqr.CX_HOSTS,
+                    label='学习通',
+                    course_name=str(item.get('courseName') or ''),
+                )
+                if grab and grab.get('ok') and grab.get('urls'):
+                    cx_st_tmp = self._get_cx()
+                    qr_data, qr_err = cx_st_tmp.signer.parse_qr(grab['urls'][0])
+                    # 纯离线字符串比对 id，零网络请求，不触碰服务端/老师端，避免串课误签
+                    aid_in_qr = str((qr_data or {}).get('activeId') or '')
+                    if not qr_err and qr_data and qr_data.get('enc') and (not aid_in_qr or aid_in_qr == aid):
+                        qr_enc = str(qr_data.get('enc') or '')
+                        qr_code = str(qr_data.get('code') or '')
+                    else:
+                        qr_retryable = True
+                elif isinstance(grab, dict):
+                    qr_retryable = bool(grab.get('retryable'))
+                    qr_grab_note = str(grab.get('note') or '')
+            except Exception as exc:                       # noqa: BLE001
+                core.log(f'[自动签到] 学习通直播截码异常：{exc}')
+        elif is_auto_qr_candidate and not campus_ok:
+            qr_grab_note = '校外网络：截码需要校园网或 VPN'
+
+        # HLS 直播流有 6~15 秒切片缓冲：若教室在播但首轮未出现二维码，先静默隔 6 秒再追截最多 2 轮，
+        # 避免还没等到二维码画面就过早弹出「需人工」打扰用户。
+        if qr_grab_tried and not qr_enc and qr_retryable:
+            end_ms = int(item.get('endTime') or 0)
+            retry_gap = 6.0
+            retry_max = 2
+            scheduled_retry = 0
+            with self.lock:
+                tr = self._cx_track[aid]
+                cur_retries = int(tr.get('qr_retries') or 0)
+                if cur_retries < retry_max and (end_ms <= 0 or (now + retry_gap) * 1000 < end_ms):
+                    scheduled_retry = cur_retries + 1
+                    target = now + retry_gap
+                    tr['qr_retries'] = scheduled_retry
+                    tr['qr_retry_until'] = target
+                    tr['qr_retry_item'] = dict(item)
+                    tr['qr_retry_notify'] = bool(allow_notify_need)
+                    tr['next_try'] = target
+            if scheduled_retry:
+                self._wake.set()
+                core.log(f'[自动签到] {label} 直播画面暂未出现二维码，'
+                         f'{int(retry_gap)} 秒后静默重试（{scheduled_retry}/{retry_max}）')
+                return {'status': 'qr_retry', 'activeId': aid, 'retry': scheduled_retry}
+
+        if qr_grab_tried:
+            with self.lock:
+                tr = self._cx_track.get(aid)
+                if tr is not None:
+                    tr.pop('qr_retry_item', None)
+                    tr.pop('qr_retry_until', None)
+                    tr.pop('qr_retry_notify', None)
+
+        # 需要验证码或手势/签到码/二维码/坐标：绝不绕过，通知用户人工在界面完成
+        if not item.get('canAuto') and not qr_enc:
+            missing = list(item.get('missing') or [])
+            if item.get('needCaptcha') and '验证码' not in missing:
+                missing.append('验证码')
+            why = '需人工完成：' + (' / '.join(missing) if missing else '不支持全自动')
+            # 仅二维码自动截码候选才附带直播/校外说明，绝不污染手势/签到码/位置等非二维码签到
+            if is_auto_qr_candidate and qr_grab_note:
+                why += f'（{qr_grab_note}）'
+            should_notify = False
+            with self.lock:
+                tr = self._cx_track[aid]
+                if not tr.get('notified_need') and allow_notify_need:
+                    tr['notified_need'] = True
+                    should_notify = True
+            if should_notify:
+                self._record('cx', 'need_action', label, why, trigger=trigger,
+                             notify=True, ref_id=aid, item=item)
+            return {'status': 'need_action', 'activeId': aid, 'detail': why}
+
+        # 按课程延迟策略（instant / delay），未配置默认立即自动签
 
         if rmode == 'delay':
             delay_sec = int(rule.get('delaySec') or 0)
@@ -881,6 +970,8 @@ class AutoSignEngine:
         try:
             res = cx_state.signer.sign(
                 item,
+                enc=qr_enc,
+                code=qr_code,
                 address=str(one.get('address') or ''),
                 lat=one.get('lat'), lng=one.get('lng'),
                 trigger='auto')
@@ -1651,11 +1742,34 @@ class AutoSignEngine:
             core.log('[教务保活] 网络异常或超时，本次跳过失效判定')
             return {'ok': True, 'alive': None, 'skipped': 'network'}
         if alive is False:
-            core.log('[教务保活] SESSION 已失效，已清会话并提醒重登')
-            self._record('system', 'notice', '教务登录已失效',
-                         '统一认证会话过期，教务数据无法同步；请到「工大教务」重新登录',
-                         trigger='教务保活', notify=True, ref_id='jw-session')
-        return {'ok': True, 'alive': alive}
+            # 先用保存的凭据自动重登：凭据已持久化（jw-creds.json），多数情况
+            # 无需人工；需要图形验证码或没存凭据时才提醒。
+            res = {}
+            try:
+                res = jw.login(force=True) or {}
+            except Exception as exc:                 # noqa: BLE001
+                res = {'ok': False, 'error': str(exc)[:120]}
+            if res.get('ok'):
+                core.log('[教务保活] 已用保存的凭据自动重登成功')
+                self._record('system', 'info', '教务已自动重新登录',
+                             '统一认证会话过期，已用保存的凭据恢复，数据同步继续',
+                             trigger='教务保活', ref_id='jw-session')
+                self._jw_dead_notified = False
+                return {'ok': True, 'alive': True, 'relogged': True}
+            err = str(res.get('error') or '统一认证会话过期')
+            if res.get('needCreds'):
+                err = '未保存统一认证账号密码，请到「工大教务」重新登录'
+            elif res.get('needCaptcha'):
+                err = '统一认证要求图形验证码，请到「工大教务」手动完成登录'
+            if not self._jw_dead_notified:
+                self._jw_dead_notified = True
+                core.log(f'[教务保活] SESSION 已失效，自动重登未成功：{err}')
+                self._record('system', 'notice', '教务登录已失效',
+                             err + '；教务数据无法同步',
+                             trigger='教务保活', notify=True, ref_id='jw-session')
+        else:
+            self._jw_dead_notified = False
+        return {'ok': True, 'alive': bool(alive)}
 
     def _jw_context(self, now: float | None = None) -> dict:
         if self._get_jw is None:
@@ -1752,29 +1866,43 @@ class AutoSignEngine:
         return mins >= 23 * 60 + 30 or mins < 7 * 60
 
     def _run_due_delayed(self, now: float) -> float | None:
-        """执行已到点的延迟签到任务，返回最近一个未到点任务的剩余秒数。"""
-        due_items: list[dict] = []
+        """执行已到点的延迟签到与二维码直播静默追截任务，返回最近未到点任务的剩余秒数。"""
+        due_items: list[tuple[dict, str, bool]] = []
         nearest: float | None = None
         with self.lock:
             for tr in self._cx_track.values():
                 if tr.get('done'):
                     tr.pop('delayed_item', None)
+                    tr.pop('qr_retry_item', None)
+                    tr.pop('qr_retry_until', None)
+                    tr.pop('qr_retry_notify', None)
                     continue
                 it = tr.get('delayed_item')
                 due = float(tr.get('delayed_until') or 0.0)
-                if not it or due <= 0.0:
-                    continue
-                if now >= due:
-                    due_items.append(it)
-                else:
-                    rem = due - now
-                    if nearest is None or rem < nearest:
-                        nearest = rem
-        for it in due_items:
+                if it and due > 0.0:
+                    if now >= due:
+                        due_items.append((it, '延迟签到', True))
+                    else:
+                        rem = due - now
+                        if nearest is None or rem < nearest:
+                            nearest = rem
+                q_it = tr.get('qr_retry_item')
+                q_due = float(tr.get('qr_retry_until') or 0.0)
+                if q_it and q_due > 0.0:
+                    if now >= q_due:
+                        allow_n = bool(tr.pop('qr_retry_notify', True))
+                        tr.pop('qr_retry_item', None)
+                        tr.pop('qr_retry_until', None)
+                        due_items.append((q_it, '直播截码重试', allow_n))
+                    else:
+                        rem = q_due - now
+                        if nearest is None or rem < nearest:
+                            nearest = rem
+        for it, trig, allow_n in due_items:
             try:
-                self._handle_cx_item(it, trigger='延迟签到', allow_notify_need=True)
+                self._handle_cx_item(it, trigger=trig, allow_notify_need=allow_n)
             except Exception as exc:                     # noqa: BLE001
-                core.log(f'[自动签到] 延迟签到执行异常：{exc}')
+                core.log(f'[自动签到] {trig}执行异常：{exc}')
         return nearest
 
     def _next_ykt_delay(self, now: float) -> float | None:

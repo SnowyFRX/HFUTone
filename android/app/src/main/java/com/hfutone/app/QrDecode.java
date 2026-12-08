@@ -2,6 +2,7 @@ package com.hfutone.app;
 
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.media.MediaMetadataRetriever;
 
 import com.google.zxing.BarcodeFormat;
 import com.google.zxing.BinaryBitmap;
@@ -70,6 +71,101 @@ public final class QrDecode {
         } finally {
             if (bitmap != null && !bitmap.isRecycled()) {
                 bitmap.recycle();
+            }
+        }
+    }
+
+    /**
+     * 从本地视频分片（如 HLS .ts）用系统原生 MediaMetadataRetriever 硬解抽关键帧并解二维码。
+     * 供安卓端后台自动截码（无需打开 WebView <video>，也不需要 ffmpeg）。
+     */
+    public static String[] decodeVideoFile(String filePath) {
+        if (filePath == null || filePath.isEmpty()) {
+            return new String[0];
+        }
+        MediaMetadataRetriever mmr = null;
+        try {
+            mmr = new MediaMetadataRetriever();
+            mmr.setDataSource(filePath);
+            long durUs = 0L;
+            try {
+                String d = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                if (d != null && !d.isEmpty()) {
+                    durUs = Long.parseLong(d) * 1000L;
+                }
+            } catch (Throwable ignored) {}
+
+            // 片尾优先用 OPTION_CLOSEST（捕获分片中段切出的二维码），片头用 OPTION_CLOSEST_SYNC 兜底
+            long[][] probes = durUs > 600_000L
+                    ? new long[][]{
+                        { durUs - 200_000L, MediaMetadataRetriever.OPTION_CLOSEST },
+                        { 0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC }
+                    }
+                    : new long[][]{
+                        { 2_000_000L, MediaMetadataRetriever.OPTION_CLOSEST },
+                        { 0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC }
+                    };
+
+            for (long[] probe : probes) {
+                long t = Math.max(0L, probe[0]);
+                int opt = (int) probe[1];
+                Bitmap raw = null;
+                Bitmap soft = null;
+                Bitmap scaled = null;
+                try {
+                    raw = mmr.getFrameAtTime(t, opt);
+                    if (raw == null) {
+                        raw = mmr.getFrameAtTime(t, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                    }
+                    if (raw == null) {
+                        raw = mmr.getFrameAtTime(t);
+                    }
+                    if (raw == null) {
+                        continue;
+                    }
+                    // 防止部分机型返回 HARDWARE/RGB_565 位图导致 getPixels 抛 IllegalStateException
+                    Bitmap usable = raw;
+                    if (raw.getConfig() != Bitmap.Config.ARGB_8888) {
+                        soft = raw.copy(Bitmap.Config.ARGB_8888, false);
+                        if (soft == null) {
+                            continue;
+                        }
+                        usable = soft;
+                    }
+                    Bitmap target = usable;
+                    int w = usable.getWidth();
+                    int h = usable.getHeight();
+                    int side = Math.max(w, h);
+                    if (side > MAX_SIDE) {
+                        float f = (float) MAX_SIDE / side;
+                        scaled = Bitmap.createScaledBitmap(
+                                usable, Math.max(1, Math.round(w * f)), Math.max(1, Math.round(h * f)), true);
+                        target = scaled;
+                    }
+                    String[] res = decodeBitmap(target);
+                    if (res != null && res.length > 0) {
+                        return res;
+                    }
+                } catch (Throwable ignored) {
+                    // 单帧失败继续试下一帧
+                } finally {
+                    if (scaled != null && scaled != soft && scaled != raw && !scaled.isRecycled()) {
+                        scaled.recycle();
+                    }
+                    if (soft != null && soft != raw && !soft.isRecycled()) {
+                        soft.recycle();
+                    }
+                    if (raw != null && !raw.isRecycled()) {
+                        raw.recycle();
+                    }
+                }
+            }
+            return new String[0];
+        } catch (Throwable t) {
+            return new String[0];
+        } finally {
+            if (mmr != null) {
+                try { mmr.release(); } catch (Throwable ignored) {}
             }
         }
     }

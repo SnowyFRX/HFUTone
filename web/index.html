@@ -6,8 +6,17 @@
 <meta name="color-scheme" content="light">
 <title>HFUTone · 工大直播课堂与雨课堂</title>
 <meta name="description" content="合肥工业大学直播课堂 + 长江雨课堂的桌面控制台：拉课表、开直播、一键签到、看课件。">
-<meta name="theme-color" content="#f7f4ed">
+<meta name="theme-color" content="#f6f2ea">
 <meta name="hfutlive-ui" content="2026.11.16.7">
+<script>
+/* Head 阶段即判定安卓端，消除先渲染桌面骨架再跳变成手机布局的 FOUC 闪烁。 */
+(function () {
+  var isAnd = !!(window.HFUTAndroid || /Android/i.test(navigator.userAgent || ''));
+  if (isAnd && document.documentElement) {
+    document.documentElement.classList.add('is-android');
+  }
+})();
+</script>
 <script>
 /* 在业务脚本之前捕获异常；即使 app.js 加载失败，也能留下诊断信息。 */
 (function () {
@@ -43,11 +52,11 @@
   window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
 })();
 </script>
-<link rel="stylesheet" href="app.css?v=2026.12.07.1922">
-<link rel="stylesheet" href="ykt.css?v=2026.12.07.1922">
-<link rel="stylesheet" href="mobile.css?v=2026.12.07.1922">
-<link rel="stylesheet" href="jw.css?v=2026.12.07.1922">
-<link rel="stylesheet" href="motion.css?v=2026.12.07.1922">
+<link rel="stylesheet" href="app.css?v=2026.12.08.1845">
+<link rel="stylesheet" href="ykt.css?v=2026.12.08.1845">
+<link rel="stylesheet" href="jw.css?v=2026.12.08.1845">
+<link rel="stylesheet" href="motion.css?v=2026.12.08.1845">
+<link rel="stylesheet" href="mobile.css?v=2026.12.08.1845">
 </head>
 <body>
 
@@ -57,7 +66,14 @@
 
   <header class="head" data-enter style="--d:0">
     <div class="brand">
-      <h1>HFUTone</h1>
+      <div class="brand-row">
+        <span class="android-brand-mark" aria-hidden="true">H1</span>
+        <h1>HFUTone</h1>
+        <span class="android-guard-pill" id="androidGuardPill" role="status">
+          <span class="android-guard-dot" id="androidGuardDot" aria-hidden="true"></span>
+          <span id="androidGuardText">待命</span>
+        </span>
+      </div>
       <p class="sub" id="brandSub">直播课堂 · 雨课堂 · 学习通 · 教务</p>
       <p class="fun-almanac" id="funAlmanac" title="点一下换一签"></p>
     </div>
@@ -66,13 +82,13 @@
         <span aria-hidden="true">◫</span> 在线课堂<span class="badge" id="yktBadge" hidden></span>
       </button>
       <button id="btnTimetable" type="button" aria-pressed="false" aria-controls="viewJw">
-        <span aria-hidden="true">▦</span> 课表
+        <svg class="head-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg> 课表
       </button>
-      <button id="btnJw" type="button" aria-pressed="false" aria-controls="viewJw">
-        <span aria-hidden="true">⊞</span> 教务
+      <button id="btnJw" type="button" aria-pressed="false" aria-controls="viewJw" title="教务与课表">
+        <svg class="head-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg><span class="btn-label"> 教务</span>
       </button>
-      <button id="btnSettings" type="button" aria-haspopup="dialog" aria-controls="settingsBackdrop">
-        <span aria-hidden="true">☰</span> 设置<span class="badge" id="updateDot" hidden></span>
+      <button id="btnSettings" type="button" aria-haspopup="dialog" aria-controls="settingsBackdrop" title="设置">
+        <svg class="head-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="10" cy="18" r="2" fill="currentColor"/></svg><span class="btn-label"> 设置</span><span class="badge" id="updateDot" hidden></span>
       </button>
       <button id="btnAbout" type="button" class="head-icon-btn" aria-haspopup="dialog" aria-controls="aboutBackdrop" title="使用说明" aria-label="使用说明">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -95,6 +111,10 @@
           <path d="M7 6H4v2a3 3 0 0 0 3 3"/>
           <path d="M17 6h3v2a3 3 0 0 1-3 3"/>
         </svg>
+      </button>
+      <button type="button" class="android-refresh-btn" id="androidRefreshBtn" title="立即巡检" aria-label="立即巡检">
+        <svg class="head-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+        <span class="android-pending-badge" id="androidPendingBadge" hidden>0</span>
       </button>
     </div>
   </header>
@@ -163,14 +183,64 @@
     <div class="side-grip" id="sideGrip" role="separator" aria-orientation="vertical"
          aria-label="拖动调整侧栏宽度，双击复位"></div>
 
+    <!-- 安卓「课堂」左侧列（竖屏置顶 / 横屏双栏左列；桌面端隐藏） -->
+    <div class="android-class-left" id="androidClassLeft">
+      <section class="android-hero-card" id="androidHeroCard" aria-label="当前优先事项">
+        <div class="android-hero-meta">
+          <span class="android-hero-chip" id="androidHeroChip">HFUTone</span>
+          <span id="androidHeroRight">今日概览</span>
+        </div>
+        <div class="android-hero-body">
+          <div class="android-hero-copy">
+            <div class="android-hero-title" id="androidHeroTitle">正在加载今日日程…</div>
+            <div class="android-hero-sub" id="androidHeroSub">同步课表、签到与黄历中</div>
+          </div>
+          <div class="android-hero-countdown" id="androidHeroCountdown" hidden aria-label="考试倒计时">
+            <span class="android-hero-cd-num" id="androidHeroCdNum">0</span>
+            <span class="android-hero-cd-unit" id="androidHeroCdUnit">天</span>
+          </div>
+        </div>
+        <div class="android-hero-btns">
+          <button type="button" class="android-hero-main" id="androidHeroMainBtn">查看周课表</button>
+          <button type="button" class="android-hero-subbtn" id="androidHeroSubBtn" hidden>战报</button>
+        </div>
+      </section>
+    </div>
+
+    <!-- 安卓「守护」Tab 顶部控制条 + 30 天战报 KPI 卡片（桌面端隐藏） -->
+    <section class="android-guard-strip" id="androidGuardStrip" aria-label="签到守护摘要">
+      <div class="android-guard-row1">
+        <div class="android-guard-row1-left">
+          <span class="android-guard-dot" id="androidStripDot" aria-hidden="true"></span>
+          <span id="androidStripTitle">签到守护 · 待命</span>
+        </div>
+        <span class="android-pill is-ok" id="androidStripPill">待命</span>
+      </div>
+      <div class="android-guard-row2">
+        <button type="button" class="android-btn-soft" id="androidManualPollBtn">手动巡检</button>
+        <button type="button" class="android-btn-soft" id="androidJumpSetSignBtn">签到设置</button>
+      </div>
+    </section>
+
+    <div class="android-guard-kpi" id="androidGuardKpi" aria-label="近30天签到统计">
+      <div class="android-kpi-card">
+        <div class="android-kpi-label">近 30 天已签</div>
+        <div class="android-kpi-val is-green" id="androidKpiSigned">0</div>
+      </div>
+      <div class="android-kpi-card">
+        <div class="android-kpi-label">IM 秒签 / 待办</div>
+        <div class="android-kpi-val is-accent" id="androidKpiIm">0 / 0</div>
+      </div>
+    </div>
+
     <!-- 雨课堂 / 学习通 合成一张卡片：切换条在卡片内部顶部，
          整张卡高度固定（--side-panel-h），所以切换时下面的直播画面纹丝不动 -->
     <div class="side-shell">
       <div class="side-tabs" role="tablist" aria-label="在线课堂">
         <button type="button" role="tab" id="tabYkt" aria-selected="true"
-                aria-controls="panelYkt" class="is-on">雨课堂</button>
+                aria-controls="panelYkt" class="is-on"><span>雨课堂</span><span class="tab-count" id="yktTabCount" hidden></span></button>
         <button type="button" role="tab" id="tabCx" aria-selected="false"
-                aria-controls="panelCx">学习通</button>
+                aria-controls="panelCx"><span>学习通</span><span class="tab-count" id="cxTabCount" hidden></span></button>
       </div>
 
       <div class="side-panels" id="sidePanels">
@@ -265,6 +335,33 @@
       </section>
     </div>
 
+    <!-- 安卓端教室直播折叠条（置于「课堂」页最下方，带校园网门控 + 展开先确认 + 收起即停流，桌面端隐藏） -->
+    <section class="android-live-card" id="androidLiveCard" aria-label="教室 PPT 直播">
+      <button type="button" class="android-live-bar" id="androidLiveBtn" aria-expanded="false" aria-controls="androidLiveBody">
+        <span class="android-live-left">
+          <span class="android-live-dot" id="androidLiveDot" aria-hidden="true"></span>
+          <span class="android-live-label">教室 PPT 直播</span>
+          <span class="android-live-sub" id="androidLiveSub">已折叠 · 零流量</span>
+        </span>
+        <svg class="android-live-chevron" id="androidLiveChevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+      </button>
+      <div class="android-live-body" id="androidLiveBody" hidden>
+        <div class="android-live-confirm" id="androidLiveChecking" hidden>
+          <p>正在检测校园网连通状态…</p>
+        </div>
+        <div class="android-live-confirm" id="androidLiveOffCampus" hidden>
+          <span class="android-pill is-err">校外网络 · 零拉流请求</span>
+          <p>需要连接校园网 WiFi 或 EasyConnect VPN 后，再展开拉取教室直播画面。</p>
+          <button type="button" class="android-btn-soft" id="androidLiveRecheck">重新检测</button>
+        </div>
+        <div class="android-live-confirm" id="androidLiveConfirmBox" hidden>
+          <span class="android-pill is-ok">已连校园网 · 确认态</span>
+          <p>已就绪（HLS 硬解），点击下方按钮才开始拉流，收起折叠条自动停流。</p>
+          <button type="button" class="android-btn-carbon" id="androidLivePullBtn">手动拉取画面</button>
+        </div>
+      </div>
+    </section>
+
     <section class="live-card" id="liveCard" aria-label="直播画面">
       <div class="live-head">
         <div class="live-titles">
@@ -273,12 +370,24 @@
         </div>
         <span class="live-meta" id="liveMeta">未开始</span>
       </div>
+      <div class="live-channels" id="liveChannels" hidden></div>
       <div class="live-stage" id="liveStage">
         <canvas id="liveCanvas" width="1280" height="720"></canvas>
-        <div class="live-empty" id="liveEmpty">
+        <video id="liveVideo" playsinline autoplay muted hidden></video>
+        <div class="live-empty" id="liveEmpty" aria-live="polite">
           <p id="liveEmptyText">课程开始后画面会自动接上来。</p>
           <button type="button" id="liveStart">手动拉取</button>
         </div>
+      </div>
+      <div class="android-live-actions" id="androidLiveActions">
+        <button type="button" class="android-btn-accent" id="androidLiveGrabBtn">
+          <svg class="head-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><line x1="7" y1="12" x2="17" y2="12"/></svg>
+          <span>截帧识码</span>
+        </button>
+        <button type="button" class="android-btn-soft" id="androidLiveFullBtn">
+          <svg class="head-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+          <span>横屏全屏</span>
+        </button>
       </div>
       <div class="live-foot">
         <span class="live-stat" id="liveStat">—</span>
@@ -588,6 +697,7 @@
     <div class="cx-qr-pick" id="cxQrPickWrap" hidden>
       <label class="cx-qr-btn" for="cxQrFile">选图片</label>
       <input type="file" id="cxQrFile" accept="image/*" class="cx-qr-file">
+      <button type="button" class="cx-qr-btn" id="cxQrLiveBtn" hidden>从直播截码</button>
       <a class="cx-qr-link" href="https://cli.im/deqr" target="_blank" rel="noopener">链接解析</a>
     </div>
     <p class="err-line" id="cxInputMsg" role="status"></p>
@@ -786,6 +896,10 @@
           <span><b>学习通自动签到</b><em>IM 秒签 + 低频兜底，遇人工环节提醒</em></span>
         </label>
         <label class="set-row">
+          <input type="checkbox" id="setCxAutoLiveQr">
+          <span><b>学习通二维码自动截码</b><em>后台遇到二维码签到时，自动从教室 PPT 直播截帧识码</em></span>
+        </label>
+        <label class="set-row">
           <input type="checkbox" id="setYktAutoSign">
           <span><b>雨课堂自动签到</b><em>App 身份后台监测，动态码免扫</em></span>
         </label>
@@ -968,6 +1082,13 @@
           <a class="btn-link" id="permNotify" href="hfutone://notify">通知设置</a>
         </div>
         <p class="set-hint" id="setPermSummary"></p>
+      </div>
+
+      <div class="set-group set-android-only">
+        <p class="set-title">使用说明与帮助</p>
+        <div style="padding:0 10px 10px">
+          <button type="button" class="android-btn-soft" id="androidOpenAboutBtn" style="width:100%">查看安卓使用说明与边界提示</button>
+        </div>
       </div>
 
       <div class="set-group">
@@ -1252,17 +1373,46 @@
   <canvas id="liveZoomCanvas" aria-label="直播画面（放大）"></canvas>
 </div>
 
+<!-- 安卓常驻底部四栏导航（课堂 / 教务 / 守护 / 设置；桌面端隐藏） -->
+<nav class="android-bottom-nav" id="androidBottomNav" aria-label="底部主导航">
+  <button type="button" class="android-nav-btn is-active" data-android-tab="classroom">
+    <span class="android-nav-pill">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><polygon points="10 8 16 12 10 16 10 8"/></svg>
+    </span>
+    <span>课堂</span>
+  </button>
+  <button type="button" class="android-nav-btn" data-android-tab="jw">
+    <span class="android-nav-pill">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+    </span>
+    <span>教务</span>
+  </button>
+  <button type="button" class="android-nav-btn" data-android-tab="guard">
+    <span class="android-nav-pill">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+      <span class="android-nav-dot" id="androidNavGuardDot" hidden></span>
+    </span>
+    <span>守护</span>
+  </button>
+  <button type="button" class="android-nav-btn" data-android-tab="settings">
+    <span class="android-nav-pill">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="10" cy="18" r="2" fill="currentColor"/></svg>
+    </span>
+    <span>设置</span>
+  </button>
+</nav>
+
 <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 
-<script src="ascii-sharks.bundle.js?v=2026.12.07.1922"></script>
-<script src="app.js?v=2026.12.07.1922"></script>
-<script src="ykt.js?v=2026.12.07.1922"></script>
-<script src="cxgap.js?v=2026.12.07.1922"></script>
-<script src="gesture.js?v=2026.12.07.1922"></script>
-<script src="location.js?v=2026.12.07.1922"></script>
-<script src="cx.js?v=2026.12.07.1922"></script>
-<script src="im.js?v=2026.12.07.1922"></script>
-<script src="ppt.js?v=2026.12.07.1922"></script>
+<script src="ascii-sharks.bundle.js?v=2026.12.08.1845"></script>
+<script src="app.js?v=2026.12.08.1845"></script>
+<script src="ykt.js?v=2026.12.08.1845"></script>
+<script src="cxgap.js?v=2026.12.08.1845"></script>
+<script src="gesture.js?v=2026.12.08.1845"></script>
+<script src="location.js?v=2026.12.08.1845"></script>
+<script src="cx.js?v=2026.12.08.1845"></script>
+<script src="im.js?v=2026.12.08.1845"></script>
+<script src="ppt.js?v=2026.12.08.1845"></script>
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
@@ -1304,10 +1454,10 @@
   </div>
 </div>
 
-<script src="mobile.js?v=2026.12.07.1922"></script>
-<script src="update.js?v=2026.12.07.1922"></script>
-<script src="fun.js?v=2026.12.07.1922"></script>
-<script src="jw.js?v=2026.12.07.1922"></script>
-<script src="motion.js?v=2026.12.07.1922"></script>
+<script src="mobile.js?v=2026.12.08.1845"></script>
+<script src="update.js?v=2026.12.08.1845"></script>
+<script src="fun.js?v=2026.12.08.1845"></script>
+<script src="jw.js?v=2026.12.08.1845"></script>
+<script src="motion.js?v=2026.12.08.1845"></script>
 </body>
 </html>

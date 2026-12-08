@@ -16,6 +16,7 @@ import threading
 import time
 import traceback
 import urllib.parse
+import shutil
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -48,38 +49,326 @@ import jwnews                                                       # noqa: E402
 import jwschedule                                                   # noqa: E402
 import aihelper                                                     # noqa: E402
 import aicache                                                      # noqa: E402
+import streamhub                                                    # noqa: E402
 
 aicache.configure(yktcore.CONFIG_DIR / 'ai-answers.json')
 
-PPT_RELAY = hfutplay.RELAY                       # PPT 抽帧转发（一路）
+PPT_RELAY = hfutplay.RELAY                       # PPT 抽帧转发（旧版 QtWebEngine 兜底）
+STREAM_HUB = streamhub.HUB                       # 低延迟 HTTP-FLV 无损转封装转发器
+
+
+def _serialize_live_streams(streams: list[dict] | None) -> list[dict]:
+    """把 live_detail.itemList 整理成前端 <video> 播放器可直接消费的通道列表。"""
+    out: list[dict] = []
+    seen_keys: set[str] = set()
+    for idx, s in enumerate(streams or []):
+        name = str(s.get('name') or '').strip()
+        low = name.lower()
+        if 'ppt' in low or '课件' in name or '板书' in name or 'pgm' in low:
+            key = 'ppt'
+        elif '老师' in name:
+            key = 'teacher'
+        elif '学生' in name:
+            key = 'student'
+        else:
+            key = f'ch{idx}'
+        if key in seen_keys:
+            key = f'{key}_{idx}'
+        seen_keys.add(key)
+        out.append({
+            'key': key,
+            'name': name or key.upper(),
+            'rtmp': str(s.get('rtmp') or ''),
+            'hls': str(s.get('hls') or ''),
+            'withAudio': bool(HfutLive.wants_audio(name)),
+        })
+    return out
+
+
+def _allowed_stream_hosts() -> set[str]:
+    hosts: set[str] = set()
+    try:
+        with STATE.lock:
+            st_streams = list(STATE.auto.get('streams') or [])
+        for s in st_streams:
+            for field in ('rtmp', 'hls'):
+                u = str(s.get(field) or '')
+                if u:
+                    h = (urllib.parse.urlsplit(u).hostname or '').lower()
+                    if h:
+                        hosts.add(h)
+    except Exception:                                                # noqa: BLE001
+        pass
+    return hosts
+
+
+_CAMPUS_NET_CACHE: tuple[float, bool] = (0.0, False)
+
+
+def _is_campus_live_reachable(force: bool = False) -> bool:
+    """快速探测校内直播网（172.31.241.28:8443）是否可达，带 8 秒短缓存防重复探针。
+
+    完全独立于教务会话（绝不触发 JW.login），校外环境下 ≤1.2 秒快速失败，
+    避免直播/自动截码卡顿或干扰教务登录态。
+    """
+    global _CAMPUS_NET_CACHE
+    now = time.time()
+    ts, ok = _CAMPUS_NET_CACHE
+    if not force and (now - ts) < 8.0:
+        return ok
+    reachable = bool(check_intranet(timeout=1.2).get('api'))
+    _CAMPUS_NET_CACHE = (now, reachable)
+    return reachable
+
+
+def _fetch_hls_bytes(url: str, timeout: float = 6.0) -> tuple[bytes, str, str]:
+    """直连校园网拉取上游 HLS（.m3u8 或 .ts），不经过系统代理也不触碰教务会话。"""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 HFUTone'})
+    with opener.open(req, timeout=timeout) as r:
+        raw = r.read(16 * 1024 * 1024)
+        ctype = (r.headers.get('Content-Type') or '').lower()
+        final_url = r.geturl() or url
+        if not streamhub.is_allowed_stream_url(final_url, extra_hosts=_allowed_stream_hosts()):
+            raise ValueError('上游重定向到非白名单地址')
+        return raw, ctype, final_url
+
+
+def _pick_best_live_course(lives: list[dict], course_name: str = '') -> dict | None:
+    """按指定课程名或当前教务课表正在上的课，优先匹配最精准的在播教室。"""
+    if not lives:
+        return None
+    if course_name:
+        for c in lives:
+            if jwschedule.course_names_match(course_name, str(c.get('name') or '')):
+                return c
+    # 未传课程名（例如用户在安卓直接点「展开教室直播」）：按教务当前课表自动匹配正在上的那门课
+    try:
+        ctx = jwschedule.schedule_context(JW.cached_payload(cached=True))
+        active_names = list(ctx.get('activeNames') or [])
+        if active_names:
+            for an in active_names:
+                for c in lives:
+                    if jwschedule.course_names_match(an, str(c.get('name') or '')):
+                        return c
+    except Exception:                                                # noqa: BLE001
+        pass
+    return lives[0]
+
+
+def _fresh_live_courses(api, *, course_name: str = '', max_age: float = 60.0) -> list[dict]:
+    """获取当前在播课程列表：缓存超过 max_age、为空或未命中目标课名时自动刷新，防跨节课抓旧死流。"""
+    now = time.time()
+    with STATE.lock:
+        rows = list(STATE.courses or [])
+        age = now - float(getattr(STATE, 'courses_at', 0.0) or 0.0)
+    lives = live_courses(rows)
+    need_refresh = (not lives) or (age > max_age)
+    if not need_refresh and course_name:
+        if not any(jwschedule.course_names_match(course_name, str(c.get('name') or '')) for c in lives):
+            need_refresh = True
+    if need_refresh:
+        rows = api.list_lives()
+        with STATE.lock:
+            STATE.courses = rows
+            STATE.courses_at = time.time()
+            STATE.loaded = True
+        lives = live_courses(rows)
+    return lives
+
+
+def _resolve_ppt_for_course(course_name: str = '') -> tuple[str, str]:
+    """按课程名定位当前正在直播的教室 PPT 流（仅校园网/EasyConnect 直连），返回 (rtmp_url, hls_url)。"""
+    if not _is_campus_live_reachable():
+        return '', ''
+    # 1) 若已有未过期的在播缓存流（90 秒内）且无特定课名要求（或与当前在播课名匹配），直接复用
+    try:
+        now = time.time()
+        with STATE.lock:
+            st_phase = str(STATE.auto.get('phase') or '')
+            st_at = float(STATE.auto.get('at') or 0.0)
+            st_title = str(STATE.auto.get('title') or '')
+            st_streams = list(STATE.auto.get('streams') or [])
+        if (st_phase == 'playing' and (now - st_at) < 90.0 and st_streams
+                and (not course_name or jwschedule.course_names_match(course_name, st_title))):
+            for s in st_streams:
+                if s.get('key') == 'ppt' and (s.get('rtmp') or s.get('hls')):
+                    return str(s.get('rtmp') or ''), str(s.get('hls') or '')
+    except Exception:                                                # noqa: BLE001
+        pass
+
+    # 2) 按课名查实时直播课列表（带 60s TTL，跨节课自动刷新，纯校园网直连）
+    try:
+        api = STATE.ensure_api()
+        lives = _fresh_live_courses(api, course_name=course_name, max_age=60.0)
+        picked = _pick_best_live_course(lives, course_name=course_name)
+        if not picked:
+            return '', ''
+        lid = str(picked.get('id') or '')
+        if not lid:
+            return '', ''
+        streams = get_streams(api, lid)
+        ppt = ppt_stream(streams)
+        if ppt:
+            return str(ppt.get('rtmp') or ''), str(ppt.get('hls') or '')
+    except Exception:                                                # noqa: BLE001
+        pass
+    return '', ''
+
+
+def grab_cx_qr_from_ppt(course_name: str = '', tries: int = 3) -> dict:
+    """专供学习通二维码签到的全自动 PPT 直播截码（安卓走 .ts 原生硬解，桌面走 ffmpeg/relay）。
+
+    校园网门控：校内直播网不可达（校外/断网）时直接短路返回，
+    不发起任何无意义的拉流与截帧。
+    """
+    if not _is_campus_live_reachable():
+        return {'ok': False, 'urls': [], 'all': [],
+                'note': '校外网络：截码需要校园网或 VPN',
+                'retryable': False, 'campus': False}
+    # 1) 旧桌面 MJPEG 正在跑：直接复用
+    if PPT_RELAY.running:
+        seq = int(PPT_RELAY.snapshot().get('seq') or 0)
+        last = ''
+        for _ in range(max(1, tries)):
+            seq, frame, _at = PPT_RELAY.wait_frame(seq, timeout=0.7)
+            if not frame:
+                continue
+            got = yktqr.decode_frame(frame, hosts=yktqr.CX_HOSTS, label='学习通')
+            if got.get('ok'):
+                return got
+            last = got.get('note') or last
+        return {'ok': False, 'urls': [], 'retryable': True,
+                'note': last or '画面里没找到学习通二维码'}
+
+    rtmp_url, hls_url = _resolve_ppt_for_course(course_name)
+    if not rtmp_url and not hls_url:
+        return {'ok': False, 'urls': [], 'retryable': False,
+                'note': '当前没有找到正在直播的教室 PPT 流'}
+
+    # 2) 桌面端有 ffmpeg：按需抓单帧（低延迟 RTMP 优先）
+    if STREAM_HUB.has_ffmpeg():
+        src = rtmp_url or hls_url
+        last = ''
+        for i in range(max(1, tries)):
+            if i > 0:
+                time.sleep(2.0)
+            frame = STREAM_HUB.grab_frame(src, timeout=4.5)
+            if not frame:
+                continue
+            got = yktqr.decode_frame(frame, hosts=yktqr.CX_HOSTS, label='学习通')
+            if got.get('ok'):
+                return got
+            last = got.get('note') or last
+        return {'ok': False, 'urls': [], 'retryable': True,
+                'note': last or '画面里没找到学习通二维码'}
+
+    # 3) 安卓端（无 ffmpeg）：拉取 PPT HLS 最新 .ts 分片 -> 系统原生 MediaMetadataRetriever + Java ZXing
+    if hls_url and yktqr._java_decoder() is not None:
+        seen_segs: set[str] = set()
+        last = ''
+        decoded = 0
+        skips = 0
+        max_tries = max(1, tries)
+        max_skips = 2 if max_tries <= 2 else 3
+        wait_sec = 2.5 if max_tries <= 2 else 3.5
+        while decoded < max_tries and skips < max_skips:
+            if decoded > 0 or skips > 0:
+                time.sleep(wait_sec)
+            try:
+                raw_m3u8, _, final_m3u8 = _fetch_hls_bytes(hls_url, timeout=6.0)
+            except Exception as e:                                   # noqa: BLE001
+                last = f'拉取 PPT 直播流失败：{e}'
+                decoded += 1
+                continue
+            segs = [
+                ln.strip() for ln in raw_m3u8.decode('utf-8', 'replace').splitlines()
+                if ln.strip() and not ln.strip().startswith('#')
+            ]
+            if not segs:
+                last = 'PPT 直播流暂无分片'
+                decoded += 1
+                continue
+            seg_url = urllib.parse.urljoin(final_m3u8, segs[-1])
+            if seg_url in seen_segs:
+                skips += 1
+                continue
+            seen_segs.add(seg_url)
+            decoded += 1
+            tmp_path = ''
+            try:
+                seg_bytes, _, _ = _fetch_hls_bytes(seg_url, timeout=6.0)
+                if not seg_bytes:
+                    continue
+                fd, tmp_path = tempfile.mkstemp(prefix='cx-hls-', suffix='.ts')
+                os.close(fd)
+                with open(tmp_path, 'wb') as tf:
+                    tf.write(seg_bytes)
+                got = yktqr.decode_video_file(tmp_path, hosts=yktqr.CX_HOSTS, label='学习通')
+                if got.get('ok'):
+                    return got
+                last = got.get('note') or last
+            except Exception as e:                                   # noqa: BLE001
+                last = f'解析 PPT 分片失败：{e}'
+            finally:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+        return {'ok': False, 'urls': [], 'retryable': True,
+                'note': last or 'PPT 直播画面里暂未识别到学习通二维码'}
+
+    return {'ok': False, 'urls': [], 'retryable': False,
+            'note': '课件画面没在播，先打开课件再看二维码'}
 
 
 def qr_from_relay(tries: int = 4, gap: float = 0.6,
-                  hosts=None, label: str = '雨课堂') -> dict:
-    """从正在播的课件画面里读二维码。
+                  hosts=None, label: str = '雨课堂',
+                  course_name: str = '') -> dict:
+    """从正在播的课件画面里读二维码（学习通优先走全自动 PPT 截码链路）。"""
+    if hosts == yktqr.CX_HOSTS:
+        return grab_cx_qr_from_ppt(course_name=course_name, tries=min(max(1, tries), 3))
+    if PPT_RELAY.running:
+        seq = int(PPT_RELAY.snapshot().get('seq') or 0)
+        last = ''
+        for _ in range(max(1, tries)):
+            seq, frame, _at = PPT_RELAY.wait_frame(seq, timeout=max(0.2, gap))
+            if not frame:
+                continue
+            got = yktqr.decode_frame(frame, hosts=hosts or yktqr.YKT_HOSTS, label=label)
+            if got.get('ok'):
+                return got
+            last = got.get('note') or last
+        return {'ok': False, 'urls': [], 'note': last or '画面里没找到二维码'}
 
-    动态码签到（50070）要的是"把码交给服务器"，不是"伪装成 App 客户端"。
-    手机扫码 = 相机读屏幕；我们本来就在拉老师的画面，截帧解码等价，还不用掏手机。
-
-    学习通的签到码同样长在老师屏幕/课件上，机制一模一样，所以 hosts 可切到
-    yktqr.CX_HOSTS —— 解码器不区分平台，之前只是被雨课堂白名单挡在外面。
-
-    返回 {ok, urls, note}。PPT_RELAY 没在跑就直接说清楚，别让用户以为码不存在。
-    """
-    if not PPT_RELAY.running:
-        return {'ok': False, 'urls': [],
-                'note': '课件画面没在播，先打开课件再看二维码'}
-    seq = int(PPT_RELAY.snapshot().get('seq') or 0)
-    last = ''
-    for _ in range(max(1, tries)):
-        seq, frame, _at = PPT_RELAY.wait_frame(seq, timeout=max(0.2, gap))
-        if not frame:
-            continue
-        got = yktqr.decode_frame(frame, hosts=hosts or yktqr.YKT_HOSTS, label=label)
-        if got.get('ok'):
-            return got
-        last = got.get('note') or last
-    return {'ok': False, 'urls': [], 'note': last or '画面里没找到二维码'}
+    ppt_url = ''
+    try:
+        hub_chs = STREAM_HUB.snapshot().get('channels') or {}
+        if 'ppt' in hub_chs and hub_chs['ppt'].get('url'):
+            ppt_url = str(hub_chs['ppt']['url'])
+        if not ppt_url:
+            with STATE.lock:
+                st_streams = list(STATE.auto.get('streams') or [])
+            for s in st_streams:
+                if s.get('key') == 'ppt' and (s.get('rtmp') or s.get('hls')):
+                    ppt_url = str(s.get('rtmp') or s.get('hls'))
+                    break
+    except Exception:                                                # noqa: BLE001
+        ppt_url = ''
+    if ppt_url and STREAM_HUB.has_ffmpeg():
+        last = ''
+        for _ in range(max(1, min(tries, 2))):
+            frame = STREAM_HUB.grab_frame(ppt_url, timeout=4.5)
+            if not frame:
+                continue
+            got = yktqr.decode_frame(frame, hosts=hosts or yktqr.YKT_HOSTS, label=label)
+            if got.get('ok'):
+                return got
+            last = got.get('note') or last
+        return {'ok': False, 'urls': [], 'note': last or '画面里没找到二维码'}
+    return {'ok': False, 'urls': [],
+            'note': '课件画面没在播，先打开课件再看二维码'}
 
 if getattr(sys, 'frozen', False):                # PyInstaller 打包后
     HERE = Path(sys._MEIPASS) / 'web'
@@ -95,8 +384,9 @@ try:
     from hfutlive import CONFIG_DIR as _CFG
 except Exception:                                     # noqa: BLE001
     _CFG = Path(__file__).resolve().parent.parent / '.config'
-CRED_DIR = _CFG
-CRED_FILE = CRED_DIR / 'creds.json'
+CRED_DIR = yktcore.CONFIG_DIR
+CRED_FILE = CRED_DIR / 'jw-creds.json'
+LEGACY_CRED_FILE = _CFG / 'creds.json'
 COURSES_CACHE = CRED_DIR / 'courses.json'
 CLIENT_LOG = CRED_DIR / 'client-errors.log'
 CLIENT_LOG_LOCK = threading.Lock()
@@ -147,7 +437,9 @@ DEFAULT_SETTINGS = {
             # 自动刷新签到信息：程序开着时定时扫一遍（两端都支持）
             'autoScan': True,
             # 自动提交签到：由后端守护线程执行（桌面 + 安卓两端均支持，默认关）
-            'autoSign': False},
+            'autoSign': False,
+            # 二维码签到自动从教室 PPT 直播截帧识码（仅校园网下生效）
+            'autoLiveQr': True},
     'autoSign': {
         'pollIntervalSec': autosign.DEFAULT_POLL_INTERVAL,
         'webhookUrl': '',
@@ -524,6 +816,8 @@ def read_settings() -> dict:
                 blob['cx']['autoScan'] = cx['autoScan']
             if isinstance(cx.get('autoSign'), bool):
                 blob['cx']['autoSign'] = cx['autoSign']
+            if isinstance(cx.get('autoLiveQr'), bool):
+                blob['cx']['autoLiveQr'] = cx['autoLiveQr']
             blob['cx']['locations'] = _clean_locations(cx.get('locations'))
             blob['cx']['locationMemory'] = _clean_location_memory(cx.get('locationMemory'))
             lid = str(cx.get('locationId') or '').strip()
@@ -707,6 +1001,8 @@ def write_settings(patch: dict) -> dict:
             cfg['cx']['autoScan'] = cx['autoScan']
         if isinstance(cx.get('autoSign'), bool):
             cfg['cx']['autoSign'] = cx['autoSign']
+        if isinstance(cx.get('autoLiveQr'), bool):
+            cfg['cx']['autoLiveQr'] = cx['autoLiveQr']
         if isinstance(cx.get('locations'), list):
             cfg['cx']['locations'] = _clean_locations(cx['locations'])
         lid = str(cx.get('locationId') or '').strip()
@@ -962,6 +1258,7 @@ def autopilot_tick(now: float | None = None) -> None:
                 rows = fresh_rows
                 with STATE.lock:
                     STATE.courses = rows
+                    STATE.courses_at = time.time()
                     STATE.loaded = True
         lives = live_courses(rows)
         if not lives:
@@ -976,10 +1273,10 @@ def autopilot_tick(now: float | None = None) -> None:
                                       lessonId=str(STATE.auto.get('lessonId') or ''))
                 else:
                     STATE.auto.update(phase='waiting', lessonId='', title='',
-                                      message='等待课程开播', players=0,
+                                      streams=[], message='等待课程开播', players=0,
                                       playerNames=[])
             return
-        cur = lives[0]
+        cur = _pick_best_live_course(lives) or lives[0]
         lid = str(cur.get('id') or '')
         with STATE.lock:
             auto = dict(STATE.auto)
@@ -1038,6 +1335,7 @@ def autopilot_tick(now: float | None = None) -> None:
             STATE.auto.update(phase=phase,
                               lessonId=lid, title=str(cur.get('name') or ''),
                               message=('' if res.get('ok') else res.get('error', '')),
+                              streams=_serialize_live_streams(streams),
                               players=len(done) + opened,
                               playerNames=done + names, at=time.time())
     except Exception as e:                            # noqa: BLE001
@@ -1067,8 +1365,30 @@ def _dec_secret(raw: str) -> str:
     return str(raw)
 
 
+def _migrate_legacy_creds() -> None:
+    """旧凭据迁移：web 相邻 .config/creds.json → 持久配置目录 jw-creds.json。
+
+    安卓每次升级解压 assets 时旧位置不可靠（凭据丢失 → 教务失活后被迫重输
+    账号密码）；yktcore.CONFIG_DIR 与 ykt.json 同目录，跨版本持久。
+    只迁移一次：新文件存在即跳过，不覆盖。
+    """
+    try:
+        if CRED_FILE.exists() or not LEGACY_CRED_FILE.exists():
+            return
+        CRED_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(LEGACY_CRED_FILE, CRED_FILE)
+        yktcore.log('[教务] 旧凭据已迁移到持久配置目录')
+    except OSError:
+        pass
+
+
 def read_creds() -> tuple[str, str]:
-    """读取凭据：先看自己的配置文件（兼容 enc: 密文与旧版明文），再回落到原程序的注册表项。"""
+    """读取凭据：先看自己的配置文件（兼容 enc: 密文与旧版明文），再回落到原程序的注册表项。
+
+    首次调用时把旧位置（web 相邻 .config/creds.json，安卓升级解压不可靠）
+    的凭据迁移到持久配置目录，之后教务失活就能用保存的凭据自动重登。
+    """
+    _migrate_legacy_creds()
     try:
         if CRED_FILE.exists():
             blob = json.loads(CRED_FILE.read_text('utf-8'))
@@ -1119,6 +1439,7 @@ class State:
         self.lock = threading.Lock()
         self.api: HfutLive | None = None
         self.courses: list[dict] = []
+        self.courses_at: float = 0.0
         self.loaded = False
         self.loading = False
         self.no_account = False
@@ -1145,8 +1466,7 @@ class State:
             self.username = u
             if not u or not p:
                 raise HfutLiveError(
-                    '还没有保存学号和密码。安卓端没有直播课表，这个功能不用配；'
-                    '桌面端点右上角「账号」填一下。')
+                    '还没有保存统一认证学号和密码，请先在「工大教务」登录（桌面端也可点右上角「账号」）。')
             self.api = HfutLive(u, p)
         return self.api
 
@@ -1210,6 +1530,7 @@ class State:
             courses = api.list_lives()
             with self.lock:
                 self.courses = courses
+                self.courses_at = time.time()
                 self.loaded = True
                 self.no_account = False
                 self.offline = False
@@ -1692,6 +2013,7 @@ AUTOSIGN = autosign.AutoSignEngine(
     is_online=lambda: bool(_POWER_STATE['online']),
     get_jw=lambda: JW.cached_payload(cached=True),
     get_jw_raw=lambda: JW,
+    campus_reachable=lambda: _is_campus_live_reachable(),
 )
 
 
@@ -2227,11 +2549,11 @@ class Handler(BaseHTTPRequestHandler):
                         yktcore.log(f'[学习通] 群聊活动 {item.get("activeId")} 判定为 {st}')
                 except Exception as e:               # noqa: BLE001
                     yktcore.log(f'[学习通] 群聊活动补类型失败：{e}')
-            # 二维码签到：没给 enc 就先去正在播的课件画面里找码（学习通签到码
-            # 也是打在老师屏幕/PPT 上的，和雨课堂动态码同一种东西）。
-            # 找不到再退回前端弹框手填，不把球直接踢回用户。
+            # 手动点签到：快速截码 2 轮（~2.5s 响应），抓不到迅速弹选码框不卡手；
+            # 后台自动签到守护走 tries=3 + 延迟复试，覆盖 HLS 10s+ 延迟窗口。
             if str(item.get('signType') or '') == 'qrcode' and not enc_arg:
-                grab = qr_from_relay(tries=5, hosts=yktqr.CX_HOSTS, label='学习通')
+                grab = grab_cx_qr_from_ppt(
+                    course_name=str(item.get('courseName') or ''), tries=2)
                 if grab.get('ok'):
                     try:
                         qr_data, qr_err = CX.signer.parse_qr(grab['urls'][0])
@@ -2240,10 +2562,10 @@ class Handler(BaseHTTPRequestHandler):
                     if qr_err:
                         qr_note = '画面里的码解析失败：' + qr_err
                     else:
+                        # 纯本地字符串比对二维码 URL 里的 id 与当前活动 activeId（零网络请求，绝不触发 enc 轮换）
                         aid_in_qr = str(qr_data.get('activeId') or '')
                         if aid_in_qr and aid_in_qr != str(item.get('activeId') or ''):
-                            # 抓到的可能是别的课/上一场的码，宁可不动
-                            qr_note = f'画面里的码属于另一场签到（{aid_in_qr}），没有提交'
+                            qr_note = f'画面里的码属于另一场签到（{aid_in_qr}），未提交'
                         else:
                             enc_arg = str(qr_data.get('enc') or '')
                             code_arg = code_arg or str(qr_data.get('code') or '')
@@ -3070,6 +3392,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/autosign/report':
             self._json(AUTOSIGN.report_payload())
             return
+        if path == '/api/live/campus':
+            # 校园网可达性轻量探测（默认 8s 缓存；传 force=1 强制重测）：
+            # 安卓直播折叠条展开前先问一次，校外环境直接提示，不发无意义的拉流请求。
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            force = '1' in (qs.get('force') or [])
+            self._json({'ok': True,
+                        'reachable': _is_campus_live_reachable(force=force)})
+            return
+
         if path == '/api/live/state':
             with STATE.lock:
                 auto = dict(STATE.auto)
@@ -3077,7 +3408,15 @@ class Handler(BaseHTTPRequestHandler):
                           'statusName': str(c.get('statusName') or '')}
                          for c in live_courses(STATE.courses)]
             self._json({'ok': True, 'auto': auto, 'lives': lives,
+                        'streams': list(auto.get('streams') or []),
+                        'hub': STREAM_HUB.snapshot(),
                         'ppt': PPT_RELAY.snapshot(), 'settings': read_settings()})
+            return
+        if path == '/api/live/flv':
+            self._serve_live_flv()
+            return
+        if path == '/api/live/hls':
+            self._serve_live_hls()
             return
         if path == '/api/live/ppt/ws':
             self._serve_ppt_ws()
@@ -3086,6 +3425,88 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'error': 'unknown endpoint'}, 404)
             return
         self._static(path)
+
+    def _serve_live_flv(self):
+        """低延迟 HTTP-FLV 无损转发（RTMP -> ffmpeg -c copy -f flv -> mpegts.js）。"""
+        if (self.headers.get('Sec-Fetch-Site') or '').lower() == 'cross-site':
+            self._json({'ok': False, 'error': 'forbidden'}, 403)
+            return
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        url = (qs.get('url') or [''])[0].strip()
+        channel = (qs.get('channel') or ['ppt'])[0].strip() or 'ppt'
+        want_audio = (qs.get('audio') or ['0'])[0].strip() in ('1', 'true', 'yes')
+        if not streamhub.is_allowed_stream_url(url, extra_hosts=_allowed_stream_hosts()):
+            self._json({'ok': False, 'error': '非法的流地址'}, 403)
+            return
+        if not STREAM_HUB.has_ffmpeg():
+            self._json({'ok': False, 'error': '缺少 ffmpeg，请改走 HLS 模式'}, 503)
+            return
+        if PPT_RELAY.running and not PPT_RELAY.manual:
+            PPT_RELAY.stop()
+        try:
+            sess = STREAM_HUB.open_flv(channel, url, with_audio=want_audio)
+        except Exception as e:                                       # noqa: BLE001
+            self._json({'ok': False, 'error': f'启动流转发失败：{e}'}, 500)
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'video/x-flv')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Connection', 'close')
+        self.send_header('X-Accel-Buffering', 'no')
+        self.end_headers()
+        self.close_connection = True
+        try:
+            for chunk in sess.iter_chunks(16384):
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            sess.close()
+
+    def _serve_live_hls(self):
+        """同源代理校内 HLS（.m3u8 重写相对分片路径 + .ts 透传），供 hls.js / 安卓播放。"""
+        if (self.headers.get('Sec-Fetch-Site') or '').lower() == 'cross-site':
+            self._json({'ok': False, 'error': 'forbidden'}, 403)
+            return
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        url = (qs.get('url') or [''])[0].strip()
+        if not streamhub.is_allowed_stream_url(url, extra_hosts=_allowed_stream_hosts()):
+            self._json({'ok': False, 'error': '非法的 HLS 地址'}, 403)
+            return
+        if not url.lower().startswith(('http://', 'https://')):
+            self._json({'ok': False, 'error': '仅支持 HTTP(S) HLS 地址'}, 400)
+            return
+        try:
+            raw, ctype, final_url = _fetch_hls_bytes(url, timeout=8.0)
+        except urllib.error.HTTPError as e:
+            self._json({'ok': False, 'error': f'上游 HLS HTTP {e.code}'}, e.code if 400 <= e.code < 600 else 502)
+            return
+        except Exception as e:                                       # noqa: BLE001
+            self._json({'ok': False, 'error': f'HLS 拉取失败：{e}'}, 502)
+            return
+        is_m3u8 = '.m3u8' in final_url.lower() or 'mpegurl' in ctype or raw.lstrip().startswith(b'#EXTM3U')
+        if is_m3u8:
+            rewritten = streamhub.rewrite_hls_playlist(raw.decode('utf-8', 'replace'), final_url).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8')
+            self.send_header('Content-Length', str(len(rewritten)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            try:
+                self.wfile.write(rewritten)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', ctype or 'video/mp2t')
+        self.send_header('Content-Length', str(len(raw)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
 
     def _serve_ppt_ws(self):
         """把 PPT 帧按 WebSocket 推给页面。帧率靠 relay 的节流，这里只管转发。"""
@@ -3391,9 +3812,38 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == '/api/live/ppt/stop':
             PPT_RELAY.stop()
+            STREAM_HUB.stop_all()
             with STATE.lock:
                 STATE.auto.update(phase='stopped', message='已停止拉取画面')
-            self._json({'ok': True, 'ppt': PPT_RELAY.snapshot()})
+            self._json({'ok': True, 'ppt': PPT_RELAY.snapshot(), 'hub': STREAM_HUB.snapshot()})
+            return
+
+        if path == '/api/live/stop':
+            ch = str(body.get('channel') or '').strip()
+            if ch:
+                STREAM_HUB.stop_channel(ch)
+            else:
+                STREAM_HUB.stop_all()
+                PPT_RELAY.stop()
+            self._json({'ok': True, 'hub': STREAM_HUB.snapshot(), 'ppt': PPT_RELAY.snapshot()})
+            return
+
+        if path == '/api/live/qr_frame':
+            img_b64 = str(body.get('image') or '').strip()
+            plat = str(body.get('platform') or 'ykt').strip().lower()
+            if ',' in img_b64 and img_b64.startswith('data:'):
+                img_b64 = img_b64.split(',', 1)[1]
+            if not img_b64 or len(img_b64) > 6 * 1024 * 1024:
+                self._json({'ok': False, 'urls': [], 'note': '截帧数据为空或过大'}, 400)
+                return
+            try:
+                raw = base64.b64decode(img_b64)
+            except Exception:                                        # noqa: BLE001
+                self._json({'ok': False, 'urls': [], 'note': '截帧 base64 格式无效'}, 400)
+                return
+            hosts = yktqr.CX_HOSTS if plat == 'cx' else yktqr.YKT_HOSTS
+            label = '学习通' if plat == 'cx' else '雨课堂'
+            self._json(yktqr.decode_frame(raw, hosts=hosts, label=label))
             return
 
         if path == '/api/live/ppt/start':
@@ -3401,37 +3851,57 @@ class Handler(BaseHTTPRequestHandler):
             url = str(body.get('url') or '')
             lid = str(body.get('id') or '')
             title = str(body.get('title') or '')
-            if not url:
+            mode = str(body.get('mode') or '').strip().lower()
+            resolved_streams: list[dict] = []
+            if not url or mode == 'native':
+                if not _is_campus_live_reachable(force=True):
+                    self._json({
+                        'ok': False,
+                        'error': '连不上校内直播服务（172.31.241.28）。请连接校园网 WiFi 或 EasyConnect VPN 后重试。',
+                        'ppt': PPT_RELAY.snapshot(), 'hub': STREAM_HUB.snapshot(),
+                    })
+                    return
                 try:
                     api = STATE.ensure_api()
                     if not lid:
-                        lives = live_courses(STATE.courses)
+                        lives = _fresh_live_courses(api, course_name=title, max_age=60.0)
                         if not lives:
-                            rows = api.list_lives()
-                            with STATE.lock:
-                                STATE.courses = rows
-                            lives = live_courses(rows)
-                        if not lives:
-                            self._json({'ok': False, 'error': '现在没有正在直播的课程', 'ppt': PPT_RELAY.snapshot()})
+                            self._json({'ok': False, 'error': '现在没有正在直播的课程',
+                                        'ppt': PPT_RELAY.snapshot(), 'hub': STREAM_HUB.snapshot()})
                             return
-                        lid = str(lives[0].get('id') or '')
-                        title = title or str(lives[0].get('name') or '')
+                        picked_live = _pick_best_live_course(lives, course_name=title)
+                        lid = str((picked_live or lives[0]).get('id') or '')
+                        title = title or str((picked_live or lives[0]).get('name') or '')
                     streams = get_streams(api, lid)
+                    resolved_streams = _serialize_live_streams(streams)
                     ppt = ppt_stream(streams)
-                    if not ppt:
-                        self._json({'ok': False, 'error': '这堂课没有 PPT 流', 'ppt': PPT_RELAY.snapshot()})
+                    if not ppt and not resolved_streams:
+                        self._json({'ok': False, 'error': '这堂课没有可用直播流',
+                                    'ppt': PPT_RELAY.snapshot(), 'hub': STREAM_HUB.snapshot()})
                         return
-                    url = ppt.get('rtmp') or ppt.get('hls') or ''
+                    if not url and ppt:
+                        url = ppt.get('rtmp') or ppt.get('hls') or ''
                 except Exception as e:                    # noqa: BLE001
-                    self._json({'ok': False, 'error': friendly_error(e), 'ppt': PPT_RELAY.snapshot()})
+                    self._json({'ok': False, 'error': friendly_error(e),
+                                'ppt': PPT_RELAY.snapshot(), 'hub': STREAM_HUB.snapshot()})
                     return
+            if mode == 'native':
+                with STATE.lock:
+                    STATE.auto.update(phase='playing', lessonId=lid, title=title,
+                                      streams=resolved_streams, message='', at=time.time())
+                self._json({'ok': True, 'mode': 'native', 'lessonId': lid, 'title': title,
+                            'streams': resolved_streams, 'hub': STREAM_HUB.snapshot(),
+                            'ppt': PPT_RELAY.snapshot()})
+                return
             res = PPT_RELAY.start(url, title=title, manual=True,
                                   fps=cfg['ppt']['fps'], quality=cfg['ppt']['quality'])
             if res.get('ok'):
                 with STATE.lock:
                     STATE.auto.update(phase='playing', lessonId=lid, title=title,
+                                      streams=resolved_streams or list(STATE.auto.get('streams') or []),
                                       message='', at=time.time())
-            self._json({**res, 'ppt': PPT_RELAY.snapshot()})
+            self._json({**res, 'streams': resolved_streams, 'hub': STREAM_HUB.snapshot(),
+                        'ppt': PPT_RELAY.snapshot()})
             return
 
         if path == '/api/client_log':
@@ -3485,6 +3955,7 @@ class Handler(BaseHTTPRequestHandler):
                 courses = api.list_lives()           # 复用刚登录的会话
                 with STATE.lock:
                     STATE.courses = courses
+                    STATE.courses_at = time.time()
                     STATE.no_account = False
                     STATE.loaded = True
                     STATE.status = f'就绪 · {len(courses)} 场直播'
@@ -3698,6 +4169,8 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        STREAM_HUB.stop_all()
+        PPT_RELAY.stop()
         srv.server_close()
 
 

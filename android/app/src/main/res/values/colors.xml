@@ -1,4 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ic_launcher_background">#F7F4ED</color>
+    <color name="ic_launcher_background">#F6F2EA</color>
+    <color name="paper_bg">#F6F2EA</color>
+    <color name="island_title">#FCFBF8</color>
+    <color name="island_detail">#A8A5A0</color>
+    <color name="island_tail">#7A7873</color>
+    <color name="alert_ok">#FCFBF8</color>
+    <color name="alert_urgent">#F0927A</color>
+    <color name="alert_notice">#F3C978</color>
 </resources>

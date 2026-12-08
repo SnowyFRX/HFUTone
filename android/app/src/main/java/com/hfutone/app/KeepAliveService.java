@@ -301,12 +301,20 @@ public class KeepAliveService extends Service {
         return START_STICKY;
     }
 
+    private int resColor(int colorRes) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            return getColor(colorRes);
+        }
+        //noinspection deprecation
+        return getResources().getColor(colorRes);
+    }
+
     private Notification buildMinimalNotification() {
         Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 ? new Notification.Builder(this, CHANNEL)
                 : new Notification.Builder(this);
         //noinspection deprecation
-        return b.setSmallIcon(android.R.drawable.stat_notify_sync)
+        return b.setSmallIcon(R.drawable.ic_stat_notify)
                 .setContentTitle(title)
                 .setContentText(detail)
                 .setOngoing(true)
@@ -333,7 +341,7 @@ public class KeepAliveService extends Service {
         PendingIntent pi = PendingIntent.getActivity(this, 0, open, piFlag);
 
         //noinspection deprecation
-        b.setSmallIcon(android.R.drawable.stat_notify_sync)
+        b.setSmallIcon(R.drawable.ic_stat_notify)
                 .setContentTitle(title)
                 .setContentText(detail)
                 .setContentIntent(pi)
@@ -565,7 +573,7 @@ public class KeepAliveService extends Service {
                     : Notification.CATEGORY_STATUS);
 
         //noinspection deprecation
-        b.setSmallIcon(android.R.drawable.stat_notify_sync)
+        b.setSmallIcon(R.drawable.ic_stat_notify)
                 .setContentTitle(title)
                 .setContentText(who)
                 .setContentIntent(pi)
@@ -592,10 +600,10 @@ public class KeepAliveService extends Service {
                         ? R.drawable.alert_bar_notice
                         : R.drawable.alert_bar);
             int titleColor = level == OverlayAlert.LEVEL_URGENT
-                    ? Color.parseColor("#F0927A")
+                    ? resColor(R.color.alert_urgent)
                     : (level == OverlayAlert.LEVEL_NOTICE
-                        ? Color.parseColor("#F3C978")
-                        : Color.parseColor("#FCFBF8"));
+                        ? resColor(R.color.alert_notice)
+                        : resColor(R.color.alert_ok));
             v.setImageViewResource(R.id.alert_bar, barRes);
             v.setTextColor(R.id.alert_title, titleColor);
             v.setTextViewText(R.id.alert_title, title);

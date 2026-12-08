@@ -1418,6 +1418,36 @@ body.is-side-drag .side > .side-shell { transition: none; }
 
 .live-stage.is-live #liveCanvas { visibility: visible; }
 
+#liveVideo {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  background: #141414;
+}
+.live-channels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 2px 6px;
+}
+.live-ch-btn {
+  padding: 3px 9px;
+  font-size: 11.5px;
+  border-radius: 999px;
+  border: 1px solid rgba(28, 28, 28, 0.14);
+  background: rgba(255, 255, 255, 0.72);
+  color: #4a4842;
+  cursor: pointer;
+}
+.live-ch-btn.is-active {
+  background: #1c1c1c;
+  border-color: #1c1c1c;
+  color: #fcfbf8;
+}
+
 .live-empty {
   position: absolute;
   top: 0; right: 0; bottom: 0; left: 0;   /* 别用 inset 简写，Chromium 83 不认 */
@@ -1459,7 +1489,8 @@ body.is-side-drag .side > .side-shell { transition: none; }
   cursor: zoom-out;
 }
 
-.live-zoom[hidden] { display: none; }
+.live-zoom[hidden] { display: none !important; }
+.live-zoom [hidden] { display: none !important; }
 
 #liveZoomCanvas {
   display: block;
@@ -1467,6 +1498,15 @@ body.is-side-drag .side > .side-shell { transition: none; }
   max-height: calc(100vh - 44px);
   width: auto;
   height: auto;
+}
+.live-zoom #liveVideo {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  background: #0d0c0a;
 }
 
 .live-empty p {

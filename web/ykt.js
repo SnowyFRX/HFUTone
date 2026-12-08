@@ -226,6 +226,12 @@
     var pending = state.loggedIn
       ? state.lessons.filter(function (r) { return !r.checkedAt; }).length : 0;
     $('yktBadge').hidden = !pending;
+    var yTab = $('yktTabCount');
+    if (yTab) {
+      yTab.textContent = String(pending);
+      yTab.hidden = pending <= 0;
+    }
+    if (window.HFUTSyncUnread) { window.HFUTSyncUnread('ykt', pending); }
     if (pending && !lastPending) {
       toast('雨课堂：' + pending + ' 节课还没签到', 'warn');
     }

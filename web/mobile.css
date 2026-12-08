@@ -1,462 +1,82 @@
 /* ============================================================================
-   mobile.css —— 窄屏（Android WebView）专用布局
+   mobile.css —— HFUTone Android 3.0 暖纸朱砂视觉系统（常驻四栏底部导航）
 
-   桌面版是「固定视口高度 + 左主区 + 右侧栏 640px」的横向 split，内部各自滚动。
-   手机只有 360–430 CSS px 宽，原样搬过去会出现三个必坏的地方：
-
-     1. .app 用 height:100% / .split 用 flex:1，主区被压成一条，卡片被裁；
-     2. 侧栏在 ≤1180px 是 absolute 浮层，窄屏上直接盖住主区；
-     3. 待开始课程是绝对定位的层叠卡，窄屏只能看到中间一角，还会漏到下面的卡片上。
-
-   所以这里不做「桌面 + 补丁」，而是把整页翻成单列文档流：
-     页面整体纵向滚动 → 主区（课表）在上一段 → 侧栏（雨课堂/学习通）在下一段。
-   Android 上直播画面用不了（需要 Media3 重写），整块连同底部播放条一起撤掉，
-   由 mobile.js 给 body 加 .is-android 来开关，桌面 UA 完全不受影响。
+   严格遵循防回归隔离原则：
+     1. 桌面端宽屏（> 820px 且非 .is-android）零影响；
+     2. 所有安卓骨架与新视觉严格挂在 html.is-android / body.is-android 下，
+        与视口宽度解耦 —— 360px 极窄屏、390px 竖屏、844×390 横屏与 1024×768 平板全部优雅适配；
+     3. 全文件兼容 Chromium 83 语法。
    ========================================================================== */
 
-@media (max-width: 820px) {
-  /* ---------- 骨架：从「视口固定」改成「文档流滚动」 ---------- */
-  html,
-  body {
-    height: auto !important;
-    min-height: 100%;
-    overflow-x: hidden;
-    overflow-y: auto;
-    -webkit-overflow-scrolling: touch;
-  }
-
-  body { margin: 0; padding: 0; }
-
-  /* 背景水墨画布是全屏 canvas，按窗口算尺寸，小屏上只会带来横向溢出 */
-  #ocean { display: none !important; }
-
-  .app {
-    height: auto !important;
-    min-height: 100vh;
-    max-width: none !important;
-    margin: 0 !important;
-    padding: calc(14px + env(safe-area-inset-top, 0px)) 14px calc(20px + env(safe-area-inset-bottom, 0px)) !important;
-    gap: 12px !important;
-    box-sizing: border-box;
-  }
-
-  .app * { box-sizing: border-box; }
-
-  /* ---------- 页头 ---------- */
-  .head {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 10px;
-  }
-
-  .brand h1 { font-size: 24px; letter-spacing: -0.6px; }
-  .brand .sub { font-size: 12px; margin-top: 4px; }
-
-  .head-actions {
-    width: 100%;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-
-  .head-actions button {
-    flex: 1 1 calc(50% - 3px);
-    min-height: 40px;
-    justify-content: center;
-    font-size: 13px;
-    padding: 0 10px;
-  }
-
-  /* ---------- 状态行 ---------- */
-  .bar {
-    flex-wrap: wrap;
-    gap: 6px;
-    padding: 8px 10px;
-  }
-  .bar .status { font-size: 12px; line-height: 1.35; }
-  .bar .count { font-size: 11px; }
-
-  .notice { font-size: 12px; }
-
-  /* ---------- split：纵向堆叠，不再撑满视口 ---------- */
-  .split {
-    display: block !important;
-    flex: none !important;
-    min-height: 0 !important;
-    width: 100% !important;
-  }
-
-  .split > .workspace {
-    display: block;
-    flex: none !important;
-    min-height: 0 !important;
-    width: 100% !important;
-  }
-
-  /* ---------- 待开始课程：层叠卡 → 单张静态卡 ----------
-     桌面靠 --x/--y/--scale/--rotate 做立体层叠，窄屏上只会露出中间一角。
-     这里只显示当前这一张（JS 给的 .is-active），其余彻底不参与布局，
-     左右切换仍然走顶部那对箭头和下方圆点。 */
-  .deck-panel {
-    display: block !important;
-    flex: none !important;
-    min-height: 0 !important;
-    padding: 0;
-  }
-
-  .deck-head {
-    padding: 0 2px 8px;
-    gap: 8px;
-  }
-  .deck-heading { gap: 8px; }
-  .deck-heading h2 { font-size: 18px; }
-  .eyebrow { font-size: 9px; letter-spacing: 1.6px; }
-  .deck-counter { min-width: 44px; font-size: 10px; }
-
-  .deck-stage {
-    perspective: none !important;
-    overflow: visible !important;
-    min-height: 0 !important;
-    display: block !important;
-  }
-  .deck-stage::before { display: none !important; }
-
-  .course-card {
-    position: relative !important;
-    left: auto !important;
-    top: auto !important;
-    width: 100% !important;
-    height: auto !important;
-    min-height: 0 !important;
-    transform: none !important;
-    opacity: 1 !important;
-    z-index: auto !important;
-    pointer-events: auto !important;
-    border-radius: 20px !important;
-    margin: 0 0 10px;
-  }
-
-  .course-card:not(.is-active) { display: none !important; }
-
-  .card-inner { padding: 18px 18px 16px !important; }
-  .card-title { font-size: 22px !important; }
-  .card-title-wrap { margin-top: 12px !important; }
-  .card-info {
-    display: grid !important;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px !important;
-    padding-top: 12px !important;
-  }
-  .card-meta + .card-meta { padding-left: 0 !important; }
-  .card-meta .card-value { font-size: 13px !important; }
-  .card-meta.time .card-value { font-size: 18px !important; }
-  .card-sub { font-size: 9px !important; }
-
-  .deck-foot { padding-top: 8px; }
-
-  /* ---------- 全部课程列表：手机上允许横向滑动 ---------- */
-  .all-courses { margin-top: 4px; }
-  .all-courses .panel { overflow-x: auto; }
-  .all-courses .thead,
-  .all-courses .row {
-    min-width: 520px;
-    font-size: 12px;
-  }
-
-  /* ---------- 侧栏：从浮层改成正常的一块内容 ---------- */
-  .side-grip { display: none !important; }
-
-  .side,
-  .side.is-open {
-    position: static !important;
-    top: auto !important;
-    right: auto !important;
-    bottom: auto !important;
-    left: auto !important;
-    flex: none !important;
-    width: 100% !important;
-    max-width: 100% !important;
-    min-width: 0 !important;
-    padding: 0 !important;
-    margin: 0 !important;
-    opacity: 1 !important;
-    transform: none !important;
-    visibility: visible !important;
-    pointer-events: auto !important;
-    background: none !important;
-    border: 0 !important;
-    box-shadow: none !important;
-    overflow: visible !important;
-    transition: none !important;
-  }
-
-  /* 收起 = 整块不占位；展开由顶栏「在线课堂」控制 */
-  .side:not(.is-open) { display: none !important; }
-
-  .side::before { display: none !important; }
-
-  .side > .side-shell,
-  .side-shell {
-    width: 100% !important;
-    height: auto !important;
-    max-height: none !important;
-    transform: none !important;
-  }
-
-  .side-tabs { padding: 4px; }
-  .side-tabs button { min-height: 38px; font-size: 13px; }
-
-  /* 面板里不再内滚：整页滚动，内容多也不会被裁成半截 */
-  .side-panels {
-    overflow: visible !important;
-    height: auto !important;
-    max-height: none !important;
-  }
-
-  .side-panels > .ykt-panel {
-    height: auto !important;
-    max-height: none !important;
-    overflow: visible !important;
-    padding: 6px 14px 14px !important;
-  }
-
-  .ykt-list {
-    max-height: none !important;
-    overflow: visible !important;
-  }
-
-  /* 标题行在 360px 宽的屏上一行放不下「标题 + 状态 + 学校 + 身份标」，
-     原来会把标题折成「长江雨课 / 堂」并压到下一行。改成纵向：标题一行，
-     状态/学校/身份另起一行。 */
-  .ykt-titlerow {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 6px;
-  }
-
-  .ykt-title h2 {
-    font-size: 20px !important;
-    line-height: 1.2;
-    white-space: nowrap;
-  }
-
-  .ykt-titlerow .bar {
-    width: 100%;
-    flex-wrap: wrap;
-    justify-content: flex-start;
-    gap: 6px;
-  }
-
-  .ykt-titlerow .bar .status {
-    flex: 1 1 auto;
-    min-width: 0;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .ykt-actions {
-    width: 100%;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-  .ykt-actions button {
-    flex: 1 1 calc(50% - 4px);
-    min-height: 40px;
-    justify-content: center;
-  }
-
-  /* 课程行在窄屏升级为独立暖白卡片：信息呼吸更舒展，操作按钮清晰可点 */
-  .ykt-row {
-    display: flex !important;
-    flex-wrap: wrap !important;
-    align-items: center !important;
-    gap: 8px 10px !important;
-    padding: 13px 14px !important;
-    margin-bottom: 10px !important;
-    border-radius: 14px !important;
-    border: 1px solid rgba(28, 28, 28, 0.07) !important;
-    background: rgba(255, 255, 255, 0.72) !important;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 4px 14px -10px rgba(28, 28, 28, 0.16) !important;
-  }
-  .ykt-row:last-child { margin-bottom: 0 !important; }
-  .ykt-row-main { flex: 1 1 100% !important; min-width: 0 !important; }
-  .ykt-row-name {
-    font-size: 15px !important;
-    font-weight: 600 !important;
-    white-space: normal !important;
-    line-height: 1.4 !important;
-  }
-  .ykt-row-meta {
-    margin-top: 4px !important;
-    font-size: 12px !important;
-    line-height: 1.45 !important;
-    white-space: normal !important;
-  }
-  .ykt-row-state {
-    font-size: 11.5px !important;
-    padding: 3px 9px !important;
-  }
-  .ykt-row-btns {
-    flex: 1 1 100% !important;
-    flex-wrap: wrap;
-    gap: 8px !important;
-    margin-top: 2px;
-  }
-  .ykt-row-btns button {
-    flex: 1 1 auto;
-    min-height: 38px;
-    font-size: 13px;
-    font-weight: 500;
-    border-radius: 10px !important;
-  }
-
-  /* 手机端 Toast 移至顶部安全区下方，绝不遮挡底部「一键签到 / 退出登录」按钮 */
-  .toast-wrap {
-    top: calc(14px + env(safe-area-inset-top, 0px)) !important;
-    bottom: auto !important;
-    width: min(360px, calc(100vw - 28px));
-  }
-  .toast {
-    max-width: 100% !important;
-    text-align: center;
-  }
-
-  .ykt-foot {
-    flex-wrap: wrap;
-    gap: 8px;
-    padding-top: 10px;
-  }
-  .ykt-foot button {
-    flex: 1 1 calc(50% - 4px);
-    min-height: 42px;
-    justify-content: center;
-  }
-
-  /* ---------- 底部播放条 ---------- */
-  .foot {
-    flex-wrap: wrap;
-    gap: 8px;
-    padding: 8px;
-  }
-  .foot .hint { width: 100%; margin: 0 0 4px; font-size: 11px; }
-  .foot button,
-  .foot .play {
-    flex: 1 1 100%;
-    min-height: 42px;
-  }
-
-  /* ---------- 弹层：贴边、满宽，别在 360px 上留 40px 纯空白 ---------- */
-  .sheet,
-  .pres-sheet {
-    width: calc(100% - 20px) !important;
-    max-width: none !important;
-    max-height: calc(100vh - 40px);
-    border-radius: 18px;
-  }
-  .pres-stage { padding: 10px; }
+/* ---------- 桌面端默认隐藏的安卓专属组件 ---------- */
+.head-svg {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+  vertical-align: -2px;
+}
+.brand-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.android-brand-mark,
+.android-guard-pill,
+.android-refresh-btn,
+.android-class-left,
+.android-live-card,
+.android-guard-strip,
+.android-guard-kpi,
+.android-live-actions,
+.android-bottom-nav {
+  display: none;
 }
 
-/* 极窄屏（老机型 360px）再收一档 */
-@media (max-width: 400px) {
-  .brand h1 { font-size: 21px; }
-  .head-actions button { flex: 1 1 100%; }
-  .card-info { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .ykt-actions button { flex: 1 1 100%; }
+/* 平台 Tab 未签到数红点（桌面与安卓均生效） */
+.side-tabs button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
 }
+.tab-count {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #c23c3c;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.tab-count[hidden] { display: none !important; }
 
-/* ============================================================================
-   Android 专用：直播画面在本机不可用
-   桌面版是 ffmpeg 抽帧 + mpv 独立窗口，Android 上要 Media3/ExoPlayer 重写。
-   与其放一个必然失败的面板，不如整块撤掉，把版面全给雨课堂/学习通。
-   由 mobile.js 在 UA 含 Android 时给 <body> 加 .is-android。
-   ========================================================================== */
-body.is-android .live-card,
-body.is-android .foot {
-  display: none !important;
-}
-
-/* 手机上没有物理键盘，Enter/Ctrl+C 那些提示没有意义 */
-body.is-android #playHint { display: none !important; }
-
-/* 直播课表（主区）也一起撤掉：
-   它要校园网 + 学号密码才拉得动，在手机流量/校外必然停在「加载超时」，
-   而首屏摆一条红色失败提示，会让人以为整个 App 坏了。
-   课表本身对签到没有作用——签到在雨课堂/学习通那两栏里。
-   顶栏的「刷新」是刷新直播课表，同样没有意义，一并隐藏。 */
-body.is-android .workspace,
-body.is-android .notice,
-body.is-android #btnRefresh {
-  display: none !important;
-}
-
-/* 只藏顶部那条「正在连接…」状态行；
-   .ykt-titlerow 里同名 .bar 是雨课堂的状态组，不能跟着一起没了 */
-body.is-android .app > .bar {
-  display: none !important;
-}
-
-/* 侧栏在 Android 上常驻：没有「展开/收起」这个动作，
-   .is-open 只是 ykt.js 内部的状态，CSS 统一按展开渲染。 */
-body.is-android .side,
-body.is-android .side:not(.is-open) {
-  display: block !important;
-  opacity: 1 !important;
-  visibility: visible !important;
-  transform: none !important;
-  pointer-events: auto !important;
-}
-
-/* 顶栏按钮在 Android 上均匀排开，右侧奖杯图标固定 40px 正方形不撑宽 */
-body.is-android .head-actions {
-  flex-wrap: nowrap;
-}
-body.is-android .head-actions button {
-  flex: 1 1 0;
-}
-body.is-android .head-actions button.head-icon-btn {
-  flex: 0 0 40px !important;
-  width: 40px !important;
-  min-width: 40px !important;
-  padding: 0 !important;
-}
-
-/* 安卓没有直播画面、侧栏又常驻，这个按钮点开是空的，直接撤掉 */
-body.is-android #btnYkt {
-  display: none !important;
-}
-
-/* 「说明」和「关闭电池优化」只对安卓有意义 */
 #btnAbout { display: none; }
-body.is-android #btnAbout { display: inline-flex; }
-
-/* 安卓没有直播链路，设置里那一档整块不可见，导航按钮也一起撤掉 */
-body.is-android .set-tab[data-pane="live"] { display: none; }
-
 .set-android-only { display: none; }
-body.is-android .set-android-only { display: block; }
 
 .about-list {
   margin: 0;
   padding-left: 1.1em;
-  font-size: 13px;
+  font-size: 13.5px;
   line-height: 1.7;
   color: var(--body);
 }
-
 .about-list li + li { margin-top: 6px; }
 .about-list b { color: var(--body-strong); }
-
 .about-list a {
   color: var(--accent-deep);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
 
-/* 说明/设置里那种要看起来像按钮的链接 */
 .btn-link {
   display: inline-flex;
   align-items: center;
-  min-height: 36px;
+  min-height: 40px;
   padding: 0 14px;
   border: 1px solid var(--hairline);
   border-radius: var(--r-sm);
@@ -467,155 +87,1194 @@ body.is-android .set-android-only { display: block; }
 }
 .btn-link:active { background: var(--tint-6); }
 
-/* 「账号」填的是直播课堂（CAS）的学号和密码。Android 上直播课表整块撤掉了，
-   这个入口点进去只会让人以为哪儿没配好。要改雨课堂/学习通凭据就在各自面板里。 */
-body.is-android #btnAccount {
-  display: none !important;
-}
-
-/* 设置里「自动推流」「拉取的流」两组只对桌面播放链路有意义，
-   Android 上整块撤掉，剩下的就是签到相关的设置。 */
-body.is-android .set-live-only {
-  display: none !important;
-}
-
 /* ============================================================================
-   窄屏下的设置弹层
-   真机（CSS 视口 ~390px）上出现过的两个毛病：
-     · 卡片左右边距过大，可用宽度只剩 ~300px，里面的「纬度/经度」两栏一挤
-       输入框就顶出卡片边界；再加上 .sheet-wide 的 overflow:hidden，右边直接被裁掉
-     · 说明文字里有 "App 头）" 这种带括号的长串，没有断词点，整段被裁
-   所以：内边距收小、两栏改单列、给文字加断词。
-   ========================================================================== */
-@media (max-width: 480px) {
-  .sheet,
-  .pres-sheet {
-    padding: 16px 14px;
-  }
-
-  /* 设置项内部也收一收，别在 390px 上留太多死白 */
-  .set-grid { gap: 10px; }
-  .set-group { padding: 2px; }
-  .set-group .set-row { padding: 8px 10px; }
-  .set-group .cx-field { padding: 0 10px 8px; }
-
-  /* 纬度/经度：窄屏改单列，输入框才有完整宽度 */
-  .cx-row2 { grid-template-columns: 1fr; }
-
-  /* 长串（URL、带括号的文案）必须能断，否则溢出被裁 */
-  .set-hint,
-  .set-group .set-row em,
-  .sheet p.lead { overflow-wrap: anywhere; word-break: break-word; }
-
-  .sheet h2 { font-size: 18px; }
-  .sheet p.lead { font-size: 12.5px; }
-}
-
-/* 自动签到只在桌面版实现（安卓没有常驻后台与前台服务那套），手机上藏掉这一项 */
-body.is-android .set-desktop-only { display: none; }
-
-/* ============================================================================
-   安卓 / 窄屏：沉浸式全屏刷脸核验页
-   手机上漂浮小弹窗显得局促且摄像头圆框偏小；改成满屏暖纸画布 + 大圆取景框 +
-   安全区留白 + 加大触控热区，贴近原生 App 刷脸体验。
+   通用窄屏浏览器兜底（<= 820px，仅影响窄窗桌面浏览器）
    ========================================================================== */
 @media (max-width: 820px) {
-  #cxFaceBackdrop {
-    padding: 0;
-    align-items: stretch;
-    justify-content: stretch;
+  html,
+  body {
+    height: auto !important;
+    min-height: 100%;
+    overflow-x: hidden;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
   }
+  body { margin: 0; padding: 0; }
+  #ocean { display: none !important; }
 
-  #cxFaceBackdrop .face-sheet {
-    width: 100%;
-    max-width: none;
-    height: 100%;
-    max-height: none;
-    border: 0;
-    border-radius: 0;
-    box-shadow: none;
-    display: flex;
-    flex-direction: column;
-    padding:
-      calc(20px + env(safe-area-inset-top, 0px))
-      22px
-      calc(22px + env(safe-area-inset-bottom, 0px));
-    transform: translateY(16px);
+  .app {
+    height: auto !important;
+    min-height: 100vh;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: calc(14px + env(safe-area-inset-top, 0px)) 14px calc(24px + env(safe-area-inset-bottom, 0px)) !important;
+    gap: 12px !important;
+    box-sizing: border-box;
   }
+  .app * { box-sizing: border-box; }
+  .head { flex-direction: column; align-items: stretch; gap: 10px; }
+  .head-actions { width: 100%; flex-wrap: wrap; gap: 6px; }
+  .head-actions button { flex: 1 1 calc(50% - 3px); min-height: 44px; justify-content: center; }
 
-  #cxFaceBackdrop.open .face-sheet { transform: none; }
+  .split,
+  .split > .workspace { display: block !important; flex: none !important; min-height: 0 !important; width: 100% !important; }
+  .deck-stage { perspective: none !important; overflow: visible !important; min-height: 0 !important; display: block !important; }
+  .course-card { position: relative !important; left: auto !important; top: auto !important; width: 100% !important; height: auto !important; transform: none !important; opacity: 1 !important; }
+  .course-card:not(.is-active) { display: none !important; }
 
-  #cxFaceBackdrop .cx-face-head {
-    margin-bottom: 18px;
+  .side-grip { display: none !important; }
+  .side,
+  .side.is-open {
+    position: static !important; top: auto !important; right: auto !important; bottom: auto !important; left: auto !important;
+    flex: none !important; width: 100% !important; max-width: 100% !important; min-width: 0 !important;
+    padding: 0 !important; margin: 0 !important; opacity: 1 !important; transform: none !important; visibility: visible !important;
+    pointer-events: auto !important; background: none !important; border: 0 !important; box-shadow: none !important; overflow: visible !important;
   }
+  .side:not(.is-open) { display: none !important; }
+  .side::before { display: none !important; }
+  .side > .side-shell,
+  .side-shell,
+  .side-panels,
+  .side-panels > .ykt-panel,
+  .ykt-list { width: 100% !important; height: auto !important; max-height: none !important; overflow: visible !important; transform: none !important; }
+}
 
-  #cxFaceBackdrop .cx-face-x {
-    width: 36px;
-    height: 36px;
-    font-size: 20px;
+/* ============================================================================
+   Android 3.0 完整视觉与交互体系（1:1 对齐暖纸朱砂设计稿）
+   ========================================================================== */
+html.is-android,
+body.is-android {
+  --m-bg: #f6f2ea;
+  --m-surface: #ffffff;
+  --m-surface-2: #eee9de;
+  --m-surface-3: #e3dcd0;
+  --m-ink: #191816;
+  --m-ink-2: #4b4841;
+  --m-muted: #7d776c;
+  --m-hairline: rgba(25, 24, 22, 0.07);
+  --m-accent: #c75f40;
+  --m-accent-2: #de7d5f;
+  --m-accent-soft: rgba(199, 95, 64, 0.12);
+  --m-carbon: #1c1b19;
+  --m-carbon-ink: #faf8f4;
+  --m-green: #257a52;
+  --m-green-soft: rgba(37, 122, 82, 0.11);
+  --m-amber: #b37205;
+  --m-amber-soft: rgba(179, 114, 5, 0.12);
+  --m-red: #c23c3c;
+  --m-red-soft: rgba(194, 60, 60, 0.11);
+  --m-blue: #35679c;
+  --m-blue-soft: rgba(53, 103, 156, 0.11);
+  --m-shadow-card: 0 2px 8px rgba(25, 24, 22, 0.03), 0 8px 24px rgba(25, 24, 22, 0.04);
+  --m-shadow-float: 0 14px 36px rgba(25, 24, 22, 0.15);
+
+  height: auto !important;
+  min-height: 100%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  background: var(--m-bg) !important;
+  color: var(--m-ink);
+  font-family: -apple-system, "PingFang SC", "Inter", "MiSans", "HarmonyOS Sans SC", sans-serif;
+  font-variant-numeric: tabular-nums;
+  -webkit-tap-highlight-color: transparent;
+}
+
+body.is-android.sheet-locked {
+  overflow: hidden !important;
+  touch-action: none;
+}
+
+/* 桌面专属区与已迁入底部导航的顶栏按钮全部隐藏（DOM ID 全部保留） */
+html.is-android #ocean,
+body.is-android #ocean,
+html.is-android .workspace,
+body.is-android .workspace,
+html.is-android .notice,
+body.is-android .notice,
+html.is-android .foot,
+body.is-android .foot,
+html.is-android .app > .bar,
+body.is-android .app > .bar,
+body.is-android #playHint,
+body.is-android #btnYkt,
+body.is-android #btnTimetable,
+body.is-android #btnJw,
+body.is-android #btnSettings,
+body.is-android #btnAbout,
+body.is-android #btnAccount,
+body.is-android #btnRefresh,
+body.is-android #brandSub,
+body.is-android #funAlmanac,
+body.is-android .set-tab[data-pane="live"],
+body.is-android .set-live-only,
+body.is-android .set-desktop-only,
+body.is-android .side-grip {
+  display: none !important;
+}
+
+body.is-android .set-android-only { display: block; }
+
+body.is-android .app {
+  height: auto !important;
+  min-height: 100vh;
+  max-width: 1080px !important;
+  margin: 0 auto !important;
+  padding: calc(10px + env(safe-area-inset-top, 0px)) 16px calc(86px + env(safe-area-inset-bottom, 0px)) !important;
+  gap: 12px !important;
+  box-sizing: border-box;
+  background: transparent;
+}
+body.is-android .app * { box-sizing: border-box; }
+
+/* ---------- 单行紧凑品牌顶栏（与参考稿 app-header 1:1 对齐） ---------- */
+body.is-android .head {
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 10px !important;
+  padding: 2px 0 4px;
+}
+body.is-android .brand { min-width: 0; flex: 1 1 auto; }
+body.is-android .brand-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+body.is-android .android-brand-mark {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 10px;
+  background: linear-gradient(140deg, var(--m-accent), var(--m-accent-2));
+  color: #fff;
+  font-weight: 800;
+  font-size: 13px;
+  flex: 0 0 auto;
+  box-shadow: 0 5px 12px rgba(199, 95, 64, 0.26);
+}
+body.is-android .brand h1 {
+  font-size: 18px !important;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+  color: var(--m-ink);
+  white-space: nowrap;
+}
+body.is-android .android-guard-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--m-surface);
+  box-shadow: var(--m-shadow-card);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--m-ink-2);
+  white-space: nowrap;
+  cursor: pointer;
+}
+body.is-android .android-guard-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #9b9589;
+  flex: 0 0 auto;
+}
+body.is-android .android-guard-dot.is-on {
+  background: var(--m-green);
+  box-shadow: 0 0 0 3px var(--m-green-soft);
+}
+body.is-android .android-guard-dot.is-err {
+  background: var(--m-red);
+  box-shadow: 0 0 0 3px var(--m-red-soft);
+}
+
+/* 顶栏右侧仅保留两枚 40×40 圆形工具键：战报 + 立即巡检（带总红点） */
+body.is-android .head-actions {
+  width: auto !important;
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: nowrap !important;
+  align-items: center;
+  gap: 7px;
+}
+body.is-android #btnOpenFunReport,
+body.is-android #androidRefreshBtn {
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 40px !important;
+  width: 40px !important;
+  min-width: 40px !important;
+  height: 40px !important;
+  min-height: 40px !important;
+  padding: 0 !important;
+  border-radius: 50% !important;
+  border: 0 !important;
+  background: var(--m-surface) !important;
+  color: var(--m-ink-2) !important;
+  box-shadow: var(--m-shadow-card) !important;
+  position: relative;
+  cursor: pointer;
+  transition: transform 0.14s ease;
+}
+body.is-android #btnOpenFunReport:active,
+body.is-android #androidRefreshBtn:active { transform: scale(0.93); }
+body.is-android #btnOpenFunReport svg,
+body.is-android #androidRefreshBtn svg { width: 17px; height: 17px; }
+
+body.is-android .android-pending-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--m-red);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+}
+body.is-android .android-pending-badge[hidden] { display: none !important; }
+
+/* ---------- 常驻四栏底部导航（课堂 / 教务 / 守护 / 设置） ---------- */
+body.is-android .android-bottom-nav {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 35;
+  display: flex;
+  align-items: center;
+  justify-content: space-around;
+  min-height: 64px;
+  padding: 6px 10px calc(8px + env(safe-area-inset-bottom, 0px));
+  background: rgba(255, 255, 255, 0.96);
+  border-top: 1px solid var(--m-hairline);
+  box-shadow: 0 -4px 18px rgba(25, 24, 22, 0.04);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+body.is-android .android-nav-btn {
+  flex: 1 1 0;
+  min-height: 50px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  border: 0;
+  background: transparent;
+  color: var(--m-muted);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  padding: 0;
+}
+body.is-android .android-nav-pill {
+  position: relative;
+  width: 52px;
+  height: 28px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  transition: background 0.18s ease, transform 0.14s ease;
+}
+body.is-android .android-nav-pill svg { width: 19px; height: 19px; }
+body.is-android .android-nav-btn.is-active {
+  color: var(--m-accent);
+  font-weight: 700;
+}
+body.is-android .android-nav-btn.is-active .android-nav-pill {
+  background: var(--m-accent-soft);
+}
+body.is-android .android-nav-btn:active .android-nav-pill { transform: scale(0.94); }
+body.is-android .android-nav-dot {
+  position: absolute;
+  top: 4px;
+  right: 11px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--m-red);
+}
+body.is-android .android-nav-dot[hidden] { display: none !important; }
+
+/* ---------- 四大 Tab 显隐路由（完全与 jw.js / ppt.js 对齐） ---------- */
+body.is-android .split {
+  display: block !important;
+  flex: none !important;
+  min-height: 0 !important;
+  width: 100% !important;
+}
+body.is-android.mode-jw .split,
+body.is-android.mode-subpage .split,
+body.is-android.mode-jw #homeTodaySchedule,
+body.is-android.mode-jw #homeUpcomingExams,
+body.is-android.mode-subpage #homeTodaySchedule,
+body.is-android.mode-subpage #homeUpcomingExams,
+body.is-android.android-tab-guard #homeTodaySchedule,
+body.is-android.android-tab-guard #homeUpcomingExams,
+body.is-android.android-tab-classroom #homeTodaySchedule {
+  display: none !important;
+}
+
+body.is-android .side,
+body.is-android .side:not(.is-open),
+body.is-android .side.is-open {
+  position: static !important;
+  top: auto !important; right: auto !important; bottom: auto !important; left: auto !important;
+  display: flex !important;
+  flex-direction: column;
+  gap: 12px;
+  flex: none !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  opacity: 1 !important;
+  transform: none !important;
+  visibility: visible !important;
+  pointer-events: auto !important;
+  background: none !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  overflow: visible !important;
+}
+body.is-android .side::before { display: none !important; }
+
+/* Tab 1 课堂：顶部 Hero 优先卡 + 中部双平台签到卡 + 底部教室直播折叠条；守护卡片全部归到 Tab 3「守护」 */
+body.is-android.android-tab-classroom .android-class-left {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+body.is-android.android-tab-classroom #androidLiveCard {
+  display: block;
+}
+body.is-android.android-tab-classroom #autoSignPanel,
+body.is-android.android-tab-classroom #androidGuardStrip,
+body.is-android.android-tab-classroom #androidGuardKpi {
+  display: none !important;
+}
+
+/* Tab 3 守护：隐藏课堂组件，展示守护控制条 + 2 列 KPI 卡 + 全展开的守护记录面板 */
+body.is-android.android-tab-guard .android-class-left,
+body.is-android.android-tab-guard #androidLiveCard,
+body.is-android.android-tab-guard .side-tabs,
+body.is-android.android-tab-guard .side-panels,
+body.is-android.android-tab-guard #liveCard {
+  display: none !important;
+}
+body.is-android.android-tab-guard #androidGuardStrip {
+  display: block;
+}
+body.is-android.android-tab-guard #androidGuardKpi {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+body.is-android.android-tab-guard #autoSignPanel {
+  display: block !important;
+  background: var(--m-surface) !important;
+  border: 0 !important;
+  border-radius: 20px !important;
+  box-shadow: var(--m-shadow-card) !important;
+  padding: 16px !important;
+  margin: 0 !important;
+}
+body.is-android.android-tab-guard #autoSignDrawer {
+  display: block !important;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--m-hairline);
+}
+body.is-android.android-tab-guard #autoSignToggleBtn {
+  display: none !important;
+}
+
+/* ---------- 朱砂渐变 Hero 优先卡（有待签走朱砂紧急态；无课走优雅暖棕/松烟沉稳态） ---------- */
+body.is-android .android-hero-card {
+  background: linear-gradient(135deg, var(--m-accent) 0%, #ad4b2f 100%);
+  color: #fff;
+  border-radius: 22px;
+  padding: 15px 17px;
+  box-shadow: 0 10px 26px rgba(199, 95, 64, 0.26);
+  position: relative;
+  overflow: hidden;
+  transition: background 0.25s ease, box-shadow 0.25s ease;
+}
+body.is-android .android-hero-card.is-calm {
+  background: linear-gradient(135deg, #2d2925 0%, #1c1b19 100%);
+  box-shadow: 0 10px 26px rgba(25, 24, 22, 0.16);
+}
+body.is-android .android-hero-card.is-calm .android-hero-main {
+  background: #f6f2ea;
+  color: #1c1b19;
+}
+body.is-android .android-hero-card.is-exam {
+  background: linear-gradient(135deg, #35679c 0%, #244b75 100%);
+  box-shadow: 0 10px 26px rgba(53, 103, 156, 0.24);
+}
+body.is-android .android-hero-card.is-exam .android-hero-main {
+  background: #fff;
+  color: #244b75;
+}
+body.is-android .android-hero-card[hidden] { display: none !important; }
+body.is-android .android-hero-card::after {
+  content: "";
+  position: absolute;
+  right: -22px;
+  top: -22px;
+  width: 100px;
+  height: 100px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.11);
+  pointer-events: none;
+}
+body.is-android .android-hero-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11.5px;
+  margin-bottom: 7px;
+}
+body.is-android .android-hero-chip {
+  background: rgba(255, 255, 255, 0.22);
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-weight: 650;
+}
+body.is-android .android-hero-body {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+body.is-android .android-hero-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+body.is-android .android-hero-title {
+  font-size: 16.5px;
+  font-weight: 750;
+  letter-spacing: -0.02em;
+  line-height: 1.3;
+}
+body.is-android .android-hero-sub {
+  font-size: 12.5px;
+  opacity: 0.9;
+  margin-top: 3px;
+}
+body.is-android .android-hero-countdown {
+  flex: 0 0 auto;
+  min-width: 74px;
+  padding: 9px 13px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 3px;
+  text-align: center;
+  box-shadow: 0 4px 14px rgba(10, 25, 48, 0.16);
+}
+body.is-android .android-hero-countdown[hidden] { display: none !important; }
+body.is-android .android-hero-countdown.is-soon {
+  background: rgba(255, 210, 128, 0.22);
+  border-color: rgba(255, 224, 156, 0.48);
+}
+body.is-android .android-hero-cd-num {
+  font-size: 32px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+}
+body.is-android .android-hero-countdown.is-today .android-hero-cd-num {
+  font-size: 20px;
+  letter-spacing: 0;
+}
+body.is-android .android-hero-cd-unit {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.92);
+}
+body.is-android .android-hero-btns {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+body.is-android .android-hero-main {
+  flex: 1 1 0;
+  min-height: 44px;
+  border-radius: 13px;
+  border: 0;
+  background: #fff;
+  color: #a64428;
+  font-weight: 700;
+  font-size: 13.5px;
+  cursor: pointer;
+}
+body.is-android .android-hero-subbtn {
+  min-height: 44px;
+  padding: 0 15px;
+  border-radius: 13px;
+  border: 0;
+  background: rgba(255, 255, 255, 0.22);
+  color: #fff;
+  font-weight: 650;
+  font-size: 13px;
+  cursor: pointer;
+}
+body.is-android .android-hero-subbtn[hidden] { display: none !important; }
+
+/* ---------- 两行式守护摘要条（解决 P1-8 360px 挤压） ---------- */
+body.is-android .android-guard-strip {
+  background: var(--m-surface);
+  border-radius: 18px;
+  padding: 13px 15px;
+  box-shadow: var(--m-shadow-card);
+}
+body.is-android .android-guard-row1 {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+body.is-android .android-guard-row1-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--m-ink);
+  min-width: 0;
+}
+body.is-android .android-guard-row2 {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+body.is-android .android-guard-row2 button {
+  flex: 1 1 0;
+  min-height: 40px;
+}
+
+/* ---------- 守护 Tab 顶部 KPI 卡片 ---------- */
+body.is-android .android-kpi-card {
+  background: var(--m-surface);
+  border-radius: 20px;
+  padding: 14px 16px;
+  box-shadow: var(--m-shadow-card);
+}
+body.is-android .android-kpi-label {
+  font-size: 12px;
+  color: var(--m-muted);
+}
+body.is-android .android-kpi-val {
+  font-size: 26px;
+  font-weight: 800;
+  margin-top: 3px;
+  line-height: 1.15;
+}
+body.is-android .android-kpi-val.is-green { color: var(--m-green); }
+body.is-android .android-kpi-val.is-accent { color: var(--m-accent); }
+
+/* ---------- 通用胶囊标签与按钮 ---------- */
+body.is-android .android-pill {
+  display: inline-block;
+  font-size: 11.5px;
+  font-weight: 650;
+  padding: 3px 9px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+body.is-android .android-pill.is-ok { background: var(--m-green-soft); color: var(--m-green); }
+body.is-android .android-pill.is-err { background: var(--m-red-soft); color: var(--m-red); }
+body.is-android .android-pill.is-idle { background: var(--m-surface-2); color: var(--m-muted); }
+
+body.is-android .android-btn-carbon,
+body.is-android .android-btn-soft,
+body.is-android .android-btn-accent {
+  min-height: 44px;
+  padding: 0 15px;
+  border-radius: 12px;
+  font-size: 13px;
+  font-weight: 650;
+  border: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+}
+body.is-android .android-btn-carbon { width: 100%; background: var(--m-carbon); color: var(--m-carbon-ink); }
+body.is-android .android-btn-soft { background: var(--m-surface-2); color: var(--m-ink-2); }
+body.is-android .android-btn-accent { background: var(--m-accent-soft); color: var(--m-accent); }
+
+/* ---------- 教室 PPT 直播折叠卡（校园网门控 + 展开先确认 + 收起即停流） ---------- */
+body.is-android .android-live-card {
+  display: block;
+  background: var(--m-surface);
+  border-radius: 20px;
+  box-shadow: var(--m-shadow-card);
+  overflow: hidden;
+}
+body.is-android .android-live-bar {
+  width: 100%;
+  min-height: 48px;
+  padding: 11px 15px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border: 0;
+  background: transparent;
+  color: var(--m-ink);
+  cursor: pointer;
+  text-align: left;
+}
+body.is-android .android-live-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+body.is-android .android-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--m-green);
+  box-shadow: 0 0 0 3px var(--m-green-soft);
+  flex: 0 0 auto;
+}
+body.is-android .android-live-dot.is-err { background: var(--m-red); box-shadow: 0 0 0 3px var(--m-red-soft); }
+body.is-android .android-live-dot.is-idle { background: #9b9589; box-shadow: none; }
+body.is-android .android-live-label { font-size: 13.5px; font-weight: 700; }
+body.is-android .android-live-sub { font-size: 12px; color: var(--m-muted); font-weight: 500; }
+body.is-android .android-live-chevron {
+  width: 17px;
+  height: 17px;
+  color: var(--m-muted);
+  flex: 0 0 auto;
+  transition: transform 0.18s ease;
+}
+body.is-android.android-live-open .android-live-chevron { transform: rotate(180deg); }
+body.is-android .android-live-body {
+  padding: 0 14px 14px;
+  border-top: 1px solid var(--m-hairline);
+}
+body.is-android .android-live-body:not([hidden]) { padding-top: 12px; }
+body.is-android .android-live-confirm {
+  background: var(--m-bg);
+  border-radius: 14px;
+  padding: 14px;
+  text-align: center;
+}
+body.is-android .android-live-confirm p {
+  margin: 8px 0 11px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--m-ink-2);
+}
+
+/* 只有用户点「手动拉取画面」进入 playing 态后才显示 #liveCard，16:9 原比例硬解 */
+body.is-android .live-card { display: none !important; }
+body.is-android.android-tab-classroom.android-live-open.android-live-playing .live-card {
+  display: flex !important;
+  flex-direction: column;
+  height: auto !important;
+  min-height: 0 !important;
+  background: var(--m-surface) !important;
+  border: 0 !important;
+  border-radius: 20px !important;
+  box-shadow: var(--m-shadow-card) !important;
+  padding: 14px !important;
+  margin: 0 !important;
+}
+body.is-android.android-live-playing .live-stage {
+  aspect-ratio: 16 / 9;
+  min-height: 196px;
+  max-height: 52vh;
+  flex: none;
+  border-radius: 14px;
+  overflow: hidden;
+}
+body.is-android .android-live-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+body.is-android .android-live-actions .android-btn-accent { flex: 1 1 0; }
+body.is-android #liveStop { display: none !important; }
+body.is-android .live-zoom {
+  top: 0; right: 0; bottom: 0; left: 0;
+  border-radius: 0;
+  background: #000;
+  padding: 0;
+  overflow: hidden;
+}
+body.is-android .live-zoom #liveVideo {
+  background: #000;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+/* ---------- 平台切换分段胶囊 + 主签到卡（雨课堂 / 学习通） ---------- */
+body.is-android .side > .side-shell,
+body.is-android .side-shell {
+  width: 100% !important;
+  height: auto !important;
+  max-height: none !important;
+  transform: none !important;
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+body.is-android .side-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 4px;
+  padding: 4px !important;
+  border-radius: 15px !important;
+  background: var(--m-surface-2) !important;
+  border: 0 !important;
+}
+body.is-android .side-tabs button {
+  min-height: 42px !important;
+  border-radius: 12px !important;
+  font-size: 13.5px !important;
+  font-weight: 600 !important;
+  color: var(--m-muted) !important;
+  background: transparent !important;
+  border: 0 !important;
+}
+body.is-android .side-tabs button.is-on,
+body.is-android .side-tabs button[aria-selected="true"] {
+  background: var(--m-surface) !important;
+  color: var(--m-ink) !important;
+  font-weight: 700 !important;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06) !important;
+}
+
+body.is-android .side-panels,
+body.is-android .ykt-list {
+  overflow: visible !important;
+  height: auto !important;
+  max-height: none !important;
+}
+body.is-android .side-panels > .ykt-panel {
+  height: auto !important;
+  max-height: none !important;
+  overflow: visible !important;
+  background: var(--m-surface) !important;
+  border: 0 !important;
+  border-radius: 20px !important;
+  box-shadow: var(--m-shadow-card) !important;
+  padding: 15px 16px !important;
+}
+body.is-android .ykt-titlerow {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+}
+body.is-android .ykt-title .eyebrow { font-size: 11px !important; color: var(--m-muted); }
+body.is-android .ykt-title h2 { font-size: 18px !important; font-weight: 750; color: var(--m-ink); }
+body.is-android .ykt-titlerow .bar {
+  width: 100%;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+}
+body.is-android .ykt-titlerow .bar .status { font-size: 12.5px; color: var(--m-ink-2); }
+body.is-android .ykt-titlerow .bar .count { font-size: 12px; color: var(--m-muted); }
+body.is-android .ykt-actions {
+  width: 100%;
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+body.is-android .ykt-actions button {
+  flex: 1 1 0;
+  min-height: 44px !important;
+  border-radius: 12px !important;
+  font-size: 13.5px !important;
+  font-weight: 650 !important;
+  border: 0 !important;
+  background: var(--m-surface-2) !important;
+  color: var(--m-ink-2) !important;
+}
+body.is-android .ykt-actions button.primary {
+  background: var(--m-carbon) !important;
+  color: var(--m-carbon-ink) !important;
+}
+body.is-android .cx-im-state { font-size: 12px !important; color: var(--m-muted); margin: 8px 0 6px; }
+
+/* 课程行：主动作炭黑实底、已签用绿胶囊、隐藏禁用占位 */
+body.is-android .ykt-row {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: flex-start !important;
+  gap: 10px !important;
+  padding: 14px 0 !important;
+  margin: 0 !important;
+  border: 0 !important;
+  border-bottom: 1px solid var(--m-hairline) !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+body.is-android .ykt-row:last-child { border-bottom: 0 !important; padding-bottom: 2px !important; }
+body.is-android .ykt-row-main { flex: 1 1 calc(100% - 88px) !important; min-width: 0 !important; }
+body.is-android .ykt-row-name { font-size: 14.5px !important; font-weight: 700 !important; color: var(--m-ink); white-space: normal !important; line-height: 1.38 !important; }
+body.is-android .ykt-row-meta { margin-top: 3px !important; font-size: 12.5px !important; color: var(--m-muted) !important; white-space: normal !important; }
+body.is-android .ykt-row-state {
+  font-size: 11.5px !important;
+  font-weight: 650 !important;
+  padding: 3px 9px !important;
+  border-radius: 999px !important;
+  white-space: nowrap;
+}
+body.is-android .ykt-row-state.is-on { background: var(--m-green-soft) !important; color: var(--m-green) !important; }
+body.is-android .ykt-row-state.is-warn { background: var(--m-red-soft) !important; color: var(--m-red) !important; }
+body.is-android .ykt-row-state.is-off { background: var(--m-amber-soft) !important; color: var(--m-amber) !important; }
+body.is-android .ykt-row-btns {
+  flex: 1 1 100% !important;
+  display: flex !important;
+  flex-wrap: wrap;
+  gap: 8px !important;
+}
+body.is-android .ykt-row-btns button {
+  flex: 1 1 auto;
+  min-height: 44px !important;
+  padding: 0 13px !important;
+  font-size: 13px !important;
+  font-weight: 600 !important;
+  border-radius: 12px !important;
+  border: 0 !important;
+  background: var(--m-surface-2) !important;
+  color: var(--m-ink-2) !important;
+}
+body.is-android .ykt-row-btns button[data-act="check"]:not(:disabled),
+body.is-android .ykt-row-btns button.cx-sign-btn:not(:disabled) {
+  flex: 2 1 100% !important;
+  background: var(--m-carbon) !important;
+  color: var(--m-carbon-ink) !important;
+  font-weight: 700 !important;
+}
+body.is-android .ykt-row-btns button.cx-sign-btn.is-need:not(:disabled) {
+  background: var(--m-accent) !important;
+  color: #fff !important;
+}
+body.is-android .ykt-row-btns button[data-act="check"]:disabled,
+body.is-android .ykt-row-btns button[data-act="mark"]:disabled {
+  display: none !important;
+}
+body.is-android .ykt-actions button[hidden] {
+  display: none !important;
+}
+body.is-android .ykt-actions #yktLogout,
+body.is-android .ykt-actions #cxLogout {
+  background: var(--m-surface-2) !important;
+  color: var(--m-ink-2) !important;
+}
+body.is-android .ykt-foot {
+  display: none !important;
+}
+
+/* ---------- Tab 2 教务：合并展示全部 6 个子页签（周课表/考试/通知/培养方案/档案/WebVPN） ---------- */
+body.is-android #viewJw {
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+}
+body.is-android #jwCloseBtn { display: none !important; }
+body.is-android.mode-jw #viewJw .jw-tabs {
+  display: flex !important;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 0 0 10px !important;
+  background: transparent !important;
+  border: 0 !important;
+}
+body.is-android.mode-jw #viewJw .jw-tab[data-jw-tab="timetable"] {
+  display: inline-flex !important;
+}
+body.is-android #viewJw .jw-hero {
+  background: var(--m-surface) !important;
+  border-radius: 20px !important;
+  padding: 14px 16px !important;
+  box-shadow: var(--m-shadow-card) !important;
+  margin-bottom: 12px;
+}
+body.is-android #viewJw .jw-tab {
+  min-height: 36px !important;
+  padding: 0 14px !important;
+  border-radius: 999px !important;
+  background: var(--m-surface) !important;
+  color: var(--m-muted) !important;
+  font-size: 12.5px !important;
+  font-weight: 600 !important;
+  box-shadow: var(--m-shadow-card) !important;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+body.is-android #viewJw .jw-tab.is-active {
+  background: var(--m-carbon) !important;
+  color: var(--m-carbon-ink) !important;
+}
+
+/* ---------- 内联子页（设置 / 说明 / 战报 / 课件 / 随堂题）直接平铺在底部导航上方 ---------- */
+body.is-android .backdrop.inline-subpage {
+  position: static !important;
+  display: none !important;
+  background: transparent !important;
+  padding: 0 !important;
+  z-index: auto !important;
+}
+body.is-android .backdrop.inline-subpage.open {
+  display: block !important;
+}
+body.is-android .backdrop.inline-subpage.open,
+body.is-android .backdrop.inline-subpage.open .sheet,
+body.is-android .backdrop.inline-subpage.open .pres-sheet,
+body.is-android #settingsBackdrop.inline-subpage.open .sheet,
+body.is-android #settingsBackdrop.inline-subpage.open .set-grid {
+  flex: none !important;
+  height: auto !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  overflow: visible !important;
+  overscroll-behavior: auto !important;
+}
+body.is-android .backdrop.inline-subpage .sheet,
+body.is-android .backdrop.inline-subpage .pres-sheet {
+  width: 100% !important;
+  max-width: none !important;
+  border-radius: 20px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  border: 0 !important;
+  padding: 0 !important;
+}
+body.is-android #aboutBackdrop.inline-subpage.open .sheet,
+body.is-android #funReportBackdrop.inline-subpage.open .sheet,
+body.is-android #yktQBackdrop.inline-subpage.open .sheet {
+  background: var(--m-surface) !important;
+  box-shadow: var(--m-shadow-card) !important;
+  padding: 16px !important;
+}
+body.is-android #settingsBackdrop .sheet > h2,
+body.is-android #settingsBackdrop .sheet > p.lead,
+body.is-android #settingsBackdrop .sheet-actions {
+  display: none !important;
+}
+body.is-android #settingsBackdrop .set-nav {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 10px;
+  margin-bottom: 4px;
+}
+body.is-android #settingsBackdrop .set-tab {
+  min-height: 38px !important;
+  padding: 0 15px !important;
+  border-radius: 999px !important;
+  background: var(--m-surface) !important;
+  color: var(--m-muted) !important;
+  font-size: 13px !important;
+  font-weight: 600 !important;
+  box-shadow: var(--m-shadow-card) !important;
+  border: 0 !important;
+}
+body.is-android #settingsBackdrop .set-tab.is-on {
+  background: var(--m-carbon) !important;
+  color: var(--m-carbon-ink) !important;
+}
+body.is-android #settingsBackdrop .set-group {
+  background: var(--m-surface) !important;
+  border: 0 !important;
+  border-radius: 20px !important;
+  box-shadow: var(--m-shadow-card) !important;
+  padding: 6px 4px !important;
+  margin-bottom: 12px;
+}
+body.is-android #settingsBackdrop .set-group .set-row {
+  min-height: 54px;
+  padding: 10px 14px;
+}
+body.is-android .set-hint,
+body.is-android .set-group .set-row em {
+  font-size: 12px !important;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+body.is-android .cx-row2 { grid-template-columns: 1fr; }
+
+/* 权限四行可视化状态列表（P2-19） */
+body.is-android #setAndroidPermGroup .set-perm-chips {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 10px 10px;
+}
+body.is-android #setAndroidPermGroup .set-perm-chips .btn-link {
+  width: 100%;
+  min-height: 46px;
+  justify-content: space-between;
+  padding: 0 14px;
+  border-radius: 13px;
+  background: var(--m-bg);
+  border: 0;
+  font-weight: 600;
+  color: var(--m-ink);
+}
+body.is-android #setAndroidPermGroup .set-perm-chips .btn-link.is-ok {
+  background: var(--m-green-soft);
+  color: var(--m-green);
+}
+body.is-android #setAndroidPermGroup .set-perm-chips .btn-link.is-warn {
+  background: var(--m-red-soft);
+  color: var(--m-red);
+}
+
+/* ---------- 真正覆盖全屏的弹层：Bottom Sheet + 软键盘安全高度（P1-9） ---------- */
+body.is-android .backdrop:not(.inline-subpage) {
+  align-items: flex-end !important;
+  justify-content: center !important;
+  padding: 0 !important;
+  background: rgba(17, 17, 16, 0.48) !important;
+  z-index: 50 !important;
+}
+body.is-android .backdrop:not(.inline-subpage) .sheet {
+  width: 100% !important;
+  max-width: 640px !important;
+  max-height: var(--kb-sheet-max, 84vh) !important;
+  margin: 0 !important;
+  border-radius: 26px 26px 0 0 !important;
+  background: var(--m-surface) !important;
+  box-shadow: var(--m-shadow-float) !important;
+  padding: 12px 20px calc(24px + env(safe-area-inset-bottom, 0px)) !important;
+  overflow-y: auto !important;
+  overscroll-behavior: contain !important;
+  -webkit-overflow-scrolling: touch;
+}
+body.is-android .backdrop:not(.inline-subpage) .sheet::before {
+  content: "";
+  display: block;
+  width: 38px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--m-surface-3);
+  margin: 0 auto 12px;
+}
+body.is-android .backdrop:not(.inline-subpage) .sheet-actions button {
+  min-height: 44px !important;
+  border-radius: 12px !important;
+  font-size: 14px !important;
+}
+
+/* ---------- 沉浸式全屏刷脸核验页（保持完整保留） ---------- */
+body.is-android #cxFaceBackdrop {
+  padding: 0 !important;
+  align-items: stretch !important;
+  justify-content: stretch !important;
+}
+body.is-android #cxFaceBackdrop .face-sheet {
+  width: 100% !important;
+  max-width: none !important;
+  height: 100% !important;
+  max-height: none !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  display: flex;
+  flex-direction: column;
+  padding:
+    calc(20px + env(safe-area-inset-top, 0px))
+    22px
+    calc(22px + env(safe-area-inset-bottom, 0px)) !important;
+  transform: translateY(16px);
+}
+body.is-android #cxFaceBackdrop .face-sheet::before { display: none; }
+body.is-android #cxFaceBackdrop.open .face-sheet { transform: none; }
+body.is-android #cxFaceBackdrop .cx-face-x { width: 44px; height: 44px; font-size: 20px; }
+body.is-android #cxFaceBackdrop .cx-face-ring-wrap { width: min(72vw, 280px); height: min(72vw, 280px); margin: auto auto 18px; }
+body.is-android #cxFaceBackdrop .cx-face-circle { width: 86%; height: 86%; }
+body.is-android #cxFaceBackdrop .cx-face-chip { height: 44px; padding: 0 18px; font-size: 13.5px; }
+body.is-android #cxFaceBackdrop .cx-face-foot { margin-top: auto; padding-top: 16px; }
+
+/* 顶部 Toast + 考试提醒卡 */
+body.is-android .jw-home-exams {
+  border-radius: 20px !important;
+  background: var(--m-surface) !important;
+  border: 0 !important;
+  box-shadow: var(--m-shadow-card) !important;
+}
+body.is-android .toast-wrap {
+  top: calc(14px + env(safe-area-inset-top, 0px)) !important;
+  bottom: auto !important;
+  width: min(360px, calc(100vw - 28px));
+}
+body.is-android .toast {
+  max-width: 100% !important;
+  border-radius: 999px !important;
+  font-size: 13px !important;
+  text-align: center;
+}
+
+/* ---------- 横屏手机（844×390）与平板（>= 720px）：左右双栏（与参考稿一致） ---------- */
+@media (min-width: 720px) {
+  body.is-android.android-tab-classroom .side,
+  body.is-android.android-tab-classroom .side:not(.is-open),
+  body.is-android.android-tab-classroom .side.is-open {
+    display: grid !important;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+    gap: 14px;
+    align-items: start;
   }
-
-  #cxFaceBackdrop .cx-face-pill {
-    padding: 8px 16px;
-    font-size: 14px;
-    margin-bottom: 24px;
+  body.is-android.android-tab-classroom .android-class-left {
+    grid-column: 1;
+    grid-row: 1;
   }
-
-  #cxFaceBackdrop .cx-face-ring-wrap {
-    width: min(74vw, 290px);
-    height: min(74vw, 290px);
-    margin: auto auto 18px;
+  body.is-android.android-tab-classroom .side-shell {
+    grid-column: 2;
+    grid-row: 1;
   }
-
-  #cxFaceBackdrop .cx-face-circle {
-    width: 86%;
-    height: 86%;
+  body.is-android.android-tab-classroom #androidLiveCard {
+    grid-column: 1 / -1;
+    grid-row: 2;
   }
-
-  #cxFaceBackdrop .cx-face-sub {
-    font-size: 13px;
-    margin-bottom: 18px;
-  }
-
-  #cxFaceBackdrop .cx-face-actions {
-    gap: 10px;
-    margin-bottom: 20px;
-  }
-
-  #cxFaceBackdrop .cx-face-chip {
-    height: 40px;
-    padding: 0 18px;
-    font-size: 13.5px;
-  }
-
-  #cxFaceBackdrop .cx-face-foot {
-    margin-top: auto;
-    padding-top: 16px;
+  body.is-android.android-tab-classroom.android-live-playing #liveCard {
+    grid-column: 1 / -1;
+    grid-row: 3;
   }
 }
 
-/* AI 随堂题卡：窄屏压缩留白，按钮够手指点 */
-@media (max-width: 480px) {
-  .q-ai-box {
-    margin: 6px 0 3px;
-    padding: 9px 10px 10px 13px;
-    font-size: 12px;
-    line-height: 1.6;
-  }
-  .q-ai-btn {
-    padding: 5px 10px;
-    font-size: 11px;
-  }
-  .q-ai-act {
-    min-height: 30px;
-    padding: 6px 13px;
-  }
-  .q-ai-model {
-    max-width: 42%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .q-opt-btn.is-ai-rec {
-    padding-left: 20px;
-  }
+/* ---------- 极窄屏（360px 老机型）微调 ---------- */
+@media (max-width: 380px) {
+  body.is-android .app { padding-left: 12px !important; padding-right: 12px !important; }
+  body.is-android .brand h1 { font-size: 17px !important; }
+  body.is-android .android-guard-pill { padding: 3px 8px; font-size: 11px; }
 }

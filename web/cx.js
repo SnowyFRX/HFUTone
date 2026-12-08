@@ -104,6 +104,12 @@
       count.textContent = pending
         ? (pending + ' 个待签')
         : (S.signs.length ? '全部已签或已截止' : '');
+      var cTab = $('cxTabCount');
+      if (cTab) {
+        cTab.textContent = String(pending);
+        cTab.hidden = pending <= 0;
+      }
+      if (window.HFUTSyncUnread) { window.HFUTSyncUnread('cx', pending); }
     }
 
     if ($('cxLoginBtn')) { $('cxLoginBtn').hidden = S.loggedIn; }
@@ -782,10 +788,17 @@
     // 手机端 paste 事件通常只给文本，剪贴板里的图拿不到 —— 补一条拍照/选文件。
     var pickWrap = $('cxQrPickWrap');
     var fileInput = $('cxQrFile');
+    var liveQrBtn = $('cxQrLiveBtn');
     if (pickWrap) {
       pickWrap.hidden = !onImage;
       var qrLink = pickWrap.querySelector('.cx-qr-link');
       if (qrLink) { qrLink.hidden = kind !== '二维码'; }
+    }
+    if (liveQrBtn) {
+      liveQrBtn.hidden = !(kind === '二维码' && typeof window.HFUTLiveGrabFrame === 'function');
+      liveQrBtn.disabled = false;
+      liveQrBtn.textContent = '从直播截码';
+      liveQrBtn.onclick = null;
     }
     if (fileInput) {
       fileInput.onchange = function () {
@@ -1358,23 +1371,88 @@
     }
   }
 
-  function openQrPrompt(item, ex) {
-    var pickQrTarget = function (qrAid) {
-      var qid = String(qrAid || '').trim();
-      var cur = String(item.activeId || '').trim();
-      if (!qid || qid === cur) { return item; }
-      var all = S.signs || [];
-      for (var k = 0; k < all.length; k++) {
-        if (String(all[k].activeId || '').trim() === qid) {
-          toast('已自动匹配到二维码对应的签到活动', 'ok');
-          return all[k];
-        }
+  function resolveQrTarget(item, qrAid) {
+    var qid = String(qrAid || '').trim();
+    var cur = String((item && item.activeId) || '').trim();
+    if (!qid || qid === cur) { return item; }
+    var all = S.signs || [];
+    for (var k = 0; k < all.length; k++) {
+      if (String(all[k].activeId || '').trim() === qid) {
+        toast('已自动匹配到二维码对应的签到活动', 'ok');
+        return all[k];
       }
-      toast('这张码属于另一场签到（' + qid + '），请先点「刷新签到」后再试', 'warn');
-      return null;
+    }
+    return null;
+  }
+
+  /**
+   * 直接从正在播放的 <video>/<canvas> 直播画面零延迟截帧，交由后端解码学习通签到码
+   * （安卓走原生 Java ZXing，桌面走 zxing-cpp/OpenCV），彻底避开 10 秒动态 enc 过期与单机无法扫码痛点。
+   */
+  function grabQrFromLiveFrames(item, maxTries, gapMs, onStatus, isCancelled) {
+    var left = Math.max(1, maxTries || 3);
+    var gap = Math.max(250, gapMs || 600);
+    var lastErr = '';
+    return new Promise(function (resolve) {
+      function step(attempt) {
+        if (isCancelled && isCancelled()) {
+          resolve({ ok: false, cancelled: true });
+          return;
+        }
+        var frame = typeof window.HFUTLiveGrabFrame === 'function' ? window.HFUTLiveGrabFrame() : '';
+        if (!frame) {
+          var liveErr = (window.HFUTLivePlayer && window.HFUTLivePlayer.getLastError)
+            ? window.HFUTLivePlayer.getLastError() : '';
+          if (liveErr) {
+            resolve({ ok: false, error: liveErr });
+            return;
+          }
+          if (attempt < left) {
+            if (onStatus) { onStatus('正在等待直播画面出帧…（' + attempt + '/' + left + '）'); }
+            setTimeout(function () { step(attempt + 1); }, gap);
+          } else {
+            resolve({ ok: false, error: lastErr || '直播画面尚未出帧' });
+          }
+          return;
+        }
+        if (onStatus) { onStatus('正在从直播 PPT 截帧识别二维码…（' + attempt + '/' + left + '）'); }
+        api('/api/cx/qr_image', { image: frame }).then(function (p) {
+          if (isCancelled && isCancelled()) {
+            resolve({ ok: false, cancelled: true });
+            return;
+          }
+          if (p && p.ok && p.data && p.data.enc) {
+            // 纯本地比对二维码 URL 里的 id 与当前活动 activeId（零网络请求，绝不触发 enc 轮换）
+            var target = resolveQrTarget(item, p.data.activeId);
+            if (target) {
+              resolve({ ok: true, target: target, enc: p.data.enc, code: p.data.code || '' });
+              return;
+            }
+            lastErr = '画面里的码属于另一场签到（' + (p.data.activeId || '') + '）';
+          } else if (p && p.error) {
+            lastErr = p.error;
+          }
+          if (attempt < left) {
+            setTimeout(function () { step(attempt + 1); }, gap);
+          } else {
+            resolve({ ok: false, error: lastErr || '直播画面里暂未识别到学习通二维码' });
+          }
+        });
+      }
+      step(1);
+    });
+  }
+
+  function openQrPrompt(item, ex, hintMsg) {
+    var pickQrTarget = function (qrAid) {
+      var t = resolveQrTarget(item, qrAid);
+      if (!t && qrAid) {
+        toast('这张码属于另一场签到（' + qrAid + '），请先点「刷新签到」后再试', 'warn');
+      }
+      return t;
     };
     askInput('二维码',
-      '拍老师屏幕上的码，或粘链接；纯本地解析不刷新原码。',
+      '点「从直播截码」可直接从教室 PPT 直播读码；也可拍图/粘链接。',
       '粘二维码链接…',
       function (v) {
         if (/^https?:\/\//i.test(v)) {
@@ -1403,6 +1481,75 @@
           }
         });
       });
+    if (hintMsg && $('cxInputMsg')) {
+      $('cxInputMsg').textContent = String(hintMsg);
+    }
+
+    var liveQrBtn = $('cxQrLiveBtn');
+    if (liveQrBtn && !liveQrBtn.hidden) {
+      liveQrBtn.onclick = function () {
+        var msgEl = $('cxInputMsg');
+        var bd = $('cxInputBackdrop');
+        // 校园网门控：截码走教室直播流，校外直接提示，不发无意义请求
+        liveQrBtn.disabled = true;
+        liveQrBtn.textContent = '检测校园网…';
+        fetch('/api/live/campus').then(function (r) { return r.json(); }).then(function (d) {
+          liveQrBtn.disabled = false;
+          liveQrBtn.textContent = '从直播截码';
+          if (d && !d.reachable) {
+            if (msgEl) { msgEl.textContent = '校外网络：截码需要校园网或 VPN'; }
+            return;
+          }
+          startLiveGrab();
+        }, function () {
+          // 探测失败按可达处理，拉流失败会有真实错误提示
+          liveQrBtn.disabled = false;
+          liveQrBtn.textContent = '从直播截码';
+          startLiveGrab();
+        });
+      };
+
+      var startLiveGrab = function () {
+        var msgEl = $('cxInputMsg');
+        var bd = $('cxInputBackdrop');
+        liveQrBtn.disabled = true;
+        liveQrBtn.textContent = '截码中…';
+        // 若直播还没展开，经安卓校园网门控拉起教室 PPT 直播流再轮询截帧
+        var hasFrame = typeof window.HFUTLiveGrabFrame === 'function' && !!window.HFUTLiveGrabFrame();
+        var campusBlockedMsg = '';
+        if (!hasFrame) {
+          if (window.HFUTMobileLive && typeof window.HFUTMobileLive.openAndPull === 'function') {
+            window.HFUTMobileLive.openAndPull(function (errTxt) {
+              campusBlockedMsg = errTxt || '校外网络：截码需要校园网或 EasyConnect VPN';
+            });
+          } else if (window.HFUTLivePlayer && window.HFUTLivePlayer.openMobile) {
+            window.HFUTLivePlayer.openMobile();
+          }
+        }
+        grabQrFromLiveFrames(
+          item,
+          hasFrame ? 4 : 16,
+          650,
+          function (txt) { if (msgEl) { msgEl.textContent = txt; } },
+          function () { return !bd || !bd.classList.contains('open') || !!campusBlockedMsg; }
+        ).then(function (res) {
+          liveQrBtn.disabled = false;
+          liveQrBtn.textContent = '从直播截码';
+          if (campusBlockedMsg) {
+            if (msgEl) { msgEl.textContent = campusBlockedMsg; }
+            return;
+          }
+          if (res && res.cancelled) { return; }
+          if (res && res.ok) {
+            if (bd) { bd.classList.remove('open'); }
+            toast('已从直播 PPT 截到签到码，正在提交…', 'ok');
+            signOne(res.target || item, mergeExtra(ex, { enc: res.enc, code: res.code || '' }));
+          } else if (msgEl) {
+            msgEl.textContent = (res && res.error) || '未识别到二维码，请确认 PPT 已切到二维码页后重试';
+          }
+        });
+      };
+    }
   }
 
   function openPhotoPrompt(item, ex) {
@@ -1456,11 +1603,27 @@
       }, !!ex._manualCap);
       return Promise.resolve({ ok: false, status: 'need' });
     }
-    // 安卓端没有桌面课件直播流，缺二维码时直接弹选码框，省掉一趟空请求
-    if (item && item.signType === 'qrcode' && !ex.enc && isAndroid) {
+    // 二维码签到：若前端直播 <video>/<canvas> 正在播放，优先零延迟直接截帧识别（安卓 + 桌面通用）；
+    // 若未打开前端直播，直接放行到后端 /api/cx/sign 在校园网下自动拉取教室 PPT 流截码，
+    // 非校园网或暂未识别到码时，根据返回 needs: ['二维码'] 弹出人工选码框兜底。
+    if (item && item.signType === 'qrcode' && !ex.enc
+        && typeof window.HFUTLiveGrabFrame === 'function' && window.HFUTLiveGrabFrame()) {
+      S.busy = true;
       paintState();
-      openQrPrompt(item, ex);
-      return Promise.resolve({ ok: false, status: 'need' });
+      toast('正在从直播画面识别签到码…', 'ok');
+      return grabQrFromLiveFrames(item, 3, 550).then(function (res) {
+        S.busy = false;
+        if (res && res.ok) {
+          toast('已从直播截到签到码，正在提交…', 'ok');
+          return signOne(res.target || item, mergeExtra(ex, { enc: res.enc, code: res.code || '' }));
+        }
+        paintState();
+        openQrPrompt(item, ex, (res && res.error) || '');
+        return { ok: false, status: 'need' };
+      });
+    }
+    if (item && item.signType === 'qrcode' && !ex.enc) {
+      toast('正在尝试从教室 PPT 直播自动截码…', 'ok');
     }
     S.busy = true;
     paintState();
@@ -1522,7 +1685,7 @@
       }
       if (needs.indexOf('二维码') >= 0) {
         paintState();
-        openQrPrompt(item, ex);
+        openQrPrompt(item, ex, (d && d.detail) || '');
         return;
       }
       if (needs.indexOf('照片') >= 0) {
@@ -1854,11 +2017,39 @@
     doScan(true);
   }
 
+  function grabLiveNow() {
+    var qrItems = liveSigns().filter(function (x) { return x.signType === 'qrcode'; });
+    if (qrItems.length) {
+      signOne(qrItems[0], {});
+      return;
+    }
+    var frame = typeof window.HFUTLiveGrabFrame === 'function' ? window.HFUTLiveGrabFrame() : '';
+    if (!frame) {
+      toast('直播画面尚未出帧，请稍候再试', 'warn');
+      return;
+    }
+    toast('正在识别当前画面里的学习通二维码…', 'ok');
+    api('/api/cx/qr_image', { image: frame }).then(function (p) {
+      if (p && p.ok && p.data && p.data.enc) {
+        var target = resolveQrTarget(null, p.data.activeId);
+        if (target) {
+          toast('已识别并匹配到学习通签到，正在提交…', 'ok');
+          signOne(target, { enc: p.data.enc, code: p.data.code || '' });
+        } else {
+          toast('已识别到二维码（活动 ' + (p.data.activeId || '') + '），请先刷新学习通列表', 'ok');
+        }
+      } else {
+        toast((p && p.error) || '当前画面暂未识别到学习通二维码', 'warn');
+      }
+    });
+  }
+
   window.HFUTCx = {
     refresh: refresh,
     activate: activate,
     scan: doScan,
     signById: signById,
+    grabLiveNow: grabLiveNow,
     setLocalFace: function (v) { S.hasLocalFace = !!v; },
     state: function () { return S; }
   };
