@@ -99,6 +99,18 @@ class ReportCountingTest(unittest.TestCase):
             rep = eng2.report_payload()
             self.assertEqual(rep['totalSigned'], 1)
 
+    def test_mark_resolved_persists_signed_event(self):
+        now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as td:
+            eng = self._make_engine(Path(td), now_ts=now)
+            eng._record('cx', 'need_action', '大学物理 · 位置签到', '需要验证码',
+                        trigger='IM实时', notify=False, ref_id='A_CAP')
+            n = eng.mark_resolved('cx', 'A_CAP', detail='手动签到成功')
+            self.assertEqual(n, 1)
+            rep = eng.report_payload()
+            self.assertEqual(rep['totalSigned'], 1)
+            self.assertEqual(rep['totalFailed'], 0)
+
 
 if __name__ == '__main__':
     unittest.main()

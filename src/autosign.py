@@ -518,17 +518,22 @@ class AutoSignEngine:
                 self._stats['signed'] += 1
             self._recount_need_action_locked()
             # 同步落盘一条 signed 记录，避免战报读文件时仍只看到旧的 need_action / failed
+            persist_rec: dict | None = None
             if updated > 0 and platform in ('cx', 'ykt'):
-                self._append_event_file({
+                ev_name = resolved_name or ref
+                persist_rec = {
                     'ts': round(now, 3),
                     'time': _now_str(now),
                     'platform': platform,
                     'status': 'signed',
-                    'name': resolved_name or ref,
+                    'name': ev_name,
                     'detail': detail,
                     'trigger': '手动处理',
                     'refId': ref,
-                })
+                    'category': _event_category('signed', '手动处理', ev_name, detail),
+                }
+        if persist_rec is not None:
+            self._persist_event(persist_rec)
         return updated
 
     def sync_cx_signs(self, signs: list[dict]) -> None:
