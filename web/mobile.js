@@ -133,6 +133,11 @@
   }
 
   function goAndroidTab(tab) {
+    var sameTab = (tab === currentTab) && !document.querySelector('.backdrop.inline-subpage.open');
+    if (sameTab && tab !== 'settings') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
     switchingTab = true;
     try {
       if (tab === 'classroom') {
@@ -160,6 +165,12 @@
         if (drawer) { drawer.hidden = false; }
         if (window.refreshAutoSignState) { window.refreshAutoSignState(); }
         refreshGuardKpi();
+        if (window.HFUTMotion && window.HFUTMotion.cascade) {
+          requestAnimationFrame(function () {
+            window.HFUTMotion.cascade($('androidGuardKpi'), '.android-kpi-card');
+            window.HFUTMotion.cascade($('autoSignEvents'), '.autosign-row, .autosign-ev');
+          });
+        }
       } else if (tab === 'settings') {
         if (window.HFUTJw && typeof window.HFUTJw.close === 'function'
             && body && body.classList.contains('mode-jw')) {
@@ -171,6 +182,11 @@
           window.HFUTLivePpt.openSettings();
         } else if ($('settingsBackdrop')) {
           $('settingsBackdrop').classList.add('open');
+        }
+        if (window.HFUTMotion && window.HFUTMotion.cascade) {
+          requestAnimationFrame(function () {
+            window.HFUTMotion.cascade($('settingsBackdrop'), '.set-group');
+          });
         }
       }
       window.scrollTo({ top: 0, behavior: 'auto' });
@@ -480,10 +496,8 @@
       };
       if (subBtn) {
         subBtn.hidden = false;
-        subBtn.textContent = '签到战报';
-        heroActionSub = function () {
-          if ($('btnOpenFunReport')) { $('btnOpenFunReport').click(); }
-        };
+        subBtn.textContent = '查看周课表';
+        heroActionSub = function () { goAndroidTab('jw'); };
       }
       return;
     }
@@ -503,16 +517,13 @@
       if (mainBtn) { mainBtn.textContent = '查看完整课表'; }
       heroActionMain = function () { goAndroidTab('jw'); };
       if (subBtn) {
-        subBtn.hidden = false;
-        subBtn.textContent = '签到战报';
-        heroActionSub = function () {
-          if ($('btnOpenFunReport')) { $('btnOpenFunReport').click(); }
-        };
+        subBtn.hidden = true;
+        heroActionSub = null;
       }
       return;
     }
 
-    // 5) 兜底：今日校园黄历 + 近 30 天签到战报摘要（永远有信息价值）
+    // 5) 兜底：今日校园黄历 + 守护状态摘要（不放多余战报入口，战报统一收口在「守护」页）
     var alm = ($('funAlmanac') && $('funAlmanac').textContent || '').trim();
     var totalSigned = (cachedReport && cachedReport.totalSigned) || 0;
     var rankTitle = (cachedReport && cachedReport.title) || '静待开课';
@@ -525,11 +536,8 @@
         ? ('近 30 天已累计签到 ' + totalSigned + ' 次 · 后台守护随时待命')
         : '同步工大教务课表后，这里会自动预告下一节课与考试倒计时';
     }
-    if (mainBtn) { mainBtn.textContent = totalSigned > 0 ? '查看签到战报' : '同步教务课表'; }
-    heroActionMain = function () {
-      if (totalSigned > 0 && $('btnOpenFunReport')) { $('btnOpenFunReport').click(); }
-      else { goAndroidTab('jw'); }
-    };
+    if (mainBtn) { mainBtn.textContent = '查看周课表'; }
+    heroActionMain = function () { goAndroidTab('jw'); };
     if (subBtn) {
       subBtn.hidden = false;
       subBtn.textContent = '换一签';
@@ -758,6 +766,13 @@
   }
 
   function triggerFullPoll() {
+    var refBtn = $('androidRefreshBtn');
+    if (refBtn) {
+      refBtn.classList.remove('is-spinning');
+      void refBtn.offsetWidth;
+      refBtn.classList.add('is-spinning');
+      setTimeout(function () { refBtn.classList.remove('is-spinning'); }, 650);
+    }
     if (window.HFUTYkt && typeof window.HFUTYkt.refresh === 'function') {
       try { window.HFUTYkt.refresh(true); } catch (_) {}
     }

@@ -2096,7 +2096,14 @@ class Handler(BaseHTTPRequestHandler):
     def _jw_get(self, path: str):
         """HFUT 教务系统 GET 路由（状态/缓存/通知公告）。"""
         if path == '/api/jw/state':
-            self._json(JW.cached_payload(cached=True))
+            payload = JW.cached_payload(cached=True)
+            try:
+                cu, cp = read_creds()
+            except Exception:                            # noqa: BLE001
+                cu, cp = '', ''
+            payload['savedUsername'] = cu or str(JW.username or '')
+            payload['hasSavedPassword'] = bool(cp)
+            self._json(payload)
             return
         if path == '/api/jw/news':
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)

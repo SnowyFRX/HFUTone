@@ -243,17 +243,23 @@ body.is-android .brand-row {
   min-width: 0;
 }
 body.is-android .android-brand-mark {
-  display: grid;
-  place-items: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 10px;
-  background: linear-gradient(140deg, var(--m-accent), var(--m-accent-2));
-  color: #fff;
-  font-weight: 800;
-  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #e8ceea;
+  border: 1px solid rgba(255, 255, 255, 0.78);
   flex: 0 0 auto;
-  box-shadow: 0 5px 12px rgba(199, 95, 64, 0.26);
+  box-shadow: 0 3px 10px rgba(154, 114, 178, 0.22);
+}
+body.is-android .android-brand-mark img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
 }
 body.is-android .brand h1 {
   font-size: 18px !important;
@@ -302,7 +308,9 @@ body.is-android .head-actions {
   align-items: center;
   gap: 7px;
 }
-body.is-android #btnOpenFunReport,
+body.is-android #btnOpenFunReport {
+  display: none !important;
+}
 body.is-android #androidRefreshBtn {
   display: inline-flex !important;
   align-items: center;
@@ -322,10 +330,15 @@ body.is-android #androidRefreshBtn {
   cursor: pointer;
   transition: transform 0.14s ease;
 }
-body.is-android #btnOpenFunReport:active,
 body.is-android #androidRefreshBtn:active { transform: scale(0.93); }
-body.is-android #btnOpenFunReport svg,
 body.is-android #androidRefreshBtn svg { width: 17px; height: 17px; }
+body.is-android #androidRefreshBtn.is-spinning svg {
+  animation: androidRefreshSpin 620ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes androidRefreshSpin {
+  from { transform: rotate(0deg); }
+  to   { transform: rotate(360deg); }
+}
 
 body.is-android .android-pending-badge {
   position: absolute;
@@ -394,6 +407,20 @@ body.is-android .android-nav-btn.is-active {
 }
 body.is-android .android-nav-btn.is-active .android-nav-pill {
   background: var(--m-accent-soft);
+  animation: androidNavPillPop 320ms cubic-bezier(0.34, 1.48, 0.64, 1) both;
+}
+body.is-android .android-nav-btn.is-active .android-nav-pill svg {
+  animation: androidNavIconHop 300ms cubic-bezier(0.34, 1.5, 0.64, 1) both;
+}
+@keyframes androidNavPillPop {
+  0%   { transform: scale(0.84, 0.92); }
+  55%  { transform: scale(1.06, 1.02); }
+  100% { transform: scale(1, 1); }
+}
+@keyframes androidNavIconHop {
+  0%   { transform: translateY(1px) scale(0.92); }
+  55%  { transform: translateY(-2px) scale(1.08); }
+  100% { transform: translateY(0) scale(1); }
 }
 body.is-android .android-nav-btn:active .android-nav-pill { transform: scale(0.94); }
 body.is-android .android-nav-dot {
@@ -507,8 +534,9 @@ body.is-android .android-hero-card {
   color: #fff;
   border-radius: 22px;
   padding: 15px 17px;
-  box-shadow: 0 10px 26px rgba(199, 95, 64, 0.26);
+  box-shadow: 0 10px 26px rgba(199, 95, 64, 0.24);
   position: relative;
+  z-index: 1;
   overflow: hidden;
   transition: background 0.25s ease, box-shadow 0.25s ease;
 }
@@ -576,17 +604,19 @@ body.is-android .android-hero-sub {
 }
 body.is-android .android-hero-countdown {
   flex: 0 0 auto;
-  min-width: 74px;
-  padding: 9px 13px;
+  min-width: 76px;
+  padding: 9px 14px;
   border-radius: 16px;
-  background: rgba(255, 255, 255, 0.16);
-  border: 1px solid rgba(255, 255, 255, 0.26);
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0.11) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.30);
   display: inline-flex;
   align-items: baseline;
   justify-content: center;
   gap: 3px;
   text-align: center;
-  box-shadow: 0 4px 14px rgba(10, 25, 48, 0.16);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.38),
+    0 6px 16px rgba(10, 25, 48, 0.18);
 }
 body.is-android .android-hero-countdown[hidden] { display: none !important; }
 body.is-android .android-hero-countdown.is-soon {
@@ -776,7 +806,10 @@ body.is-android .android-live-body {
   padding: 0 14px 14px;
   border-top: 1px solid var(--m-hairline);
 }
-body.is-android .android-live-body:not([hidden]) { padding-top: 12px; }
+body.is-android .android-live-body:not([hidden]) {
+  padding-top: 12px;
+  animation: moCardCascade 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
 body.is-android .android-live-confirm {
   background: var(--m-bg);
   border-radius: 14px;
@@ -1044,6 +1077,46 @@ body.is-android #viewJw .jw-tab.is-active {
   background: var(--m-carbon) !important;
   color: var(--m-carbon-ink) !important;
 }
+body.is-android #viewJw .jw-tabs.mo-track .mo-pill,
+body.is-android #settingsBackdrop .set-nav.mo-track .mo-pill {
+  background: var(--m-carbon) !important;
+  border: 0 !important;
+  box-shadow: 0 4px 12px rgba(28, 27, 25, 0.16) !important;
+}
+body.is-android #viewJw .jw-tabs.mo-track.mo-ready > .jw-tab.is-active,
+body.is-android #settingsBackdrop .set-nav.mo-track.mo-ready > .set-tab.is-on {
+  background: transparent !important;
+  box-shadow: none !important;
+}
+body.is-android #viewJw .jw-creds-box,
+body.is-android #viewJw .jw-captcha-box {
+  border-radius: 20px !important;
+  border: 0 !important;
+  background: var(--m-surface) !important;
+  box-shadow: var(--m-shadow-card) !important;
+  padding: 15px 16px !important;
+}
+body.is-android #viewJw .jw-creds-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+body.is-android #viewJw .jw-creds-row input,
+body.is-android #viewJw .jw-captcha-row input {
+  min-height: 44px;
+  padding: 10px 13px;
+  border-radius: 12px;
+  font-size: 15px;
+  border: 1px solid var(--m-hairline);
+  background: var(--m-bg);
+}
+body.is-android #viewJw .jw-creds-row button,
+body.is-android #viewJw .jw-captcha-row button {
+  min-height: 44px;
+  border-radius: 12px;
+  font-size: 14px;
+  font-weight: 700;
+}
 
 /* ---------- 内联子页（设置 / 说明 / 战报 / 课件 / 随堂题）直接平铺在底部导航上方 ---------- */
 body.is-android .backdrop.inline-subpage {
@@ -1084,6 +1157,18 @@ body.is-android #yktQBackdrop.inline-subpage.open .sheet {
   background: var(--m-surface) !important;
   box-shadow: var(--m-shadow-card) !important;
   padding: 16px !important;
+}
+body.is-android .backdrop.inline-subpage .sheet-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 14px;
+}
+body.is-android .backdrop.inline-subpage .sheet-actions button {
+  flex: 1 1 0;
+  min-height: 44px !important;
+  border-radius: 12px !important;
+  font-size: 14px !important;
+  font-weight: 650 !important;
 }
 body.is-android #settingsBackdrop .sheet > h2,
 body.is-android #settingsBackdrop .sheet > p.lead,
@@ -1269,6 +1354,24 @@ body.is-android .toast {
   body.is-android.android-tab-classroom.android-live-playing #liveCard {
     grid-column: 1 / -1;
     grid-row: 3;
+  }
+}
+
+body.is-android .android-guard-strip,
+body.is-android .android-kpi-card,
+body.is-android .android-live-card,
+body.is-android .side-panels > .ykt-panel {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    0 2px 10px rgba(25, 24, 22, 0.045),
+    0 1px 2px rgba(25, 24, 22, 0.03) !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body.is-android .android-nav-btn.is-active .android-nav-pill,
+  body.is-android .android-nav-btn.is-active .android-nav-pill svg,
+  body.is-android .android-live-body:not([hidden]) {
+    animation: none !important;
   }
 }
 

@@ -430,49 +430,74 @@ class AutoSignEngine:
                           trigger: str = '手动签到') -> dict | None:
         return self.record_manual_signin('ykt', lesson_id, name, detail, trigger)
 
+    def _read_persisted_events(self) -> list[dict]:
+        """读取持久化事件流（autosign-events.jsonl），忽略损坏行。"""
+        out: list[dict] = []
+        p = self._events_path
+        if p.is_file():
+            try:
+                for line in p.read_text('utf-8', errors='replace').splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict):
+                        out.append(obj)
+            except OSError:
+                pass
+        return out
+
     def backfill_ykt_today(self, lessons) -> int:
-        """把今天已签、但没写进事件流的雨课堂课堂补记进战报，返回新增条数。"""
+        """把今天已签、但没写进事件流的雨课堂课堂补记进战报（跨重启幂等不重复计数）。"""
         added = 0
-        prefix = datetime.fromtimestamp(self._clock()).strftime('%m-%d')
+        now_dt = datetime.fromtimestamp(self._clock())
+        prefix = now_dt.strftime('%m-%d')
+        today_ymd = now_dt.strftime('%Y-%m-%d')
+        # 同时检查持久化事件文件与内存事件，防止重启或清空内存后重复补录导致计数虚高
+        existing_ykt_refs: set[str] = set()
+        persisted = self._read_persisted_events()
+        with self.lock:
+            combined = list(persisted) + list(self._events)
+        for ev in combined:
+            if (ev.get('platform') == 'ykt'
+                    and ev.get('status') in ('signed', 'already')):
+                ref = str(ev.get('refId') or '').strip()
+                if ref:
+                    existing_ykt_refs.add(ref)
         for row in lessons or []:
             if not isinstance(row, dict):
                 continue
-            lid = str(row.get('lessonId') or '')
-            if not lid:
+            lid = str(row.get('lessonId') or '').strip()
+            if not lid or lid in existing_ykt_refs:
                 continue
-            checked_at = str(row.get('checkedAt') or '')
+            checked_at = str(row.get('checkedAt') or '').strip()
             if not (row.get('signinStatus') or checked_at.startswith(prefix)):
                 continue
-            name = str(row.get('name') or row.get('courseName') or '')
+            name = str(row.get('name') or row.get('courseName') or '').strip()
             if not name:
                 continue
-            with self.lock:
-                found = False
-                for ev in self._events:
-                    if (ev.get('platform') == 'ykt'
-                            and str(ev.get('refId') or '') == lid
-                            and ev.get('status') in ('signed', 'already')):
-                        try:
-                            day = datetime.fromtimestamp(
-                                float(ev.get('ts') or 0)).strftime('%m-%d')
-                        except (TypeError, ValueError, OSError):
-                            day = ''
-                        if day == prefix:
-                            found = True
-                            break
-                if found:
-                    continue
-            self.record_manual_signin('ykt', lid, name, '补录今日已签', trigger='战报补录')
+            ev = self.record_manual_signin('ykt', lid, name, '补录今日已签', trigger='战报补录')
+            # 若 checkedAt 含真实签到时刻（如 "12-09 08:05"），保留真实时刻避免早八统计失真
+            if ev and len(checked_at) >= 11:
+                m_hhmm = re.search(r'(\d{2}:\d{2})', checked_at)
+                if m_hhmm:
+                    ev['time'] = m_hhmm.group(1) + ':00'
+                    ev['day'] = today_ymd
+            existing_ykt_refs.add(lid)
             added += 1
         return added
 
     def mark_resolved(self, platform: str, ref_id: str,
                       detail: str = '已完成签到', count_signed: bool = False) -> int:
-        """手动签到成功或后续扫描确认已签后，同步将对应「需人工」记录翻为已签。"""
+        """手动签到成功或后续扫描确认已签后，同步将对应「需人工」记录翻为已签并落盘战报。"""
         ref = str(ref_id or '').strip()
         if not ref:
             return 0
         updated = 0
+        resolved_name = ''
         now = self._clock()
         with self.lock:
             track = self._cx_track if platform == 'cx' else self._ykt_track
@@ -486,11 +511,24 @@ class AutoSignEngine:
                     ev['status'] = 'signed'
                     ev['detail'] = detail
                     ev['time'] = _now_str(now)
+                    resolved_name = resolved_name or str(ev.get('name') or '')
                     ev.pop('item', None)
                     updated += 1
             if count_signed and not was_done:
                 self._stats['signed'] += 1
             self._recount_need_action_locked()
+            # 同步落盘一条 signed 记录，避免战报读文件时仍只看到旧的 need_action / failed
+            if updated > 0 and platform in ('cx', 'ykt'):
+                self._append_event_file({
+                    'ts': round(now, 3),
+                    'time': _now_str(now),
+                    'platform': platform,
+                    'status': 'signed',
+                    'name': resolved_name or ref,
+                    'detail': detail,
+                    'trigger': '手动处理',
+                    'refId': ref,
+                })
         return updated
 
     def sync_cx_signs(self, signs: list[dict]) -> None:
@@ -1720,53 +1758,71 @@ class AutoSignEngine:
     # ------------------------------------------------------------ 教务会话保活
 
     def probe_jw_session(self, force: bool = False) -> dict:
-        """真实探活教务 SESSION；失效时清会话并记录一条 notice。
+        """真实探活教务 SESSION；失效时按 TGC 免密免验证码续签 → 账密重登 → UniApp 兜底保活。
 
         前端 cached_payload.loggedIn 只看本地时间窗，会假在线；
-        这里每隔 JW_PROBE_SEC 发一次轻量请求验证服务端是否仍认这个 SESSION。
+        这里每隔 JW_PROBE_SEC 发一次轻量请求验证服务端是否仍认这个 SESSION，
+        并参考 HFUT-Schedule 优先使用持久化 CAS TGC 无感续签，彻底避免频繁撞图形验证码。
         """
         get_jw = getattr(self, '_get_jw_raw', None)
         jw = get_jw() if get_jw else None
-        if jw is None or not getattr(jw, 'session_at', 0.0):
+        has_any = bool(
+            jw is not None and (
+                getattr(jw, 'session_at', 0.0)
+                or getattr(jw, 'cas_tgc', '')
+            )
+        )
+        if not has_any:
             return {'ok': True, 'skipped': 'no_session'}
         now = self._clock()
         if not force and now < self._next_jw_probe:
             return {'ok': True, 'skipped': 'throttled'}
         self._next_jw_probe = now + JW_PROBE_SEC
-        try:
-            alive = jw.probe_alive()
-        except Exception as exc:                         # noqa: BLE001
-            core.log(f'[教务保活] 探活异常：{exc}')
-            alive = None
+        alive = False
+        if getattr(jw, 'session_at', 0.0):
+            try:
+                alive = jw.probe_alive()
+            except Exception as exc:                         # noqa: BLE001
+                core.log(f'[教务保活] 探活异常：{exc}')
+                alive = None
         if alive is None:
             core.log('[教务保活] 网络异常或超时，本次跳过失效判定')
             return {'ok': True, 'alive': None, 'skipped': 'network'}
         if alive is False:
-            # 先用保存的凭据自动重登：凭据已持久化（jw-creds.json），多数情况
-            # 无需人工；需要图形验证码或没存凭据时才提醒。
+            # jw.login(force=True) 内部会优先用持久化 CAS TGC 免验证码续签，TGC 失效才退回账密
             res = {}
             try:
                 res = jw.login(force=True) or {}
             except Exception as exc:                 # noqa: BLE001
                 res = {'ok': False, 'error': str(exc)[:120]}
             if res.get('ok'):
-                core.log('[教务保活] 已用保存的凭据自动重登成功')
-                self._record('system', 'info', '教务已自动重新登录',
-                             '统一认证会话过期，已用保存的凭据恢复，数据同步继续',
-                             trigger='教务保活', ref_id='jw-session')
+                via_tgc = (res.get('via') == 'tgc')
+                core.log('[教务保活] ' + ('已通过 CAS TGC 免验证码无感续签成功' if via_tgc else '已用保存的凭据自动重登成功'))
+                if not via_tgc:
+                    self._record('system', 'info', '教务已自动重新登录',
+                                 '统一认证会话过期，已用保存的凭据恢复，数据同步继续',
+                                 trigger='教务保活', ref_id='jw-session')
                 self._jw_dead_notified = False
-                return {'ok': True, 'alive': True, 'relogged': True}
+                return {'ok': True, 'alive': True, 'relogged': True, 'via': res.get('via') or 'login'}
+            # CAS 撞图形验证码时静默预热 UniApp 移动端 JWT（无验证码），确保课表/考试/学籍可兜底同步
+            uni_ok = False
+            if hasattr(jw, 'uniapp_login'):
+                try:
+                    uni_ok = bool((jw.uniapp_login() or {}).get('ok'))
+                except Exception:                            # noqa: BLE001
+                    uni_ok = False
             err = str(res.get('error') or '统一认证会话过期')
             if res.get('needCreds'):
                 err = '未保存统一认证账号密码，请到「工大教务」重新登录'
             elif res.get('needCaptcha'):
-                err = '统一认证要求图形验证码，请到「工大教务」手动完成登录'
+                err = ('统一认证要求图形验证码（已启用 UniApp 兜底同步课表/考试）'
+                       if uni_ok else '统一认证要求图形验证码，请到「工大教务」手动完成登录')
             if not self._jw_dead_notified:
                 self._jw_dead_notified = True
                 core.log(f'[教务保活] SESSION 已失效，自动重登未成功：{err}')
                 self._record('system', 'notice', '教务登录已失效',
-                             err + '；教务数据无法同步',
-                             trigger='教务保活', notify=True, ref_id='jw-session')
+                             err + ('' if uni_ok else '；教务数据无法同步'),
+                             trigger='教务保活', notify=not uni_ok, ref_id='jw-session')
         else:
             self._jw_dead_notified = False
         return {'ok': True, 'alive': bool(alive)}
@@ -2056,29 +2112,90 @@ class AutoSignEngine:
         }
 
     def report_payload(self) -> dict:
-        """汇总近 30 天持久化签到事件，生成战报数据与趣味成就徽章。"""
-        records: list[dict] = []
-        p = self._events_path
-        if p.is_file():
-            try:
-                for line in p.read_text('utf-8', errors='replace').splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(obj, dict):
-                        records.append(obj)
-            except OSError:
-                pass
-        if not records:
-            with self.lock:
-                records = list(self._events)
+        """汇总近 30 天持久化签到事件（严格按活动去重、排除系统/测试事件、先失败后成功不重复算失败）。"""
+        now = self._clock()
+        cutoff = now - 30 * 86400.0
+        records = self._read_persisted_events()
+        with self.lock:
+            mem_events = list(self._events)
+        if mem_events:
+            # 合并尚未刷盘的内存事件（按 (platform, refId, status, time) 去重）
+            seen_raw = {
+                (str(r.get('platform') or ''), str(r.get('refId') or ''),
+                 str(r.get('status') or ''), str(r.get('time') or ''))
+                for r in records
+            }
+            for ev in mem_events:
+                sig = (str(ev.get('platform') or ''), str(ev.get('refId') or ''),
+                       str(ev.get('status') or ''), str(ev.get('time') or ''))
+                if sig not in seen_raw:
+                    records.append(ev)
+                    seen_raw.add(sig)
 
-        signed_rows = [r for r in records if r.get('status') in ('signed', 'already')]
-        failed_rows = [r for r in records if r.get('status') == 'failed']
+        # 按「唯一签到活动」聚合，彻底消除同一场签到被自动签/手动签/补录/重启重复计数的 bug
+        signed_by_key: dict[tuple, dict] = {}
+        failed_by_key: dict[tuple, dict] = {}
+
+        for r in records:
+            if not isinstance(r, dict):
+                continue
+            pl = str(r.get('platform') or '').strip()
+            if pl not in ('cx', 'ykt'):
+                continue
+            trig = str(r.get('trigger') or '')
+            if '测试' in trig:
+                continue
+            st = str(r.get('status') or '')
+            if st not in ('signed', 'already', 'failed'):
+                continue
+            try:
+                ts_val = float(r.get('ts') or 0.0)
+            except (TypeError, ValueError):
+                ts_val = 0.0
+            if ts_val > 0 and ts_val < cutoff:
+                continue
+            ref = str(r.get('refId') or '').strip()
+            nm_base = str(r.get('name') or '').split('·', 1)[0].strip()
+            tm = str(r.get('time') or '')
+            hhmm = tm[:5] if (len(tm) >= 5 and tm[2] == ':') else ''
+            if ref:
+                key = (pl, ref)
+            else:
+                day_s = ''
+                if ts_val > 0:
+                    try:
+                        day_s = datetime.fromtimestamp(ts_val).strftime('%Y-%m-%d')
+                    except (ValueError, OSError):
+                        day_s = ''
+                key = (pl, day_s, nm_base, hhmm)
+
+            if st in ('signed', 'already'):
+                prev = signed_by_key.get(key)
+                if prev is None:
+                    signed_by_key[key] = dict(r)
+                else:
+                    # 合并更优字段：保留 IM 触发标记、真实课程名、位置特征与最早有效签到时间
+                    if 'IM' in trig and 'IM' not in str(prev.get('trigger') or ''):
+                        prev['trigger'] = trig
+                    prev_nm = str(prev.get('name') or '').split('·', 1)[0].strip()
+                    if (not prev_nm or (prev_nm.startswith('课堂 ') and prev_nm[3:].isdigit())) and nm_base:
+                        prev['name'] = r.get('name')
+                    if '校准' in str(r.get('detail') or '') and '校准' not in str(prev.get('detail') or ''):
+                        prev['detail'] = r.get('detail')
+                    prev_tm = str(prev.get('time') or '')
+                    prev_hhmm = prev_tm[:5] if (len(prev_tm) >= 5 and prev_tm[2] == ':') else ''
+                    if hhmm and (not prev_hhmm or hhmm < prev_hhmm):
+                        prev['time'] = tm
+            elif st == 'failed':
+                failed_by_key.setdefault(key, dict(r))
+
+        # 同一活动若最终已签上，不再把它先前重试时的 failed 计入失败数
+        for k in list(failed_by_key.keys()):
+            if k in signed_by_key:
+                failed_by_key.pop(k, None)
+
+        signed_rows = list(signed_by_key.values())
+        failed_rows = list(failed_by_key.values())
         total_signed = len(signed_rows)
         total_failed = len(failed_rows)
         im_signed = sum(1 for r in signed_rows if 'IM' in str(r.get('trigger') or ''))

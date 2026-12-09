@@ -1,17 +1,26 @@
 /* ============================================================================
-   motion.css —— HFUTone 高阶物理动效与触感微交互层
-   兼容 Chromium 83/87（QtWebEngine）与 Android WebView：
-   - 仅动画化 transform / opacity（手风琴仅在开合瞬间过渡 max-height）
-   - 不用 inset: 简写、不用 @starting-style、不用固定层 backdrop-filter
-   - 完整响应 prefers-reduced-motion: reduce
+   motion.css —— HFUTone 高阶物理动效与光影质感层
+   涵盖五大核心交互动效 + 整体和谐润色：
+     1. Fluid Morph：胶囊按钮向弹窗面板的流体形态变换（高阻尼流体曲线）
+     2. Shared Element Transition：Card 到详情页的共享元素连续平滑缩放转场
+     3. Conic Gradient Border + Ambient Glow：重点大 Card 旋转渐变描边 + 呼吸弥散背光
+     4. Spring Cascade：列表元素交错延迟 + 微弱弹性向上滑入
+     5. Physical Spring Press：按钮按压 scale(0.96) + 深度内阴影，释放触发超调回弹
+   兼容 Chromium 83/87（QtWebEngine）、WebView2 与 Android WebView：
+     - 仅动画化 transform / opacity（手风琴仅在开合瞬间过渡 max-height）
+     - 严格规避老旧内核不支持的 CSS 简写定位、自定义属性注册与伪类选择器
+     - 完整响应 prefers-reduced-motion: reduce
    ========================================================================== */
 
 :root {
+  --mo-fluid: cubic-bezier(0.22, 1, 0.36, 1);
   --mo-spring: cubic-bezier(0.22, 1.12, 0.36, 1);
+  --mo-spring-cascade: cubic-bezier(0.34, 1.38, 0.64, 1);
+  --mo-spring-overshoot: cubic-bezier(0.34, 1.56, 0.64, 1);
   --mo-silk: cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-/* ------------------------------------------------------------ 1. 滑动弹性指示器 */
+/* ------------------------------------------------------------ 1. 滑动弹性胶囊指示器 */
 .mo-track {
   position: relative;
 }
@@ -33,12 +42,12 @@
   border-radius: var(--r-full, 9999px);
   background: var(--canvas, #f7f4ed);
   box-shadow:
-    0 1px 4px rgba(28, 28, 28, 0.10),
+    0 2px 6px rgba(28, 28, 28, 0.10),
     0 0 0 0.5px rgba(28, 28, 28, 0.05);
   transition:
-    transform 280ms var(--mo-spring),
-    width 260ms var(--mo-silk),
-    height 260ms var(--mo-silk),
+    transform 300ms var(--mo-spring),
+    width 280ms var(--mo-fluid),
+    height 280ms var(--mo-fluid),
     opacity 160ms ease;
   will-change: transform, width;
   opacity: 0;
@@ -48,14 +57,12 @@
   transition: none !important;
 }
 
-/* 教务大标签栏：暖珊瑚玻璃胶囊（保留 .jw-tab.is-active 的深陶红字色对比） */
 .jw-tabs.mo-track .mo-pill {
   background: rgba(204, 120, 92, 0.14);
   border: 1px solid rgba(204, 120, 92, 0.30);
   box-shadow: none;
 }
 
-/* 深墨底座轨道（如 .seg 登录方式切换） */
 .mo-track-ink .mo-pill {
   background: var(--ink, #1c1c1c);
   box-shadow: 0 2px 10px -2px rgba(28, 28, 28, 0.28);
@@ -65,7 +72,6 @@
   border-radius: 8px;
 }
 
-/* 指示器就绪后，原按钮隐藏自己的静态底色，把视觉焦点交接给滑动胶囊 */
 .mo-track.mo-ready > button.is-on,
 .mo-track.mo-ready > button.is-active,
 .mo-track.mo-ready > button.on,
@@ -83,25 +89,29 @@
 
 .mo-fold-animating {
   transition:
-    max-height 260ms var(--mo-silk),
+    max-height 280ms var(--mo-fluid),
     opacity 220ms ease,
-    transform 260ms var(--mo-silk);
+    transform 280ms var(--mo-fluid);
   will-change: max-height, opacity, transform;
 }
 
 .set-fold-head::after {
-  transition: transform 240ms var(--mo-silk);
+  transition: transform 260ms var(--mo-fluid);
 }
 
 /* ------------------------------------------------------------ 3. 触感水墨涟漪 */
-/* 排除带角标微红点溢出的 #btnYkt，避免 corner badge 被 overflow:hidden 裁掉 */
 button.primary,
 .head-actions button:not(#btnYkt),
 .q-opt-btn,
 .q-ai-btn,
 .q-body button,
 .ykt-row-btns button,
-.sheet-actions button {
+.sheet-actions button,
+.android-hero-main,
+.android-hero-subbtn,
+.android-btn-carbon,
+.android-btn-accent,
+.android-btn-soft {
   position: relative;
   overflow: hidden;
 }
@@ -113,18 +123,22 @@ button.primary,
   background: rgba(28, 28, 28, 0.14);
   transform: translate(-50%, -50%) scale(0);
   opacity: 0.24;
-  animation: moRipple 460ms var(--mo-silk) forwards;
+  animation: moRipple 460ms var(--mo-fluid) forwards;
   will-change: transform, opacity;
 }
 
 button.primary .mo-ripple,
 .q-body button .mo-ripple,
-.head-actions button.is-nav-active .mo-ripple {
+.head-actions button.is-nav-active .mo-ripple,
+.android-btn-carbon .mo-ripple,
+.android-btn-accent .mo-ripple,
+.android-hero-subbtn .mo-ripple {
   background: rgba(255, 255, 255, 0.28);
 }
 
-.q-ai-btn .mo-ripple {
-  background: rgba(204, 120, 92, 0.28);
+.q-ai-btn .mo-ripple,
+.android-hero-main .mo-ripple {
+  background: rgba(199, 95, 64, 0.24);
 }
 
 @keyframes moRipple {
@@ -134,7 +148,54 @@ button.primary .mo-ripple,
   }
 }
 
-/* ------------------------------------------------------------ 4. 悬停浮起与按压反馈 */
+/* ---------------------------------------- 4. 物理弹性按压 scale(0.96) + 深度内阴影 + 超调回弹 */
+.mo-pressable {
+  transition:
+    transform 120ms var(--mo-fluid),
+    box-shadow 140ms ease,
+    background-color 160ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.mo-pressing:not(.android-nav-btn):not(.mo-track-btn) {
+  transform: scale(0.96) !important;
+  box-shadow:
+    inset 0 2px 6px rgba(25, 22, 18, 0.18),
+    inset 0 1px 2px rgba(25, 22, 18, 0.12) !important;
+  transition:
+    transform 90ms cubic-bezier(0.25, 0.9, 0.35, 1),
+    box-shadow 90ms ease !important;
+}
+
+.mo-pressing.android-nav-btn,
+.mo-pressing.mo-track-btn {
+  transform: scale(0.96) !important;
+  transition: transform 90ms cubic-bezier(0.25, 0.9, 0.35, 1) !important;
+}
+
+button.primary.mo-pressing,
+.android-btn-carbon.mo-pressing,
+.android-btn-accent.mo-pressing,
+.android-hero-subbtn.mo-pressing,
+.ykt-row-btns button.cx-sign-btn.mo-pressing,
+.ykt-row-btns button[data-act="check"].mo-pressing {
+  box-shadow:
+    inset 0 3px 8px rgba(0, 0, 0, 0.34),
+    inset 0 1px 2px rgba(0, 0, 0, 0.24) !important;
+}
+
+.mo-spring-release {
+  animation: moSpringOvershoot 340ms var(--mo-fluid) both !important;
+}
+
+@keyframes moSpringOvershoot {
+  0%   { transform: scale(0.96); }
+  46%  { transform: scale(1.024); }
+  74%  { transform: scale(0.994); }
+  100% { transform: scale(1); }
+}
+
+/* ------------------------------------------------------------ 5. 悬停浮起与选项微弹 */
 @media (hover: hover) {
   .q-card:not(.is-pending),
   .jw-exam-card,
@@ -143,8 +204,8 @@ button.primary .mo-ripple,
   .autosign-panel,
   .jw-home-exam-chip {
     transition:
-      transform 200ms var(--mo-silk),
-      box-shadow 220ms var(--mo-silk),
+      transform 220ms var(--mo-fluid),
+      box-shadow 240ms var(--mo-fluid),
       border-color 180ms ease;
   }
 
@@ -153,29 +214,21 @@ button.primary .mo-ripple,
   .jw-news-item:hover,
   .ykt-row:hover,
   .jw-home-exam-chip:hover {
-    transform: translateY(-1px);
-    box-shadow: 0 8px 22px -14px rgba(28, 28, 28, 0.18);
+    transform: translateY(-1.5px);
+    box-shadow: 0 10px 24px -14px rgba(28, 28, 28, 0.18);
   }
 }
 
-.q-opt-btn:active,
-.q-body button:active,
-.sheet-actions button:active,
-.ykt-row-btns button:active {
-  transform: scale(0.98);
-}
-
 .q-opt-btn.is-picked {
-  animation: moPop 230ms var(--mo-spring) both;
+  animation: moPop 250ms var(--mo-spring) both;
 }
 
 @keyframes moPop {
-  0%   { transform: scale(0.985); }
-  55%  { transform: scale(1.012); }
+  0%   { transform: scale(0.98); }
+  55%  { transform: scale(1.016); }
   100% { transform: scale(1); }
 }
 
-/* AI 解析按钮流式请求期间的暖纸面微光扫过 */
 .q-ai-btn:disabled::after {
   content: '';
   position: absolute;
@@ -193,38 +246,235 @@ button.primary .mo-ripple,
   to   { transform: translateX(320%); }
 }
 
-/* ------------------------------------------------------------ 5. 列表阶梯入场 & 弹层 & 顶栏阴影 */
+/* ---------------------------------------- 6. 列表交错弹性滑入（Stagger Delay / Spring Cascade） */
 .mo-stagger {
-  animation: moCardIn 300ms var(--mo-silk) both;
+  animation: moCardCascade 400ms var(--mo-spring-cascade) both;
   animation-delay: var(--mo-d, 0ms);
+  will-change: transform, opacity;
 }
 
-@keyframes moCardIn {
-  from {
+@keyframes moCardCascade {
+  0% {
     opacity: 0;
-    transform: translateY(10px) scale(0.99);
+    transform: translate3d(0, 16px, 0) scale(0.978);
   }
-  to {
+  68% {
     opacity: 1;
-    transform: none;
+    transform: translate3d(0, -1.5px, 0) scale(1.003);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
-.backdrop:not(.inline-subpage).open .sheet {
-  animation: moModalIn 260ms var(--mo-silk) both;
+/* ---------------------------------------- 7. 胶囊 -> 弹窗流体变换（Fluid Morph） */
+.backdrop:not(.inline-subpage).open {
+  animation: moBackdropFade 260ms var(--mo-fluid) both;
+}
+
+@keyframes moBackdropFade {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+
+.backdrop:not(.inline-subpage).open .sheet:not(.mo-morph-active) {
+  animation: moModalIn 320ms var(--mo-fluid) both;
 }
 
 @keyframes moModalIn {
   from {
     opacity: 0;
-    transform: translateY(14px) scale(0.975);
+    transform: translate3d(0, 18px, 0) scale(0.95);
   }
   to {
     opacity: 1;
-    transform: none;
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
+.mo-morph-active {
+  animation: none !important;
+  will-change: transform, opacity, border-radius;
+}
+
+.mo-morph-run {
+  transition:
+    transform 420ms var(--mo-fluid),
+    opacity 280ms var(--mo-fluid),
+    border-radius 420ms var(--mo-fluid) !important;
+}
+
+/* ---------------------------------------- 8. Card -> 详情页共享元素转场（Shared Element Transition） */
+.mo-shared-active {
+  animation: none !important;
+  will-change: transform, opacity, border-radius;
+}
+
+.mo-shared-run {
+  transition:
+    transform 440ms cubic-bezier(0.2, 0.98, 0.28, 1),
+    opacity 300ms var(--mo-fluid),
+    border-radius 440ms cubic-bezier(0.2, 0.98, 0.28, 1) !important;
+}
+
+.mo-shared-veil {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 42;
+  pointer-events: none;
+  background: rgba(246, 242, 234, 0.56);
+  opacity: 0;
+  transition: opacity 280ms var(--mo-fluid);
+}
+
+.mo-shared-veil.is-in {
+  opacity: 1;
+}
+
+/* ---------------------------------------- 9. 重点大 Card 旋转渐变描边 + 呼吸弥散背光 */
+.mo-conic-host {
+  position: relative;
+  isolation: isolate;
+}
+
+.mo-conic-frame {
+  display: none;
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  border-radius: inherit;
+  padding: 1.75px;
+  pointer-events: none;
+  z-index: 2;
+  overflow: hidden;
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+}
+
+.mo-conic-host > .mo-conic-frame {
+  display: block;
+}
+
+.mo-conic-spinner {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 240%;
+  height: 240%;
+  background: conic-gradient(
+    from 0deg,
+    rgba(255, 255, 255, 0.08) 0deg,
+    rgba(255, 236, 206, 0.92) 48deg,
+    rgba(255, 166, 122, 0.85) 95deg,
+    rgba(255, 255, 255, 0.12) 150deg,
+    rgba(255, 245, 228, 0.65) 235deg,
+    rgba(255, 255, 255, 0.08) 360deg
+  );
+  transform: translate(-50%, -50%) rotate(0deg);
+  animation: moConicSpin 7.5s linear infinite;
+  will-change: transform;
+}
+
+.is-exam > .mo-conic-frame > .mo-conic-spinner {
+  background: conic-gradient(
+    from 0deg,
+    rgba(255, 255, 255, 0.08) 0deg,
+    rgba(176, 224, 255, 0.95) 55deg,
+    rgba(116, 192, 252, 0.85) 110deg,
+    rgba(255, 255, 255, 0.10) 170deg,
+    rgba(218, 240, 255, 0.72) 250deg,
+    rgba(255, 255, 255, 0.08) 360deg
+  );
+}
+
+.is-calm > .mo-conic-frame > .mo-conic-spinner {
+  background: conic-gradient(
+    from 0deg,
+    rgba(255, 255, 255, 0.04) 0deg,
+    rgba(242, 214, 174, 0.78) 52deg,
+    rgba(199, 134, 96, 0.62) 105deg,
+    rgba(255, 255, 255, 0.05) 180deg,
+    rgba(246, 232, 208, 0.45) 265deg,
+    rgba(255, 255, 255, 0.04) 360deg
+  );
+}
+
+/* 桌面端亮底重点卡片（如直播中 #liveCard）使用朱砂金流光描边 */
+.live-card.mo-conic-host > .mo-conic-frame > .mo-conic-spinner {
+  background: conic-gradient(
+    from 0deg,
+    rgba(199, 95, 64, 0.06) 0deg,
+    rgba(199, 95, 64, 0.75) 55deg,
+    rgba(232, 162, 108, 0.65) 110deg,
+    rgba(199, 95, 64, 0.06) 190deg,
+    rgba(199, 95, 64, 0.48) 275deg,
+    rgba(199, 95, 64, 0.06) 360deg
+  );
+}
+
+@keyframes moConicSpin {
+  from { transform: translate(-50%, -50%) rotate(0deg); }
+  to   { transform: translate(-50%, -50%) rotate(360deg); }
+}
+
+/* 底部动态模糊呼吸弥散背光 */
+.mo-glow-wrap {
+  position: relative;
+  z-index: 1;
+}
+
+.mo-glow-wrap[hidden] {
+  display: none !important;
+}
+
+.mo-ambient-glow {
+  position: absolute;
+  left: 9%;
+  right: 9%;
+  bottom: -9px;
+  height: 24px;
+  border-radius: 999px;
+  pointer-events: none;
+  z-index: 0;
+  background: radial-gradient(ellipse at center, rgba(199, 95, 64, 0.52) 0%, rgba(199, 95, 64, 0) 74%);
+  filter: blur(15px);
+  -webkit-filter: blur(15px);
+  animation: moGlowBreathe 4.4s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.mo-glow-wrap.is-glow-exam > .mo-ambient-glow {
+  background: radial-gradient(ellipse at center, rgba(53, 118, 186, 0.52) 0%, rgba(53, 118, 186, 0) 74%);
+}
+
+.mo-glow-wrap.is-glow-calm > .mo-ambient-glow {
+  background: radial-gradient(ellipse at center, rgba(168, 126, 86, 0.36) 0%, rgba(45, 41, 37, 0) 74%);
+}
+
+@keyframes moGlowBreathe {
+  0%, 100% {
+    opacity: 0.42;
+    transform: scaleX(0.92) scaleY(0.92);
+  }
+  50% {
+    opacity: 0.78;
+    transform: scaleX(1.04) scaleY(1.08);
+  }
+}
+
+/* ------------------------------------------------------------ 10. 滚动顶栏阴影 */
 .pres-head {
   transition: box-shadow 200ms ease;
 }
@@ -233,14 +483,23 @@ button.primary .mo-ripple,
   box-shadow: 0 6px 18px -12px rgba(28, 28, 28, 0.18);
 }
 
-/* ------------------------------------------------------------ 6. 减弱动效兜底 */
+/* ------------------------------------------------------------ 11. 减弱动效兜底 */
 @media (prefers-reduced-motion: reduce) {
   .mo-pill,
   .mo-ripple,
   .mo-fold-animating,
   .mo-stagger,
+  .mo-pressing,
+  .mo-spring-release,
+  .mo-morph-active,
+  .mo-morph-run,
+  .mo-shared-active,
+  .mo-shared-run,
+  .mo-conic-spinner,
+  .mo-ambient-glow,
   .q-opt-btn.is-picked,
   .q-ai-btn:disabled::after,
+  .backdrop:not(.inline-subpage).open,
   .backdrop:not(.inline-subpage).open .sheet {
     animation: none !important;
     transition: none !important;

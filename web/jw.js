@@ -740,9 +740,39 @@
     box.appendChild(card);
   }
 
+  var savedCreds = { username: '', hasPassword: false, loaded: false };
+  var SAVED_PASS_MASK = '••••••••';
+
+  function updateSavedCredsFromState(d) {
+    if (!d) { return; }
+    savedCreds.loaded = true;
+    if (typeof d.savedUsername === 'string') {
+      savedCreds.username = d.savedUsername.trim();
+    } else if (d.profile && d.profile.studentNo && !savedCreds.username) {
+      savedCreds.username = String(d.profile.studentNo).trim();
+    }
+    if (typeof d.hasSavedPassword === 'boolean') {
+      savedCreds.hasPassword = d.hasSavedPassword;
+    }
+  }
+
+  function fillCredsInputs() {
+    var uInp = $('jwUserInput');
+    var pInp = $('jwPassInput');
+    if (uInp && savedCreds.username && !uInp.value.trim()) {
+      uInp.value = savedCreds.username;
+    }
+    if (pInp && savedCreds.hasPassword && !pInp.value) {
+      pInp.value = SAVED_PASS_MASK;
+      pInp.setAttribute('data-saved-mask', '1');
+      pInp.placeholder = '已保存密码（直接保存沿用，输入可修改）';
+    }
+  }
+
   function loadCachedState() {
     return jwApi('/api/jw/state').then(function (d) {
       if (d) {
+        updateSavedCredsFromState(d);
         renderTimetable(d);
         renderExams(d.exams);
         renderProfile(d.profile);
@@ -933,12 +963,45 @@
     });
   }
 
+  var credsInputsWired = false;
+  function wireCredsInputHelpers() {
+    if (credsInputsWired) { return; }
+    credsInputsWired = true;
+    var pInp = $('jwPassInput');
+    if (pInp) {
+      pInp.addEventListener('focus', function () {
+        if (pInp.getAttribute('data-saved-mask') === '1') {
+          try { pInp.select(); } catch (_) {}
+        }
+      });
+      pInp.addEventListener('input', function () {
+        if (pInp.getAttribute('data-saved-mask') === '1' && pInp.value !== SAVED_PASS_MASK) {
+          pInp.removeAttribute('data-saved-mask');
+        }
+      });
+    }
+  }
+
   function showCredsBox(focusUser) {
     var box = $('jwCredsBox');
     if (!box) { return; }
+    wireCredsInputHelpers();
     box.hidden = false;
+    fillCredsInputs();
+    if (!savedCreds.loaded || (!savedCreds.username && !savedCreds.hasPassword)) {
+      jwApi('/api/jw/state').then(function (d) {
+        if (d) {
+          updateSavedCredsFromState(d);
+          fillCredsInputs();
+        }
+      });
+    }
     var u = $('jwUserInput');
-    if (focusUser && u) { u.focus(); }
+    var p = $('jwPassInput');
+    if (focusUser && u) {
+      if (u.value.trim() && p && !p.value) { p.focus(); }
+      else { u.focus(); }
+    }
   }
 
   function hideCredsBox() {
@@ -977,8 +1040,27 @@
     var saveBtn = $('jwCredsSave');
     var u = (uInp && uInp.value || '').trim();
     var p = (pInp && pInp.value || '');
-    if (!u || !p) {
+    var usingMask = !!(pInp && pInp.getAttribute('data-saved-mask') === '1' && p === SAVED_PASS_MASK);
+    if (!u) {
+      setMsg('请填写工大学号');
+      if (uInp) { uInp.focus(); }
+      return;
+    }
+    var canReuseSaved = savedCreds.hasPassword && savedCreds.username && u === savedCreds.username;
+    if (usingMask) {
+      if (!canReuseSaved) {
+        setMsg('切换新学号时请重新输入对应的统一认证密码');
+        if (pInp) {
+          pInp.value = '';
+          pInp.removeAttribute('data-saved-mask');
+          pInp.focus();
+        }
+        return;
+      }
+      p = '';
+    } else if (!p && !canReuseSaved) {
       setMsg('请同时填写学号和统一认证密码');
+      if (pInp) { pInp.focus(); }
       return;
     }
     var useVpn = getExplicitWebvpn();
@@ -990,6 +1072,11 @@
       useWebvpn: useVpn,
       force: true
     }).then(function (lr) {
+      if (lr && (lr.ok || lr.needCaptcha)) {
+        savedCreds.username = u;
+        savedCreds.hasPassword = true;
+        savedCreds.loaded = true;
+      }
       if (lr && lr.needCaptcha) {
         hideCredsBox();
         showCaptcha(lr.captchaImage);

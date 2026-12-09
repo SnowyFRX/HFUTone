@@ -1,6 +1,6 @@
 {
-  "version": "2.3.1",
-  "code": 49,
-  "notes": "安卓 3.0 暖纸朱砂视觉与常驻四栏底部导航全面升级：首页【课堂】五级智能优先卡（待签到/上课/考前大号倒计时/明日预告/校园黄历换签）、教室 PPT 直播校园网门控与安卓无 ffmpeg 后台自动截码、守护页专属看板与登录/退出原位替换、桌面轻量 WebView2 壳与低延迟 FLV/HLS 硬解",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.3.1"
+  "version": "2.3.2",
+  "code": 50,
+  "notes": "教务保活双重升级（CAS TGC 免密免验证码无感续签 + UniApp 移动端 JWT 兜底）、五大物理流体 UI 动效（胶囊流体形变/卡片共享转场/旋转渐变流光描边与呼吸背光/交错弹性列表/物理按压超调回弹）、战报入口精简与活动级去重计数修复、教务账号密码自动回填及全新魔法猫娘图标",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.3.2"
 }

@@ -1,9 +1,13 @@
 /* ============================================================================
-   HFUTone · 动效与触感微交互控制器（零依赖 / Chromium 83+ & Android WebView 兼容）
+   HFUTone · 高阶动效与触感微交互控制器（零依赖 / Chromium 83+ & Android WebView 兼容）
    - 滑动弹性指示器：side-tabs / set-nav / cx-login-tabs / jw-tabs / seg
    - 平滑手风琴折叠：<details.set-fold> 与 <details.q-fold>
+   - 物理弹性按压：scale(0.96) + 深度内阴影 + 释放超调回弹（Spring Overshoot）
    - 触感水墨涟漪：按压起点扩散反馈
-   - 列表阶梯入场：动态渲染卡片渐次浮现（播放完毕自动清理 class 防锁死悬停）
+   - Fluid Morph：胶囊按钮向弹窗面板的高阻尼流体形态变换
+   - Shared Element Transition：Card 到详情页的共享元素平滑缩放转场
+   - Conic Gradient Border + 呼吸弥散背光：自动为重点大 Card 挂载动态光效
+   - Spring Cascade：全站列表元素交错弹性入场
    - 滚动顶栏阴影：容器向下滚动时自动浮起
    ========================================================================== */
 (function () {
@@ -15,6 +19,14 @@
     } catch (e) {
       return false;
     }
+  }
+
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+  }
+
+  function byId(id) {
+    return (document && typeof document.getElementById === 'function') ? document.getElementById(id) : null;
   }
 
   /* ------------------------------------------------ 1. 滑动弹性胶囊指示器 */
@@ -57,7 +69,6 @@
       pill.style.opacity = '0';
       return;
     }
-    // 此前处于隐藏态的轨道首次现身时必须瞬间落位，不能从 (0,0) 飞入
     var snap = !!instant || pill.style.opacity !== '1' || reducedMotion();
     if (snap) {
       pill.classList.add('is-instant');
@@ -125,7 +136,6 @@
       });
     });
 
-    // 弹层或侧栏刚展开时，此前 display:none 的轨道需要即时校准一次
     document.addEventListener('click', function () {
       requestAnimationFrame(function () { syncAllTracks(false); });
     }, true);
@@ -176,7 +186,7 @@
 
       var closing = !!details.open;
       body.addEventListener('transitionend', onEnd);
-      timer = setTimeout(function () { finish(closing); }, 320);
+      timer = setTimeout(function () { finish(closing); }, 340);
 
       if (closing) {
         var curH = body.scrollHeight;
@@ -207,9 +217,97 @@
     });
   }
 
-  /* ------------------------------------------------ 3. 触感水墨涟漪 */
+  /* ------------------------------------ 3. 物理弹性按压 scale(0.96) + 释放超调回弹 */
+  var PRESS_SEL = [
+    'button',
+    '.android-nav-btn',
+    '.android-live-bar',
+    '.jw-home-exam-chip',
+    '.jw-preset-chip'
+  ].join(', ');
+
+  var activePressEl = null;
+  var pressStartX = 0;
+  var pressStartY = 0;
+  var pressDragged = false;
+
+  function releasePress(el, bounce) {
+    if (!el) { return; }
+    el.classList.remove('mo-pressing');
+    if (bounce && !reducedMotion()) {
+      el.classList.remove('mo-spring-release');
+      void el.offsetWidth;
+      el.classList.add('mo-spring-release');
+      setTimeout(function () {
+        if (el) { el.classList.remove('mo-spring-release'); }
+      }, 360);
+    }
+  }
+
+  function initSpringPress() {
+    document.addEventListener('pointerdown', function (e) {
+      if (reducedMotion()) { return; }
+      if (e.button !== undefined && e.button !== 0) { return; }
+      var btn = e.target && e.target.closest ? e.target.closest(PRESS_SEL) : null;
+      if (!btn || btn.disabled) { return; }
+      if (activePressEl && activePressEl !== btn) {
+        releasePress(activePressEl, false);
+      }
+      activePressEl = btn;
+      pressStartX = typeof e.clientX === 'number' ? e.clientX : 0;
+      pressStartY = typeof e.clientY === 'number' ? e.clientY : 0;
+      pressDragged = false;
+      btn.classList.add('mo-pressable');
+      if (btn.parentElement && btn.parentElement.classList && btn.parentElement.classList.contains('mo-track')) {
+        btn.classList.add('mo-track-btn');
+      }
+      btn.classList.remove('mo-spring-release');
+      btn.classList.add('mo-pressing');
+    }, { passive: true });
+
+    document.addEventListener('pointermove', function (e) {
+      if (!activePressEl || pressDragged) { return; }
+      var dx = Math.abs((typeof e.clientX === 'number' ? e.clientX : pressStartX) - pressStartX);
+      var dy = Math.abs((typeof e.clientY === 'number' ? e.clientY : pressStartY) - pressStartY);
+      if (dx > 10 || dy > 10) {
+        pressDragged = true;
+        var el = activePressEl;
+        activePressEl = null;
+        releasePress(el, false);
+      }
+    }, { passive: true });
+
+    document.addEventListener('pointerup', function () {
+      if (!activePressEl) { return; }
+      var el = activePressEl;
+      activePressEl = null;
+      releasePress(el, !pressDragged);
+    }, { passive: true });
+
+    document.addEventListener('pointercancel', function () {
+      if (!activePressEl) { return; }
+      var el = activePressEl;
+      activePressEl = null;
+      releasePress(el, false);
+    }, { passive: true });
+  }
+
+  /* ------------------------------------------------ 4. 触感水墨涟漪 */
   function initRipple() {
-    var HOST_SEL = 'button.primary, .head-actions button:not(#btnYkt), .q-opt-btn, .q-ai-btn, .q-body button, .ykt-row-btns button, .sheet-actions button';
+    var HOST_SEL = [
+      'button.primary',
+      '.head-actions button:not(#btnYkt)',
+      '.q-opt-btn',
+      '.q-ai-btn',
+      '.q-body button',
+      '.ykt-row-btns button',
+      '.sheet-actions button',
+      '.android-hero-main',
+      '.android-hero-subbtn',
+      '.android-btn-carbon',
+      '.android-btn-accent',
+      '.android-btn-soft'
+    ].join(', ');
     document.addEventListener('pointerdown', function (e) {
       if (reducedMotion()) { return; }
       if (e.button !== undefined && e.button !== 0) { return; }
@@ -236,41 +334,318 @@
     }, { passive: true });
   }
 
-  /* ------------------------------------------------ 4. 列表阶梯入场 */
+  /* ----------------------------- 5. 触发源追踪（Fluid Morph & Shared Element） */
+  var lastPillOrigin = null;
+  var lastCardOrigin = null;
+
+  var CARD_ORIGIN_SEL = [
+    '.android-hero-card',
+    '.android-guard-strip',
+    '.android-kpi-card',
+    '.ykt-row',
+    '.jw-exam-card',
+    '.jw-tt-card',
+    '.jw-course-block',
+    '.jw-home-exam-chip',
+    '.side-panels > .ykt-panel',
+    '.live-card'
+  ].join(', ');
+
+  function captureRect(el) {
+    if (!el || !el.getBoundingClientRect) { return null; }
+    var r = el.getBoundingClientRect();
+    if (!r || r.width < 12 || r.height < 12) { return null; }
+    var br = 18;
+    try {
+      var cs = window.getComputedStyle(el);
+      var parsed = parseFloat(cs && cs.borderTopLeftRadius);
+      if (!isNaN(parsed)) { br = parsed; }
+    } catch (_) {}
+    return {
+      left: r.left, top: r.top, width: r.width, height: r.height,
+      cx: r.left + r.width / 2, cy: r.top + r.height / 2,
+      radius: br, at: Date.now()
+    };
+  }
+
+  function initOriginTracker() {
+    document.addEventListener('click', function (e) {
+      var tgt = e.target;
+      if (!tgt || !tgt.closest) { return; }
+      // 底部常驻导航切换 Tab 保持干净利落，不当作 Card 共享转场或弹窗源
+      if (tgt.closest('#androidBottomNav')) {
+        lastCardOrigin = null;
+        lastPillOrigin = null;
+        return;
+      }
+      var btn = tgt.closest('button, a, .jw-home-exam-chip');
+      if (btn) {
+        var pr = captureRect(btn);
+        if (pr) { lastPillOrigin = pr; }
+      }
+      var card = tgt.closest(CARD_ORIGIN_SEL);
+      if (card) {
+        var cr = captureRect(card);
+        if (cr) { lastCardOrigin = cr; }
+      } else {
+        lastCardOrigin = null;
+      }
+    }, true);
+  }
+
+  /* ------------------------------------ 6. Fluid Morph（胶囊按钮 -> 弹窗面板） */
+  function runFluidMorph(sheet, origin) {
+    if (!sheet || !origin || reducedMotion()) { return; }
+    if ((Date.now() - origin.at) > 750) { return; }
+    var target = sheet.getBoundingClientRect ? sheet.getBoundingClientRect() : null;
+    if (!target || target.width < 40 || target.height < 40) { return; }
+
+    var dx = origin.cx - (target.left + target.width / 2);
+    var dy = origin.cy - (target.top + target.height / 2);
+    var sx = clamp(origin.width / target.width, 0.28, 0.92);
+    var sy = clamp(origin.height / target.height, 0.16, 0.92);
+    var startRad = clamp(Math.round(origin.radius / Math.min(sx, sy)), 24, 96);
+
+    sheet.classList.add('mo-morph-active');
+    sheet.style.transformOrigin = 'center center';
+    sheet.style.transform = 'translate3d(' + dx.toFixed(1) + 'px,' + dy.toFixed(1) + 'px,0) scale(' + sx.toFixed(3) + ',' + sy.toFixed(3) + ')';
+    sheet.style.borderRadius = startRad + 'px';
+    sheet.style.opacity = '0.35';
+    void sheet.offsetWidth;
+
+    sheet.classList.add('mo-morph-run');
+    requestAnimationFrame(function () {
+      sheet.style.transform = 'translate3d(0,0,0) scale(1,1)';
+      sheet.style.borderRadius = '';
+      sheet.style.opacity = '1';
+    });
+
+    var done = false;
+    function cleanup() {
+      if (done) { return; }
+      done = true;
+      sheet.removeEventListener('transitionend', onEnd);
+      sheet.classList.remove('mo-morph-run');
+      sheet.classList.remove('mo-morph-active');
+      sheet.style.transformOrigin = '';
+      sheet.style.transform = '';
+      sheet.style.borderRadius = '';
+      sheet.style.opacity = '';
+    }
+    function onEnd(ev) {
+      if (ev && (ev.target !== sheet || (ev.propertyName && ev.propertyName !== 'transform'))) { return; }
+      cleanup();
+    }
+    sheet.addEventListener('transitionend', onEnd);
+    setTimeout(cleanup, 480);
+  }
+
+  /* ------------------------------------ 7. Shared Element Transition（Card -> 详情页） */
+  function flashSharedVeil() {
+    if (reducedMotion() || !document.body) { return; }
+    var veil = document.createElement('div');
+    veil.className = 'mo-shared-veil';
+    veil.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(veil);
+    void veil.offsetWidth;
+    veil.classList.add('is-in');
+    setTimeout(function () { veil.classList.remove('is-in'); }, 150);
+    setTimeout(function () {
+      if (veil && veil.parentNode) { veil.parentNode.removeChild(veil); }
+    }, 440);
+  }
+
+  function runSharedElement(targetEl, origin) {
+    if (!targetEl || !origin || reducedMotion()) { return; }
+    if ((Date.now() - origin.at) > 850) { return; }
+    var rect = targetEl.getBoundingClientRect ? targetEl.getBoundingClientRect() : null;
+    if (!rect || rect.width < 40 || rect.height < 40) { return; }
+
+    var dx = clamp(origin.cx - (rect.left + rect.width / 2), -240, 240);
+    var dy = clamp(origin.cy - (rect.top + Math.min(rect.height, window.innerHeight || 720) / 2), -260, 260);
+    var sx = clamp(origin.width / rect.width, 0.72, 0.96);
+    var sy = clamp(origin.height / Math.min(rect.height, window.innerHeight || 720), 0.56, 0.94);
+
+    flashSharedVeil();
+    targetEl.classList.add('mo-shared-active');
+    targetEl.style.transformOrigin = 'center top';
+    targetEl.style.transform = 'translate3d(' + dx.toFixed(1) + 'px,' + dy.toFixed(1) + 'px,0) scale(' + sx.toFixed(3) + ',' + sy.toFixed(3) + ')';
+    targetEl.style.borderRadius = clamp(Math.round(origin.radius), 16, 28) + 'px';
+    targetEl.style.opacity = '0.45';
+    void targetEl.offsetWidth;
+
+    targetEl.classList.add('mo-shared-run');
+    requestAnimationFrame(function () {
+      targetEl.style.transform = 'translate3d(0,0,0) scale(1,1)';
+      targetEl.style.borderRadius = '';
+      targetEl.style.opacity = '1';
+    });
+
+    var done = false;
+    function cleanup() {
+      if (done) { return; }
+      done = true;
+      targetEl.removeEventListener('transitionend', onEnd);
+      targetEl.classList.remove('mo-shared-run');
+      targetEl.classList.remove('mo-shared-active');
+      targetEl.style.transformOrigin = '';
+      targetEl.style.transform = '';
+      targetEl.style.borderRadius = '';
+      targetEl.style.opacity = '';
+    }
+    function onEnd(ev) {
+      if (ev && (ev.target !== targetEl || (ev.propertyName && ev.propertyName !== 'transform'))) { return; }
+      cleanup();
+    }
+    targetEl.addEventListener('transitionend', onEnd);
+    setTimeout(cleanup, 500);
+  }
+
+  function initMorphAndSharedTransitions() {
+    if (typeof MutationObserver === 'undefined') { return; }
+
+    // 监听所有弹窗与内联详情子页的 open 变化
+    var backs = document.querySelectorAll('.backdrop');
+    Array.prototype.forEach.call(backs, function (bd) {
+      if (bd.id === 'cxFaceBackdrop') { return; } // 全屏刷脸有自己的沉浸动画
+      var wasOpen = bd.classList.contains('open');
+      new MutationObserver(function () {
+        var nowOpen = bd.classList.contains('open');
+        if (nowOpen && !wasOpen) {
+          var sheet = bd.querySelector('.sheet, .pres-sheet');
+          if (sheet) {
+            if (bd.classList.contains('inline-subpage')) {
+              if (lastCardOrigin) {
+                runSharedElement(sheet, lastCardOrigin);
+              }
+            } else {
+              runFluidMorph(sheet, lastPillOrigin);
+            }
+          }
+        }
+        wasOpen = nowOpen;
+      }).observe(bd, { attributes: true, attributeFilter: ['class'] });
+    });
+
+    // 监听教务全页 (#viewJw) 与课程详情 (#jwCourseDetail) 的展开（Card -> 详情页共享转场）
+    ['viewJw', 'jwCourseDetail'].forEach(function (id) {
+      var el = byId(id);
+      if (!el) { return; }
+      var wasHidden = !!el.hidden;
+      new MutationObserver(function () {
+        var nowHidden = !!el.hidden;
+        if (!nowHidden && wasHidden && lastCardOrigin) {
+          runSharedElement(el, lastCardOrigin);
+        }
+        wasHidden = nowHidden;
+      }).observe(el, { attributes: true, attributeFilter: ['hidden'] });
+    });
+  }
+
+  /* ----------------------------- 8. 重点大 Card 旋转渐变描边 + 呼吸弥散背光 */
+  function attachConicBorder(cardEl, withGlow) {
+    if (!cardEl || (cardEl.dataset && cardEl.dataset.moConicWired)) { return; }
+    if (cardEl.dataset) { cardEl.dataset.moConicWired = '1'; }
+    cardEl.classList.add('mo-conic-host');
+
+    var frame = document.createElement('span');
+    frame.className = 'mo-conic-frame';
+    frame.setAttribute('aria-hidden', 'true');
+    var spinner = document.createElement('span');
+    spinner.className = 'mo-conic-spinner';
+    frame.appendChild(spinner);
+    cardEl.appendChild(frame);
+
+    if (withGlow && cardEl.parentNode) {
+      var wrap = document.createElement('div');
+      wrap.className = 'mo-glow-wrap';
+      var glow = document.createElement('span');
+      glow.className = 'mo-ambient-glow';
+      glow.setAttribute('aria-hidden', 'true');
+      cardEl.parentNode.insertBefore(wrap, cardEl);
+      wrap.appendChild(glow);
+      wrap.appendChild(cardEl);
+
+      var syncGlowTone = function () {
+        wrap.hidden = !!cardEl.hidden;
+        wrap.classList.toggle('is-glow-exam', cardEl.classList.contains('is-exam'));
+        wrap.classList.toggle('is-glow-calm', cardEl.classList.contains('is-calm'));
+      };
+      syncGlowTone();
+      if (typeof MutationObserver !== 'undefined') {
+        new MutationObserver(syncGlowTone).observe(cardEl, {
+          attributes: true, attributeFilter: ['class', 'hidden']
+        });
+      }
+    }
+  }
+
+  function initConicCards() {
+    var hero = byId('androidHeroCard');
+    if (hero) { attachConicBorder(hero, true); }
+
+    // 桌面端 & 安卓端直播卡片：只在直播中启用流光描边，静态待机保持克制
+    var liveCard = byId('liveCard');
+    var liveStage = byId('liveStage');
+    if (liveCard && liveStage && typeof MutationObserver !== 'undefined') {
+      var syncLiveConic = function () {
+        if (liveStage.classList.contains('is-live')) {
+          attachConicBorder(liveCard, false);
+          liveCard.classList.add('mo-conic-host');
+        } else {
+          liveCard.classList.remove('mo-conic-host');
+        }
+      };
+      syncLiveConic();
+      new MutationObserver(syncLiveConic).observe(liveStage, {
+        attributes: true, attributeFilter: ['class']
+      });
+    }
+  }
+
+  /* ------------------------------------------------ 9. 列表交错弹性入场 */
+  function cascadeElements(nodeList, forceReplay) {
+    if (reducedMotion() || !nodeList || !nodeList.length) { return; }
+    Array.prototype.forEach.call(nodeList, function (card, idx) {
+      if (!forceReplay && card.dataset && card.dataset.moSeen) { return; }
+      if (card.dataset) { card.dataset.moSeen = '1'; }
+      var delay = Math.min(idx, 9) * 38;
+      card.style.setProperty('--mo-d', delay + 'ms');
+      card.classList.remove('mo-stagger');
+      if (forceReplay) { void card.offsetWidth; }
+      card.classList.add('mo-stagger');
+      setTimeout(function () {
+        card.classList.remove('mo-stagger');
+      }, 440 + delay);
+    });
+  }
+
   function initStagger() {
     if (typeof MutationObserver === 'undefined') { return; }
     var BOX_SEL = [
       { id: 'yktQStage', card: '.q-card' },
       { id: 'jwExamList', card: '.jw-exam-card' },
       { id: 'jwNewsList', card: '.jw-news-item' },
-      { id: 'autoSignEvents', card: '.autosign-row' },
-      { id: 'yktLessons', card: '.ykt-row' }
+      { id: 'autoSignEvents', card: '.autosign-row, .autosign-ev' },
+      { id: 'yktLessons', card: '.ykt-row' },
+      { id: 'cxSigns', card: '.ykt-row' },
+      { id: 'rows', card: '.row' }
     ];
 
     BOX_SEL.forEach(function (item) {
-      var box = document.getElementById(item.id);
+      var box = byId(item.id);
       if (!box) { return; }
       var ob = new MutationObserver(function (muts) {
         if (reducedMotion()) { return; }
         var hasAdd = muts.some(function (m) { return m.addedNodes && m.addedNodes.length > 0; });
         if (!hasAdd) { return; }
-        var cards = box.querySelectorAll(item.card);
-        Array.prototype.forEach.call(cards, function (card, idx) {
-          if (card.dataset && card.dataset.moSeen) { return; }
-          if (card.dataset) { card.dataset.moSeen = '1'; }
-          var delay = Math.min(idx, 7) * 32;
-          card.style.setProperty('--mo-d', delay + 'ms');
-          card.classList.add('mo-stagger');
-          setTimeout(function () {
-            card.classList.remove('mo-stagger');
-          }, 360 + delay);
-        });
+        cascadeElements(box.querySelectorAll(item.card), false);
       });
       ob.observe(box, { childList: true });
     });
   }
 
-  /* ------------------------------------------------ 5. 滚动顶栏阴影 */
+  /* ------------------------------------------------ 10. 滚动顶栏阴影 */
   function initScrollElevation() {
     var stages = document.querySelectorAll('.pres-stage');
     Array.prototype.forEach.call(stages, function (stage) {
@@ -286,7 +661,11 @@
   function boot() {
     initTracks();
     initDetailsFold();
+    initSpringPress();
     initRipple();
+    initOriginTracker();
+    initMorphAndSharedTransitions();
+    initConicCards();
     initStagger();
     initScrollElevation();
   }
@@ -298,6 +677,10 @@
   }
 
   window.HFUTMotion = {
-    syncTracks: syncAllTracks
+    syncTracks: syncAllTracks,
+    cascade: function (container, sel) {
+      if (!container) { return; }
+      cascadeElements(container.querySelectorAll(sel || '> *'), true);
+    }
   };
 })();

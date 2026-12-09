@@ -318,7 +318,8 @@
 
     g.fillStyle = '#8a8578';
     g.font = '400 20px "Segoe UI", "PingFang SC", sans-serif';
-    g.fillText('近 30 天签到成绩单 · 解锁 ' + (d.unlockedCount || 0) + '/6 枚徽章', 64, 192);
+    var totalBadges = (d.badges && d.badges.length) || 6;
+    g.fillText('近 30 天签到成绩单 · 解锁 ' + (d.unlockedCount || 0) + '/' + totalBadges + ' 枚徽章', 64, 192);
 
     // 4 格核心指标
     var cards = [
@@ -412,7 +413,11 @@
     var bd = $('funReportBackdrop');
     if (!bd) { return; }
     bd.classList.add('open');
-    // 先补录今天漏记的雨课堂签到，再读战报
+    var saveBtn = $('funRepSave');
+    var msgEl = $('funRepSaveMsg');
+    if (msgEl) { msgEl.hidden = true; }
+    if (saveBtn && !lastReport) { saveBtn.disabled = true; }
+    // 先补录今天漏记的雨课堂签到，再读去重后的战报
     fetch('/api/autosign/backfill', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -422,8 +427,15 @@
         return fetch('/api/autosign/report', { cache: 'no-store' });
       })
       .then(function (r) { return r.json(); })
-      .then(function (d) { if (d && d.ok) { renderReport(d); } })
-      .catch(function () {});
+      .then(function (d) {
+        if (d && d.ok) {
+          renderReport(d);
+          if (saveBtn) { saveBtn.disabled = false; }
+        }
+      })
+      .catch(function () {
+        if (saveBtn && lastReport) { saveBtn.disabled = false; }
+      });
   }
 
   function closeReport() {
