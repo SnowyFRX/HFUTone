@@ -37,6 +37,16 @@
 
   var cxLocations = [];
 
+  /* 「不限时题」子选项：随「AI 自动作答」总开关展开；仅选「发题后 N 分钟」时显示分钟数 */
+  function syncUnlimitedRow() {
+    var aiOn = !!($('setYktAiAuto') && $('setYktAiAuto').checked);
+    var modeRow = $('setYktUnlimitedModeRow');
+    var mode = ($('setYktUnlimitedMode') && $('setYktUnlimitedMode').value) || 'notice';
+    var delayRow = $('setYktUnlimitedDelayRow');
+    if (modeRow) { modeRow.hidden = !aiOn; }
+    if (delayRow) { delayRow.hidden = !aiOn || (mode !== 'delay'); }
+  }
+
   function fillSettings(cfg) {
     S.cfg = cfg || {};
     var s = S.cfg;
@@ -55,6 +65,9 @@
     });
     if ($('setYktAutoSign')) { $('setYktAutoSign').checked = !!yktcfg.autoSign; }
     if ($('setYktAiAuto')) { $('setYktAiAuto').checked = !!yktcfg.aiAutoAnswer; }
+    if ($('setYktUnlimitedMode')) { $('setYktUnlimitedMode').value = yktcfg.unlimitedMode || 'notice'; }
+    if ($('setYktUnlimitedDelay')) { $('setYktUnlimitedDelay').value = yktcfg.unlimitedDelayMin || 5; }
+    syncUnlimitedRow();
 
     // 学习通签到自动化
     var cxcfg = (s.cx || {});
@@ -119,19 +132,19 @@
     // AI 随堂题辅助配置
     var aiCfg = (cfg && cfg.ai) || {};
     var aiPresets = {
-      deepseek: { protocol: 'openai', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
-      qwen: { protocol: 'openai', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
-      zhipu: { protocol: 'openai', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash' },
-      siliconflow: { protocol: 'openai', baseUrl: 'https://api.siliconflow.cn/v1', model: 'Qwen/Qwen2.5-7B-Instruct' },
-      openai: { protocol: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
-      anthropic: { protocol: 'anthropic', baseUrl: 'https://api.anthropic.com/v1', model: 'claude-3-5-haiku-latest' },
+      deepseek: { protocol: 'openai', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-reasoner' },
+      qwen: { protocol: 'openai', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwq-plus' },
+      zhipu: { protocol: 'openai', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-z1-flash' },
+      siliconflow: { protocol: 'openai', baseUrl: 'https://api.siliconflow.cn/v1', model: 'deepseek-ai/DeepSeek-R1' },
+      openai: { protocol: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'o4-mini' },
+      anthropic: { protocol: 'anthropic', baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-20250514' },
       gemini: { protocol: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-flash' }
     };
     var aiPlaceholders = {
-      openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini', key: 'sk-...' },
-      anthropic: { baseUrl: 'https://api.anthropic.com/v1', model: 'claude-3-5-haiku-latest', key: 'sk-ant-...' },
+      openai: { baseUrl: 'https://api.openai.com/v1', model: 'deepseek-reasoner / o4-mini', key: 'sk-...' },
+      anthropic: { baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-20250514', key: 'sk-ant-...' },
       gemini: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-flash', key: 'AIza...' },
-      'openai-responses': { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini', key: 'sk-...' }
+      'openai-responses': { baseUrl: 'https://api.openai.com/v1', model: 'o4-mini / o3', key: 'sk-...' }
     };
     function syncAiPlaceholders(proto) {
       var ph = aiPlaceholders[proto] || aiPlaceholders.openai;
@@ -144,6 +157,7 @@
     syncAiPlaceholders(aiCfg.protocol || 'openai');
     if ($('setAiBaseUrl')) { $('setAiBaseUrl').value = aiCfg.baseUrl || ''; }
     if ($('setAiModel')) { $('setAiModel').value = aiCfg.model || ''; }
+    if ($('setAiEffort')) { $('setAiEffort').value = aiCfg.reasoningEffort || 'high'; }
     if ($('setAiKey')) { $('setAiKey').value = aiCfg.apiKey || ''; }
     if ($('setAiSub')) {
       $('setAiSub').textContent = aiCfg.apiKey
@@ -228,19 +242,25 @@
     if ($('setAiSave') && !$('setAiSave').dataset.wired) {
       $('setAiSave').dataset.wired = '1';
       $('setAiSave').addEventListener('click', function () {
+        var st = $('setAiStatus');
         var patch = {
           ai: {
             provider: ($('setAiProvider') && $('setAiProvider').value) || 'deepseek',
             protocol: ($('setAiProtocol') && $('setAiProtocol').value) || 'openai',
             baseUrl: ($('setAiBaseUrl') && $('setAiBaseUrl').value.trim()) || '',
             model: ($('setAiModel') && $('setAiModel').value.trim()) || '',
-            apiKey: ($('setAiKey') && $('setAiKey').value.trim()) || ''
+            apiKey: ($('setAiKey') && $('setAiKey').value.trim()) || '',
+            reasoningEffort: ($('setAiEffort') && $('setAiEffort').value) || 'high'
           }
         };
-        saveSettings(patch, 'AI 配置已保存');
-        if ($('setAiSub')) {
-          $('setAiSub').textContent = patch.ai.apiKey ? ('已配置 · ' + (patch.ai.model || '已就绪')) : '未配置 API Key';
-        }
+        saveSettings(patch, 'AI 配置已保存').then(function (d) {
+          if (d && d.ok) {
+            if (st) { st.className = 'set-hint is-ok'; st.textContent = '✓ AI 配置已保存'; }
+          } else {
+            var errMsg = (d && d.error) || 'AI 配置未能保存';
+            if (st) { st.className = 'set-hint is-err'; st.textContent = '× ' + errMsg; }
+          }
+        });
       });
     }
     if ($('setAiTest') && !$('setAiTest').dataset.wired) {
@@ -255,7 +275,8 @@
           protocol: ($('setAiProtocol') && $('setAiProtocol').value) || 'openai',
           baseUrl: ($('setAiBaseUrl') && $('setAiBaseUrl').value.trim()) || '',
           model: ($('setAiModel') && $('setAiModel').value.trim()) || '',
-          apiKey: ($('setAiKey') && $('setAiKey').value.trim()) || ''
+          apiKey: ($('setAiKey') && $('setAiKey').value.trim()) || '',
+          reasoningEffort: ($('setAiEffort') && $('setAiEffort').value) || 'high'
         }).then(function (d) {
           btn.disabled = false;
           btn.textContent = '测试连通';
@@ -382,31 +403,171 @@
   }
 
   var cachedCourseOpts = null;
+
+  function syncCoursePickLabel(loading) {
+    var hidden = $('setRuleCourse');
+    var label = $('setRuleCourseLabel');
+    var btn = $('setRuleCourseBtn');
+    if (!label) { return; }
+    var pickedName = (hidden && hidden.value && hidden.dataset && hidden.dataset.name) || (hidden && hidden.value) || '';
+    if (pickedName) {
+      label.textContent = pickedName;
+      if (btn) { btn.classList.add('has-val'); }
+      return;
+    }
+    if (btn) { btn.classList.remove('has-val'); }
+    if (loading) {
+      label.textContent = '加载课程列表中…';
+    } else if (cachedCourseOpts && cachedCourseOpts.length) {
+      label.textContent = '选择要定制策略的课程…';
+    } else if (cachedCourseOpts) {
+      label.textContent = '请先登录学习通以加载课程';
+    } else {
+      label.textContent = '选择要定制策略的课程…';
+    }
+  }
+
+  /* 课程选择器：原生 <select> 在安卓 WebView 展开时是系统弹窗，又长又丑且
+     无法改样式。这里改成自定义底部弹层：搜索框 + 紧凑单行列表。 */
   function loadCourseOptions() {
-    var sel = $('setRuleCourse');
-    if (!sel) { return; }
-    if (cachedCourseOpts && cachedCourseOpts.length) { return; }
+    if (!$('ruleCourseList')) { return; }
+    if (cachedCourseOpts && cachedCourseOpts.length) {
+      syncCoursePickLabel(false);
+      renderCoursePicker();
+      return;
+    }
+    syncCoursePickLabel(true);
     fetch('/api/cx/courses?force=1', { cache: 'no-store' })
       .then(function (r) { return r.json(); })
       .then(function (d) {
-        var list = (d && d.ok && d.courses) ? d.courses : [];
-        cachedCourseOpts = list;
-        while (sel.firstChild) { sel.removeChild(sel.firstChild); }
-        var ph = document.createElement('option');
-        ph.value = '';
-        ph.textContent = list.length ? '选择要定制策略的课程…' : '请先登录学习通以加载课程';
-        sel.appendChild(ph);
-        list.forEach(function (c) {
-          var opt = document.createElement('option');
-          opt.value = c.courseId;
-          opt.textContent = c.name + (c.inactive ? '（未激活）' : '')
-            + (c.from === 'ykt' ? '（雨课堂）' : (c.from === 'jw' ? '（教务课表）' : ''))
-            + (c.teacher ? (' · ' + c.teacher) : '');
-          opt.dataset.name = c.name;
-          sel.appendChild(opt);
-        });
+        cachedCourseOpts = (d && d.ok && d.courses) ? d.courses : [];
+        syncCoursePickLabel(false);
+        renderCoursePicker();
       })
-      .catch(function () {});
+      .catch(function () {
+        cachedCourseOpts = cachedCourseOpts || [];
+        syncCoursePickLabel(false);
+        renderCoursePicker();
+      });
+  }
+
+  function renderCoursePicker() {
+    var list = $('ruleCourseList');
+    if (!list) { return; }
+    while (list.firstChild) { list.removeChild(list.firstChild); }
+    var q = ($('ruleCourseSearch') && $('ruleCourseSearch').value || '').trim().toLowerCase();
+    var rows = (cachedCourseOpts || []).filter(function (c) {
+      if (!q) { return true; }
+      return String(c.name || '').toLowerCase().indexOf(q) >= 0
+        || String(c.teacher || '').toLowerCase().indexOf(q) >= 0;
+    });
+    if (!rows.length) {
+      var empty = document.createElement('p');
+      empty.className = 'rule-picker-empty';
+      empty.textContent = (cachedCourseOpts && cachedCourseOpts.length)
+        ? '没有匹配的课程' : '请先登录学习通以加载课程';
+      list.appendChild(empty);
+      return;
+    }
+    var cur = ($('setRuleCourse') && $('setRuleCourse').value) || '';
+    var srcLabel = { ykt: '雨课堂', jw: '教务课表' };
+    rows.forEach(function (c) {
+      var isOn = String(c.courseId) === String(cur);
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rule-pick-row' + (isOn ? ' is-on' : '');
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', isOn ? 'true' : 'false');
+      btn.dataset.cid = String(c.courseId || '');
+      btn.dataset.name = String(c.name || '');
+
+      var main = document.createElement('span');
+      main.className = 'rule-pick-main';
+      var name = document.createElement('span');
+      name.className = 'rule-pick-name';
+      name.textContent = c.name || c.courseId;
+      main.appendChild(name);
+      if (c.teacher) {
+        var tea = document.createElement('span');
+        tea.className = 'rule-pick-teacher';
+        tea.textContent = c.teacher;
+        main.appendChild(tea);
+      }
+      btn.appendChild(main);
+
+      if (c.from && srcLabel[c.from]) {
+        var srcTag = document.createElement('em');
+        srcTag.className = 'rule-pick-tag is-src';
+        srcTag.textContent = srcLabel[c.from];
+        btn.appendChild(srcTag);
+      }
+      if (c.inactive) {
+        var tag = document.createElement('em');
+        tag.className = 'rule-pick-tag';
+        tag.textContent = '未激活';
+        btn.appendChild(tag);
+      }
+      if (isOn) {
+        var chk = document.createElement('span');
+        chk.className = 'rule-pick-check';
+        chk.setAttribute('aria-hidden', 'true');
+        chk.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>';
+        btn.appendChild(chk);
+      }
+      list.appendChild(btn);
+    });
+  }
+
+  function wireCoursePicker() {
+    var openBtn = $('setRuleCourseBtn');
+    var bd = $('ruleCourseBackdrop');
+    if (openBtn && !openBtn.dataset.wired) {
+      openBtn.dataset.wired = '1';
+      openBtn.addEventListener('click', function () {
+        loadCourseOptions();
+        if (bd) { bd.classList.add('open'); }
+        var sInput = $('ruleCourseSearch');
+        if (sInput) { sInput.value = ''; setTimeout(function () { sInput.focus(); }, 60); }
+        var list = $('ruleCourseList');
+        if (list && window.HFUTMotion && typeof window.HFUTMotion.cascade === 'function') {
+          window.HFUTMotion.cascade(list, '.rule-pick-row');
+        }
+      });
+    }
+    if (bd && !bd.dataset.wired) {
+      bd.dataset.wired = '1';
+      bd.addEventListener('click', function (e) {
+        if (e.target === bd) { bd.classList.remove('open'); }
+      });
+    }
+    var closeBtn = $('ruleCourseClose');
+    if (closeBtn && !closeBtn.dataset.wired) {
+      closeBtn.dataset.wired = '1';
+      closeBtn.addEventListener('click', function () {
+        if (bd) { bd.classList.remove('open'); }
+      });
+    }
+    var search = $('ruleCourseSearch');
+    if (search && !search.dataset.wired) {
+      search.dataset.wired = '1';
+      search.addEventListener('input', renderCoursePicker);
+    }
+    var list = $('ruleCourseList');
+    if (list && !list.dataset.wired) {
+      list.dataset.wired = '1';
+      list.addEventListener('click', function (e) {
+        var row = e.target.closest ? e.target.closest('.rule-pick-row') : null;
+        if (!row) { return; }
+        var hidden = $('setRuleCourse');
+        if (hidden) {
+          hidden.value = row.dataset.cid || '';
+          hidden.dataset.name = row.dataset.name || '';
+        }
+        syncCoursePickLabel(false);
+        if (bd) { bd.classList.remove('open'); }
+        renderCoursePicker();
+      });
+    }
   }
 
   function renderCourseRules(rules) {
@@ -424,6 +585,7 @@
         if (fold.open) { loadCourseOptions(); }
       });
     }
+    wireCoursePicker();
     if (modeSel && delaySel && !modeSel.dataset.wired) {
       modeSel.dataset.wired = '1';
       var syncDelay = function () { delaySel.hidden = (modeSel.value !== 'delay'); };
@@ -435,8 +597,7 @@
       saveBtn.addEventListener('click', function () {
         var cid = courseSel ? courseSel.value : '';
         if (!cid) { toast('先选择一门课程', 'warn'); return; }
-        var opt = courseSel.options[courseSel.selectedIndex];
-        var cname = (opt && opt.dataset && opt.dataset.name) || (opt ? opt.textContent : cid);
+        var cname = (courseSel && courseSel.dataset && courseSel.dataset.name) || cid;
         var mode = modeSel ? modeSel.value : 'instant';
         var dsec = (mode === 'delay' && delaySel) ? Number(delaySel.value || 180) : 0;
         if (mode === 'instant') {
@@ -609,8 +770,11 @@
         $('settingsMsg').textContent = note || '';
         setTimeout(function () { $('settingsMsg').textContent = ''; }, 1600);
       } else {
-        $('settingsMsg').textContent = '没能写入配置';
+        var errMsg = (d && d.error) || '没能写入配置';
+        $('settingsMsg').textContent = errMsg;
+        toast(errMsg, 'warn');
       }
+      return d || { ok: false };
     });
   }
 
@@ -852,8 +1016,28 @@
     }
     if ($('setYktAiAuto')) {
       $('setYktAiAuto').addEventListener('change', function () {
+        syncUnlimitedRow();
         saveSettings({ ykt: { aiAutoAnswer: this.checked } },
           this.checked ? '已开启雨课堂 AI 自动作答（按时限自动提交，至少留 30 秒）' : '已关闭雨课堂 AI 自动作答');
+      });
+    }
+    if ($('setYktUnlimitedMode') && !$('setYktUnlimitedMode').dataset.wired) {
+      $('setYktUnlimitedMode').dataset.wired = '1';
+      $('setYktUnlimitedMode').addEventListener('change', function () {
+        syncUnlimitedRow();
+        saveSettings({ ykt: { unlimitedMode: this.value } },
+          this.value === 'notice' ? '不限时题：仅提醒'
+            : (this.value === 'delay' ? '不限时题：发题后按设定分钟数提交'
+              : '不限时题：由 AI 估算完成时间后提交'));
+      });
+    }
+    if ($('setYktUnlimitedDelay') && !$('setYktUnlimitedDelay').dataset.wired) {
+      $('setYktUnlimitedDelay').dataset.wired = '1';
+      $('setYktUnlimitedDelay').addEventListener('change', function () {
+        var v = parseInt(this.value, 10) || 5;
+        v = Math.max(1, Math.min(180, v));
+        this.value = v;
+        saveSettings({ ykt: { unlimitedDelayMin: v } }, '已设置不限时题等待 ' + v + ' 分钟');
       });
     }
     if ($('setCxAutoScan')) {
@@ -1192,7 +1376,14 @@
   if (btnSettings) { btnSettings.addEventListener('click', openSettings); }
 
   document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && backdrop && backdrop.classList.contains('open')) {
+    if (e.key !== 'Escape') { return; }
+    var ruleBd = $('ruleCourseBackdrop');
+    if (ruleBd && ruleBd.classList.contains('open')) {
+      ruleBd.classList.remove('open');
+      e.stopPropagation();
+      return;
+    }
+    if (backdrop && backdrop.classList.contains('open')) {
       closeSettings();
       e.stopPropagation();
     }

@@ -520,6 +520,61 @@ try:
           '已发布题即使页号早于当前页也要提交（页号不能当历史判据）')
     check('NEW1' in submitted_now, '当前页附近的题正常提交')
 
+    # 不限时题：三种策略（notice / delay / ai）
+    ai_api.questions_resp['Q1'] = [{
+        'problemId': 'U1', 'problemType': 1, 'typeName': '单选',
+        'body': '不限时题', 'options': [{'key': 'A', 'value': '甲'}],
+        'dt': base + 4000, 'limitSec': 0, 'extendSec': 0,
+        'unlimited': True, 'closed': False, 'answered': False,
+    }]
+    settings_state['ykt']['unlimitedMode'] = 'notice'
+    now_box[0] = base + 4010
+    before_n = len(ai_api.submitted)
+    ai_engine.poll_ykt_questions_once()
+    check(not any(x[0] == 'U1' for x in ai_api.submitted[before_n:]),
+          '不限时题 notice 模式不提交')
+
+    settings_state['ykt']['unlimitedMode'] = 'delay'
+    settings_state['ykt']['unlimitedDelayMin'] = 5
+    now_box[0] = base + 4020
+    ai_engine.poll_ykt_questions_once()          # 未到点，存 pending
+    before_n = len(ai_api.submitted)
+    now_box[0] = base + 4310                      # dt+300s 之后
+    ai_engine._run_due_questions(now_box[0])
+    check(any(x[0] == 'U1' for x in ai_api.submitted[before_n:]),
+          '不限时题 delay 模式到点提交')
+
+    # 不限时题 ai 模式：异常大 estMinutes 应被钳制到 120 分钟，且 expire_at=0 不被提前清理
+    _prev_ai = autosign.aihelper.explain_question
+
+    def _huge_est_ai(*a, **k):
+        return {'ok': True, 'suggested': 'A', 'explanation': '估时异常大', 'estMinutes': 9999}
+    autosign.aihelper.explain_question = _huge_est_ai
+    settings_state['ykt']['unlimitedMode'] = 'ai'
+    ai_api.questions_resp['Q1'] = [{
+        'problemId': 'U_AI', 'problemType': 1, 'typeName': '单选',
+        'body': '不限时 AI 估时题', 'options': [{'key': 'A', 'value': '甲'}],
+        'dt': base + 5000, 'limitSec': 0, 'extendSec': 0,
+        'unlimited': True, 'closed': False, 'answered': False,
+    }]
+    now_box[0] = base + 5010
+    ai_engine.poll_ykt_questions_once()
+    snap_u = ai_engine._q_pending.get('U_AI')
+    check(bool(snap_u) and snap_u['submit_at'] == base + 5000 + 120 * 60,
+          '不限时题 AI 估时上限应钳制在 120 分钟')
+    # 即使超过 submit_at + 60 秒（未答），expire_at == 0 的快照仍应保留而非被误清
+    ai_api.questions_resp['Q1'] = []
+    now_box[0] = base + 5000 + 120 * 60 + 120
+    ai_engine.poll_ykt_questions_once()
+    check('U_AI' in ai_engine._q_pending,
+          '不限时题 expire_at=0 快照不得被截止清理逻辑误删')
+    ai_engine._q_pending.pop('U_AI', None)
+    autosign.aihelper.explain_question = _prev_ai
+
+    settings_state['ykt']['unlimitedMode'] = 'notice'
+    settings_state['ykt'].pop('unlimitedDelayMin', None)
+    ai_api.questions_resp['Q1'] = []
+
     # 已收题 / 已作答才是真正的"历史题"：不处理
     ai_api.questions_resp['Q1'] = [
         {'problemId': 'DONE1', 'problemType': 1, 'typeName': '单选',

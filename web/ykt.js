@@ -848,6 +848,17 @@
           : q.problemType === 5 ? '主观题文字答案'
             : '点选上方选项或输入 A / B / C / D';
       var canPick = !!(p && p.options && p.options.length && (q.problemType === 1 || q.problemType === 2 || q.problemType === 4));
+      // 只有客观题（单选/多选/判断）才给提交入口；填空/主观只提供 AI 解析参考，
+      // 连输入框都不给，避免用户白输一版再发现交不上去。
+      var isObjective = (q.problemType === 1 || q.problemType === 2 || q.problemType === 4);
+      var submitHtml = isObjective
+        ? ('<div class="q-body">'
+           + '<input type="text" data-in="' + esc(q.problemId) + '" placeholder="' + esc(ph) + '"'
+           + ' value="' + esc(draftGet(q.problemId) || myResStr) + '">'
+           + '<button type="button" data-act="send" data-pid="' + esc(q.problemId) + '"'
+           + ' data-type="' + q.problemType + '">' + (isAnswered ? '重新提交' : '提交') + '</button>'
+           + '</div>')
+        : '<p class="q-note is-hint">此类题请在雨课堂官方客户端作答（这里只提供 AI 解析参考）</p>';
       var headHtml = '<div class="q-head">'
         + '<span class="q-badge">' + esc(q.typeName) + '</span>'
         + badge
@@ -856,15 +867,9 @@
         + '</div>';
       var bodyDetailHtml = pageHtml(slide)
         + stemHtml(p, q.problemId, canPick, q.problemType, pickedArr)
-        + '<div class="q-body">'
-        // 草稿优先：用户手打过但还没提交的内容，比服务端的 myResult 更新
-        + '<input type="text" data-in="' + esc(q.problemId) + '" placeholder="' + esc(ph) + '"'
-        + ' value="' + esc(draftGet(q.problemId) || myResStr) + '">'
-        + '<button type="button" data-act="send" data-pid="' + esc(q.problemId) + '"'
-        + ' data-type="' + q.problemType + '">' + (isAnswered ? '重新提交' : '提交') + '</button>'
-        + '</div>'
+        + submitHtml
         + '<p class="q-note" data-note="' + esc(q.problemId) + '">'
-        + (dead ? '已超时：仍可提交——只要老师还没结束作答，服务端就还能收（有缓冲期）' : '') + '</p>';
+        + (dead && isObjective ? '已超时：仍可提交——只要老师还没结束作答，服务端就还能收（有缓冲期）' : '') + '</p>';
 
       if (isAnswered) {
         var preview = (p && p.body) ? String(p.body).replace(/\s+/g, ' ').trim() : ('第 ' + (i + 1) + ' 题');
@@ -886,14 +891,9 @@
         + pageHtml(slide)
         + stemHtml(p, q.problemId, canPick, q.problemType, pickedArr)
         + aiBoxHtml(q.problemId, hasImg, '', q.typeName)
-        + '<div class="q-body">'
-        + '<input type="text" data-in="' + esc(q.problemId) + '" placeholder="' + esc(ph) + '"'
-        + ' value="' + esc(draftGet(q.problemId)) + '">'
-        + '<button type="button" data-act="send" data-pid="' + esc(q.problemId) + '"'
-        + ' data-type="' + q.problemType + '">提交</button>'
-        + '</div>'
+        + submitHtml
         + '<p class="q-note" data-note="' + esc(q.problemId) + '">'
-        + (dead ? '已超时：仍可提交——只要老师还没结束作答，服务端就还能收（有缓冲期）' : '') + '</p>'
+        + (dead && isObjective ? '已超时：仍可提交——只要老师还没结束作答，服务端就还能收（有缓冲期）' : '') + '</p>'
         + '</div>';
     }).join('');
 

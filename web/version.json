@@ -1,6 +1,6 @@
 {
-  "version": "2.3.3",
-  "code": 51,
-  "notes": "雨课堂随堂题全面修复：答题提交格式对齐官方（毫秒 dt、result 强制 JSON 数组、题型取自课件而非 timeline、Referer 补 /exercise）；已发布题目只增不删、按课次隔离、刷新不丢；答题草稿本地持久化；超时后缓冲期内继续提交；50026 语义修正为「题目已结束」。另含教务会话保活与界面细节优化",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.3.3"
+  "version": "2.3.4",
+  "code": 52,
+  "notes": "AI 随堂题升级：思考强度可选（低/中/高，默认高，必须搭配支持深度思考的模型）、不限时题支持「仅提醒 / 发题后 N 分钟 / AI 估算完成时间」三种策略、填空与主观题不再给提交入口（只提供解析参考）、AI 解析失败 3 次后冷却 10 分钟；界面统一：课程选择改为可搜索底部弹层，11 个原生下拉全部替换为统一样式",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.3.4"
 }

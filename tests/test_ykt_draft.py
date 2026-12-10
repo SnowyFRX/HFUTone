@@ -160,7 +160,7 @@ def main() -> int:
         ('draftGc', 'function draftGc()'),
         ('input 事件委托', "inp.dataset.in"),
         ('渲染回填-已作答', 'draftGet(q.problemId) || myResStr'),
-        ('渲染回填-待作答', "value=\"' + esc(draftGet(q.problemId))"),
+        ('渲染回填-提交框', "esc(draftGet(q.problemId) || myResStr)"),
         ('提交成功清除', 'if (ok) { draftDrop(pid); }'),
         ('启动 GC', 'draftGc();'),
     ]

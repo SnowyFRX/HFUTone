@@ -1318,6 +1318,16 @@ body.is-side-drag .side > .side-shell { transition: none; }
 
 .q-note.is-ok { color: var(--live); }
 .q-note.is-err { color: #b23c3c; }
+.q-note.is-hint {
+  margin-top: 8px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(204, 120, 92, 0.22);
+  background: rgba(204, 120, 92, 0.07);
+  color: var(--ink-soft);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
 /* ------------------------------------------------------------ 直播画面卡片
    PPT 流为什么不用 <video src="...m3u8">：QtWebEngine 5.15 是 Chromium 83，
    canPlayType('video/mp4; codecs="avc1..."') 返回空串，MSE 也不支持 avc1/aac，

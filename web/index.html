@@ -53,12 +53,12 @@
   window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
 })();
 </script>
-<link rel="stylesheet" href="app.css?v=2026.12.10.1709">
-<link rel="stylesheet" href="ykt.css?v=2026.12.10.1709">
-<link rel="stylesheet" href="jw.css?v=2026.12.10.1709">
-<link rel="stylesheet" href="motion.css?v=2026.12.10.1709">
-<link rel="stylesheet" href="mobile.css?v=2026.12.10.1709">
-<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.10.1709" id="flexGapFallback" disabled>
+<link rel="stylesheet" href="app.css?v=2026.12.10.2146">
+<link rel="stylesheet" href="ykt.css?v=2026.12.10.2146">
+<link rel="stylesheet" href="jw.css?v=2026.12.10.2146">
+<link rel="stylesheet" href="motion.css?v=2026.12.10.2146">
+<link rel="stylesheet" href="mobile.css?v=2026.12.10.2146">
+<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.10.2146" id="flexGapFallback" disabled>
 <script>
 /* flex 布局的 gap 从 Chromium 84 才支持；桌面端 QtWebEngine 5.15.2 内核是
    Chromium 83.0.4103.122（从 Qt5WebEngineCore.dll 实测），170 处 flex+gap
@@ -809,7 +809,7 @@
     <div id="cxLocPickWrap" hidden>
       <label class="cx-field">
         <span>已存地点</span>
-        <select id="cxLocPick"></select>
+        <select id="cxLocPick" class="no-enhance"></select>
       </label>
     </div>
 
@@ -918,7 +918,19 @@
         </label>
         <label class="set-row">
           <input type="checkbox" id="setYktAiAuto">
-          <span><b>雨课堂 AI 自动作答</b><em>限时客观题在时限尾声由 AI 作答并提交（短题提前、至少留 30 秒）；主观题只提醒</em></span>
+          <span><b>雨课堂 AI 自动作答</b><em>限时客观题在时限尾声由 AI 作答并提交（短题提前、至少留 30 秒）；填空/主观只给解析、不代交</em></span>
+        </label>
+        <label class="set-row set-row-stack" id="setYktUnlimitedModeRow" hidden>
+          <span><b>不限时长的题的自动提交</b><em>雨课堂没给单题时限的题怎么处理</em></span>
+          <select id="setYktUnlimitedMode">
+            <option value="notice">仅提醒，不自动提交</option>
+            <option value="delay">发题后 N 分钟提交</option>
+            <option value="ai">由 AI 估算完成时间后提交</option>
+          </select>
+        </label>
+        <label class="set-row set-row-stack" id="setYktUnlimitedDelayRow" hidden>
+          <span><b>等待分钟数</b><em>发题后等多久提交（1~180）</em></span>
+          <input type="number" id="setYktUnlimitedDelay" min="1" max="180" value="5">
         </label>
         <label class="set-row">
           <input type="checkbox" id="setCxAutoScan" checked>
@@ -959,9 +971,12 @@
         <div class="set-fold-body">
           <p class="set-hint" style="margin-top:4px">未单独设置的课程默认立即自动签；延迟签到会自动在截止前 25 秒兜底提交。</p>
           <div class="rule-editor">
-            <select id="setRuleCourse" aria-label="选择课程">
-              <option value="">加载课程列表中…</option>
-            </select>
+            <button type="button" class="rule-course-pick" id="setRuleCourseBtn"
+                    aria-haspopup="dialog" aria-controls="ruleCourseBackdrop">
+              <span id="setRuleCourseLabel">选择要定制策略的课程…</span>
+              <svg class="rule-course-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+            </button>
+            <input type="hidden" id="setRuleCourse" value="" data-name="">
             <div class="rule-editor-row">
               <select id="setRuleMode" aria-label="签到策略">
                 <option value="delay">延迟自动签</option>
@@ -1169,10 +1184,19 @@
           <div class="cx-field">
             <label for="setAiModel">模型名称</label>
             <div class="code-row">
-              <input type="text" id="setAiModel" placeholder="deepseek-chat" autocomplete="off">
+              <input type="text" id="setAiModel" placeholder="deepseek-reasoner" autocomplete="off">
               <button type="button" id="setAiFetchModels">拉取模型</button>
             </div>
             <select id="setAiModelPick" hidden aria-label="从拉取的模型列表中选择" style="margin-top:6px;"></select>
+          </div>
+          <div class="cx-field">
+            <label for="setAiEffort">思考强度</label>
+            <select id="setAiEffort">
+              <option value="low">低（快，但推理浅）</option>
+              <option value="medium">中</option>
+              <option value="high">高（默认，推荐）</option>
+            </select>
+            <p class="set-hint">必须搭配支持深度思考的模型（deepseek-reasoner / o3 / claude-sonnet-4 / gemini-2.5 等）。选了不支持的模型会拒绝保存。</p>
           </div>
           <div class="cx-field">
             <label for="setAiKey">API Key（仅存本机）</label>
@@ -1459,19 +1483,37 @@
   </button>
 </nav>
 
+<div class="backdrop" id="ruleCourseBackdrop" role="dialog" aria-modal="true" aria-labelledby="ruleCourseTitle">
+  <div class="sheet rule-picker-sheet">
+    <div class="rule-picker-head">
+      <h2 id="ruleCourseTitle">选择课程</h2>
+      <button type="button" class="rule-picker-close" id="ruleCourseClose" aria-label="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+      </button>
+    </div>
+    <div class="rule-picker-search-wrap">
+      <svg class="rule-picker-search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+      <input type="search" id="ruleCourseSearch" class="rule-picker-search"
+             placeholder="搜索课程名或授课教师…" autocomplete="off">
+    </div>
+    <div class="rule-picker-list" id="ruleCourseList" role="listbox" aria-label="课程列表"></div>
+  </div>
+</div>
+
 <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 
-<script src="timer-hub.js?v=2026.12.10.1709"></script>
-<script src="ascii-sharks.bundle.js?v=2026.12.10.1709"></script>
-<script src="app.js?v=2026.12.10.1709"></script>
-<script src="ykt.js?v=2026.12.10.1709"></script>
-<script src="cxgap.js?v=2026.12.10.1709"></script>
-<script src="gesture.js?v=2026.12.10.1709"></script>
-<script src="location.js?v=2026.12.10.1709"></script>
-<script src="cx.js?v=2026.12.10.1709"></script>
-<script src="im.js?v=2026.12.10.1709"></script>
-<script src="ppt.js?v=2026.12.10.1709"></script>
-<script src="ppt-guard.js?v=2026.12.10.1709"></script>
+<script src="timer-hub.js?v=2026.12.10.2146"></script>
+<script src="select-enhance.js?v=2026.12.10.2146"></script>
+<script src="ascii-sharks.bundle.js?v=2026.12.10.2146"></script>
+<script src="app.js?v=2026.12.10.2146"></script>
+<script src="ykt.js?v=2026.12.10.2146"></script>
+<script src="cxgap.js?v=2026.12.10.2146"></script>
+<script src="gesture.js?v=2026.12.10.2146"></script>
+<script src="location.js?v=2026.12.10.2146"></script>
+<script src="cx.js?v=2026.12.10.2146"></script>
+<script src="im.js?v=2026.12.10.2146"></script>
+<script src="ppt.js?v=2026.12.10.2146"></script>
+<script src="ppt-guard.js?v=2026.12.10.2146"></script>
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
@@ -1513,10 +1555,10 @@
   </div>
 </div>
 
-<script src="mobile.js?v=2026.12.10.1709"></script>
-<script src="update.js?v=2026.12.10.1709"></script>
-<script src="fun.js?v=2026.12.10.1709"></script>
-<script src="jw.js?v=2026.12.10.1709"></script>
-<script src="motion.js?v=2026.12.10.1709"></script>
+<script src="mobile.js?v=2026.12.10.2146"></script>
+<script src="update.js?v=2026.12.10.2146"></script>
+<script src="fun.js?v=2026.12.10.2146"></script>
+<script src="jw.js?v=2026.12.10.2146"></script>
+<script src="motion.js?v=2026.12.10.2146"></script>
 </body>
 </html>

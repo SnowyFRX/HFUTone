@@ -62,7 +62,7 @@ check(abs(cfg['cx']['location']['lng'] - 2.5) < 1e-6, '经度被抹掉了')
 
 print('--- 导出与导入迁移 ---')
 server.write_settings({
-    'ai': {'provider': 'openai', 'protocol': 'openai', 'baseUrl': 'https://api.openai.com/v1', 'model': 'gpt-4o-mini', 'apiKey': 'sk-secret-1'},
+    'ai': {'provider': 'openai', 'protocol': 'openai', 'baseUrl': 'https://api.openai.com/v1', 'model': 'o3-mini', 'apiKey': 'sk-secret-1'},
     'cx': {'mapKey': 'tx-map-secret', 'mapCity': '合肥'},
     'autoSign': {'webhookUrl': 'https://example.com/hook', 'pollIntervalSec': 120},
 })

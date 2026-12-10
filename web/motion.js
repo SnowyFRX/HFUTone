@@ -308,7 +308,10 @@
       '.android-btn-accent',
       '.android-btn-soft',
       '.live-zoom-pill-btn',
-      '.live-zoom-icon-btn'
+      '.live-zoom-icon-btn',
+      '.rule-course-pick',
+      '.rule-pick-row',
+      '.rule-picker-close'
     ].join(', ');
     document.addEventListener('pointerdown', function (e) {
       if (reducedMotion()) { return; }
@@ -631,7 +634,8 @@
       { id: 'autoSignEvents', card: '.autosign-row, .autosign-ev' },
       { id: 'yktLessons', card: '.ykt-row' },
       { id: 'cxSigns', card: '.ykt-row' },
-      { id: 'rows', card: '.row' }
+      { id: 'rows', card: '.row' },
+      { id: 'ruleCourseList', card: '.rule-pick-row' }
     ];
 
     BOX_SEL.forEach(function (item) {

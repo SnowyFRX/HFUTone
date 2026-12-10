@@ -14,14 +14,14 @@ import aihelper  # noqa: E402
 
 class AIHelperTest(unittest.TestCase):
     def test_extract_single_choice(self):
-        ans, reason = aihelper.extract_answer_and_reason(
+        ans, reason, _est = aihelper.extract_answer_and_reason(
             '推荐答案：C 事业型机会\n解析：为了国富民强而创业属于事业型机会。'
         )
         self.assertEqual(ans, 'C')
         self.assertIn('事业型机会', reason)
 
     def test_extract_multi_choice(self):
-        ans, reason = aihelper.extract_answer_and_reason(
+        ans, reason, _est = aihelper.extract_answer_and_reason(
             '推荐答案：A、B、D\n解析：三者均符合题意。'
         )
         self.assertEqual(ans, 'A,B,D')
@@ -247,10 +247,10 @@ class AIHelperTest(unittest.TestCase):
     def test_extract_loose_format(self):
         self.assertEqual(aihelper.extract_answer_and_reason('B')[0], 'B')
         self.assertEqual(aihelper.extract_answer_and_reason('答案：错误')[0], '错误')
-        ans, reason = aihelper.extract_answer_and_reason('答案：A、C\n其余解释文字')
+        ans, reason, _est = aihelper.extract_answer_and_reason('答案：A、C\n其余解释文字')
         self.assertEqual(ans, 'A,C')
         self.assertIn('其余解释', reason)
-        ans2, msg2 = aihelper.extract_answer_and_reason('抱歉我无法确定')
+        ans2, msg2, _est2 = aihelper.extract_answer_and_reason('抱歉我无法确定')
         self.assertEqual(ans2, '')
         self.assertIn('抱歉', msg2)
 
@@ -460,6 +460,82 @@ class AIHelperTest(unittest.TestCase):
         self.assertTrue(res['ok'])
         self.assertEqual(res['suggested'], 'B')
         self.assertEqual(res['model'], 'new-m')
+
+
+class ThinkingEffortTest(unittest.TestCase):
+    """思考强度必须真正写进请求体（用户要求拒绝无深度思考的快速模式）。"""
+
+    def _payload(self, proto, effort):
+        return aihelper._build_payload(
+            proto, model='x', system_prompt='', prompt_text='hi',
+            reasoning_effort=effort)
+
+    def test_openai_reasoning_effort(self):
+        self.assertEqual(self._payload('openai', 'high').get('reasoning_effort'), 'high')
+
+    def test_openai_responses_reasoning(self):
+        self.assertEqual(self._payload('openai-responses', 'medium')['reasoning']['effort'], 'medium')
+
+    def test_anthropic_thinking_budget(self):
+        p = self._payload('anthropic', 'high')
+        self.assertEqual(p['thinking']['type'], 'enabled')
+        self.assertEqual(p['thinking']['budget_tokens'], aihelper.EFFORT_BUDGET['high'])
+        self.assertGreater(p['max_tokens'], p['thinking']['budget_tokens'])
+        self.assertNotIn('temperature', p)
+
+    def test_gemini_thinking_budget(self):
+        p = self._payload('gemini', 'low')
+        self.assertEqual(p['generationConfig']['thinkingConfig']['thinkingBudget'],
+                         aihelper.EFFORT_BUDGET['low'])
+        self.assertGreater(p['generationConfig']['maxOutputTokens'],
+                           p['generationConfig']['thinkingConfig']['thinkingBudget'])
+
+    def test_openai_reasoning_model_uses_max_completion_tokens(self):
+        p = aihelper._build_payload(
+            'openai', model='o4-mini', system_prompt='', prompt_text='hi',
+            max_tokens=1024, temperature=0.2, reasoning_effort='high')
+        self.assertIn('max_completion_tokens', p)
+        self.assertNotIn('max_tokens', p)
+        self.assertNotIn('temperature', p)
+        self.assertGreater(p['max_completion_tokens'], aihelper.EFFORT_BUDGET['high'])
+
+    def test_openai_responses_budget_margin(self):
+        p = self._payload('openai-responses', 'high')
+        self.assertGreater(p['max_output_tokens'], aihelper.EFFORT_BUDGET['high'])
+
+    def test_gemini_extract_skips_thought_parts(self):
+        resp = {
+            'candidates': [{
+                'content': {
+                    'parts': [
+                        {'thought': True, 'text': '内部思考过程：排除 A 选 B'},
+                        {'text': '推荐答案：B\n解析：正式答案'},
+                    ]
+                }
+            }]
+        }
+        self.assertEqual(aihelper._extract_reply('gemini', resp), '推荐答案：B\n解析：正式答案')
+        delta = aihelper._delta_from_event('gemini', json.dumps(resp))
+        self.assertEqual(delta, '推荐答案：B\n解析：正式答案')
+
+    def test_all_presets_support_thinking(self):
+        for k, pr in aihelper.PRESETS.items():
+            if k == 'custom':
+                continue
+            self.assertTrue(
+                aihelper.model_supports_thinking(pr['model']),
+                f'预设 {k} 的模型 {pr["model"]} 必须支持深度思考',
+            )
+
+    def test_default_effort_is_high(self):
+        self.assertEqual(aihelper.normalize_effort(None), 'high')
+        self.assertEqual(aihelper.normalize_effort('bogus'), 'high')
+
+    def test_model_support_check(self):
+        self.assertTrue(aihelper.model_supports_thinking('deepseek-reasoner'))
+        self.assertTrue(aihelper.model_supports_thinking('o3-mini'))
+        self.assertFalse(aihelper.model_supports_thinking('deepseek-chat'))
+        self.assertFalse(aihelper.model_supports_thinking('gpt-4o-mini'))
 
 
 if __name__ == '__main__':

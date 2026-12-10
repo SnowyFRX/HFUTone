@@ -411,7 +411,9 @@ DEFAULT_SETTINGS = {
     # signMode 默认 app：实测（2026-11-23）App 登录拿到的凭据配 App 头，
     # on-lesson 直接 200，动态码考勤不再要求交码；而且同一套凭据连 web 头也能通。
     # 所以 App 身份就是主形态，"先扫码再 App 头对照"除了多一次失败请求没意义。
-    'ykt': {'signMode': 'app', 'autoSign': False, 'aiAutoAnswer': False},
+    'ykt': {'signMode': 'app', 'autoSign': False, 'aiAutoAnswer': False,
+            # 不限时题目的提交策略：notice=仅提醒 / delay=发题后 N 分钟 / ai=AI 估时
+            'unlimitedMode': 'notice', 'unlimitedDelayMin': 5},
     'cx': {'location': {'address': '', 'lat': 0.0, 'lng': 0.0},
             # 多地点：每条形如 {id, name, address, lat, lng}。location 是「当前默认」
             # 的镜像，保留它是为了旧版前端与 cxsign 只认一组坐标的读取路径不炸。
@@ -456,8 +458,10 @@ DEFAULT_SETTINGS = {
         'provider': 'deepseek',
         'protocol': 'openai',
         'baseUrl': 'https://api.deepseek.com/v1',
-        'model': 'deepseek-chat',
+        'model': 'deepseek-reasoner',
         'apiKey': '',
+        # 思考强度：low / medium / high；默认 high（拒绝无深度思考的快速模式）
+        'reasoningEffort': 'high',
     },
 }
 
@@ -759,6 +763,14 @@ def read_settings() -> dict:
                 blob['ykt']['autoSign'] = ykt['autoSign']
             if isinstance(ykt.get('aiAutoAnswer'), bool):
                 blob['ykt']['aiAutoAnswer'] = ykt['aiAutoAnswer']
+            um = str(ykt.get('unlimitedMode') or '').strip().lower()
+            if um in ('notice', 'delay', 'ai'):
+                blob['ykt']['unlimitedMode'] = um
+            if ykt.get('unlimitedDelayMin') is not None:
+                try:
+                    blob['ykt']['unlimitedDelayMin'] = max(1, min(180, int(ykt['unlimitedDelayMin'])))
+                except (TypeError, ValueError):
+                    pass
         auto_cfg = raw.get('autoSign')
         if isinstance(auto_cfg, dict):
             if auto_cfg.get('pollIntervalSec') is not None:
@@ -798,6 +810,8 @@ def read_settings() -> dict:
             for k, lim in (('baseUrl', 240), ('model', 120), ('apiKey', 240)):
                 if isinstance(ai_cfg.get(k), str):
                     blob['ai'][k] = ai_cfg[k].strip()[:lim]
+            if str(ai_cfg.get('reasoningEffort') or '').strip().lower() in aihelper.EFFORT_LEVELS:
+                blob['ai']['reasoningEffort'] = str(ai_cfg['reasoningEffort']).strip().lower()
         cx = raw.get('cx')
         if isinstance(cx, dict):
             loc = cx.get('location')
@@ -928,6 +942,14 @@ def write_settings(patch: dict) -> dict:
             cfg['ykt']['autoSign'] = ykt['autoSign']
         if isinstance(ykt.get('aiAutoAnswer'), bool):
             cfg['ykt']['aiAutoAnswer'] = ykt['aiAutoAnswer']
+        um = str(ykt.get('unlimitedMode') or '').strip().lower()
+        if um in ('notice', 'delay', 'ai'):
+            cfg['ykt']['unlimitedMode'] = um
+        if ykt.get('unlimitedDelayMin') is not None:
+            try:
+                cfg['ykt']['unlimitedDelayMin'] = max(1, min(180, int(ykt['unlimitedDelayMin'])))
+            except (TypeError, ValueError):
+                pass
     auto_cfg = patch.get('autoSign') or {}
     if isinstance(auto_cfg, dict):
         if auto_cfg.get('pollIntervalSec') is not None:
@@ -980,6 +1002,17 @@ def write_settings(patch: dict) -> dict:
                 if k == 'baseUrl' and val and not val.startswith(('http://', 'https://')):
                     continue
                 cfg['ai'][k] = val
+        effort = str(ai_cfg.get('reasoningEffort') or '').strip().lower()
+        if effort in aihelper.EFFORT_LEVELS:
+            cfg['ai']['reasoningEffort'] = effort
+        # 保存时校验：模型必须支持深度思考（用户要求「拒绝快速模式」）。
+        # 只在新配的模型非空且确实换了模型时校验，避免旧配置被误拦。
+        touched_model = ('model' in ai_cfg) or ('reasoningEffort' in ai_cfg)
+        new_model = str(cfg['ai'].get('model') or '').strip()
+        if touched_model and new_model and not aihelper.model_supports_thinking(new_model):
+            raise ValueError(
+                f'当前模型 {new_model} 不支持深度思考，请换用支持思考的模型'
+                f'（如 deepseek-reasoner / o3 / claude-sonnet-4 / gemini-2.5 等）')
     cx = patch.get('cx') or {}
     if isinstance(cx, dict):
         loc = cx.get('location')
@@ -1101,7 +1134,10 @@ def import_settings(payload: dict) -> tuple[bool, dict | str]:
         patch['cx'].pop('mapKey', None)
     if isinstance(patch.get('autoSign'), dict) and not str(patch['autoSign'].get('webhookUrl') or '').strip():
         patch['autoSign'].pop('webhookUrl', None)
-    return True, write_settings(patch)
+    try:
+        return True, write_settings(patch)
+    except ValueError as exc:
+        return False, str(exc)
 
 
 LIVE_WORDS = ('正在直播', '直播中', '直播', '进行中')
@@ -3584,7 +3620,11 @@ class Handler(BaseHTTPRequestHandler):
         body = self._body()
 
         if path == '/api/settings':
-            cfg = write_settings(body or {})
+            try:
+                cfg = write_settings(body or {})
+            except ValueError as exc:
+                self._json({'ok': False, 'error': str(exc)}, status=400)
+                return
             if isinstance(body, dict) and ('autoPlay' in body or 'streams' in body):
                 wake_autopilot()
             try:

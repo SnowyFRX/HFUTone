@@ -74,6 +74,11 @@ AI_ANSWER_RETRY = (5.0, 10.0, 20.0)
 # 2026-12-10 本地抓包一次 200 佐证）。以前 now >= due 就直接放弃，白白错过
 # 这段窗口；现在继续尝试到 due + 这个值为止，真收题后服务端回明确错误再停。
 AI_ANSWER_GRACE_SEC = 120.0
+# 预生成（AI 解析）失败退避：连续失败 3 次后冷却 10 分钟再试，
+# 避免断网 / Key 失效时每 120 秒重新排一次队、白烧请求。
+# 注意：只作用于「调用 AI」；提交失败仍走 5/10/20 秒三次后转人工。
+AI_PREPARE_FAIL_MAX = 3
+AI_PREPARE_COOLDOWN_SEC = 600.0
 # 教务 SESSION 真实探活间隔（秒）：cached_payload.loggedIn 只看本地时间窗会假在线
 JW_PROBE_SEC = 600.0
 # 课件里的题（未发布）先让 AI 解析好；每节课最多多久拉一次课件
@@ -254,6 +259,9 @@ class AutoSignEngine:
         self._q_answers: dict[str, dict] = {}
         self._q_prepare_q: deque[tuple[str, dict]] = deque()
         self._q_prepare_set: set[str] = set()
+        # pid -> {'count': 连续失败次数, 'next_at': 冷却到什么时候}
+        # AI 调用失败 3 次后冷却 10 分钟，避免断网/Key 失效时每 120 秒烧一次请求。
+        self._prepare_fail: dict[str, dict] = {}
         self._pres_at: dict[str, float] = {}
         self._pres_busy: set[str] = set()
 
@@ -1388,15 +1396,18 @@ class AutoSignEngine:
             for pid in list(self._q_answers):
                 if (now - float(self._q_answers[pid].get('at') or 0)) > TRACK_TTL_SEC:
                     self._q_answers.pop(pid, None)
-            # 快照过期（超过截止 60 秒）或已答的丢弃
+            # 快照过期（超过截止 60 秒）或已答的丢弃；expire_at == 0 表示不限时题，
+            # 不按截止时间清理（仍受 24h 跟踪 TTL 与课堂结束清理约束）。
             for pid in list(self._q_pending):
                 snap = self._q_pending[pid]
                 tr = self._q_track.get(pid) or {}
-                # 快照活到 expire_at（截止 + 缓冲期）为止；没记 expire_at 的
-                # 老快照退回「提交点 + 60 秒」，别把缓冲期内待重试的清早了。
-                _exp = (float(snap.get('expire_at') or 0)
-                        or float(snap.get('submit_at') or 0) + 60.0)
-                if tr.get('answered') or now > _exp:
+                raw_exp = snap.get('expire_at')
+                if raw_exp is None:
+                    _exp = float(snap.get('submit_at') or 0) + 60.0
+                else:
+                    _exp = float(raw_exp)
+                expired = (_exp > 0) and (now > _exp)
+                if tr.get('answered') or expired:
                     self._q_pending.pop(pid, None)
             self._next_q_fire = min(
                 (float(s.get('submit_at') or 0) for s in self._q_pending.values()),
@@ -1469,8 +1480,12 @@ class AutoSignEngine:
         dt = int(q.get('dt') or 0)
         limit = int(q.get('limitSec') or 0)
         ext = int(q.get('extendSec') or 0)
-        if q.get('unlimited') or dt <= 0 or limit <= 0:
+        if dt <= 0:
             return False
+        # 不限时（服务端没给单题时限）：交给独立策略，不再一律跳过
+        if q.get('unlimited') or limit <= 0:
+            return self._handle_unlimited_question(
+                ykt_state, q, row, cfg_ai, trigger, pid, name, type_name, ptype, now)
         window = limit + ext
         due = dt + window
         with self.lock:
@@ -1507,15 +1522,124 @@ class AutoSignEngine:
             if int(tr.get('attempts') or 0) >= AI_ANSWER_MAX_ATTEMPTS:
                 return False
 
+        return self._submit_answer(ykt_state, q, row, cfg_ai, trigger,
+                                   pid, name, ptype, tr)
+
+    def _est_minutes(self, pid: str, q: dict) -> float:
+        """取 AI 对「中等学生完成本题预计耗时」的估算（分钟）。0 = 没估过。"""
+        h = self._body_hash(q)
+        with self.lock:
+            c = self._q_answers.get(pid)
+            if c and c.get('hash') == h and c.get('est'):
+                return float(c['est'])
+        try:
+            shared = aicache.get(pid, h)
+            if shared:
+                return float(shared.get('estMinutes') or 0)
+        except Exception:                            # noqa: BLE001
+            pass
+        return 0.0
+
+    def _handle_unlimited_question(self, ykt_state, q: dict, row: dict,
+                                   cfg_ai: dict, trigger: str, pid: str,
+                                   name: str, type_name: str, ptype: int,
+                                   now: float) -> bool:
+        """不限时题目的提交策略（设置 ykt.unlimitedMode）：
+
+        - notice：只提醒一次，不提交（默认）
+        - delay ：发题后 ykt.unlimitedDelayMin 分钟提交
+        - ai    ：由 AI 估算「普通中等水平学生完成本题所需分钟数」，到点提交
+        """
+        cfg = self._cfg()
+        cfg_ykt = (cfg.get('ykt') or {})
+        mode = str(cfg_ykt.get('unlimitedMode') or 'notice').strip().lower()
+        if mode not in ('notice', 'delay', 'ai'):
+            mode = 'notice'
+        dt = int(q.get('dt') or 0)
+
+        with self.lock:
+            tr = self._q_track.setdefault(pid, {
+                'notified': False, 'answered': False, 'attempts': 0,
+                'next_try': 0.0, 'found_at': now})
+            tr['updated_at'] = now
+
+        if mode == 'notice':
+            with self.lock:
+                if tr.get('notified'):
+                    return False
+                tr['notified'] = True
+            self._record('ykt', 'notice', name,
+                         f'{type_name}不限时，请手动作答（AI 只提供解析）',
+                         trigger=trigger, notify=True, ref_id=pid)
+            return False
+
+        cached_answer = self._answer_from_cache(pid, q)
+        est = 0.0
+        if mode == 'delay':
+            try:
+                delay_min = int(cfg_ykt.get('unlimitedDelayMin') or 5)
+            except (TypeError, ValueError):
+                delay_min = 5
+            delay_min = max(1, delay_min)
+            target = dt + delay_min * 60
+        else:  # ai
+            if cached_answer:
+                est = self._est_minutes(pid, q)
+            else:
+                res = aihelper.explain_question(
+                    cfg_ai, type_name=type_name,
+                    body=str(q.get('body') or ''),
+                    options=q.get('options') or [],
+                    problem_id=pid)
+                if not res.get('ok'):
+                    return self._q_fail(pid, name, tr, f'AI 解析失败：{res.get("error")}', trigger)
+                answer = self._answer_key(ptype, str(res.get('suggested') or ''),
+                                          q.get('options') or [])
+                if not answer:
+                    return self._q_fail(pid, name, tr, 'AI 没给出可用答案', trigger)
+                est = float(res.get('estMinutes') or 0)
+                with self.lock:
+                    self._q_answers[pid] = {'answer': answer, 'hash': self._body_hash(q),
+                                            'at': now, 'est': est}
+                cached_answer = answer
+            if est <= 0:
+                est = 5.0            # AI 没给估时就按 5 分钟兜底
+            # 防止模型偶发输出异常大数字（如题号/年份）导致永远不提交
+            est = max(1.0, min(120.0, est))
+            target = dt + int(est * 60)
+
+        prep = AI_ANSWER_CACHE_PREP if cached_answer else AI_ANSWER_PREP_SEC
+        # 已经过了目标时间就立即提交；只有还没到点时才预留准备时间。
+        # 否则每到点都会被 now+prep 再推后，永远交不上。
+        submit_at = int(now) if target <= now else max(int(target), int(now + prep))
+        with self.lock:
+            tr2 = self._q_track.get(pid) or tr
+            if tr2.get('answered') or (tr2.get('next_try') and now < tr2['next_try']):
+                return False
+            if int(tr2.get('attempts') or 0) >= AI_ANSWER_MAX_ATTEMPTS:
+                return False
+        if now < submit_at:
+            with self.lock:
+                self._q_pending[pid] = {'q': dict(q), 'row': dict(row),
+                                        'submit_at': submit_at,
+                                        'expire_at': 0}   # 0 = 不限时，不按截止清理
+                if not self._next_q_fire or submit_at < self._next_q_fire:
+                    self._next_q_fire = submit_at
+            return False
+        # 到点：复用正常提交路径（答案已在缓存里）
+        return self._submit_answer(ykt_state, q, row, cfg_ai, trigger, pid, name, ptype, tr)
+
+    def _submit_answer(self, ykt_state, q: dict, row: dict, cfg_ai: dict,
+                       trigger: str, pid: str, name: str, ptype: int, tr: dict) -> bool:
+        """真正提交一道题（正常题与不限时题共用）。"""
+        cached_answer = self._answer_from_cache(pid, q)
         answer = cached_answer
         if not answer:
             res = aihelper.explain_question(
-                cfg_ai,
-                type_name=type_name,
+                cfg_ai, type_name=str(q.get('typeName') or ''),
                 body=str(q.get('body') or ''),
                 options=q.get('options') or [],
-                problem_id=pid,
-            )
+                problem_id=pid)
             if not res.get('ok'):
                 return self._q_fail(pid, name, tr, f'AI 解析失败：{res.get("error")}', trigger)
             answer = self._answer_key(ptype, str(res.get('suggested') or ''),
@@ -1523,20 +1647,17 @@ class AutoSignEngine:
             if not answer:
                 return self._q_fail(pid, name, tr, 'AI 没给出可用答案', trigger)
             with self.lock:
-                self._q_answers[pid] = {'answer': answer,
-                                        'hash': self._body_hash(q),
-                                        'at': now}
-
+                self._q_answers[pid] = {'answer': answer, 'hash': self._body_hash(q),
+                                        'at': self._clock(),
+                                        'est': float(res.get('estMinutes') or 0)}
         try:
             bearer = ykt_state.ykt.creds_for(str(row.get('lessonId') or '')).bearer
         except Exception:                            # noqa: BLE001
             bearer = ''
-        # dt 必须是**提交时刻的毫秒时间戳**（2026-12-10 HAR 实测确认）。
-        # 不能传 q['dt']（那是题目的发布时刻，且单位可能是秒）。
         out = ykt_state.ykt.submit_auto(
             pid, ptype, yktapi.normalize_result(ptype, answer),
-            yktapi.now_dt_ms(),
-            bearer=bearer, lesson_id=str(row.get('lessonId') or ''))
+            yktapi.now_dt_ms(), bearer=bearer,
+            lesson_id=str(row.get('lessonId') or ''))
         if out.get('ok'):
             with self.lock:
                 tr['answered'] = True
@@ -1620,22 +1741,27 @@ class AutoSignEngine:
         if not (prob.get('body') or prob.get('options')):
             return
         h = self._body_hash(prob)
+        now = self._clock()
         with self.lock:
             cached = self._q_answers.get(pid)
             if cached and cached.get('hash') == h:
                 return
+            fail = self._prepare_fail.get(pid)
+            if fail and float(fail.get('next_at') or 0) > now:
+                return          # 冷却中，跳过
             if pid in self._q_prepare_set:
                 return
             self._q_prepare_set.add(pid)
             self._q_prepare_q.append((pid, dict(prob)))
 
-    def _prepare_one(self, pid: str, prob: dict) -> None:
+    def _prepare_one(self, pid: str, prob: dict) -> bool:
+        """预生成一道题的答案。返回 True=成功（含跳过），False=AI 调用失败。"""
         cfg = self._cfg()
         if not self._ykt_ai_enabled(cfg):
-            return
+            return True
         ptype = int(prob.get('problemType') or 1)
         if ptype not in AI_ANSWER_TYPES:
-            return
+            return True
         res = aihelper.explain_question(
             dict(cfg.get('ai') or {}),
             type_name=str(prob.get('typeName') or ''),
@@ -1644,15 +1770,16 @@ class AutoSignEngine:
             problem_id=pid,
         )
         if not res.get('ok'):
-            return
+            return False
         answer = self._answer_key(ptype, str(res.get('suggested') or ''),
                                   prob.get('options') or [])
         if not answer:
-            return
+            return False
         with self.lock:
             self._q_answers[pid] = {'answer': answer,
                                     'hash': self._body_hash(prob),
-                                    'at': self._clock()}
+                                    'at': self._clock(),
+                                    'est': float(res.get('estMinutes') or 0)}
             if len(self._q_answers) > AI_ANSWER_CACHE_MAX:
                 oldest = sorted(self._q_answers,
                                 key=lambda k: float(self._q_answers[k].get('at') or 0))
@@ -1666,13 +1793,25 @@ class AutoSignEngine:
             except IndexError:
                 self._stop.wait(2.0)
                 continue
+            ok = True
             try:
-                self._prepare_one(pid, prob)
+                ok = self._prepare_one(pid, prob)
             except Exception as exc:                 # noqa: BLE001
-                core.log(f'[AI 作答] 预生成失败 {pid}: {exc}')
+                ok = False
+                core.log(f'[AI 作答] 预生成异常 {pid}: {exc}')
             finally:
                 with self.lock:
                     self._q_prepare_set.discard(pid)
+            with self.lock:
+                if ok:
+                    self._prepare_fail.pop(pid, None)          # 成功清零
+                else:
+                    f = self._prepare_fail.setdefault(pid, {'count': 0, 'next_at': 0.0})
+                    f['count'] = int(f.get('count') or 0) + 1
+                    if f['count'] >= AI_PREPARE_FAIL_MAX:
+                        f['next_at'] = self._clock() + AI_PREPARE_COOLDOWN_SEC
+                        core.log(f'[AI 作答] {pid} 连续失败 {f["count"]} 次，'
+                                 f'冷却 {int(AI_PREPARE_COOLDOWN_SEC/60)} 分钟')
 
     def _prepare_from_presentation(self, ykt_state, lesson_id: str) -> None:
         lid = str(lesson_id or '')

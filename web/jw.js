@@ -1391,6 +1391,7 @@
     }
     // 优先点击各弹层自身的关闭/取消按钮，确保定时器、摄像头流与安卓 mode-* 状态被干净回收
     var overlays = [
+      ['ruleCourseBackdrop', 'ruleCourseClose'],
       ['cxFaceZoomBackdrop', 'cxFaceZoomClose'],
       ['cxCapBackdrop', 'cxCapCancel'],
       ['cxGestureBackdrop', ''],
