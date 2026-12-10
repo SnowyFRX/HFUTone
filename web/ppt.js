@@ -37,6 +37,43 @@
 
   var cxLocations = [];
 
+  /* 全站统一的确认弹层，替代 window.confirm（原生弹窗和暖纸风格不搭）。 */
+  function confirmSheet(title, message) {
+    return new Promise(function (resolve) {
+      var bd = $('hfutConfirmBackdrop');
+      if (!bd) {
+        bd = document.createElement('div');
+        bd.className = 'backdrop';
+        bd.id = 'hfutConfirmBackdrop';
+        bd.setAttribute('role', 'dialog');
+        bd.setAttribute('aria-modal', 'true');
+        bd.innerHTML = '<div class="sheet confirm-sheet">'
+          + '<h2 class="confirm-title"></h2>'
+          + '<p class="confirm-text"></p>'
+          + '<div class="confirm-actions">'
+          + '<button type="button" class="confirm-cancel">取消</button>'
+          + '<button type="button" class="primary confirm-ok">确定</button>'
+          + '</div></div>';
+        document.body.appendChild(bd);
+      }
+      bd.querySelector('.confirm-title').textContent = title || '确认';
+      bd.querySelector('.confirm-text').textContent = message || '';
+      var okBtn = bd.querySelector('.confirm-ok');
+      var cancelBtn = bd.querySelector('.confirm-cancel');
+      function close(ok) {
+        bd.classList.remove('open');
+        bd.onclick = null;
+        okBtn.onclick = null;
+        cancelBtn.onclick = null;
+        resolve(ok);
+      }
+      okBtn.onclick = function () { close(true); };
+      cancelBtn.onclick = function () { close(false); };
+      bd.onclick = function (e) { if (e.target === bd) { close(false); } };
+      bd.classList.add('open');
+    });
+  }
+
   /* 「不限时题」子选项：随「AI 自动作答」总开关展开；仅选「发题后 N 分钟」时显示分钟数 */
   function syncUnlimitedRow() {
     var aiOn = !!($('setYktAiAuto') && $('setYktAiAuto').checked);
@@ -261,8 +298,9 @@
           var errMsg = (d && d.error) || 'AI 配置未能保存';
           // 模型不在「已知支持思考」的白名单里：后端返回 needConfirm，
           // 弹一次确认，用户认可后带 forceThinking 重发。
-          if (d && d.needConfirm && window.confirm) {
-            if (window.confirm(errMsg + '\n\n仍要保存吗？')) {
+          if (d && d.needConfirm) {
+            confirmSheet('模型不在已知支持列表', errMsg + '\n\n仍要保存吗？').then(function (ok) {
+              if (!ok) { return; }
               patch.forceThinking = true;
               saveSettings(patch, 'AI 配置已保存').then(function (d2) {
                 if (st && d2 && d2.ok) {
@@ -270,8 +308,8 @@
                   st.textContent = '✓ AI 配置已保存（已跳过模型校验）';
                 }
               });
-              return;
-            }
+            });
+            return;
           }
           if (st) { st.className = 'set-hint is-err'; st.textContent = '× ' + errMsg; }
         });
