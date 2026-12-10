@@ -256,10 +256,24 @@
         saveSettings(patch, 'AI 配置已保存').then(function (d) {
           if (d && d.ok) {
             if (st) { st.className = 'set-hint is-ok'; st.textContent = '✓ AI 配置已保存'; }
-          } else {
-            var errMsg = (d && d.error) || 'AI 配置未能保存';
-            if (st) { st.className = 'set-hint is-err'; st.textContent = '× ' + errMsg; }
+            return;
           }
+          var errMsg = (d && d.error) || 'AI 配置未能保存';
+          // 模型不在「已知支持思考」的白名单里：后端返回 needConfirm，
+          // 弹一次确认，用户认可后带 forceThinking 重发。
+          if (d && d.needConfirm && window.confirm) {
+            if (window.confirm(errMsg + '\n\n仍要保存吗？')) {
+              patch.forceThinking = true;
+              saveSettings(patch, 'AI 配置已保存').then(function (d2) {
+                if (st && d2 && d2.ok) {
+                  st.className = 'set-hint is-ok';
+                  st.textContent = '✓ AI 配置已保存（已跳过模型校验）';
+                }
+              });
+              return;
+            }
+          }
+          if (st) { st.className = 'set-hint is-err'; st.textContent = '× ' + errMsg; }
         });
       });
     }

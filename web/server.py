@@ -916,7 +916,7 @@ def im_session() -> dict:
             'groups': [{'groupId': g.get('groupId'), 'name': g.get('name')} for g in groups]}
 
 
-def write_settings(patch: dict) -> dict:
+def write_settings(patch: dict, force_ai: bool = False) -> dict:
     cfg = read_settings()
     if isinstance(patch.get('autoPlay'), bool):
         cfg['autoPlay'] = patch['autoPlay']
@@ -1009,7 +1009,8 @@ def write_settings(patch: dict) -> dict:
         # 只在新配的模型非空且确实换了模型时校验，避免旧配置被误拦。
         touched_model = ('model' in ai_cfg) or ('reasoningEffort' in ai_cfg)
         new_model = str(cfg['ai'].get('model') or '').strip()
-        if touched_model and new_model and not aihelper.model_supports_thinking(new_model):
+        if (touched_model and new_model and not force_ai
+                and not aihelper.model_supports_thinking(new_model)):
             raise ValueError(
                 f'当前模型 {new_model} 不支持深度思考，请换用支持思考的模型'
                 f'（如 deepseek-reasoner / o3 / claude-sonnet-4 / gemini-2.5 等）')
@@ -3620,10 +3621,12 @@ class Handler(BaseHTTPRequestHandler):
         body = self._body()
 
         if path == '/api/settings':
+            force_ai = bool((body or {}).get('forceThinking'))
             try:
-                cfg = write_settings(body or {})
+                cfg = write_settings(body or {}, force_ai=force_ai)
             except ValueError as exc:
-                self._json({'ok': False, 'error': str(exc)}, status=400)
+                # needConfirm：前端弹一次确认，用户认可后带 forceThinking=true 重发
+                self._json({'ok': False, 'error': str(exc), 'needConfirm': True}, code=400)
                 return
             if isinstance(body, dict) and ('autoPlay' in body or 'streams' in body):
                 wake_autopilot()
