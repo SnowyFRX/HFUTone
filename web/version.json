@@ -1,6 +1,6 @@
 {
-  "version": "2.3.5",
-  "code": 53,
-  "notes": "修复 AI 配置无法保存：第三方中转的模型名（如 Share/DeepSeek V4.1 Flash）不在内置白名单里会被误拦，现在改为弹一次确认、确认后强制保存；同时修复后端错误信息未透传（只显示默认提示）的问题",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.3.5"
+  "version": "2.3.6",
+  "code": 54,
+  "notes": "学习通风控加固：封禁熔断（识别 API_ACCESS_BLOCKED 后到解除时间前零请求，状态独立存 cx-block.json 不再读改写整份配置）；取消全部自动轮询，签到改由 IM 实时推送驱动，断线只重连+拉最近活跃 10 个群的漫游；登录后 60 秒不自动扫、手动刷新 10 秒节流、并发 3 线程；失败后只重扫失败的那一门课。另修：删除危害账号的自动刷新开关、刷新按钮一直走缓存、确认框并发悬挂、更新弹窗打断刷脸/验证码流程并让摄像头不释放、IM 未登录时每 5 分钟误报。",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.3.6"
 }

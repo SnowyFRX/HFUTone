@@ -263,3 +263,20 @@ test('jw.js 教务探活状态分支正确处理断连红标与刚刚探活且�
   assert.doesNotMatch(jwSrc, /\?\./);
 });
 
+test('cx.js 封禁状态：状态轮询同步 blockedUntil、自动扫描静默、applySignedEvents 只标已签', () => {
+  const src = fs.readFileSync(path.join(WEB, 'cx.js'), 'utf8');
+  // apply() 必须读 /api/cx/state 里的 blockedUntil，横幅才不依赖一次扫描
+  const applyBody = src.slice(src.indexOf('function apply(d)'), src.indexOf('function refresh()'));
+  assert.match(applyBody, /blockedUntil/, 'apply() 应同步封禁状态');
+  // 封禁时只有手动刷新（useCache === false）才弹 toast
+  assert.match(src, /if \(useCache === false\) \{ toast\(S\.blockedText/);
+  // 横幅文案不再带误导性的换账号建议
+  assert.doesNotMatch(src, /换账号登录/);
+  // 已移除的自动刷新残留
+  assert.doesNotMatch(src, /startAutoScan|pauseAuto|resumeAuto/);
+  assert.ok(typeof src === 'string' && src.includes('applySignedEvents'));
+  // 只处理 signed / already，且按 platform === 'cx' 过滤
+  const fn = src.slice(src.indexOf('function applySignedEvents'), src.indexOf('window.HFUTCx = {'));
+  assert.match(fn, /platform \|\| ''\) !== 'cx'/);
+  assert.match(fn, /st !== 'signed' && st !== 'already'/);
+});

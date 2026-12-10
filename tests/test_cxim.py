@@ -232,9 +232,12 @@ eng = autosign.AutoSignEngine(
     get_ykt=lambda: None,
     im_status_fn=lambda: {'connected': im_online[0]},
 )
-check(eng.status_payload()['effectiveCxPollSec'] == 45, 'IM 离线时兜底间隔自动收紧为 45s')
+# 2026-12-10 调整：签到都从群走 IM 推送，轮询只做兜底，不再「掉线就疯扫」
+check(eng.status_payload()['effectiveCxPollSec'] == 180,
+      'IM 离线时兜底间隔为 3 分钟（不再是 45s）')
 im_online[0] = True
-check(eng.status_payload()['effectiveCxPollSec'] == 180, 'IM 在线时兜底间隔恢复为配置的 180s')
+check(eng.status_payload()['effectiveCxPollSec'] == 600,
+      'IM 在线时间隔放宽到 10 分钟（签到走实时推送）')
 
 print('--- 6. FIFO 去重窗口超过上限只淘汰最老记录 ---')
 cli_dedup = cxim.BackendIMClient(get_cx_state=lambda: None, on_activities=lambda a, r: None)

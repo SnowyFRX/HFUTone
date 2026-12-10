@@ -298,7 +298,36 @@ class CxSigner:
 
     # -- 扫描 --------------------------------------------------------------
 
-    def _scan_batch(self, courses: list[dict]):
+    def rescan_course(self, course: dict) -> list[dict]:
+        """只扫一门课，返回当前活动的 described 列表（签到失败后用，1~2 个请求）。
+
+        与 scan() 的区别：不遍历课程列表、不扫未激活课，只问这一门课有没有变化。
+        老师重新发起活动、换了 enc 时，重扫能拿到最新状态，比死磕旧 item 有用。
+        """
+        cid = str((course or {}).get('courseId') or '')
+        cls = str((course or {}).get('classId') or '')
+        if not (cid and cls):
+            return []
+        try:
+            acts = self.api.activities(cid, cls, str((course or {}).get('cpi') or '')) or []
+        except Exception as exc:                     # noqa: BLE001
+            core.log(f'[学习通] 失败重扫课程异常 {course.get("name")}: {exc}')
+            return []
+        out: list[dict] = []
+        for a in acts:
+            if not isinstance(a, dict):
+                continue
+            try:
+                out.append(self._describe(course, a))
+            except Exception:                        # noqa: BLE001
+                continue
+        return out
+
+    # 并发数：10 → 3。请求总数不变，但摊开时间，不在几秒内打出几百个请求
+    # （2026-12-10 被封 24 小时：清数据重登后 3 秒内 10 线程扫全部课程）。
+    SCAN_WORKERS = 3
+
+    def _scan_batch(self, courses: list[dict], workers: int | None = None):
         """并发扫一批课程的活动。返回 (signs, ok_course_ids, ok_course_names)。"""
         def _one(course: dict):
             try:
@@ -311,7 +340,8 @@ class CxSigner:
 
         try:
             from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=10) as pool:
+            n = int(workers or self.SCAN_WORKERS or 3)
+            with ThreadPoolExecutor(max_workers=max(1, n)) as pool:
                 results = list(pool.map(_one, courses))
         except ImportError:                                # 极老环境兜底
             results = [_one(c) for c in courses]

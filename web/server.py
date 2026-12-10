@@ -437,7 +437,6 @@ DEFAULT_SETTINGS = {
             'scanInactive': True,
             'extraCourses': [],
             # 自动刷新签到信息：程序开着时定时扫一遍（两端都支持）
-            'autoScan': True,
             # 自动提交签到：由后端守护线程执行（桌面 + 安卓两端均支持，默认关）
             'autoSign': False,
             # 二维码签到自动从教室 PPT 直播截帧识码（仅校园网下生效）
@@ -826,8 +825,6 @@ def read_settings() -> dict:
                 blob['cx']['extraCourses'] = _clean_extra_courses(ec)
             # 这两个开关必须也读回来，否则保存进去的 false 在下次读取时
             # 被忽略、退回默认的 true —— 表现就是「取消勾选后又被自动勾上」。
-            if isinstance(cx.get('autoScan'), bool):
-                blob['cx']['autoScan'] = cx['autoScan']
             if isinstance(cx.get('autoSign'), bool):
                 blob['cx']['autoSign'] = cx['autoSign']
             if isinstance(cx.get('autoLiveQr'), bool):
@@ -1031,8 +1028,6 @@ def write_settings(patch: dict, force_ai: bool = False) -> dict:
         ec = cx.get('extraCourses')
         if isinstance(ec, list):
             cfg['cx']['extraCourses'] = _clean_extra_courses(ec)
-        if isinstance(cx.get('autoScan'), bool):
-            cfg['cx']['autoScan'] = cx['autoScan']
         if isinstance(cx.get('autoSign'), bool):
             cfg['cx']['autoSign'] = cx['autoSign']
         if isinstance(cx.get('autoLiveQr'), bool):
@@ -1957,6 +1952,14 @@ def _probe_network() -> bool:
 def _cx_im_should_connect() -> tuple[bool, str]:
     """根据网络、深夜休眠、前后台与自动签到开关决定是否维持环信长连接。"""
     global _LAST_NET_PROBE
+    # 学习通账号被风控限制期间连 IM 也是白撞墙，直接停到解除时间
+    try:
+        until = cxapi.blocked_until()
+    except Exception:                                # noqa: BLE001
+        until = 0.0
+    if until:
+        return False, ('学习通账号受限，' +
+                       time.strftime('%m-%d %H:%M', time.localtime(until)) + ' 解除')
     if not _POWER_STATE.get('online', True):
         # 安卓 WebView 切网时 online 事件可能不触发，前端会一直报 offline。
         # 每 30 秒自己探一次外网，通了就恢复，不把长连接永久卡在 paused。
@@ -2281,7 +2284,17 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == '/api/cx/state':
-            self._json(CX.payload())
+            out = CX.payload()
+            # 账号被封期间前端要显示横幅并置灰按钮
+            try:
+                until = cxapi.blocked_until()
+            except Exception:                        # noqa: BLE001
+                until = 0.0
+            out['blockedUntil'] = int(until * 1000) if until else 0
+            out['blockedText'] = (
+                '学习通账号受限，' + time.strftime('%m-%d %H:%M', time.localtime(until)) + ' 解除'
+                if until else '')
+            self._json(out)
             return
 
         if path == '/api/cx/qr':
@@ -2562,8 +2575,18 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == '/api/cx/scan':
-            self._json(CX.scan(force=bool(body.get('force', True)),
-                               fast=bool(body.get('fast', False))))
+            out = CX.scan(force=bool(body.get('force', True)),
+                          fast=bool(body.get('fast', False)))
+            try:
+                until = cxapi.blocked_until()
+            except Exception:                        # noqa: BLE001
+                until = 0.0
+            out['blockedUntil'] = int(until * 1000) if until else 0
+            if until:
+                out['blockedText'] = ('学习通账号受限，'
+                                      + time.strftime('%m-%d %H:%M', time.localtime(until))
+                                      + ' 解除')
+            self._json(out)
             return
 
         if path == '/api/cx/sign':

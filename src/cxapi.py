@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -198,6 +199,112 @@ def parse_all_cookies(raw_headers: str) -> dict[str, str]:
     return jar
 
 
+# --------------------------------------------------------------- 封禁熔断
+# 学习通风控会回 {"code":"API_ACCESS_BLOCKED","errorMsg":"您已被限制访问，解除时间 ..."}。
+# 命中后到解除时间前**一个请求都不发**：否则每 45 秒撞一次墙，24 小时能撞上千次，
+# 既没用又可能延长封禁（2026-12-10 实测被封 24 小时）。
+_BLOCK_UNTIL = 0.0
+_BLOCK_LOADED = False
+_BLOCK_LOCK = threading.RLock()
+_BLOCK_RE = re.compile(r'解除时间\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})')
+_BLOCK_CODE = 'API_ACCESS_BLOCKED'
+
+
+def _parse_block_until(body: str) -> float:
+    """从「您已被限制访问，解除时间 YYYY-MM-DD HH:MM:SS」里取解除时间戳。"""
+    m = _BLOCK_RE.search(body or '')
+    if not m:
+        return 0.0
+    try:
+        from datetime import datetime as _dt
+        return _dt.strptime(m.group(1), '%Y-%m-%d %H:%M:%S').timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _block_file() -> Path:
+    """封禁状态单独存一个小文件，不再读改写整个 cx.json。
+
+    cx.json 里还有 cookie / uniqueId / joinTimes，并发刷新 cookie 时
+    「读整份 → 改一个字段 → 写回」会被旧快照覆盖，把刚刷新好的 cookie 冲掉。
+    """
+    return core.CONFIG_FILE.parent / 'cx-block.json'
+
+
+def _block_file() -> Path:
+    """封禁状态单独存一个小文件：不与登录态（cookie）共用读改写，
+    避免并发刷新 cookie 时被旧快照互相覆盖；登出清会话也不会误删它。"""
+    return _config_file().with_name('cx-block.json')
+
+
+def _load_block() -> float:
+    try:
+        obj = json.loads(_block_file().read_text('utf-8'))
+        v = float((obj or {}).get('blockedUntil') or 0)
+        return v if v > time.time() else 0.0
+    except Exception:                                # noqa: BLE001
+        return 0.0
+
+
+def _save_block(until: float) -> None:
+    """整文件原子替换，只含 blockedUntil 一个字段。"""
+    try:
+        p = _block_file()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps({'blockedUntil': float(until)}), 'utf-8')
+        tmp.replace(p)
+    except Exception:                                # noqa: BLE001
+        pass
+
+
+def note_block(body: str) -> float:
+    """检测封禁响应并记录解除时间。返回解除时间戳（0=未封禁）。"""
+    global _BLOCK_UNTIL, _BLOCK_LOADED
+    if _BLOCK_CODE not in (body or ''):
+        return 0.0
+    until = _parse_block_until(body)
+    if until <= 0:
+        return 0.0
+    with _BLOCK_LOCK:
+        _BLOCK_UNTIL = max(_BLOCK_UNTIL, until)
+        _BLOCK_LOADED = True
+        _save_block(_BLOCK_UNTIL)
+    core.log('[学习通] 账号被限制访问，解除时间 '
+             + time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(until)))
+    return until
+
+
+def blocked_until() -> float:
+    """当前是否封禁中：返回解除时间戳；0 = 未封禁或已过期。"""
+    global _BLOCK_UNTIL, _BLOCK_LOADED
+    with _BLOCK_LOCK:
+        if not _BLOCK_LOADED:
+            _BLOCK_UNTIL = _load_block()
+            _BLOCK_LOADED = True
+        if _BLOCK_UNTIL and time.time() < _BLOCK_UNTIL:
+            return _BLOCK_UNTIL
+        return 0.0
+
+
+def clear_block() -> None:
+    """登录/登出时清空：旧账号的封禁状态不能拦新账号。"""
+    global _BLOCK_UNTIL, _BLOCK_LOADED
+    with _BLOCK_LOCK:
+        _BLOCK_UNTIL = 0.0
+        _BLOCK_LOADED = True
+        _save_block(0.0)
+
+
+def _blocked_resp(until: float) -> core.Resp:
+    """封禁期内的合成响应：形状与真实封禁一致，调用方无需特判。"""
+    msg = '您已被限制访问，解除时间 ' + time.strftime(
+        '%Y-%m-%d %H:%M:%S', time.localtime(until))
+    return core.Resp(200, json.dumps({'result': 0, 'code': _BLOCK_CODE,
+                                      'errorMsg': msg}, ensure_ascii=False),
+                     '', 0, 0)
+
+
 class Cx:
     """一个学习通账号的会话。
 
@@ -242,15 +349,27 @@ class Cx:
     def ready(self) -> bool:
         return bool(self.cookie and self.uid)
 
-    def _get(self, url: str, params: dict | None = None, **kw) -> core.Resp:
+    def _get(self, url: str, params: dict | None = None, *,
+             bypass_block: bool = False, **kw) -> core.Resp:
+        until = blocked_until()
+        if until and not bypass_block:
+            return _blocked_resp(until)          # 封禁期一个请求都不发
         if params:
             url = url + ('&' if '?' in url else '?') + urllib.parse.urlencode(params)
-        return core.request('GET', url, cookie=self.cookie,
-                            extra_headers=self.headers, tag='cx', **kw)
+        r = core.request('GET', url, cookie=self.cookie,
+                         extra_headers=self.headers, tag='cx', **kw)
+        note_block(r.body)
+        return r
 
-    def _post(self, url: str, form: dict | None = None, **kw) -> core.Resp:
-        return core.request('POST', url, cookie=self.cookie, form=form or {},
-                            extra_headers=self.headers, tag='cx', **kw)
+    def _post(self, url: str, form: dict | None = None, *,
+              bypass_block: bool = False, **kw) -> core.Resp:
+        until = blocked_until()
+        if until and not bypass_block:
+            return _blocked_resp(until)          # 封禁期一个请求都不发
+        r = core.request('POST', url, cookie=self.cookie, form=form or {},
+                         extra_headers=self.headers, tag='cx', **kw)
+        note_block(r.body)
+        return r
 
     def _json(self, r: core.Resp) -> dict:
         try:
@@ -276,7 +395,12 @@ class Cx:
     # -- 登录 --------------------------------------------------------------
 
     def login_by_password(self, phone: str, password: str) -> tuple[bool, str]:
-        """账号密码登录。学习通 web 登录把账号密码都 AES-CBC 加密后提交。"""
+        """账号密码登录。学习通 web 登录把账号密码都 AES-CBC 加密后提交。
+
+        请求本身豁免熔断（fanyalogin 走 core.request 直连，不经过 _post），
+        所以**不预先清空封禁**：还被封就让服务端响应重新记上，
+        登录成功时才 clear_block。
+        """
         form = {
             'fid': '-1',
             'uname': cc.aes_cbc_encrypt(phone, KEY_WEB_LOGIN),
@@ -292,13 +416,24 @@ class Cx:
         d = self._json(r)
         # {"status":true,"msg2":"验证通过","mes":"...","url":"..."}
         if d.get('status') is True or str(d.get('result')) == '1':
+            clear_block()          # 新登录：清掉旧账号留下的封禁状态
             ok, msg = self.refresh_user()
             return (ok, msg if ok else '登录成功但取用户信息失败')
+        # 服务端若在登录响应里直接说「已限制访问」，把解除时间原样透出来，
+        # 否则用户只看到「登录失败」，不知道还要等 24 小时。
+        blocked_msg = str(d.get('errorMsg') or '')
+        if 'API_ACCESS_BLOCKED' in (r.body or '') or '限制访问' in blocked_msg:
+            note_block(r.body)
+            return False, blocked_msg or '账号被限制访问，请稍后再试'
         return False, str(d.get('msg2') or d.get('mes') or d.get('msg') or '登录失败')
 
     def login_qr_new(self) -> dict:
-        """取二维码登录用的 uuid/enc。前端自己把 uuid 画成二维码。"""
-        r = self._post(PASSPORT + '/refreshQRCode', {}, with_headers=True)
+        """取二维码登录用的 uuid/enc。前端自己把 uuid 画成二维码。
+
+        同 login_by_password：请求豁免熔断，但不预先清状态。
+        """
+        r = self._post(PASSPORT + '/refreshQRCode', {}, with_headers=True,
+                       bypass_block=True)
         self._absorb_cookies(r)
         d = self._json(r)
         return {'uuid': str(d.get('uuid') or ''), 'enc': str(d.get('enc') or '')}
@@ -308,22 +443,30 @@ class Cx:
 
         getauthstatus 的返回在不同版本里字段名变过，这里按语义兜住：
         status/type 为真且带 url 就是登录成功。
+
+        登录轮询同样豁免封禁熔断：扫码过程中任何一步被自己拦住，登录都会卡死。
         """
         r = self._post(PASSPORT + '/getauthstatus/v2', {
             'enc': enc, 'uuid': qr_uuid,
             'doubleFactorLogin': '0', 'forbidotherlogin': '0',
-        }, with_headers=True)
+        }, with_headers=True, bypass_block=True)
         # 只有确认登录成功才吸收 cookie。每次轮询都合并 Set-Cookie 会让会话
         # 一直漂移，服务端那边挂在 uuid 上的状态就跟着失效——日志里那些
         # 「二维码已失效 / 会话已失效」就是这么来的。
         d = self._json(r)
         core.log(f'[学习通] 扫码状态：{str(d)[:160]}')
+        # 封禁响应没有 status/type，别当成"等待扫码"——否则用户一直等一张
+        # 永远不会成功的码。这里直接把解除时间报出来。
+        if 'API_ACCESS_BLOCKED' in (r.body or ''):
+            return 'fail', str(d.get('errorMsg') or '账号被限制访问，请稍后再试')
         st = d.get('status')
         typ = str(d.get('type') or '')
         # 服务端这一版返回的 status 可能是 true、'true' 或 1，别只认布尔
         ok_flag = (st is True or str(st).strip().lower() in ('true', '1', 'ok')
                    or bool(d.get('url')))
         if ok_flag:
+            # 扫码登录同样要清封禁：旧账号留下的 blockedUntil 不能拦新会话
+            clear_block()
             self._absorb_cookies(r)
             ok, msg = self.refresh_user()
             return ('ok', '登录成功') if ok else ('fail', msg)
@@ -422,6 +565,8 @@ class Cx:
         return True, ''
 
     def logout(self) -> None:
+        # 登出只清会话，**不清封禁**：封禁按账号/设备算，登出再登会立刻撞回
+        # 风控墙；解除时间过了自然失效。
         self.store.clear()
         self.cookie = ''
         self.uid = self.name = self.school = self.avatar = ''

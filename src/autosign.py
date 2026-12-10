@@ -28,6 +28,7 @@ from typing import Callable
 
 import aicache
 import aihelper
+import cxapi
 import jwschedule
 import yktapi
 import yktcore as core
@@ -47,7 +48,17 @@ DEFAULT_POLL_INTERVAL = 180
 MIN_POLL_INTERVAL = 60
 MAX_POLL_INTERVAL = 600
 # 当后端 IM 长连接暂时离线时，自动把学习通兜底轮询收紧到 45 秒以内，避免退化成 180 秒漏签
-IM_OFFLINE_FALLBACK_SEC = 45.0
+# 学习通轮询（2026-12-10 被封 24 小时后调整）：
+# 签到实际都从班级群走 IM 实时推送，轮询只是兜底，不需要高频。
+#   IM 在线 → 至少 10 分钟一轮（请求量降 70%）
+#   IM 掉线 → 最多 3 分钟一轮（原来是 45 秒，请求量降 75%）
+CX_POLL_IM_ONLINE_SEC = 600.0
+CX_POLL_IM_OFFLINE_SEC = 180.0
+# 刚解封后的冷静期：10 分钟内保持低频，防止解封即刻再被封
+CX_UNBLOCK_QUIET_SEC = 600.0
+CX_UNBLOCK_QUIET_INTERVAL = 900.0
+# IM 连续不可用多久提醒一次（秒）：自动签到完全依赖 IM 推送，断了必须让用户知道
+IM_DOWN_NOTIFY_SEC = 300.0
 # 跟踪表（_cx_track / _ykt_track）旧活动保留时长（秒）：超期自动淘汰防长驻内存增长
 TRACK_TTL_SEC = 86400.0
 
@@ -231,6 +242,12 @@ class AutoSignEngine:
         self._get_jw_raw = get_jw_raw
         self._campus_reachable = campus_reachable
         self._jw_dead_notified = False
+        # IM 断线计时：连续不可用超过 5 分钟提醒一次（之后自动签到全靠它）
+        self._im_down_since = 0.0
+        self._im_down_notified = False
+        # 上次「封禁解除」的时间点：用来在解封后 10 分钟内保持低频
+        self._last_unblock_at = 0.0
+        self._was_blocked = False
 
         self.lock = threading.RLock()
         self._stop = threading.Event()
@@ -833,6 +850,55 @@ class AutoSignEngine:
         end_ts = int(item.get('endTime') or 0)
         return bool(end_ts) and self._clock() * 1000 > end_ts
 
+    def _schedule_course_rescan(self, item: dict) -> None:
+        """签到失败后，只重扫失败的那一门课（后台线程，60 秒防抖）。"""
+        aid = str(item.get('activeId') or '')
+        cid = str(item.get('courseId') or '')
+        cls = str(item.get('classId') or '')
+        if not (aid and cid and cls):
+            return
+        now = self._clock()
+        with self.lock:
+            tr = self._cx_track.setdefault(aid, {})
+            if now - float(tr.get('rescan_at') or 0.0) < 60.0:
+                return                       # 60 秒内不重复重扫，避免打转
+            tr['rescan_at'] = now
+        threading.Thread(target=self._rescan_course_once, args=(dict(item),),
+                         name='cx-rescan', daemon=True).start()
+
+    def _rescan_course_once(self, item: dict) -> None:
+        """只问一门课有没有变化；活动还在且可自动就重新走一遍处理。"""
+        aid = str(item.get('activeId') or '')
+        course = {
+            'courseId': str(item.get('courseId') or ''),
+            'classId': str(item.get('classId') or ''),
+            'cpi': str(item.get('cpi') or ''),
+            'name': str(item.get('courseName') or ''),
+        }
+        try:
+            cx = self._get_cx()
+            items = cx.signer.rescan_course(course)
+        except Exception as exc:                     # noqa: BLE001
+            core.log(f'[自动签到] 失败重扫课程异常：{exc}')
+            return
+        for fresh in items or []:
+            if str(fresh.get('activeId') or '') != aid:
+                continue
+            if fresh.get('signed') or not fresh.get('canAuto'):
+                return                     # 已签上 / 仍需人工，没得重试
+            # 重扫看到活动有变化（enc 更新 / 重新发起）：清掉退避计时，
+            # 否则 _handle_cx_item 会因 now < next_try 直接返回 cooldown，
+            # 这次重扫等于白跑。attempts 保留，避免无限重试。
+            with self.lock:
+                tr = self._cx_track.setdefault(aid, {})
+                tr['next_try'] = 0.0
+            core.log(f'[自动签到] {course.get("name")} 重扫到活动变化，重试一次')
+            try:
+                self._handle_cx_item(fresh, trigger='失败重扫', allow_notify_need=False)
+            except Exception as exc:                 # noqa: BLE001
+                core.log(f'[自动签到] 失败重扫重试异常：{exc}')
+            return
+
     def _handle_cx_item(self, item: dict, trigger: str,
                         allow_notify_need: bool = True) -> dict | None:
         aid = str(item.get('activeId') or '')
@@ -1076,6 +1142,10 @@ class AutoSignEngine:
             idx = min(tr['attempts'] - 1, len(RETRY_BACKOFF) - 1)
             tr['next_try'] = now + RETRY_BACKOFF[idx]
             exhausted = tr['attempts'] >= MAX_ATTEMPTS
+        # 失败后立即重扫这一门课（只 1~2 个请求，不扫全部课程）：
+        # 老师可能重新发起了活动或换了 enc，重扫能拿到最新状态。
+        if not exhausted:
+            self._schedule_course_rescan(item)
         detail = res.get('detail') or '签到失败'
         self._record('cx', 'failed', label, detail, trigger=trigger,
                      notify=exhausted, ref_id=aid)
@@ -1881,10 +1951,17 @@ class AutoSignEngine:
             return False
 
     def _effective_cx_interval(self, cfg: dict | None = None) -> float:
+        """学习通轮询间隔。签到走 IM 实时推送，轮询只做兜底。"""
         base = float(self._poll_interval(cfg))
-        if not self._im_connected():
-            return min(base, IM_OFFLINE_FALLBACK_SEC)
-        return base
+        # 刚解封：先低频冷静一段时间，别一放出来就全量扫
+        if self._last_unblock_at and \
+                (self._clock() - self._last_unblock_at) < CX_UNBLOCK_QUIET_SEC:
+            return max(base, CX_UNBLOCK_QUIET_INTERVAL)
+        if self._im_connected():
+            # IM 在线：至少 10 分钟一轮
+            return max(base, CX_POLL_IM_ONLINE_SEC)
+        # IM 掉线：最多 3 分钟一轮（先重连，别靠疯扫兜底）
+        return max(min(base, CX_POLL_IM_OFFLINE_SEC), MIN_POLL_INTERVAL)
 
     def _prune_tracks(self, now: float | None = None,
                       ttl: float = TRACK_TTL_SEC) -> int:
@@ -2176,8 +2253,46 @@ class AutoSignEngine:
                 except Exception as exc:                 # noqa: BLE001
                     core.log(f'[教务提醒] 检查异常：{exc}')
             if offline or sleeping:
+                # 断网/休眠时 IM 断开是正常的，不提醒；同时清计时
+                self._im_down_since = 0.0
+                self._im_down_notified = False
                 self._wake.wait(timeout=60.0)
                 continue
+
+            # IM 连续不可用超过 5 分钟：自动签到完全依赖它，必须让用户知道。
+            # 但必须先确认学习通真的登录了 —— 未登录时 IM 本来就是断的，
+            # 不判这一下会每隔 5 分钟误报一条「实时通道未连接」。
+            cx_logged = False
+            if cx_on:
+                try:
+                    cx_logged = bool(getattr(self._get_cx(), 'logged_in', False))
+                except Exception:                    # noqa: BLE001
+                    cx_logged = False
+            cx_blocked = 0.0
+            if cx_on and cx_logged:
+                try:
+                    cx_blocked = cxapi.blocked_until()
+                except Exception:                    # noqa: BLE001
+                    cx_blocked = 0.0
+            if cx_on and cx_logged and not cx_blocked:
+                im_ok = False
+                try:
+                    im_ok = bool(self._im_connected())
+                except Exception:                    # noqa: BLE001
+                    im_ok = False
+                if im_ok:
+                    self._im_down_since = 0.0
+                    self._im_down_notified = False
+                else:
+                    if not self._im_down_since:
+                        self._im_down_since = now
+                    elif (now - self._im_down_since) >= IM_DOWN_NOTIFY_SEC \
+                            and not self._im_down_notified:
+                        self._im_down_notified = True
+                        self._record('system', 'notice', '学习通实时通道未连接',
+                                     'IM 已连续 5 分钟未连上，签到将依赖手动刷新。'
+                                     '到「守护」页可看连接状态。',
+                                     trigger='IM 守护', notify=True, ref_id='cx-im-down')
 
             # 教务 SESSION 真实探活：防前端假在线（仅在联网且非休眠时执行）
             if self._get_jw_raw is not None and now >= self._next_jw_probe:
@@ -2190,7 +2305,8 @@ class AutoSignEngine:
             smart_on = True if acfg.get('scheduleSmartPoll') is None else bool(acfg.get('scheduleSmartPoll'))
             sched = self._jw_context(now) if self._get_jw is not None else {'hasSchedule': False, 'inWindow': False}
 
-            cx_interval = self._effective_cx_interval(cfg)
+            # 学习通已不轮询，这里不再需要 cx_interval；
+            # 保留 _effective_cx_interval 仅供 status_payload 展示。
             # 先处理已到点的按课程延迟签到
             next_delay = self._run_due_delayed(now) if cx_on else None
 
@@ -2231,11 +2347,31 @@ class AutoSignEngine:
                 self._next_q_poll = self._clock() + interval
 
             if cx_on and now >= self._next_cx_poll:
+                # 学习通签到不再自动全量轮询（2026-12-10 决定）：
+                #   · 签到统一从班级群走 IM 实时推送，秒级到达；
+                #   · IM 断线由 cxim 自己指数退避重连，重连后拉一次漫游补漏；
+                #   · 提交失败会立即重扫那一门课（见 _rescan_course）；
+                #   · 用户手动点刷新就是最后一层轮询。
+                # 这里不再调 poll_cx_once()，只保留封禁检测与状态维护。
+                blocked_until = 0.0
                 try:
-                    self.poll_cx_once()
-                except Exception as exc:                 # noqa: BLE001
-                    core.log(f'[自动签到] 学习通轮询异常：{exc}')
-                self._next_cx_poll = self._clock() + self._jitter(cx_interval)
+                    blocked_until = cxapi.blocked_until()
+                except Exception:                        # noqa: BLE001
+                    blocked_until = 0.0
+                if blocked_until:
+                    if not self._was_blocked:
+                        self._was_blocked = True
+                        core.log('[学习通] 账号受限，暂停所有请求，解除时间 '
+                                 + time.strftime('%Y-%m-%d %H:%M:%S',
+                                                 time.localtime(blocked_until)))
+                    self._next_cx_poll = blocked_until + 30.0
+                else:
+                    if self._was_blocked:
+                        self._was_blocked = False
+                        self._last_unblock_at = self._clock()
+                        core.log('[学习通] 封禁已解除')
+                    # 空转：仅维持唤醒节奏，不再发请求
+                    self._next_cx_poll = self._clock() + 300.0
 
             # 计算下次唤醒等待时间
             now2 = self._clock()
@@ -2281,7 +2417,9 @@ class AutoSignEngine:
             'scheduleMode': sched.get('mode') or 'unknown',
             'scheduleLabel': sched.get('label') if smart_on else '',
             'pollIntervalSec': self._poll_interval(cfg),
+            # 已取消自动轮询：这个值仅供展示，前端要显示「已停用」而不是「每 N 秒兜底」
             'effectiveCxPollSec': int(self._effective_cx_interval(cfg)),
+            'cxPollingEnabled': False,
             'imConnected': im_ok,
             'webhookConfigured': bool(self._webhook_url(cfg)),
             'imQueued': self._im_queue.qsize(),

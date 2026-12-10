@@ -53,12 +53,12 @@
   window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
 })();
 </script>
-<link rel="stylesheet" href="app.css?v=2026.12.10.2221">
-<link rel="stylesheet" href="ykt.css?v=2026.12.10.2221">
-<link rel="stylesheet" href="jw.css?v=2026.12.10.2221">
-<link rel="stylesheet" href="motion.css?v=2026.12.10.2221">
-<link rel="stylesheet" href="mobile.css?v=2026.12.10.2221">
-<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.10.2221" id="flexGapFallback" disabled>
+<link rel="stylesheet" href="app.css?v=2026.12.11.0149">
+<link rel="stylesheet" href="ykt.css?v=2026.12.11.0149">
+<link rel="stylesheet" href="jw.css?v=2026.12.11.0149">
+<link rel="stylesheet" href="motion.css?v=2026.12.11.0149">
+<link rel="stylesheet" href="mobile.css?v=2026.12.11.0149">
+<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.11.0149" id="flexGapFallback" disabled>
 <script>
 /* flex 布局的 gap 从 Chromium 84 才支持；桌面端 QtWebEngine 5.15.2 内核是
    Chromium 83.0.4103.122（从 Qt5WebEngineCore.dll 实测），170 处 flex+gap
@@ -288,6 +288,7 @@
         </section>
 
         <section class="ykt-panel" id="panelCx" role="tabpanel" aria-labelledby="tabCx" hidden>
+          <p class="q-note is-hint" id="cxBlockBar" role="alert" hidden></p>
           <div class="ykt-head">
             <div class="ykt-titlerow">
               <div class="ykt-title">
@@ -932,10 +933,7 @@
           <span><b>等待分钟数</b><em>发题后等多久提交（1~180）</em></span>
           <input type="number" id="setYktUnlimitedDelay" min="1" max="180" value="5">
         </label>
-        <label class="set-row">
-          <input type="checkbox" id="setCxAutoScan" checked>
-          <span><b>前台自动刷新</b><em>页面打开时定时同步进行中的签到</em></span>
-        </label>
+
         <label class="set-row">
           <input type="checkbox" id="setCxScanInactive" checked>
           <span><b>连未激活课程一起扫</b><em>未激活课也能发签到；关掉刷新更快</em></span>
@@ -1502,18 +1500,18 @@
 
 <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 
-<script src="timer-hub.js?v=2026.12.10.2221"></script>
-<script src="select-enhance.js?v=2026.12.10.2221"></script>
-<script src="ascii-sharks.bundle.js?v=2026.12.10.2221"></script>
-<script src="app.js?v=2026.12.10.2221"></script>
-<script src="ykt.js?v=2026.12.10.2221"></script>
-<script src="cxgap.js?v=2026.12.10.2221"></script>
-<script src="gesture.js?v=2026.12.10.2221"></script>
-<script src="location.js?v=2026.12.10.2221"></script>
-<script src="cx.js?v=2026.12.10.2221"></script>
-<script src="im.js?v=2026.12.10.2221"></script>
-<script src="ppt.js?v=2026.12.10.2221"></script>
-<script src="ppt-guard.js?v=2026.12.10.2221"></script>
+<script src="timer-hub.js?v=2026.12.11.0149"></script>
+<script src="select-enhance.js?v=2026.12.11.0149"></script>
+<script src="ascii-sharks.bundle.js?v=2026.12.11.0149"></script>
+<script src="app.js?v=2026.12.11.0149"></script>
+<script src="ykt.js?v=2026.12.11.0149"></script>
+<script src="cxgap.js?v=2026.12.11.0149"></script>
+<script src="gesture.js?v=2026.12.11.0149"></script>
+<script src="location.js?v=2026.12.11.0149"></script>
+<script src="cx.js?v=2026.12.11.0149"></script>
+<script src="im.js?v=2026.12.11.0149"></script>
+<script src="ppt.js?v=2026.12.11.0149"></script>
+<script src="ppt-guard.js?v=2026.12.11.0149"></script>
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
@@ -1555,10 +1553,10 @@
   </div>
 </div>
 
-<script src="mobile.js?v=2026.12.10.2221"></script>
-<script src="update.js?v=2026.12.10.2221"></script>
-<script src="fun.js?v=2026.12.10.2221"></script>
-<script src="jw.js?v=2026.12.10.2221"></script>
-<script src="motion.js?v=2026.12.10.2221"></script>
+<script src="mobile.js?v=2026.12.11.0149"></script>
+<script src="update.js?v=2026.12.11.0149"></script>
+<script src="fun.js?v=2026.12.11.0149"></script>
+<script src="jw.js?v=2026.12.11.0149"></script>
+<script src="motion.js?v=2026.12.11.0149"></script>
 </body>
 </html>

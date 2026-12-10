@@ -553,7 +553,7 @@ class SimpleWebSocket:
 # ============================================================================
 
 def fetch_roaming_activities(token: str, uid: str, groups: list[dict],
-                             max_groups: int = 20) -> list[dict]:
+                             max_groups: int = 10) -> list[dict]:
     """用环信 messageroaming 接口拉取各班级群最近历史消息并解出签到活动。"""
     if not token or not uid or not groups:
         return []
@@ -649,6 +649,13 @@ class BackendIMClient:
         self._last_message = 0.0
         self._seen_msg_ids: OrderedDict[str, None] = OrderedDict()
         self._roaming_done_uid = ''
+        # 漫游补录节流（秒）：每次重连都拉太贵（20 个群 × 1 请求），
+        # 5 分钟内只拉一次；断线期间漏的群消息靠这次补回来。
+        self._last_roaming_at = 0.0
+        # groupId -> 最近一次收到该群消息的时间戳。
+        # 环信 joined_chatgroups 不返回「群最近消息时间」，只能自己记：
+        # 漫游时按这个排序，只拉最活跃的 10 个群（20 个太多，且多数是死群）。
+        self._group_last_active: dict[str, float] = {}
 
     @property
     def connected(self) -> bool:
@@ -675,6 +682,9 @@ class BackendIMClient:
         """学习通登录或退出时唤醒守护线程，立刻建连或断开。"""
         with self.lock:
             self._roaming_done_uid = ''
+            # 换账号要重置漫游节流：否则新账号会继承上一个账号的 5 分钟冷却，
+            # 断线期间的群消息补不回来。
+            self._last_roaming_at = 0.0
         ws = self._ws
         if ws is not None:
             ws.close()
@@ -914,11 +924,20 @@ class BackendIMClient:
                     # 鉴权成功后立刻拉未读 + 发统计重建 + 后台补一次漫游历史
                     self._send_pb(ws, encode_unread())
                     self._send_pb(ws, encode_rebuild())
-                    if groups and self._roaming_done_uid != uid:
+                    now_roam = time.time()
+                    if groups and (now_roam - self._last_roaming_at) >= 300:
+                        self._last_roaming_at = now_roam
                         self._roaming_done_uid = uid
+                        # 按「最近收到过消息」排序，只拉最活跃的 10 个群：
+                        # 一般签到只会发在活跃群里，20 个里大半是死群，白花请求。
+                        ranked = sorted(
+                            groups,
+                            key=lambda g: -self._group_last_active.get(
+                                str(g.get('groupId') or ''), 0.0),
+                        )
                         threading.Thread(
                             target=self._pull_roaming_bg,
-                            args=(token, uid, groups),
+                            args=(token, uid, ranked),
                             name='cx-im-roam',
                             daemon=True,
                         ).start()
@@ -969,6 +988,7 @@ class BackendIMClient:
                     # 否则未读永远滞留、后续实时 CommNotice 也会被漏推。
                     q_done = sdl.get('queue')
                     if q_done and q_done.get('name'):
+                        self._group_last_active[str(q_done['name'])] = now
                         qkey = (str(q_done.get('name') or ''), str(q_done.get('domain') or ''))
                         nkey = int(sdl.get('nextKey') or 0)
                         if sdl.get('isLast'):

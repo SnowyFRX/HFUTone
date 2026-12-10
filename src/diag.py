@@ -552,7 +552,7 @@ def _shape(obj, depth: int = 0) -> str:
 _SAFE_SETTINGS = (
     ('autoPlay',), ('streams', 'teacher'), ('streams', 'student'),
     ('streams', 'ppt'), ('ppt', 'fps'), ('ppt', 'quality'),
-    ('ykt', 'signMode'), ('ykt', 'autoSign'), ('cx', 'autoScan'),
+    ('ykt', 'signMode'), ('ykt', 'autoSign'),
     ('cx', 'autoSign'), ('autoSign', 'pollIntervalSec'),
 )
 

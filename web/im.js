@@ -2,7 +2,7 @@
  *
  * 架构演进：
  *   之前环信 Web SDK 跑在 WebView 里，Android 切后台/锁屏或 KeepAliveService
- *   后台重建时没有 WebView 或 JS 定时器被节流，导致 IM 秒签失效并退化为 180s 轮询。
+ *   后台重建时没有 WebView 或 JS 定时器被节流，导致 IM 秒签失效。
  *   现在纯 Python 后端（src/cxim.py）直接维护环信 SockJS/WebSocket 长连接与漫游
  *   补录，不依赖页面存活；前端只负责轮询 /api/cx/im/status 展示状态，并在后端
  *   收到新消息时同步刷新界面列表。

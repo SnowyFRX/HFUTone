@@ -8,7 +8,9 @@
 
   var $ = function (id) { return document.getElementById(id); };
 
-  var AUTO = { timer: 0, lastSign: 0, running: false, promptedCap: {} };
+  var AUTO = { running: false, promptedCap: {} };
+
+  var LOGIN_AT_KEY = 'hfutone.cx.loggedAt';
 
   var S = {
     loggedIn: false,
@@ -18,9 +20,23 @@
     loaded: false,
     busy: false,
     error: '',
+    // 账号被学习通风控限制：到 blockedUntil 前不发任何请求（2026-12-10 被封 24h）
+    blockedUntil: 0,
+    blockedText: '',
+    // 登录成功时刻（毫秒）：60 秒内不自动扫，先让 IM 连上
+    loggedAt: 0,
     timer: null,
     pollTimer: null
   };
+
+  /* 登录 60 秒冷静期要跨页面重载：用 localStorage 记一下登录时刻，
+     只有距现在不到 60 秒才恢复（更早的自然失效，不留后遗症）。 */
+  (function restoreLoggedAt() {
+    try {
+      var v = parseInt(localStorage.getItem(LOGIN_AT_KEY) || '0', 10);
+      if (v && (Date.now() - v) < 60000) { S.loggedAt = v; }
+    } catch (e) { /* 隐私模式忽略 */ }
+  })();
 
   /* ------------------------------------------------------------------ 工具 */
   function esc(s) {
@@ -95,15 +111,29 @@
     var status = $('cxStatus');
     var count = $('cxCount');
 
+    var blocked = !!(S.blockedUntil && Date.now() < S.blockedUntil);
+    // 封禁横幅：状态点/文字太轻，单独一条暖色提示把解除时间说清楚
+    var bar = $('cxBlockBar');
+    if (bar) {
+      if (blocked) {
+        bar.hidden = false;
+        bar.textContent = (S.blockedText || '学习通账号受限')
+          + '。受限期间不会发起任何请求，到点自动恢复。';
+      } else {
+        bar.hidden = true;
+      }
+    }
     if (dot) {
       // 和雨课堂那边同一套类名：dot ok / dot err / dot（灰）
       // 之前这里写的是 is-on / is-warn，那是 .ykt-row-state 的状态类，
       // 挂在 dot 上没有任何样式，所以登录了也一直是灰点。
-      dot.className = 'dot' + (S.loggedIn && !S.error ? ' ok'
-        : (S.error ? ' err' : ''));
+      dot.className = 'dot' + (blocked ? ' err'
+        : (S.loggedIn && !S.error ? ' ok' : (S.error ? ' err' : '')));
     }
     if (status) {
-      if (!S.loggedIn) {
+      if (blocked) {
+        status.textContent = S.blockedText || '学习通账号受限，暂停请求';
+      } else if (!S.loggedIn) {
         status.textContent = '未登录';
       } else if (S.busy) {
         status.textContent = '正在处理…';
@@ -130,10 +160,10 @@
 
     if ($('cxLoginBtn')) { $('cxLoginBtn').hidden = S.loggedIn; }
     if ($('cxLogout')) { $('cxLogout').hidden = !S.loggedIn; }
-    if ($('cxScanBtn')) { $('cxScanBtn').disabled = !S.loggedIn || S.busy; }
+    if ($('cxScanBtn')) { $('cxScanBtn').disabled = !S.loggedIn || S.busy || blocked; }
     if ($('cxSignAll')) {
       var auto = liveSigns().filter(function (x) { return x.canAuto; }).length;
-      $('cxSignAll').disabled = !S.loggedIn || S.busy || !auto;
+      $('cxSignAll').disabled = !S.loggedIn || S.busy || !auto || blocked;
       $('cxSignAll').textContent = auto ? '一键签到（' + auto + '）' : '一键签到';
     }
     syncLiveGrabButtons();
@@ -247,6 +277,12 @@
     S.signs = d.signs || [];
     S.courses = d.courses || [];
     S.error = d.error || '';
+    // 后端在签到/IM 等请求里发现的封禁，靠 12 秒一次的状态轮询同步到前端，
+    // 不必等一次扫描才显示横幅（登录后 60 秒静默期内尤其需要）。
+    if (typeof d.blockedUntil === 'number') {
+      S.blockedUntil = d.blockedUntil;
+      S.blockedText = d.blockedText || '';
+    }
     if (S.signs.length) { S.loaded = true; }
     paintState();
     paintList();
@@ -329,12 +365,16 @@
           S.loggedIn = true;
           S.profile = d.profile || {};
           S.error = '';
+          S.loggedAt = Date.now();
+          try { localStorage.setItem(LOGIN_AT_KEY, String(S.loggedAt)); } catch (e) {}
         }
         closeLogin();
         paintState();
         toast('学习通登录成功', 'ok');
-        refresh();       // 再异步拉一次全量（课程/签到列表）
-        doScan();
+        // 登录成功不再立刻全量扫：新设备 + 刚登录 + 全量请求 = 风控最爱
+        // （2026-12-10 清数据重登就是这样被封 24 小时的）。
+        // 只拉一次轻量的状态，签到交给 IM 推送。
+        refresh();
         return;
       }
       if (d.state === 'scanned') {
@@ -386,9 +426,12 @@
       if (d && d.ok) {
         if ($('cxPassword')) { $('cxPassword').value = ''; }
         closeLogin();
+        S.loggedAt = Date.now();
+        try { localStorage.setItem(LOGIN_AT_KEY, String(S.loggedAt)); } catch (e) {}
         toast('学习通登录成功', 'ok');
         if (window.HFUToneIM) { try { window.HFUToneIM.connect(true); } catch (e) { /* 忽略 */ } }
-        refresh().then(function () { return doScan(); });
+        // 同上：刚登录不触发全量扫描，避免被当机器人
+        refresh();
       } else {
         if (msg) { msg.textContent = (d && d.error) || '登录失败'; }
         paintState();
@@ -397,12 +440,7 @@
   }
 
   /* --------------------------------------------------------------- 扫描 */
-  window.cxRefresh = function () {
-    // im.js 收到群消息后用它把列表刷一遍
-    if (typeof doScan === 'function') { doScan(); }
-  };
-
-  /* 自动刷新的两个开关存在 settings.json 里（cx.autoScan / cx.autoSign）。
+  /* 自动签到开关存在 settings.json 里（cx.autoSign）。
      设置面板改完会调 window.cxApplySettings 把新值同步过来。 */
   function loadAutoCfg() {
     api('/api/settings').then(function (d) {
@@ -412,15 +450,41 @@
 
   function applySettings(cfg) {
     var cx = (cfg || {}).cx || {};
-    S.cfg = { autoScan: cx.autoScan !== false, autoSign: !!cx.autoSign };
-    startAutoScan();
+    S.cfg = { autoSign: !!cx.autoSign };
     if (window.refreshAutoSignState) { window.refreshAutoSignState(); }
   }
 
   window.cxApplySettings = applySettings;
 
+  // 手动刷新的最短间隔（毫秒）：连点也只有一轮真正发请求
+  var SCAN_THROTTLE_MS = 10000;
+  // 登录成功后多久内不自动扫（毫秒）：等 IM 连上，别让新设备立刻发请求
+  var LOGIN_QUIET_MS = 60000;
+  var lastForceScanAt = 0;
+
   function doScan(useCache) {
     if (!S.loggedIn) { return Promise.resolve(); }
+    if (S.blockedUntil && Date.now() < S.blockedUntil) {
+      // 只有手动刷新才提示；启动/切面板的自动扫描静默，信息已在横幅里
+      if (useCache === false) { toast(S.blockedText || '学习通账号受限中', 'warn'); }
+      return Promise.resolve();
+    }
+    var nowMs = Date.now();
+    // 刚登录 60 秒内不自动扫：让 IM 先连上，避免「新设备 + 登录后立刻暴走」
+    // 这个最像机器人的特征（2026-12-10 就是这样被封 24 小时）。
+    // 用户手动点刷新（useCache === false）允许绕过。
+    if (useCache !== false && S.loggedAt
+        && (nowMs - S.loggedAt) < LOGIN_QUIET_MS) {
+      return Promise.resolve();
+    }
+    // useCache=false 表示用户手动点了刷新：10 秒内重复点直接复用上一轮结果
+    if (!useCache && (nowMs - lastForceScanAt) < SCAN_THROTTLE_MS) {
+      // 静默返回会让用户以为按钮坏了，明确告诉他还要等几秒
+      var waitSec = Math.ceil((SCAN_THROTTLE_MS - (nowMs - lastForceScanAt)) / 1000);
+      toast('刚刷新过，' + waitSec + ' 秒后可再刷', 'warn');
+      return Promise.resolve();
+    }
+    if (!useCache) { lastForceScanAt = nowMs; }
     S.busy = true;
     S.error = '';
     paintState();
@@ -431,6 +495,10 @@
     if (!S.loaded) { body.fast = 1; }
     return api('/api/cx/scan', body).then(function (d) {
       S.busy = false;
+      if (d && typeof d.blockedUntil === 'number') {
+        S.blockedUntil = d.blockedUntil;
+        S.blockedText = d.blockedText || '';
+      }
       if (d && d.ok) {
         S.signs = d.signs || [];
         S.courses = d.courses || [];
@@ -445,7 +513,7 @@
     });
   }
 
-  /* 自动签到已统一交由后端 AutoSignEngine（IM 事件秒签 + 低频轮询，桌面与安卓通用）。
+  /* 自动签到已统一交由后端 AutoSignEngine（IM 事件秒签 + 零轮询，桌面与安卓通用）。
      这里只在前端刷新发现尚有可自动项时唤醒后端处理一次，避免前后端并发重复提交；
      若遇到需要验证码（showVCode=1）的签到，则自动弹出可见的滑动验证框交由用户手动完成。 */
   function promptCaptchaIfNeeded() {
@@ -480,7 +548,6 @@
     AUTO.running = true;
     api('/api/autosign/trigger', { platform: 'cx' }).then(function (d) {
       AUTO.running = false;
-      AUTO.lastSign = Date.now();
       if (window.refreshAutoSignState) { window.refreshAutoSignState(); }
       if (d && d.cx && d.cx.signed) {
         toast('后端已自动签到 ' + d.cx.signed + ' 条', 'ok');
@@ -493,42 +560,13 @@
     });
   }
 
-  /* 自动刷新。
-     踩过的坑：原来用 setInterval(…, 10000)，但一次扫描要 15~17 秒
-     （27 门课串行请求），于是扫描永远排不上间隙 —— 界面一直「正在处理」，
-     按钮一直灰，用户点什么都要排队等扫描让路。
-     改成「上一轮跑完再等」，并且间隔放到 60 秒；用户正在操作时直接跳过。 */
-  var AUTO_GAP_MS = 60000;
-
-  function startAutoScan() {
-    if (AUTO.timer) { clearTimeout(AUTO.timer); AUTO.timer = 0; }
-    function tick() {
-      AUTO.timer = 0;
-      if (!S.loggedIn || S.busy || AUTO.running) { schedule(); return; }
-      if (document.hidden) { schedule(); return; }
-      if (!S.cfg || S.cfg.autoScan === false) { schedule(); return; }
-      doScan(true).then(schedule, schedule);
-    }
-    function schedule(delay) {
-      if (AUTO.timer) { return; }
-      var wait = (delay === undefined) ? AUTO_GAP_MS : delay;
-      AUTO.timer = setTimeout(tick, wait);
-    }
-    // 刚启动/刚登录：3 秒后先跑一轮，别让人对着旧列表干等满 60 秒
-    schedule(S.loaded ? undefined : 3000);
-  }
+  /* 自动刷新已移除：签到改由后端 IM 实时推送驱动，前端不再定时全量扫描。
+     保留的扫描入口只有：页面加载一次、切到学习通 tab（15 秒节流）、
+     手动点「刷新签到」（10 秒节流）、截帧识码后补扫。 */
 
   /* 用户正在手动操作（签到/取验证码）时，把自动扫描按住，
      免得抢同一条 HTTP 通道让人干等。 */
-  function pauseAuto() {
-    if (AUTO.timer) { clearTimeout(AUTO.timer); AUTO.timer = 0; }
-  }
 
-  function resumeAuto() {
-    if (!AUTO.timer && S.cfg && S.cfg.autoScan !== false) {
-      AUTO.timer = setTimeout(function () { startAutoScan(); }, 3000);
-    }
-  }
 
   /* --------------------------------------------------------- 签到与补输入 */
 
@@ -666,7 +704,6 @@
     CAP.onOk = onOk;
     CAP.autoSubmit = !manualOnly;
     CAP.autoTries = 0;
-    pauseAuto();          // 取图/验图期间别让自动刷新抢通道
     capShow();
     capLoad(manualOnly ? null : capAutoAfterLoad, !!manualOnly);
   }
@@ -1375,7 +1412,6 @@
   function openFaceCapture(item, ex, reason) {
     var bd = $('cxFaceBackdrop');
     if (!bd) { return; }
-    pauseAuto();
     FACE.item = item;
     FACE.ex = ex || {};
     FACE.busy = false;
@@ -1606,7 +1642,6 @@
   }
 
   function signOne(item, extra) {
-    pauseAuto();
     var ex = extra || {};
     var isAndroid = document.body && document.body.classList.contains('is-android');
     // 多重条件堆叠的有序收集流水线（从长效静态 -> 短效实时）：
@@ -1707,7 +1742,6 @@
         if (ex._inFaceModal) {
           // 留给 faceSubmitImage 播放 420ms 绿色对勾动画再收起
         }
-        resumeAuto();
         // 后端 _refresh_one 已同步更新快照，用轻量的 refresh() 代替耗时十几秒的 doScan()
         return refresh().then(function () { return d; });
       }
@@ -1783,7 +1817,6 @@
         paintState();
         paintList();
         toast((d && d.detail) || '该签到已结束', 'warn');
-        resumeAuto();
         return d;
       }
       // 位置类失败：与其只弹一条 toast，不如把「改坐标 / 换地点 / 自动定位」
@@ -1869,14 +1902,17 @@
       });
     }
 
-    if ((el = $('cxScanBtn'))) { el.addEventListener('click', doScan); }
+    if ((el = $('cxScanBtn'))) {
+      // 直接传 doScan 会把 MouseEvent 当成 useCache（truthy）→ 永远走缓存，
+      // 用户点了「刷新」却看不到变化。这里是手动刷新，明确要求强制扫。
+      el.addEventListener('click', function () { doScan(false); });
+    }
     if ((el = $('cxCapSubmit'))) { el.addEventListener('click', capSubmit); }
     if ((el = $('cxCapRetry'))) { el.addEventListener('click', capLoad); }
     if ((el = $('cxCapCancel'))) {
       el.addEventListener('click', function () {
         CAP.onOk = null;
         capHide();
-        resumeAuto();
       });
     }
     if ((el = $('cxCapSlice'))) {
@@ -1943,7 +1979,6 @@
     if ((el = $('cxFaceCancel'))) {
       el.addEventListener('click', function () {
         faceClose();
-        resumeAuto();
       });
     }
     if ((el = $('cxFaceSubmit'))) {
@@ -1954,7 +1989,7 @@
     }
     if ((el = $('cxFaceBackdrop'))) {
       el.addEventListener('click', function (e) {
-        if (e.target === el) { faceClose(); resumeAuto(); }
+        if (e.target === el) { faceClose(); }
       });
     }
     document.addEventListener('paste', function (e) {
@@ -2015,10 +2050,9 @@
   function start() {
     wire();
     loadAutoCfg();
-    startAutoScan();
     refresh().then(function () {
-      // 登录了就先扫一次，省得用户还得手点
-      if (S.loggedIn) { doScan(); }
+      // 打开面板用缓存扫描（后端 90 秒 TTL）：反复开关面板不会反复请求
+      if (S.loggedIn) { doScan(true); }
     });
     // 和雨课堂一样，后台盯着——签到是有时间窗的
     S.pollTimer = TimerHub.every('cx.poll', 12000, refresh);
@@ -2118,12 +2152,46 @@
     });
   }
 
+  /* 把后端「已签到」事件同步到本地列表：IM 秒签成功后不用重新全量扫，
+     只把对应那一行标成已签（零额外请求）。事件由 ppt-guard.js 的
+     refreshAutoSignState 每 12 秒带过来。 */
+  function applySignedEvents(events) {
+    if (!Array.isArray(events) || !S.signs.length) { return 0; }
+    var done = {};
+    for (var i = 0; i < events.length; i++) {
+      var ev = events[i];
+      if (!ev || String(ev.platform || '') !== 'cx') { continue; }
+      var st = String(ev.status || '');
+      if (st !== 'signed' && st !== 'already') { continue; }
+      var ref = String(ev.refId || '').trim();
+      if (ref) { done[ref] = true; }
+    }
+    var changed = 0;
+    S.signs.forEach(function (row) {
+      var aid = String(row.activeId || '');
+      if (!aid || row.signed || !done[aid]) { return; }
+      row.signed = true;
+      row.status = 1;
+      row.statusText = '已签到';
+      row.canAuto = false;
+      row.missing = [];
+      row.ended = false;
+      changed += 1;
+    });
+    if (changed) {
+      paintState();
+      paintList();
+    }
+    return changed;
+  }
+
   window.HFUTCx = {
     refresh: refresh,
     activate: activate,
     scan: doScan,
     signById: signById,
     grabLiveNow: grabLiveNow,
+    applySignedEvents: applySignedEvents,
     setLocalFace: function (v) { S.hasLocalFace = !!v; },
     state: function () { return S; }
   };

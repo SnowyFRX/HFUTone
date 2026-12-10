@@ -91,6 +91,26 @@ python tools/namecheck.py
 - `1.x`（x 升级）：**新建**一个 Release。
 - `1.x.y`（y 升级）：**替换**上一个 Release——沿用同一个页面，改它的 tag、标题和
   说明，附件换成新版本，不要另开一页。
+
+- **只保留最新 Release 和最新 Tag**（2026-12-11 起固定规矩）。
+  发版成功、附件回读验证通过后，立刻清掉所有旧版本：
+
+  ```bash
+  # 旧 Release（页面 + 附件）
+  for t in <除当前版本外的所有 tag>; do
+      gh release delete "$t" --yes --cleanup-tag   # --cleanup-tag 顺带删远端 tag
+      git tag -d "$t" 2>/dev/null                  # 本地 tag
+  done
+  ```
+
+  理由：
+  1. jsDelivr 对 **tag 名**做不可变强缓存，历史 tag 留着只会让 `@latest` 的解析
+     路径变复杂；只留一个 tag，`@latest` 永远唯一确定。
+  2. Release 页面留一堆旧版本，用户点进 Releases 会分不清该下哪个。
+  3. 旧 tag 指向的 commit 里可能带过登录态残留（历史事故），删掉减少暴露面。
+
+  已下载的安装包不受影响；更新检查读 `@main` / `@latest`，只留一个 tag 也正常。
+  代价：旧版本 `releases/tag/<旧tag>` 链接会 404 —— 这是要的效果，不是事故。
 - 发版后**立刻 purge 两条 jsDelivr 路径**（`@latest` 是主路，`@main` 是兜底），
   否则「检查更新」会读到旧版本。实测 purge 后 12 秒即读到新版本号：
 

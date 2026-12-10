@@ -38,8 +38,17 @@
   var cxLocations = [];
 
   /* 全站统一的确认弹层，替代 window.confirm（原生弹窗和暖纸风格不搭）。 */
+  // 同一时间只允许一个确认框：上一次没关就来了新的，先把旧的按「取消」结束，
+  // 否则它的 Promise 永远挂着，调用方的 .then 再也不会执行。
+  var _confirmResolve = null;
+
   function confirmSheet(title, message) {
     return new Promise(function (resolve) {
+      if (_confirmResolve) {
+        try { _confirmResolve(false); } catch (e) { /* 忽略 */ }
+        _confirmResolve = null;
+      }
+      _confirmResolve = resolve;
       var bd = $('hfutConfirmBackdrop');
       if (!bd) {
         bd = document.createElement('div');
@@ -65,6 +74,7 @@
         bd.onclick = null;
         okBtn.onclick = null;
         cancelBtn.onclick = null;
+        if (_confirmResolve === resolve) { _confirmResolve = null; }
         resolve(ok);
       }
       okBtn.onclick = function () { close(true); };
@@ -115,7 +125,6 @@
                      this.checked ? '会连未激活课程一起扫' : '已跳过未激活课程，刷新更快');
       });
     }
-    if ($('setCxAutoScan')) { $('setCxAutoScan').checked = cxcfg.autoScan !== false; }
     if ($('setCxAutoSign')) { $('setCxAutoSign').checked = !!cxcfg.autoSign; }
     if ($('setCxAutoLiveQr')) { $('setCxAutoLiveQr').checked = cxcfg.autoLiveQr !== false; }
     if ($('setCxScanInactive')) { $('setCxScanInactive').checked = cxcfg.scanInactive !== false; }
@@ -1090,12 +1099,6 @@
         v = Math.max(1, Math.min(180, v));
         this.value = v;
         saveSettings({ ykt: { unlimitedDelayMin: v } }, '已设置不限时题等待 ' + v + ' 分钟');
-      });
-    }
-    if ($('setCxAutoScan')) {
-      $('setCxAutoScan').addEventListener('change', function () {
-        saveSettings({ cx: { autoScan: this.checked } },
-          this.checked ? '已开启自动刷新签到' : '已关闭自动刷新签到');
       });
     }
     if ($('setCxAutoSign')) {

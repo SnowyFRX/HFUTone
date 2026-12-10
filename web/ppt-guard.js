@@ -72,11 +72,16 @@
       }
     }
     if (meta) {
+      // 自动轮询已取消（签到走 IM 实时推送）：有 cxPollingEnabled=false 时
+      // 不能再显示「兜底 N 秒」，否则守护页说在兜底、实际一个请求都不发。
+      var pollingOn = d.cxPollingEnabled !== false;
       var effSec = d.effectiveCxPollSec || d.pollIntervalSec || 180;
       var parts = [
         '学习通：' + (d.cxAutoSign ? '开' : '关'),
         '雨课堂：' + (d.yktAutoSign ? '开' : '关'),
-        d.imConnected ? ('后端IM在线 · 兜底 ' + effSec + 's') : ('IM重连中 · 降级 ' + effSec + 's'),
+        d.imConnected
+          ? ('后端IM在线' + (pollingOn ? (' · 兜底 ' + effSec + 's') : ' · 零轮询'))
+          : ('IM重连中' + (pollingOn ? (' · 降级 ' + effSec + 's') : ' · 等重连')),
         '已签 ' + (st.signed || 0)
       ];
       if (d.scheduleLabel) { parts.push(d.scheduleLabel); }
@@ -86,6 +91,10 @@
     }
 
     var events = d.events || [];
+    // 后端刚秒签成功的活动：把学习通列表里对应那行标成已签（零额外请求）
+    if (window.HFUTCx && window.HFUTCx.applySignedEvents) {
+      try { window.HFUTCx.applySignedEvents(events); } catch (e) { /* 忽略 */ }
+    }
     asQuickEvent = null;
     for (var k = 0; k < events.length; k++) {
       if (events[k].status === 'need_action' && events[k].refId) {
