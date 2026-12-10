@@ -44,17 +44,33 @@
     });
   }
 
-  function toast(msg, kind) {
+  /* toast(msg, kind, id)：带 id 时复用同一个元素原地更新。
+     截帧识码这类多步流程用同一个 id，屏幕不再一层叠一层。 */
+  function toast(msg, kind, id) {
     var wrap = $('toasts');
-    if (!wrap) { console.log('[cx]', msg); return; }
-    var el = document.createElement('div');
-    el.className = 'toast' + (kind ? ' ' + kind : '');
-    el.textContent = msg;
-    wrap.appendChild(el);
-    setTimeout(function () {
+    if (!wrap) { console.log('[cx]', msg); return null; }
+    var el = id ? wrap.querySelector('[data-toast-id="' + id + '"]') : null;
+    if (el) {
+      el.className = 'toast' + (kind ? ' ' + kind : '');
+      el.textContent = msg;
+      if (el._hideTimer) { clearTimeout(el._hideTimer); el._hideTimer = 0; }
+      if (el._rmTimer) { clearTimeout(el._rmTimer); el._rmTimer = 0; }
+    } else {
+      el = document.createElement('div');
+      el.className = 'toast' + (kind ? ' ' + kind : '');
+      el.textContent = msg;
+      if (id) { el.setAttribute('data-toast-id', id); }
+      wrap.appendChild(el);
+    }
+    el._hideTimer = setTimeout(function () {
+      el._hideTimer = 0;
       el.classList.add('out');
-      setTimeout(function () { el.remove(); }, 400);
+      el._rmTimer = setTimeout(function () {
+        el._rmTimer = 0;
+        el.remove();
+      }, 400);
     }, 2600);
+    return el;
   }
 
   function when(ts) {
@@ -120,6 +136,31 @@
       $('cxSignAll').disabled = !S.loggedIn || S.busy || !auto;
       $('cxSignAll').textContent = auto ? '一键签到（' + auto + '）' : '一键签到';
     }
+    syncLiveGrabButtons();
+  }
+
+  var grabBusy = false;
+
+  function syncLiveGrabButtons() {
+    var qrCount = S.loggedIn
+      ? liveSigns().filter(function (x) { return x.signType === 'qrcode'; }).length
+      : 0;
+    var isHot = qrCount > 0;
+    var label = grabBusy ? '识别中…' : (isHot ? '截帧签到' : '截帧识码');
+    var tip = isHot
+      ? '检测到进行中的学习通二维码签到，点击立即截帧提交'
+      : '当前暂无已知二维码签到，点击可预扫当前画面并自动刷新列表';
+    ['androidLiveGrabBtn', 'liveZoomGrab'].forEach(function (id) {
+      var btn = $(id);
+      if (!btn) { return; }
+      btn.classList.toggle('is-idle', !isHot && !grabBusy);
+      btn.classList.toggle('is-hot', isHot && !grabBusy);
+      btn.classList.toggle('is-busy', grabBusy);
+      btn.setAttribute('title', tip);
+      btn.setAttribute('aria-label', label);
+      var sp = btn.querySelector('span');
+      if (sp) { sp.textContent = label; }
+    });
   }
 
   function liveSigns() {
@@ -1371,14 +1412,14 @@
     }
   }
 
-  function resolveQrTarget(item, qrAid) {
+  function resolveQrTarget(item, qrAid, silent) {
     var qid = String(qrAid || '').trim();
     var cur = String((item && item.activeId) || '').trim();
     if (!qid || qid === cur) { return item; }
     var all = S.signs || [];
     for (var k = 0; k < all.length; k++) {
       if (String(all[k].activeId || '').trim() === qid) {
-        toast('已自动匹配到二维码对应的签到活动', 'ok');
+        if (!silent) { toast('已自动匹配到二维码对应的签到活动', 'ok'); }
         return all[k];
       }
     }
@@ -1610,11 +1651,11 @@
         && typeof window.HFUTLiveGrabFrame === 'function' && window.HFUTLiveGrabFrame()) {
       S.busy = true;
       paintState();
-      toast('正在从直播画面识别签到码…', 'ok');
+      toast('正在从直播画面识别签到码…', 'ok', 'cx-live-qr');
       return grabQrFromLiveFrames(item, 3, 550).then(function (res) {
         S.busy = false;
         if (res && res.ok) {
-          toast('已从直播截到签到码，正在提交…', 'ok');
+          toast('已从直播截到签到码，正在提交…', 'ok', 'cx-live-qr');
           return signOne(res.target || item, mergeExtra(ex, { enc: res.enc, code: res.code || '' }));
         }
         paintState();
@@ -1647,7 +1688,9 @@
         });
         paintState();
         paintList();
-        toast((item.courseName || '') + ' ' + (item.name || '') + ' 签到成功', 'ok');
+        var doneToastId = document.querySelector('#toasts [data-toast-id="cx-grab-qr"]') ? 'cx-grab-qr'
+          : (document.querySelector('#toasts [data-toast-id="cx-live-qr"]') ? 'cx-live-qr' : '');
+        toast((item.courseName || '') + ' ' + (item.name || '') + ' 签到成功', 'ok', doneToastId);
         if (window.HFUTFun && window.HFUTFun.playSignSound) { window.HFUTFun.playSignSound(); }
         // 这次用的坐标记到这门课名下：下次同一门课直接命中，不再问人
         if (d.usedLocation) {
@@ -1978,10 +2021,7 @@
       if (S.loggedIn) { doScan(); }
     });
     // 和雨课堂一样，后台盯着——签到是有时间窗的
-    S.pollTimer = setInterval(function () {
-      if (document.hidden) { return; }
-      refresh();
-    }, 12000);
+    S.pollTimer = TimerHub.every('cx.poll', 12000, refresh);
   }
 
   if (document.readyState === 'loading') {
@@ -2018,6 +2058,11 @@
   }
 
   function grabLiveNow() {
+    if (grabBusy) { return; }
+    if (!S.loggedIn) {
+      toast('请先登录学习通，再使用截帧识码', 'warn');
+      return;
+    }
     var qrItems = liveSigns().filter(function (x) { return x.signType === 'qrcode'; });
     if (qrItems.length) {
       signOne(qrItems[0], {});
@@ -2028,19 +2073,48 @@
       toast('直播画面尚未出帧，请稍候再试', 'warn');
       return;
     }
-    toast('正在识别当前画面里的学习通二维码…', 'ok');
+    grabBusy = true;
+    syncLiveGrabButtons();
+    toast('正在识别当前画面里的学习通二维码…', 'ok', 'cx-grab-qr');
     api('/api/cx/qr_image', { image: frame }).then(function (p) {
-      if (p && p.ok && p.data && p.data.enc) {
-        var target = resolveQrTarget(null, p.data.activeId);
-        if (target) {
-          toast('已识别并匹配到学习通签到，正在提交…', 'ok');
-          signOne(target, { enc: p.data.enc, code: p.data.code || '' });
+      if (!(p && p.ok && p.data && p.data.enc)) {
+        grabBusy = false;
+        syncLiveGrabButtons();
+        var err = (p && p.error) || '';
+        if (!err || err.indexOf('没找到') >= 0) {
+          toast('当前画面暂未检测到学习通签到二维码', 'warn', 'cx-grab-qr');
         } else {
-          toast('已识别到二维码（活动 ' + (p.data.activeId || '') + '），请先刷新学习通列表', 'ok');
+          toast(err, 'warn', 'cx-grab-qr');
         }
-      } else {
-        toast((p && p.error) || '当前画面暂未识别到学习通二维码', 'warn');
+        return;
       }
+      var aid = p.data.activeId || '';
+      var enc = p.data.enc;
+      var rawCode = p.data.code || p.code || '';
+      var target = resolveQrTarget(null, aid, true);
+      if (target) {
+        grabBusy = false;
+        syncLiveGrabButtons();
+        toast('已识别学习通签到码，正在提交…', 'ok', 'cx-grab-qr');
+        signOne(target, { enc: enc, code: rawCode });
+        return;
+      }
+      toast('已识别签到码，正在自动刷新学习通列表…', 'ok', 'cx-grab-qr');
+      return doScan(false).then(function () {
+        grabBusy = false;
+        syncLiveGrabButtons();
+        var target2 = resolveQrTarget(null, aid, true);
+        if (target2) {
+          toast('已匹配到学习通签到，正在自动提交…', 'ok', 'cx-grab-qr');
+          signOne(target2, { enc: enc, code: rawCode });
+        } else {
+          toast('已识别二维码' + (aid ? ('（活动 ' + aid + '）') : '') + '，当前账号暂无匹配的进行中签到', 'warn', 'cx-grab-qr');
+        }
+      });
+    }).catch(function () {
+      grabBusy = false;
+      syncLiveGrabButtons();
+      toast('截帧识码请求失败，请稍后重试', 'warn', 'cx-grab-qr');
     });
   }
 

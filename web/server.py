@@ -2954,6 +2954,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'ok': True, 'lessonId': lid, 'presId': pick.get('id'),
                             'title': pick.get('title') or '课堂课件',
                             'slides': pick.get('slides') or [],
+                            'currentIndex': pick.get('currentIndex', -1),
                             'total': len(items)})
             except Exception as e:               # noqa: BLE001
                 self._json({'ok': False, 'error': str(e)})
@@ -2977,12 +2978,15 @@ class Handler(BaseHTTPRequestHandler):
                 wait = float(one('wait', '12') or 12)
             except ValueError:
                 wait = 12.0
+            cur_si = 0
             try:
-                items, err = YKT.ykt.questions(lid, wait)
+                items, err, cur_si = YKT.ykt.questions(lid, wait)
             except Exception as e:               # noqa: BLE001
                 items, err = [], str(e)
             self._json({'ok': not err, 'error': err, 'lessonId': lid,
-                        'items': items, 'at': int(time.time())})
+                        'items': items, 'at': int(time.time()),
+                        # 老师当前放映页（0-based，-1 = 没拿到）
+                        'currentIndex': (cur_si - 1) if cur_si and cur_si > 0 else -1})
             return
 
         self._json({'error': 'unknown ykt endpoint'}, 404)
@@ -3282,8 +3286,9 @@ class Handler(BaseHTTPRequestHandler):
                 ptype = 1
             text = str(body.get('text') or '')
             result = yktapi.normalize_result(ptype, text)
-            fallback = int(body.get('fallbackDt') or time.time())
-            dt = yktapi.norm_dt(int(body.get('dt') or 0), fallback)
+            # dt 一律取**提交时刻的毫秒时间戳**（2026-12-10 官方 HAR 实测）：
+            # 前端传来的题目 dt 是发布时刻且可能是秒，用它必被 400 拒。
+            dt = yktapi.now_dt_ms()
             bearer = ''
             try:
                 cred = YKT.ykt.creds_for(lid)

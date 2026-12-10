@@ -1478,27 +1478,53 @@ body.is-side-drag .side > .side-shell { transition: none; }
 
 .live-zoom {
   position: fixed;
-  top: 22px; right: 22px; bottom: 22px; left: 22px;
-  z-index: 80;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--r-lg);
-  background: #0d0c0a;
-  box-shadow: 0 30px 90px rgba(20, 18, 14, .45);
-  cursor: zoom-out;
+  top: 0; right: 0; bottom: 0; left: 0;
+  z-index: 95;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
 }
 
 .live-zoom[hidden] { display: none !important; }
 .live-zoom [hidden] { display: none !important; }
 
-#liveZoomCanvas {
-  display: block;
-  max-width: calc(100vw - 44px);
-  max-height: calc(100vh - 44px);
-  width: auto;
-  height: auto;
+.live-zoom-scrim {
+  position: absolute;
+  top: 0; right: 0; bottom: 0; left: 0;
+  background: rgba(11, 10, 9, 0.90);
+  -webkit-backdrop-filter: blur(18px) saturate(135%);
+  backdrop-filter: blur(18px) saturate(135%);
+  opacity: 0;
+  transition: opacity 340ms var(--mo-fluid, cubic-bezier(0.22, 1, 0.36, 1));
 }
+.live-zoom.is-on .live-zoom-scrim {
+  opacity: 1;
+}
+
+.live-zoom-viewport {
+  position: absolute;
+  top: 0; right: 0; bottom: 0; left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.live-zoom-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border-radius: 16px;
+  overflow: hidden;
+  transform-origin: center center;
+  will-change: transform, width, height, border-radius;
+}
+
+#liveZoomCanvas,
 .live-zoom #liveVideo {
   display: block;
   width: 100%;
@@ -1506,7 +1532,235 @@ body.is-side-drag .side > .side-shell { transition: none; }
   max-width: 100%;
   max-height: 100%;
   object-fit: contain;
-  background: #0d0c0a;
+  background: transparent;
+  pointer-events: none;
+}
+
+.live-zoom.is-cover #liveZoomCanvas,
+.live-zoom.is-cover #liveVideo {
+  object-fit: cover;
+}
+
+/* 悬浮毛玻璃 HUD（Fluid Morph 胶囊入场 + 无操作自动渐隐） */
+.live-zoom-hud {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  pointer-events: none;
+  opacity: 0;
+  transition:
+    opacity 280ms var(--mo-fluid, cubic-bezier(0.22, 1, 0.36, 1)),
+    transform 380ms var(--mo-spring, cubic-bezier(0.22, 1.12, 0.36, 1));
+}
+
+.live-zoom-top {
+  top: 0;
+  justify-content: space-between;
+  gap: 12px;
+  padding: calc(16px + env(safe-area-inset-top, 0px)) 20px 14px;
+  background: linear-gradient(180deg, rgba(10, 10, 12, 0.72) 0%, rgba(10, 10, 12, 0) 100%);
+  transform: translate3d(0, -14px, 0) scale(0.96);
+}
+
+.live-zoom-bar {
+  bottom: 0;
+  justify-content: center;
+  padding: 12px 16px calc(18px + env(safe-area-inset-bottom, 0px));
+  background: linear-gradient(0deg, rgba(10, 10, 12, 0.76) 0%, rgba(10, 10, 12, 0) 100%);
+  transform: translate3d(0, 18px, 0) scale(0.92);
+}
+
+.live-zoom.is-on .live-zoom-top {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition-delay: 80ms;
+}
+
+.live-zoom.is-on .live-zoom-bar {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition-delay: 120ms;
+}
+
+.live-zoom.is-hud-hidden .live-zoom-top {
+  opacity: 0;
+  transform: translate3d(0, -14px, 0) scale(0.96);
+  transition-delay: 0ms;
+}
+
+.live-zoom.is-hud-hidden .live-zoom-bar {
+  opacity: 0;
+  transform: translate3d(0, 18px, 0) scale(0.92);
+  transition-delay: 0ms;
+}
+
+.live-zoom-info {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: calc(100% - 58px);
+  padding: 6px 13px 6px 8px;
+  border-radius: 9999px;
+  background: rgba(24, 24, 26, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  color: rgba(255, 255, 255, 0.94);
+}
+
+.live-zoom-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  transition: background 220ms ease, color 220ms ease;
+}
+
+.live-zoom-badge.is-rotated {
+  background: rgba(217, 119, 87, 0.88);
+  color: #fff;
+}
+
+.live-zoom-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.live-zoom-icon-btn {
+  pointer-events: auto;
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  border-radius: 9999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(24, 24, 26, 0.76);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+
+.live-zoom-icon-btn svg {
+  width: 18px;
+  height: 18px;
+}
+
+.live-zoom-bar-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border-radius: 9999px;
+  background: rgba(24, 24, 26, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(140%);
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.live-zoom-pill-btn {
+  flex: 0 0 auto;
+  height: 38px;
+  padding: 0 13px;
+  border-radius: 9999px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.94);
+  font-size: 12.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 180ms ease, border-color 180ms ease, color 180ms ease;
+}
+
+.live-zoom-pill-btn svg {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+}
+
+.live-zoom-pill-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.live-zoom-pill-btn.is-active {
+  background: rgba(255, 255, 255, 0.22);
+  border-color: rgba(255, 255, 255, 0.30);
+  color: #fff;
+}
+
+.live-zoom-pill-btn.is-accent {
+  background: rgba(217, 119, 87, 0.90);
+  border-color: rgba(255, 255, 255, 0.18);
+  color: #fff;
+}
+
+.live-zoom-pill-btn.is-accent:hover {
+  background: rgba(217, 119, 87, 1);
+}
+
+.live-zoom-pill-btn.is-accent.is-idle {
+  background: rgba(255, 255, 255, 0.10);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.78);
+}
+
+.live-zoom-pill-btn.is-accent.is-idle:hover {
+  background: rgba(255, 255, 255, 0.18);
+  color: #fff;
+}
+
+.live-zoom-pill-btn.is-accent.is-hot {
+  background: rgba(217, 119, 87, 0.96);
+  border-color: rgba(255, 255, 255, 0.28);
+  box-shadow: 0 0 18px rgba(217, 119, 87, 0.48);
+  color: #fff;
+}
+
+.live-zoom-pill-btn.is-busy {
+  opacity: 0.68;
+}
+
+.live-zoom.is-hud-hidden .live-zoom-info,
+.live-zoom.is-hud-hidden .live-zoom-icon-btn,
+.live-zoom.is-hud-hidden .live-zoom-bar-pill {
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-zoom-scrim,
+  .live-zoom-stage,
+  .live-zoom-hud {
+    transition: none !important;
+  }
 }
 
 .live-empty p {

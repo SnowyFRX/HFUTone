@@ -99,6 +99,9 @@ function loadYktSandbox() {
   };
   windowObj.window = windowObj;
   sandbox.globalThis = sandbox;
+  const timerSrc = fs.readFileSync(path.join(WEB, 'timer-hub.js'), 'utf-8');
+  vm.runInNewContext(timerSrc, sandbox, { filename: 'timer-hub.js' });
+  sandbox.TimerHub = sandbox.window.TimerHub;
   const rawSrc = fs.readFileSync(path.join(WEB, 'ykt.js'), 'utf-8');
   const exportHook = '\n  window.__YKT_TEST = { esc: esc, qSig: qSig, diffQuestions: diffQuestions, markSeen: markSeen, Q_SEEN: Q_SEEN, Q_CACHE: Q_CACHE, AI_CACHE: AI_CACHE, aiBoxHtml: aiBoxHtml, renderQuestions: renderQuestions, setLesson: function (id) { qLesson = id; } };\n  window.HFUTYkt =';
   assert.ok(rawSrc.includes('window.HFUTYkt ='), 'ykt.js 应暴露 window.HFUTYkt');
@@ -230,17 +233,21 @@ test('motion.js 为标签栏挂载滑动胶囊并暴露 syncTracks 接口', () =
   assert.equal(pill.style.opacity, '1');
 });
 
-test('ppt.js 与 ykt.css 覆盖 notice/answered 通知展示及测试按钮且无 Chromium 83 禁用语法', () => {
+test('ppt.js / ppt-guard.js 与 ykt.css 覆盖 notice/answered 通知展示及测试按钮且无 Chromium 83 禁用语法', () => {
   const pptSrc = fs.readFileSync(path.join(WEB, 'ppt.js'), 'utf-8');
+  const guardSrc = fs.readFileSync(path.join(WEB, 'ppt-guard.js'), 'utf-8');
+  const timerSrc = fs.readFileSync(path.join(WEB, 'timer-hub.js'), 'utf-8');
   const cssSrc = fs.readFileSync(path.join(WEB, 'ykt.css'), 'utf-8');
   const motionCss = fs.readFileSync(path.join(WEB, 'motion.css'), 'utf-8').replace(/\/\*[\s\S]*?\*\//g, '');
-  assert.match(pptSrc, /notice:\s*\['提醒',\s*'is-notice'\]/);
-  assert.match(pptSrc, /answered:\s*\['AI答',\s*'is-signed'\]/);
+  assert.match(guardSrc, /notice:\s*\['提醒',\s*'is-notice'\]/);
+  assert.match(guardSrc, /answered:\s*\['AI答',\s*'is-signed'\]/);
   assert.match(pptSrc, /\/api\/autosign\/test_notify/);
   assert.match(pptSrc, /refreshAndroidPerms/);
   assert.match(cssSrc, /\.autosign-badge\.is-notice/);
-  assert.doesNotMatch(pptSrc, /\?\?/);
-  assert.doesNotMatch(pptSrc, /\?\./);
+  for (const src of [pptSrc, guardSrc, timerSrc]) {
+    assert.doesNotMatch(src, /\?\?/);
+    assert.doesNotMatch(src, /\?\./);
+  }
   assert.doesNotMatch(motionCss, /(?:^|[\s;{])inset:/m);
   assert.doesNotMatch(motionCss, /:has\(/);
 });

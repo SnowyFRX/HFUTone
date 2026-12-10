@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import sys
+import json
+import pathlib
 import tempfile
 import types
 import unittest
@@ -362,6 +364,50 @@ class JwProbeAliveTest(unittest.TestCase):
             self.assertEqual(cli.username, '20230002')
             self.assertEqual(cli.student_id, '')
             self.assertEqual(cli.cas_tgc, 'TGT-new-account-sample')
+
+    def test_campus_layout_extract_and_course_inference(self):
+        # 1) get-data JSON 提取 timeTableLayoutId 与官方名称
+        self.assertEqual(jwapi._extract_layout_id_from_obj({'lessonIds': [1], 'timeTableLayoutId': 22}), 22)
+        self.assertEqual(
+            jwapi.parse_layout_name({'result': {'nameZh': '屯溪路校区课表布局'}}),
+            '屯溪路校区作息',
+        )
+        # 2) 按真实课表时间推算翡翠湖/屯溪路作息（45 分钟一节）
+        inferred = jwapi.infer_layout_from_courses([
+            {'startUnit': 1, 'endUnit': 2, 'startTime': '08:10', 'endTime': '09:50'},
+            {'startUnit': 7, 'endUnit': 8, 'startTime': '15:50', 'endTime': '17:30'},
+            {'startUnit': 9, 'endUnit': 10, 'startTime': '19:20', 'endTime': '21:00'},
+        ])
+        by_idx = {u['index']: (u['startTime'], u['endTime']) for u in inferred}
+        self.assertEqual(by_idx[1], ('08:10', '08:55'))
+        self.assertEqual(by_idx[2], ('09:05', '09:50'))
+        self.assertEqual(by_idx[7], ('15:50', '16:35'))
+        self.assertEqual(by_idx[8], ('16:45', '17:30'))
+        self.assertEqual(by_idx[9], ('19:20', '20:05'))
+        self.assertEqual(by_idx[10], ('20:15', '21:00'))
+
+        # 3) 旧版错误 50 分钟缓存加载时自动自愈
+        with tempfile.TemporaryDirectory() as td:
+            cache_p = Path(td) / 'jw-cache.json'
+            legacy_layout = [
+                {'index': 1, 'name': '第1节', 'startTime': '08:00', 'endTime': '08:50'},
+                {'index': 2, 'name': '第2节', 'startTime': '09:00', 'endTime': '09:50'},
+                {'index': 3, 'name': '第3节', 'startTime': '10:10', 'endTime': '11:00'},
+                {'index': 4, 'name': '第4节', 'startTime': '11:10', 'endTime': '12:00'},
+                {'index': 5, 'name': '第5节', 'startTime': '14:00', 'endTime': '14:50'},
+                {'index': 6, 'name': '第6节', 'startTime': '15:00', 'endTime': '15:50'},
+                {'index': 7, 'name': '第7节', 'startTime': '16:10', 'endTime': '17:00'},
+            ]
+            cache_p.write_text(json.dumps({
+                'layoutId': 0,
+                'layout': legacy_layout,
+                'courses': [{'startUnit': 1, 'endUnit': 2, 'startTime': '08:00', 'endTime': '09:40'}],
+            }), 'utf-8')
+            cli = jwapi.JwClient(cache_path=cache_p)
+            self.assertEqual(cli.layout[0]['endTime'], '08:45')
+            self.assertEqual(cli.layout[1]['startTime'], '08:55')
+            self.assertEqual(cli.layout[1]['endTime'], '09:40')
+            self.assertEqual(cli.layout[6]['startTime'], '15:50')
 
 
 if __name__ == '__main__':

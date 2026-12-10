@@ -1,6 +1,6 @@
 {
-  "version": "2.3.2",
-  "code": 50,
-  "notes": "教务保活双重升级（CAS TGC 免密免验证码无感续签 + UniApp 移动端 JWT 兜底）、五大物理流体 UI 动效（胶囊流体形变/卡片共享转场/旋转渐变流光描边与呼吸背光/交错弹性列表/物理按压超调回弹）、战报入口精简与活动级去重计数修复、教务账号密码自动回填及全新魔法猫娘图标",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.3.2"
+  "version": "2.3.3",
+  "code": 51,
+  "notes": "雨课堂随堂题全面修复：答题提交格式对齐官方（毫秒 dt、result 强制 JSON 数组、题型取自课件而非 timeline、Referer 补 /exercise）；已发布题目只增不删、按课次隔离、刷新不丢；答题草稿本地持久化；超时后缓冲期内继续提交；50026 语义修正为「题目已结束」。另含教务会话保活与界面细节优化",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.3.3"
 }

@@ -125,6 +125,31 @@ def check_web() -> list[str]:
             if 'is-err>' in line:
                 fails.append(f'{jf.name}:{lineno} 疑似把 is-err 写成 HTML 属性而非 class')
 
+    # innerHTML 转义检查：把用户/服务端数据直接拼进 innerHTML 是 XSS 入口。
+    # 规则只抓最明确的危险形态 —— `+ obj.prop +` 直接拼接、且该片段没有
+    # esc(...) / String(...) / Number(...) 包裹。字面量和已转义的不报。
+    re_html_assign = re.compile(r'\.innerHTML\s*\+?=\s*([^;]*);', re.S)
+    re_bare_concat = re.compile(r'\+\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+)\s*\+')
+    safe_fields = frozenset({'length', 'size', 'width', 'height', 'index', 'count'})
+    for jf in js_files:
+        if jf.name.endswith('.bundle.js'):
+            continue
+        txt = jf.read_text('utf-8')
+        for m in re_html_assign.finditer(txt):
+            expr = m.group(1)
+            lineno = txt[:m.start()].count('\n') + 1
+            for bm in re_bare_concat.finditer(expr):
+                var = bm.group(1)
+                field = var.rsplit('.', 1)[-1]
+                if field in safe_fields:
+                    continue
+                # 前面紧邻 esc( 的不算（esc 里通常还会嵌套括号，这里只做粗判）
+                before = expr[max(0, bm.start() - 12):bm.start()]
+                if 'esc(' in before or 'String(' in before or 'Number(' in before:
+                    continue
+                fails.append(
+                    f'{jf.name}:{lineno} innerHTML 拼接了未转义的 {var}（用 esc() 包一层）')
+
     # build.gradle 与 version.json 对齐校验
     try:
         g_txt = GRADLE.read_text('utf-8')

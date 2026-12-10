@@ -69,6 +69,11 @@ AI_ANSWER_PREP_SEC = 8.0
 AI_ANSWER_CACHE_PREP = 2.0
 # 题目提交失败退避：比签到短，短时限题也来得及重试
 AI_ANSWER_RETRY = (5.0, 10.0, 20.0)
+# 截止后的容错缓冲期（秒）。服务端并不在倒计时归零的瞬间掐死 /problem/answer：
+# 只要老师还没点「结束作答 / 生成成绩分析」，接口一直能收（外部实测结论 +
+# 2026-12-10 本地抓包一次 200 佐证）。以前 now >= due 就直接放弃，白白错过
+# 这段窗口；现在继续尝试到 due + 这个值为止，真收题后服务端回明确错误再停。
+AI_ANSWER_GRACE_SEC = 120.0
 # 教务 SESSION 真实探活间隔（秒）：cached_payload.loggedIn 只看本地时间窗会假在线
 JW_PROBE_SEC = 600.0
 # 课件里的题（未发布）先让 AI 解析好；每节课最多多久拉一次课件
@@ -1284,7 +1289,12 @@ class AutoSignEngine:
         return bool((c.get('ykt') or {}).get('aiAutoAnswer'))
 
     def poll_ykt_questions_once(self, trigger: str = 'AI 自动作答') -> dict:
-        """同步雨课堂随堂题；客观题到 65% 时限时由 AI 作答并提交。"""
+        """同步雨课堂随堂题；客观题到自适应提交点（限时 50%~85%）由 AI 作答并提交。
+
+        提交点由 _submit_at 计算：比例随限时递增（60s→50%，300s+→85%），
+        再扣掉发现延迟（下限 40%），并保证不晚于截止前 30 秒、不早于发现时刻+准备时间。
+        未到点的题存进 _q_pending，由 _poll_loop 按 _next_q_fire 精确唤醒提交。
+        """
         cfg = self._cfg()
         if not self._ykt_ai_enabled(cfg):
             return {'ok': True, 'skipped': 'disabled'}
@@ -1353,14 +1363,18 @@ class AutoSignEngine:
                     try:
                         fetched[lid] = fut.result()
                     except Exception as exc:         # noqa: BLE001
-                        fetched[lid] = ([], str(exc))
+                        fetched[lid] = ([], str(exc), 0)
 
         handled = 0
         for row in targets:
             lid = str(row.get('lessonId') or '')
-            qs, err = fetched.get(lid, ([], 'no result'))
+            qs, err, cur_si = fetched.get(lid, ([], 'no result', 0))
             if err or not qs:
                 continue
+            # 这里拿到的是 WS timeline 里的**已发布题**，一律不按页过滤：
+            # 页号不能当时间线用 —— 老师可能翻到第 30 页之后才发布挂在第 10 页
+            # 的题，按「页号 < 当前页」判断会漏掉真正需要作答的题。
+            # 要不要处理由 _handle_ykt_question 依据 closed / answered 决定。
             for q in qs:
                 if self._handle_ykt_question(ykt_state, q, row, cfg_ai, trigger):
                     handled += 1
@@ -1378,7 +1392,11 @@ class AutoSignEngine:
             for pid in list(self._q_pending):
                 snap = self._q_pending[pid]
                 tr = self._q_track.get(pid) or {}
-                if tr.get('answered') or float(snap.get('submit_at') or 0) < now - 60:
+                # 快照活到 expire_at（截止 + 缓冲期）为止；没记 expire_at 的
+                # 老快照退回「提交点 + 60 秒」，别把缓冲期内待重试的清早了。
+                _exp = (float(snap.get('expire_at') or 0)
+                        or float(snap.get('submit_at') or 0) + 60.0)
+                if tr.get('answered') or now > _exp:
                     self._q_pending.pop(pid, None)
             self._next_q_fire = min(
                 (float(s.get('submit_at') or 0) for s in self._q_pending.values()),
@@ -1464,17 +1482,22 @@ class AutoSignEngine:
         cached_answer = self._answer_from_cache(pid, q)
         prep = AI_ANSWER_CACHE_PREP if cached_answer else AI_ANSWER_PREP_SEC
         submit_at = self._submit_at(dt, window, found_at, prep)
-        if now < submit_at:
-            # 还没到提交点：把题目快照留到内存里，让 _poll_loop 到点精确提交
-            with self.lock:
-                self._q_pending[pid] = {'q': dict(q), 'row': dict(row),
-                                        'submit_at': submit_at}
-                if not self._next_q_fire or submit_at < self._next_q_fire:
-                    self._next_q_fire = submit_at
-            return False
-        if now >= due:
+        # 超过截止 + 缓冲期才算真没戏；之前一到 due 就 return，等于放弃服务端
+        # 给的那段容错窗口（见 AI_ANSWER_GRACE_SEC 注释）。
+        if now >= due + AI_ANSWER_GRACE_SEC:
             with self.lock:
                 self._q_pending.pop(pid, None)
+            return False
+        if now < submit_at:
+            # 还没到提交点：把题目快照留到内存里，让 _poll_loop 到点精确提交。
+            # expire_at 记截止 + 缓冲期：快照要活到缓冲期末尾，否则提交失败后
+            # 还没来得及重试就被清理掉了。
+            with self.lock:
+                self._q_pending[pid] = {'q': dict(q), 'row': dict(row),
+                                        'submit_at': submit_at,
+                                        'expire_at': due + AI_ANSWER_GRACE_SEC}
+                if not self._next_q_fire or submit_at < self._next_q_fire:
+                    self._next_q_fire = submit_at
             return False
 
         with self.lock:
@@ -1508,8 +1531,11 @@ class AutoSignEngine:
             bearer = ykt_state.ykt.creds_for(str(row.get('lessonId') or '')).bearer
         except Exception:                            # noqa: BLE001
             bearer = ''
+        # dt 必须是**提交时刻的毫秒时间戳**（2026-12-10 HAR 实测确认）。
+        # 不能传 q['dt']（那是题目的发布时刻，且单位可能是秒）。
         out = ykt_state.ykt.submit_auto(
-            pid, ptype, yktapi.normalize_result(ptype, answer), dt,
+            pid, ptype, yktapi.normalize_result(ptype, answer),
+            yktapi.now_dt_ms(),
             bearer=bearer, lesson_id=str(row.get('lessonId') or ''))
         if out.get('ok'):
             with self.lock:
@@ -1659,10 +1685,20 @@ class AutoSignEngine:
             for item in items or []:
                 if not isinstance(item, dict):
                     continue
+                # 只给「老师当前页及之后」的题预生成答案：前面讲过的页不再浪费
+                # AI 调用（今天从第 30 多页开始上课，前 30 页的预埋题就没意义）。
+                _ci = item.get('currentIndex')
+                # 别用 `or -1`：currentIndex == 0 是合法的「第 1 页」，
+                # 会被 falsy 判成 -1。显式判 None。
+                cur = int(_ci) if isinstance(_ci, (int, float)) else -1
                 for slide in item.get('slides') or []:
                     prob = slide.get('problem') if isinstance(slide, dict) else None
-                    if isinstance(prob, dict):
-                        self._schedule_prepare(str(prob.get('problemId') or ''), prob)
+                    if not isinstance(prob, dict):
+                        continue
+                    idx = int(slide.get('index') or 0)
+                    if cur >= 0 and idx < cur - 1:
+                        continue
+                    self._schedule_prepare(str(prob.get('problemId') or ''), prob)
         except Exception as exc:                     # noqa: BLE001
             core.log(f'[AI 作答] 拉课件失败 {lid}: {exc}')
         finally:

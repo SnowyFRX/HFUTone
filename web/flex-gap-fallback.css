@@ -1,0 +1,189 @@
+/* 自动生成，勿手改 —— 由 tools/gen_flex_gap_fallback.py 生成。
+   只给 Chromium < 84 加载（桌面 QtWebEngine 5.15.2 = Chromium 83）。
+   flex 的 gap 从 Chromium 84 才支持，这里用子元素 margin 兜底。 */
+
+.app > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: var(--s5) !important; }
+.head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s5) !important; }
+.head-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s2) !important; }
+button > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 7px !important; }
+.bar > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s3) !important; }
+.st > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.workspace > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: var(--s3) !important; }
+.deck-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s4) !important; }
+.deck-heading > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s3) !important; }
+.deck-nav > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 7px !important; }
+.card-top > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s4) !important; }
+.card-status > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 7px !important; }
+.deck-foot > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s4) !important; }
+.deck-pager > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 5px !important; }
+.empty-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.all-courses summary > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s3) !important; }
+.all-tools > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s3) !important; }
+.foot > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s3) !important; }
+.sheet-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s2) !important; }
+.toast-wrap > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: var(--s2) !important; }
+.toast > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.notice > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s3) !important; }
+.cx-loc-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s3) !important; }
+.cx-loc-manage > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s2) !important; }
+.cx-qr-pick > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.cx-key-label > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.cx-place-list > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 4px !important; }
+.diag-sections > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 14px !important; }
+.diag-sections label > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 5px !important; }
+.update-hero > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 14px !important; }
+.update-ver-pills > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.update-changelog h3 > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 7px !important; }
+.update-dl-top > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.update-modal-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.update-inline-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.update-inline-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.loc-mem-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.loc-mem-list > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 6px !important; }
+.loc-mem-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.loc-mem-info > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 2px !important; }
+.autosign-drawer-btns > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.fun-class-prog > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.fun-metric > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 2px !important; }
+.fun-badge > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 2px !important; }
+.set-fold-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+#setAiGroup .code-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.set-perm-chips > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.rule-editor > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 8px !important; }
+.rule-editor-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+#aboutBackdrop.inline-subpage.open .about-list > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 10px !important; }
+.jw-home-today-hd > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.jw-home-today-now > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.jw-home-today-chips > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.jw-home-exams-hd > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.jw-home-exams-list > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 7px !important; }
+.jw-home-exam-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.jw-home-exam-left > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 2px !important; }
+.jw-hero > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 10px !important; }
+.jw-hero-top > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
+.jw-hero-left > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 2px !important; }
+.jw-title-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.jw-hero-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.jw-vpn-toggle > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.jw-creds-box > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 10px !important; }
+.jw-creds-hd > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.jw-creds-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.jw-tabs > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.jw-bar > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.jw-captcha-box > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 10px !important; }
+.jw-captcha-top > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
+.jw-captcha-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.jw-tt-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.jw-tt-controls > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.jw-day-col-hd > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 1px !important; }
+.jw-course-card > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 3px !important; }
+.jw-week-pill-bar > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.jw-today-strip > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 6px !important; }
+.jw-today-items > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.jw-course-detail > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.jw-vpn-presets > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.jw-exam-card > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 6px !important; }
+.jw-exam-top > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.jw-news-list > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 8px !important; }
+.jw-news-item > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
+.jw-pager > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
+.jw-prog-mod summary > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.jw-prog-courses > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 6px !important; }
+.jw-prog-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.jw-profile-hero > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.jw-profile-kv > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 2px !important; }
+.jw-vpn-card > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 12px !important; }
+.jw-vpn-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.brand-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.side-tabs button > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+body.is-android .brand-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 9px !important; }
+body.is-android .android-guard-pill > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 5px !important; }
+body.is-android .head-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 7px !important; }
+body.is-android .android-nav-btn > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 3px !important; }
+body.is-android .side > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 12px !important; }
+body.is-android .side:not(.is-open) > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 12px !important; }
+body.is-android .side.is-open > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 12px !important; }
+body.is-android.android-tab-classroom .android-class-left > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 12px !important; }
+body.is-android .android-hero-body > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
+body.is-android .android-hero-countdown > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 3px !important; }
+body.is-android .android-hero-btns > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+body.is-android .android-guard-row1 > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+body.is-android .android-guard-row1-left > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 7px !important; }
+body.is-android .android-guard-row2 > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+body.is-android .android-btn-carbon > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+body.is-android .android-btn-soft > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+body.is-android .android-btn-accent > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+body.is-android .android-live-bar > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+body.is-android .android-live-left > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+body.is-android .android-live-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+body.is-android .side > .side-shell > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 12px !important; }
+body.is-android .side-shell > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 12px !important; }
+body.is-android .ykt-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+body.is-android .ykt-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+body.is-android .ykt-row-btns > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+body.is-android.mode-jw #viewJw .jw-tabs > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+body.is-android .backdrop.inline-subpage .sheet-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+body.is-android #settingsBackdrop .set-nav > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+body.is-android #setAndroidPermGroup .set-perm-chips > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 8px !important; }
+.side-tabs > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 2px !important; }
+.ykt-titlerow > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s3) !important; }
+.seg > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.code-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.ykt-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s4) !important; }
+.ykt-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s2) !important; }
+.ykt-row-btns > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s2) !important; }
+.ykt-foot > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s2) !important; }
+.pres-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.pz-bar > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 14px !important; }
+.q-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s2) !important; }
+.q-fold-sum > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.q-body > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s2) !important; }
+.q-opt-btns > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 6px !important; }
+.q-opt-btn > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.q-ai-btn > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 4px !important; }
+.q-ai-hd > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.q-ai-ans > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 4px !important; }
+.q-ai-acts > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.side > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: var(--s2) !important; }
+.live-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s3) !important; }
+.live-channels > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.live-empty > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: var(--s3) !important; }
+.live-zoom-info > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.live-zoom-bar-pill > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.live-zoom-pill-btn > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.live-foot > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s3) !important; }
+.sheet-app-login #yktAppStage > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: var(--s2) !important; }
+.set-nav > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 4px !important; }
+.update-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s3) !important; }
+.set-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s3) !important; }
+.cx-face-pill > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.cx-face-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.cx-face-foot > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.cx-face-toggle > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.set-face-card > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 14px !important; }
+.set-face-info > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 3px !important; }
+.set-face-btns > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.cx-form > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: var(--s3) !important; }
+.cx-login-tabs > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 4px !important; }
+.cx-qr-box > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: var(--s2) !important; }
+.cx-field > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 6px !important; }
+.autosign-bar > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 6px !important; }
+.autosign-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.autosign-title > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.autosign-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.autosign-drawer > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 6px !important; }
+.autosign-drawer-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.autosign-events > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 5px !important; }
+.autosign-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.autosign-test-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+
+/* 保留原本显式声明的 margin-left/top: auto 右对齐/贴底元素 */
+.bar .count { margin-left: auto !important; }
+.card-info { margin-top: auto !important; }
+.card-skeleton .skel-block { margin-top: auto !important; }
+.all-count { margin-left: auto !important; }
+.set-fold-sub { margin-left: auto !important; }
+body.is-android #cxFaceBackdrop .cx-face-foot { margin-top: auto !important; }
+.q-left { margin-left: auto !important; }
+.q-ai-model { margin-left: auto !important; }
+.live-lag { margin-left: auto !important; }

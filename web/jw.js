@@ -55,10 +55,19 @@
       return [su0, Math.max(su0, Number(fallbackEu) || su0)];
     }
     var starts = [
-      [1, 480], [2, 540], [3, 600], [4, 660],
-      [5, 840], [6, 900], [7, 950], [8, 1020],
-      [9, 1140], [10, 1200], [11, 1260]
+      [1, 480], [2, 535], [3, 600], [4, 655],
+      [5, 840], [6, 895], [7, 950], [8, 1005],
+      [9, 1160], [10, 1215], [11, 1270]
     ];
+    if (state && state.layout && state.layout.length) {
+      var dyn = [];
+      for (var k = 0; k < state.layout.length; k++) {
+        var u = state.layout[k];
+        var um = toMin(u && u.startTime);
+        if (um >= 0 && u.index) { dyn.push([Number(u.index), um]); }
+      }
+      if (dyn.length >= 4) { starts = dyn; }
+    }
     var bestU = 1;
     var bestDiff = 9999;
     for (var i = 0; i < starts.length; i++) {
@@ -137,9 +146,18 @@
     });
   }
 
-  function renderLayoutFold(layout) {
+  function renderLayoutFold(layout, layoutName) {
     var box = $('jwLayoutList');
     if (!box) { return; }
+    var sum = box.parentNode ? box.parentNode.querySelector('summary') : null;
+    if (sum) {
+      var nm = String(layoutName || '').trim();
+      if (nm) {
+        sum.textContent = /时间表$/.test(nm) ? nm : (nm + '时间表');
+      } else {
+        sum.textContent = '校区作息时间表';
+      }
+    }
     while (box.firstChild) { box.removeChild(box.firstChild); }
     (layout || []).forEach(function (u) {
       var div = document.createElement('div');
@@ -314,7 +332,7 @@
     updateStatusPill(state);
     renderSemesters(state);
     var layout = (state.layout && state.layout.length) ? state.layout : [];
-    renderLayoutFold(layout);
+    renderLayoutFold(layout, state.layoutName || (state.profile && state.profile.campus ? (state.profile.campus + '作息') : ''));
 
     var wrap = $('jwGridWrap');
     var pillBar = $('jwWeekPillBar');
@@ -1357,26 +1375,51 @@
   function handleSystemBack() {
     var liveZoom = $('liveZoom');
     if (liveZoom && !liveZoom.hidden) {
-      liveZoom.click();
+      if (window.HFUTLivePlayer && typeof window.HFUTLivePlayer.closeZoom === 'function') {
+        window.HFUTLivePlayer.closeZoom();
+      } else {
+        var lzClose = $('liveZoomClose');
+        if (lzClose) { lzClose.click(); }
+      }
       return true;
     }
+    var presZoom = $('yktPresZoom');
+    if (presZoom && !presZoom.hidden) {
+      var pzClose = $('yktPzClose');
+      if (pzClose) { pzClose.click(); } else { presZoom.hidden = true; }
+      return true;
+    }
+    // 优先点击各弹层自身的关闭/取消按钮，确保定时器、摄像头流与安卓 mode-* 状态被干净回收
     var overlays = [
-      'cxFaceZoomBackdrop',
-      'yktPresZoom',
-      'yktQBackdrop',
-      'yktPresBackdrop',
-      'updateBackdrop',
-      'loginBackdrop',
-      'cxSignBackdrop',
-      'cxFaceBackdrop',
-      'settingsBackdrop',
-      'aboutBackdrop',
-      'funReportBackdrop'
+      ['cxFaceZoomBackdrop', 'cxFaceZoomClose'],
+      ['cxCapBackdrop', 'cxCapCancel'],
+      ['cxGestureBackdrop', ''],
+      ['cxInputBackdrop', 'cxInputCancel'],
+      ['cxLocBackdrop', 'cxLocCancel'],
+      ['yktQBackdrop', 'yktQClose'],
+      ['yktPresBackdrop', 'yktPresClose'],
+      ['diagBackdrop', 'diagClose'],
+      ['yktAppBackdrop', 'yktAppCancel'],
+      ['updateBackdrop', 'updateLater'],
+      ['loginBackdrop', 'btnCancel'],
+      ['cxLoginBackdrop', 'cxLoginCancel'],
+      ['cxFaceBackdrop', 'cxFaceCancel'],
+      ['settingsBackdrop', 'settingsDone'],
+      ['aboutBackdrop', 'aboutClose'],
+      ['funReportBackdrop', 'funRepClose']
     ];
     for (var i = 0; i < overlays.length; i++) {
-      var el = $(overlays[i]);
+      var id = overlays[i][0];
+      var closeId = overlays[i][1];
+      var el = $(id);
       if (el && el.classList.contains('open')) {
+        if (closeId) {
+          var cbtn = $(closeId);
+          if (cbtn && !cbtn.hidden) { cbtn.click(); return true; }
+        }
         el.classList.remove('open');
+        if (id === 'settingsBackdrop') { document.body.classList.remove('mode-settings'); }
+        if (id === 'aboutBackdrop') { document.body.classList.remove('mode-about'); }
         return true;
       }
     }
@@ -1537,11 +1580,9 @@
         if (d.exams) { renderHomeUpcomingExams(d.exams); }
       }
     });
-    setInterval(function () {
-      if (!document.hidden && state && state.courses) {
-        renderHomeTodaySchedule(state);
-      }
-    }, 60000);
+    TimerHub.every('jw.homeToday', 60000, function () {
+      if (state && state.courses) { renderHomeTodaySchedule(state); }
+    }, { pauseOffline: false });
 
     window.HFUTJw = { open: openJw, close: closeJw, toggle: toggleAcademic, openTimetable: toggleTimetable };
 

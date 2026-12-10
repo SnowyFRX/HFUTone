@@ -306,7 +306,9 @@
       '.android-hero-subbtn',
       '.android-btn-carbon',
       '.android-btn-accent',
-      '.android-btn-soft'
+      '.android-btn-soft',
+      '.live-zoom-pill-btn',
+      '.live-zoom-icon-btn'
     ].join(', ');
     document.addEventListener('pointerdown', function (e) {
       if (reducedMotion()) { return; }

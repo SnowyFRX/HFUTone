@@ -488,7 +488,7 @@
     // 桌面端本节下课进度条（课表异步加载完成后及时显现，此后每 15 秒更新）
     tickClassProgress();
     setTimeout(tickClassProgress, 2500);
-    setInterval(tickClassProgress, 15000);
+    TimerHub.every('fun.classProgress', 15000, tickClassProgress, { pauseOffline: false });
   }
 
   window.HFUTFun = {

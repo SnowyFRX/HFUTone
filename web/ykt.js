@@ -312,7 +312,14 @@
   /* --------------------------------------------------------------- 弹层 */
   function openBackdrop(id) { $(id).classList.add('open'); }
   function closeBackdrop(id) {
-    if (id === 'yktQBackdrop') { abortAiStreams(); }
+    if (id === 'yktQBackdrop') {
+      abortAiStreams();
+      stopQuestionPoll();
+      TimerHub.stop('ykt.qtick');
+      qTimer = null;
+      Q_RENDER_PENDING = false;
+    }
+    if (id === 'yktPresBackdrop') { stopPresFollow(); }
     $(id).classList.remove('open');
   }
 
@@ -326,9 +333,69 @@
   var Q_CACHE = {};   // lessonId -> items[]
   var Q_SEEN = {};    // lessonId -> { problemId: true }
   var Q_LOADED = {};  // lessonId -> boolean
+  // 老师当前放映页（0-based，-1=未知）。来自 /api/ykt/questions 与 /api/ykt/pres
+  // 的 currentIndex；用来显示「老师放映至第 N 页」并过滤已经讲过去的历史题。
+  var Q_CURRENT = {};
   var qPollTimer = null;
   var qFetching = false;
+
+  /* ------------------------------------------------------ 答题草稿本地持久化
+     手动作答时 WebView 被系统回收、切后台回来、或误关弹层，输入内容会全丢。
+     主观题尤其致命（大段推导）。这里按 problemId 实时存 localStorage，
+     渲染时优先回填，提交成功后清除。
+
+     存储形态：hfutone.draft.<problemId> = {t: 毫秒时间戳, v: 文本}
+     清理：超过 DRAFT_TTL 的草稿在启动时清掉，避免 localStorage 无限膨胀。 */
+  var DRAFT_KEY = 'hfutone.draft.';
+  var DRAFT_TTL = 24 * 60 * 60 * 1000;   // 24 小时
+
+  function draftGet(pid) {
+    if (!pid) { return ''; }
+    try {
+      var raw = localStorage.getItem(DRAFT_KEY + pid);
+      if (!raw) { return ''; }
+      var o = JSON.parse(raw);
+      if (!o || typeof o.v !== 'string') { return ''; }
+      if (o.t && (Date.now() - o.t) > DRAFT_TTL) {
+        localStorage.removeItem(DRAFT_KEY + pid);
+        return '';
+      }
+      return o.v;
+    } catch (e) { return ''; }
+  }
+
+  function draftSet(pid, val) {
+    if (!pid) { return; }
+    try {
+      var v = String(val == null ? '' : val);
+      if (!v) { draftDrop(pid); return; }
+      localStorage.setItem(DRAFT_KEY + pid, JSON.stringify({ t: Date.now(), v: v }));
+    } catch (e) { /* 隐私模式/配额满就当没有 */ }
+  }
+
+  function draftDrop(pid) {
+    if (!pid) { return; }
+    try { localStorage.removeItem(DRAFT_KEY + pid); } catch (e) { /* 忽略 */ }
+  }
+
+  /* 启动时清一遍过期草稿：localStorage 是长期存储，不清会越攒越多 */
+  function draftGc() {
+    try {
+      var dead = [];
+      for (var i = 0; i < localStorage.length; i++) {
+        var k = localStorage.key(i);
+        if (!k || k.indexOf(DRAFT_KEY) !== 0) { continue; }
+        try {
+          var o = JSON.parse(localStorage.getItem(k) || 'null');
+          if (!o || !o.t || (Date.now() - o.t) > DRAFT_TTL) { dead.push(k); }
+        } catch (e) { dead.push(k); }
+      }
+      dead.forEach(function (k) { localStorage.removeItem(k); });
+    } catch (e) { /* 忽略 */ }
+  }
   var Q_POLL_MS = 15000;
+  // 课件弹层里同步「老师放映至第 N 页」的定时器（老师翻页后跟着走）
+  var presTimer = null;
 
   function qSig(list) {
     return (list || []).map(function (q) {
@@ -481,18 +548,6 @@
           options: (prob && prob.options) || []
         });
       });
-      // 同时覆盖课件里预埋的未发布题，命中后端预生成缓存后打开即看
-      slides.forEach(function (s) {
-        var prob = s && s.problem ? s.problem : null;
-        var pid = String((prob && prob.problemId) || '');
-        if (!pid || seen[pid]) { return; }
-        seen[pid] = true;
-        items.push({
-          problemId: pid,
-          body: (prob && prob.body) || '',
-          options: (prob && prob.options) || []
-        });
-      });
       items = items.filter(function (it) {
         // 错误态也要重新拉：后端预生成成功后应覆盖之前的失败气泡
         return it.problemId
@@ -522,7 +577,7 @@
     if ($('yktQBackdrop') && $('yktQBackdrop').classList.contains('open')) {
       closeBackdrop('yktQBackdrop');
       stopQuestionPoll();
-      if (qTimer) { clearInterval(qTimer); qTimer = null; }
+      TimerHub.stop('ykt.qtick'); qTimer = null;
     }
     var ext = window.HFUTLivePpt;
     if (ext && typeof ext.openSettings === 'function') { ext.openSettings(); }
@@ -663,18 +718,59 @@
     });
   }
 
+  // 正在输入时不重绘：轮询每 15 秒来一次，直接 innerHTML 会丢焦点、光标
+  // 跳到开头、折叠的题目收回、列表滚回顶部。这里挂起，等失焦再补一次。
+  var Q_RENDER_PENDING = false;
+
   function renderQuestions() {
+    var stageEl = $('yktQStage');
+    var ae = document.activeElement;
+    if (stageEl && ae && stageEl.contains(ae) && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA')) {
+      Q_RENDER_PENDING = true;
+      return;
+    }
+    Q_RENDER_PENDING = false;
     var items = Q_CACHE[qLesson] || [];
     var slides = (PRES_CACHE[qLesson] || {}).slides || [];
-    // 课件里预埋、还没发布的题：只摆出来给人看，不提前交（交了会被拒）
-    var pending = slides.filter(function (s) {
-      return s && s.problem && !s.problem.published
-        && !items.some(function (q) { return String(q.problemId) === String(s.problem.problemId); });
+    var curIdx = (typeof Q_CURRENT[qLesson] === 'number') ? Q_CURRENT[qLesson] : -1;
+
+    // 已作答状态以课件数据为准：presentation/fetch 里 problem.result 是服务端
+    // 记的"我答过什么"。WS 的 timeline 快照常常不带这个字段，导致明明在网页版
+    // 答过了，这边还显示"未作答"。同 problemId 时用课件那份覆盖。
+    var answeredBySlide = {};
+    slides.forEach(function (s) {
+      var p = s && s.problem;
+      if (!p) { return; }
+      var pid = String(p.problemId || '');
+      if (!pid) { return; }
+      if (p.answered) {
+        answeredBySlide[pid] = p.myResult;
+      }
     });
-    $('yktQCount').textContent = items.length
-      ? items.length + ' 道' + (pending.length ? ' · 另有 ' + pending.length + ' 道未发布' : '')
-      : (pending.length ? pending.length + ' 道未发布' : '');
-    if (!items.length && !pending.length) {
+    items.forEach(function (q) {
+      var pid = String(q.problemId || '');
+      if (answeredBySlide[pid] !== undefined && !q.answered) {
+        q.answered = true;
+        if (q.myResult === undefined) { q.myResult = answeredBySlide[pid]; }
+      }
+    });
+
+    // 已发布的题（来自 WS timeline）**不按页过滤**。
+    // 页号不能当时间线用：老师可以跳页、可以翻回去、也可以翻到第 30 页之后
+    // 才发布挂在第 10 页的题 —— 用「页号 < 当前页」判历史会把这些真正需要
+    // 作答的题误杀。要不要处理只由 closed / answered 决定（下面每张卡片自己判）。
+    // 注意必须保留 Q_CACHE 里的**原始下标**：tickQuestions 按它找 [data-left]，
+    // 直接 filter 会让下标整体前移、倒计时错位。
+    var visible = items.map(function (q, idx) { return { q: q, i: idx }; });
+
+    // 只显示 Q_CACHE 里的题 —— 它们都来自 WS timeline，也就是**老师已经发布**的。
+    // 课件里预埋的未发布题一律不显示：老师可能永远不讲，提前列出来只会占屏
+    // 和误导（"未发布"）。简单、确定、不会因为翻页而消失。
+    var pageNote = curIdx >= 0 ? ('老师放映至第 ' + (curIdx + 1) + ' 页 · ') : '';
+    $('yktQCount').textContent = pageNote + (visible.length
+      ? visible.length + ' 道'
+      : '');
+    if (!visible.length) {
       $('yktQStage').innerHTML = '<p class="pres-empty">这节课还没有题目。老师发了题再点 ↻ 拉一次。</p>';
       return;
     }
@@ -695,7 +791,12 @@
           var aiKeys = aiRec ? aiRecTrim.split(/[\s,，、]+/) : [];
           var aiBool = /^(正确|对|TRUE|T|✓|√)$/.test(aiRecTrim) ? 'T'
             : (/^(错误|错|FALSE|F|×|✗)$/.test(aiRecTrim) ? 'F' : '');
-          var pickedKeys = (pickedList || []).map(function (x) { return String(x || '').trim().toUpperCase(); });
+          // 高亮优先用本地草稿：点选后重渲染（轮询/切前台）不能把勾选丢了
+          var draftVal = interactive ? draftGet(pid) : '';
+          var pickSource = draftVal
+            ? draftVal.split(/[,，、\s]+/)
+            : (pickedList || []);
+          var pickedKeys = pickSource.map(function (x) { return String(x || '').trim().toUpperCase(); });
           out += '<div class="q-opt-btns" data-opt-wrap="' + esc(pid) + '" data-ptype="' + (ptype || 1) + '">'
             + p.options.map(function (o) {
               var k = String(o.key || '').trim();
@@ -719,12 +820,13 @@
     }
 
     // 排序：待作答置顶，已作答/已收题折叠排在中间，未发布预埋题置底
-    var enriched = items.map(function (q, origIdx) {
+    var enriched = visible.map(function (v) {
+      var q = v.q;
       var slide = findSlideForQuestion(slides, q);
       var p = slide && slide.problem ? slide.problem : null;
       var isAnswered = !!(q.answered || (p && p.answered));
       var priority = (!isAnswered && !q.closed) ? 0 : 1;
-      return { q: q, origIdx: origIdx, slide: slide, p: p, isAnswered: isAnswered, priority: priority };
+      return { q: q, origIdx: v.i, slide: slide, p: p, isAnswered: isAnswered, priority: priority };
     });
     enriched.sort(function (a, b) {
       return (a.priority - b.priority) || (a.origIdx - b.origIdx);
@@ -735,6 +837,8 @@
       var hasImg = !!(slide && slide.url);
       var myResArr = (p && p.myResult) ? (Array.isArray(p.myResult) ? p.myResult : [String(p.myResult)]) : [];
       var myResStr = myResArr.join(',');
+      var draftStr = draftGet(q.problemId);
+      var pickedArr = draftStr ? draftStr.split(/[,，、\s]+/).filter(Boolean) : myResArr;
       var badge = q.closed ? '<span class="q-badge is-closed">已收题</span>'
         : (isAnswered ? '<span class="q-badge is-done">已作答' + (myResStr ? '（' + esc(myResStr) + '）' : '') + '</span>'
           : '<span class="q-badge">待作答</span>');
@@ -751,14 +855,16 @@
         + '<span class="q-left" data-left="' + i + '">' + esc(leftText(q)) + '</span>'
         + '</div>';
       var bodyDetailHtml = pageHtml(slide)
-        + stemHtml(p, q.problemId, canPick, q.problemType, myResArr)
+        + stemHtml(p, q.problemId, canPick, q.problemType, pickedArr)
         + '<div class="q-body">'
-        + '<input type="text" data-in="' + esc(q.problemId) + '" placeholder="' + esc(ph) + '" value="' + esc(myResStr) + '">'
+        // 草稿优先：用户手打过但还没提交的内容，比服务端的 myResult 更新
+        + '<input type="text" data-in="' + esc(q.problemId) + '" placeholder="' + esc(ph) + '"'
+        + ' value="' + esc(draftGet(q.problemId) || myResStr) + '">'
         + '<button type="button" data-act="send" data-pid="' + esc(q.problemId) + '"'
-        + ' data-type="' + q.problemType + '" data-dt="' + q.dt + '">' + (isAnswered ? '重新提交' : '提交') + '</button>'
+        + ' data-type="' + q.problemType + '">' + (isAnswered ? '重新提交' : '提交') + '</button>'
         + '</div>'
         + '<p class="q-note" data-note="' + esc(q.problemId) + '">'
-        + (dead ? '已超时：提交会先试时限内通道，被拒再走补交通道' : '') + '</p>';
+        + (dead ? '已超时：仍可提交——只要老师还没结束作答，服务端就还能收（有缓冲期）' : '') + '</p>';
 
       if (isAnswered) {
         var preview = (p && p.body) ? String(p.body).replace(/\s+/g, ' ').trim() : ('第 ' + (i + 1) + ' 题');
@@ -778,33 +884,43 @@
       return '<div class="q-card" data-pid="' + esc(q.problemId) + '">'
         + headHtml
         + pageHtml(slide)
-        + stemHtml(p, q.problemId, canPick, q.problemType, myResArr)
+        + stemHtml(p, q.problemId, canPick, q.problemType, pickedArr)
         + aiBoxHtml(q.problemId, hasImg, '', q.typeName)
         + '<div class="q-body">'
-        + '<input type="text" data-in="' + esc(q.problemId) + '" placeholder="' + esc(ph) + '">'
+        + '<input type="text" data-in="' + esc(q.problemId) + '" placeholder="' + esc(ph) + '"'
+        + ' value="' + esc(draftGet(q.problemId)) + '">'
         + '<button type="button" data-act="send" data-pid="' + esc(q.problemId) + '"'
-        + ' data-type="' + q.problemType + '" data-dt="' + q.dt + '">提交</button>'
+        + ' data-type="' + q.problemType + '">提交</button>'
         + '</div>'
         + '<p class="q-note" data-note="' + esc(q.problemId) + '">'
-        + (dead ? '已超时：提交会先试时限内通道，被拒再走补交通道' : '') + '</p>'
+        + (dead ? '已超时：仍可提交——只要老师还没结束作答，服务端就还能收（有缓冲期）' : '') + '</p>'
         + '</div>';
     }).join('');
 
-    var later = pending.map(function (s) {
-      var pid = String((s.problem && s.problem.problemId) || ('slide_' + s.index));
-      return '<div class="q-card is-pending" data-pid="' + esc(pid) + '">'
-        + '<div class="q-head">'
-        + '<span class="q-badge is-closed">未发布</span>'
-        + '<button type="button" class="q-ai-btn" data-act="ai" data-pid="' + esc(pid) + '" data-slide-idx="' + s.index + '" data-type="随堂题">✦ AI 解析</button>'
-        + '<span class="q-left">课件第 ' + (s.index + 1) + ' 页</span>'
-        + '</div>'
-        + pageHtml(s)
-        + stemHtml(s.problem, pid, false, 0)
-        + aiBoxHtml(pid, !!(s && s.url), s.index, '随堂题')
-        + '</div>';
-    }).join('');
-
-    $('yktQStage').innerHTML = cards + later;
+    // 重绘前记下滚动位置和展开的「已作答」卡片，画完恢复，
+    // 避免列表跳回顶部、用户展开的内容自己收回去。
+    var sheet = $('yktQBackdrop') ? $('yktQBackdrop').querySelector('.sheet') : null;
+    var scrollTop = sheet ? sheet.scrollTop : 0;
+    var openPids = [];
+    if (stageEl) {
+      stageEl.querySelectorAll('.q-card').forEach(function (card) {
+        var d = card.querySelector('details');
+        if (d && d.open && card.dataset && card.dataset.pid) {
+          openPids.push(card.dataset.pid);
+        }
+      });
+    }
+    $('yktQStage').innerHTML = cards;
+    if (sheet) { sheet.scrollTop = scrollTop; }
+    if (stageEl) {
+      openPids.forEach(function (pid) {
+        var card = stageEl.querySelector('.q-card[data-pid="' + pid + '"]');
+        if (card) {
+          var d = card.querySelector('details');
+          if (d) { d.open = true; }
+        }
+      });
+    }
     tickQuestions();
     hydrateAiCache();
   }
@@ -818,6 +934,67 @@
       el.textContent = t;
       el.classList.toggle('is-urgent', t.indexOf('剩') === 0 && parseInt(t.replace(/\D/g, ''), 10) <= 60);
     });
+  }
+
+  /* ---------------------------------------------------- 本课题目缓存（localStorage）
+     只存**最近这一节课**的题目列表：刷页面/重开弹层还能看见这节课做过的题，
+     换到别的课（lessonId 不同）时不恢复，所以上次课的历史题不会串进来。
+     12 小时自动过期，避免长期占空间。 */
+  var Q_STORE_KEY = 'hfutone.ykt.qcache';
+
+  function saveQCache(lessonId) {
+    if (!lessonId) { return; }
+    try {
+      localStorage.setItem(Q_STORE_KEY, JSON.stringify({
+        lessonId: lessonId, at: Date.now(), items: Q_CACHE[lessonId] || []
+      }));
+    } catch (e) { /* 配额满/隐私模式忽略 */ }
+  }
+
+  function loadQCache(lessonId) {
+    if (!lessonId) { return []; }
+    try {
+      var o = JSON.parse(localStorage.getItem(Q_STORE_KEY) || 'null');
+      if (!o || o.lessonId !== lessonId) { return []; }   // 不是同一节课，不恢复
+      if (!o.at || (Date.now() - o.at) > 12 * 3600 * 1000) { return []; }
+      return Array.isArray(o.items) ? o.items : [];
+    } catch (e) { return []; }
+  }
+
+  /* 合并题目列表：**只增不删**。
+     新快照里的题用新对象（状态最新）；旧列表里有的、新快照没返回的，原样保留
+     —— 包括已收题的（显示「已收题」徽标）。服务端 timeline 是"当前活跃"快照，
+     老师翻页后旧题可能不再下发；直接覆盖会让做过的题凭空消失。
+     上一节课的题不会串进来：Q_CACHE 和 localStorage 都按 lessonId 隔离。 */
+  function mergeQuestionLists(oldList, newList) {
+    var out = [];
+    var seen = {};
+    var oldMap = {};
+    (oldList || []).forEach(function (q) {
+      var op = String((q && q.problemId) || '');
+      if (op) { oldMap[op] = q; }
+    });
+    (newList || []).forEach(function (q) {
+      var pid = String((q && q.problemId) || '');
+      if (!pid) { return; }
+      // 已作答是"只进不退"的：旧状态说答过、新快照说没答（后端课件缓存过期）
+      // 时以答过为准，否则刚交完 15 秒轮询会把题翻回"未作答"。
+      var old = oldMap[pid];
+      if (old && old.answered && !q.answered) {
+        q.answered = true;
+        if (q.myResult === undefined && old.myResult !== undefined) {
+          q.myResult = old.myResult;
+        }
+      }
+      seen[pid] = true;
+      out.push(q);
+    });
+    (oldList || []).forEach(function (q) {
+      var pid = String((q && q.problemId) || '');
+      if (!pid || seen[pid]) { return; }
+      out.push(q);          // 已收题也保留，别丢
+    });
+    return out;
   }
 
   /* 对比两次快照：新题、收题、时限变化。返回要提示的文案（可为空）。 */
@@ -848,15 +1025,15 @@
   }
 
   function stopQuestionPoll() {
-    if (qPollTimer) { clearInterval(qPollTimer); qPollTimer = null; }
+    TimerHub.stop('ykt.qpoll');
+    qPollTimer = null;
   }
 
   function pollQuestions(lessonId) {
     stopQuestionPoll();          // 幂等：重复调用不会叠定时器
-    qPollTimer = setInterval(function () {
+    qPollTimer = TimerHub.every('ykt.qpoll', Q_POLL_MS, function () {
       if (!$('yktQBackdrop').classList.contains('open')) { stopQuestionPoll(); return; }
       if (qFetching) { return; }               // 上一次还没回来，别叠请求
-      if (document.hidden) { return; }         // 后台不拉，省流量
       qFetching = true;
       api('/api/ykt/questions?lesson=' + encodeURIComponent(lessonId)
           + '&wait=6').then(function (d) {
@@ -864,23 +1041,35 @@
         if (!d || !d.ok) { return; }           // 失败静默，下一轮再试
         var after = d.items || [];
         var before = Q_CACHE[lessonId] || [];
-        // 首次快照尚未落盘时，仅写入基线不弹「新题」提示
+        // 老师翻页只更新页码，**不早退**：下面照常走合并、落盘、diff，
+        // 否则会跳过新题提示，也绕开「只增不删」的统一入口。
+        var pageChanged = false;
+        if (typeof d.currentIndex === 'number' && d.currentIndex >= 0
+            && d.currentIndex !== Q_CURRENT[lessonId]) {
+          Q_CURRENT[lessonId] = d.currentIndex;
+          pageChanged = true;
+        }
+        // 首次快照尚未落盘时，仅写入基线不弹「新题」提示。
+        // 也要合并：openQuestions 可能刚从 localStorage 恢复了这节课的题。
         if (!Q_LOADED[lessonId]) {
-          Q_CACHE[lessonId] = after;
-          markSeen(lessonId, after);
+          Q_CACHE[lessonId] = mergeQuestionLists(before, after);
+          saveQCache(lessonId);
+          markSeen(lessonId, Q_CACHE[lessonId]);
           Q_LOADED[lessonId] = true;
           if (qLesson === lessonId) { renderQuestions(); }
           return;
         }
         // 偶发网关空快照不覆盖已有缓存，防止下一轮误报新题
         if (!after.length && before.length) { return; }
+        var merged = mergeQuestionLists(before, after);
         var note = diffQuestions(lessonId, before, after);
-        var changed = qSig(before) !== qSig(after);
-        Q_CACHE[lessonId] = after;
-        if (changed && qLesson === lessonId) { renderQuestions(); }
+        var changed = qSig(before) !== qSig(merged);
+        Q_CACHE[lessonId] = merged;
+        saveQCache(lessonId);
+        if ((changed || pageChanged) && qLesson === lessonId) { renderQuestions(); }
         if (note) { toast('随堂题更新：' + note, 'ok'); }
       }, function () { qFetching = false; });
-    }, Q_POLL_MS);
+    });
   }
 
   function loadQuestions(lessonId) {
@@ -895,7 +1084,13 @@
         return;
       }
       var items = d.items || [];
-      Q_CACHE[lessonId] = items;
+      // 刷新也不能把已出现、未收题的题刷没
+      Q_CACHE[lessonId] = mergeQuestionLists(Q_CACHE[lessonId] || [], items);
+      saveQCache(lessonId);
+      items = Q_CACHE[lessonId];
+      if (typeof d.currentIndex === 'number' && d.currentIndex >= 0) {
+        Q_CURRENT[lessonId] = d.currentIndex;
+      }
       markSeen(lessonId, items);
       Q_LOADED[lessonId] = true;
       renderQuestions();
@@ -903,16 +1098,21 @@
   }
 
   function openQuestions(row) {
+    // 恢复本课上次的题目列表（不同 lessonId 不恢复 → 上次课的题不会出现）
+    var restored = loadQCache(row.lessonId);
+    if (restored.length) {
+      Q_CACHE[row.lessonId] = mergeQuestionLists(restored, Q_CACHE[row.lessonId] || []);
+    }
     openBackdrop('yktQBackdrop');
     $('yktQTitle').textContent = (row.courseName || row.name || '课堂') + ' · 随堂题';
     $('yktQTitle').title = (row.name || row.courseName || '课堂') + ' · 随堂题';
     stopQuestionPoll();
     qFetching = false;
-    if (qTimer) { clearInterval(qTimer); qTimer = null; }
-    qTimer = setInterval(function () {
+    TimerHub.stop('ykt.qtick'); qTimer = null;
+    qTimer = TimerHub.every('ykt.qtick', 1000, function () {
       if (!$('yktQBackdrop').classList.contains('open')) return;
       tickQuestions();
-    }, 1000);
+    }, { pauseOffline: false });
 
     // 题干在课件页里（老师插入习题时连同 body/options 一起下发，未发布也有）。
     // 先把课件拉下来，题目卡片才能带上题干和那一页的图。
@@ -961,8 +1161,45 @@
         return;
       }
       PRES_CACHE[row.lessonId] = { slides: d.slides || [], title: d.title || '' };
+      if (typeof d.currentIndex === 'number' && d.currentIndex >= 0) {
+        Q_CURRENT[row.lessonId] = d.currentIndex;
+      }
       renderPres(row, d);
+      startPresFollow(row.lessonId);
     });
+  }
+
+  /* 课件弹层期间每 20 秒同步一次放映页。老师翻页后「老师放映至第 N 页」
+     要跟着变，不能只在打开时读一次。只改计数行文本，不重绘整个课件
+     （innerHTML 重绘会让正在看的页闪一下）。 */
+  function startPresFollow(lessonId) {
+    TimerHub.stop('ykt.pres'); presTimer = null;
+    presTimer = TimerHub.every('ykt.pres', 20000, function () {
+      if (!$('yktPresBackdrop').classList.contains('open')) {
+        stopPresFollow();
+        return;
+      }
+      api('/api/ykt/questions?lesson=' + encodeURIComponent(lessonId) + '&wait=5')
+        .then(function (d) {
+          if (!d || !d.ok) { return; }
+          // -1 表示"没拿到"，不能拼出「第 0 页」
+          if (typeof d.currentIndex !== 'number' || d.currentIndex < 0) { return; }
+          // 异步回来时可能已经切课/关弹层：确认还是同一课、弹层还开着
+          if (!presRow || String(presRow.lessonId) !== String(lessonId)) { return; }
+          if (!$('yktPresBackdrop').classList.contains('open')) { return; }
+          if (d.currentIndex === Q_CURRENT[lessonId]) { return; }
+          Q_CURRENT[lessonId] = d.currentIndex;
+          var slides = (PRES_CACHE[lessonId] || {}).slides || [];
+          var withQ = slides.filter(function (x) { return x && x.problem; }).length;
+          $('yktPresCount').textContent = slides.length + ' 页'
+            + ' · 老师放映至第 ' + (d.currentIndex + 1) + ' 页'
+            + (withQ ? ' · 含 ' + withQ + ' 道随堂题' : '');
+        }, function () { /* 失败静默，下一轮再试 */ });
+    });
+  }
+
+  function stopPresFollow() {
+    TimerHub.stop('ykt.pres'); presTimer = null;
   }
 
   function renderPres(row, d) {
@@ -973,7 +1210,10 @@
       // 和选项一起返回了。这里只做个角标提示，不提前替用户答题（发了没解锁的题
       // 交上去会被拒）。
       var withQ = slides.filter(function (s) { return s && s.problem; }).length;
+      var cur = (typeof d.currentIndex === 'number') ? d.currentIndex
+                : (typeof Q_CURRENT[row.lessonId] === 'number' ? Q_CURRENT[row.lessonId] : -1);
       $('yktPresCount').textContent = slides.length + ' 页'
+        + (cur >= 0 ? ' · 老师放映至第 ' + (cur + 1) + ' 页' : '')
         + (withQ ? ' · 含 ' + withQ + ' 道随堂题' : '');
       if (!slides.length) {
         $('yktPresStage').innerHTML = '<p class="pres-empty">这份课件没有可显示的页</p>';
@@ -1039,6 +1279,36 @@
       if (btn && btn.blur) btn.blur();
     }, true);
 
+    // 答题草稿：输入即存（input 事件覆盖键入/粘贴/语音输入），
+    // 用事件委托挂在题目舞台容器上，重渲染后依然生效。
+    document.addEventListener('input', function (e) {
+      var inp = e.target;
+      if (!inp || !inp.dataset || !inp.dataset.in) { return; }
+      draftSet(inp.dataset.in, inp.value);
+    }, true);
+    // 启动时清一次过期草稿
+    draftGc();
+
+    // 输入框失焦后，把被挂起的重绘补上（见 renderQuestions 开头的焦点保护）。
+    // 必须留足 280ms 延迟：手机端手指按下「提交」或选项按钮时，focusout 先于
+    // click 触发，若用 0ms 会瞬间重建 DOM 把即将触发的 click 吞掉。
+    var qBlurTimer = 0;
+    document.addEventListener('focusout', function (e) {
+      if (!Q_RENDER_PENDING) { return; }
+      if (!e.target || !e.target.dataset || !e.target.dataset.in) { return; }
+      if (qBlurTimer) { clearTimeout(qBlurTimer); }
+      qBlurTimer = setTimeout(function () {
+        qBlurTimer = 0;
+        if (!Q_RENDER_PENDING) { return; }
+        if (!$('yktQBackdrop') || !$('yktQBackdrop').classList.contains('open')) {
+          Q_RENDER_PENDING = false;
+          return;
+        }
+        renderQuestions();
+        if (qLesson) { saveQCache(qLesson); }
+      }, 280);
+    }, true);
+
     $('btnYkt').addEventListener('click', toggleSide);
 
 
@@ -1062,7 +1332,7 @@
     }
 
     function appStopPoll() {
-      if (appTimer) { clearInterval(appTimer); appTimer = null; }
+      TimerHub.stop('ykt.applogin'); appTimer = null;
     }
 
     /* ------------------------------------------------ 发送验证码按钮的状态
@@ -1174,7 +1444,7 @@
 
     function appPoll() {
       appStopPoll();
-      appTimer = setInterval(function () {
+      appTimer = TimerHub.every('ykt.applogin', 900, function () {
         var msg = $('yktAppStageMsg');
         api('/api/ykt/applogin/state').then(function (d) {
           if (!d) { return; }
@@ -1239,7 +1509,7 @@
             msg.textContent = '读不到登录状态，点「返回重填」重试';
           }
         });
-      }, 900);
+      });
     }
 
     if ($('yktAppMode')) {
@@ -1436,6 +1706,7 @@
 
     $('yktPresClose').addEventListener('click', function () {
       pzHide();
+      stopPresFollow();
       closeBackdrop('yktPresBackdrop');
     });
 
@@ -1459,7 +1730,7 @@
 
     $('yktQClose').addEventListener('click', function () {
       closeBackdrop('yktQBackdrop');
-      if (qTimer) { clearInterval(qTimer); qTimer = null; }
+      TimerHub.stop('ykt.qtick'); qTimer = null;
     });
     $('yktQReload').addEventListener('click', function () { loadQuestions(qLesson); });
 
@@ -1493,7 +1764,10 @@
           });
         }
         var inp = document.querySelector('[data-in="' + ppid + '"]');
-        if (inp) { inp.value = picked.join(','); }
+        if (inp) {
+          inp.value = picked.join(',');
+          draftSet(ppid, inp.value);   // JS 赋值不触发 input 事件，得显式存
+        }
         return;
       }
 
@@ -1556,14 +1830,20 @@
       }
       btn.disabled = true;
       if (note) { note.textContent = '提交中…'; note.className = 'q-note'; }
+      // 不再传 dt：后端一律取提交时刻的毫秒时间戳（2026-12-10 HAR 实测）。
+      // 以前传的是题目的发布时刻 q.dt，会让服务端返回 HTTP 400。
       api('/api/ykt/answer', {
         lessonId: qLesson, problemId: pid,
         type: parseInt(btn.dataset.type, 10) || 1,
-        text: text, dt: parseInt(btn.dataset.dt, 10) || 0
+        text: text
       }).then(function (d) {
         btn.disabled = false;
+        var ok = !!(d && d.ok);
+        // 提交成功：草稿使命结束，清掉。放在 note 判空之前，
+        // 保证 note 缺失时草稿也能正常回收。
+        if (ok) { draftDrop(pid); }
         if (!note) return;
-        if (d && d.ok) {
+        if (ok) {
           note.textContent = (d.note || '提交成功') + (d.retried ? '（已走补交通道）' : '');
           note.className = 'q-note is-ok';
           (Q_CACHE[qLesson] || []).forEach(function (q) {
@@ -1576,6 +1856,7 @@
               s.problem.myResult = text;
             }
           });
+          saveQCache(qLesson);      // 立刻落盘，刷新/重启不掉
           renderQuestions();
         } else {
           note.textContent = '失败：' + ((d && d.error) || '未知');
@@ -1599,11 +1880,12 @@
       }
       if ($('yktQBackdrop').classList.contains('open')) {
         closeBackdrop('yktQBackdrop');
-        if (qTimer) { clearInterval(qTimer); qTimer = null; }
+        TimerHub.stop('ykt.qtick'); qTimer = null;
         return;
       }
       if ($('yktPresBackdrop').classList.contains('open')) {
         pzHide();
+        stopPresFollow();
         closeBackdrop('yktPresBackdrop');
         return;
       }
@@ -1628,9 +1910,7 @@
     wireTabs();
     pull();
     // 前台保持状态同步；后台息屏由后端守护线程兜底，避免 WebView 空转耗电
-    setInterval(function () {
-      if (!document.hidden) { pull(); }
-    }, 15000);
+    TimerHub.every('ykt.pull', 15000, pull);
     document.addEventListener('visibilitychange', function () {
       if (!document.hidden) { pull(); }
     });

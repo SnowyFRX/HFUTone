@@ -28,7 +28,11 @@ from yktcore import Resp, log
 SERVER = core.SERVER
 CDN = core.CDN_BASE
 
-AUTH_FAIL_CODES = (50000, 50005, 50026)
+# 50026 实测是 LESSON_PROBLEM_FINISHED（题目已结束），**不是**认证失败：
+#   2026-12-10 补交一道已收题的多选题，服务端明确回
+#   {"code":50026,"msg":"LESSON_PROBLEM_FINISHED"}，而同一会话的 on-lesson
+#   正常返回。以前把它列进来会让拉课堂列表偶发误判成"登录过期"。
+AUTH_FAIL_CODES = (50000, 50005)
 
 
 class AuthExpired(RuntimeError):
@@ -59,24 +63,46 @@ def normalize_result(problem_type: int, text: str):
         return arr or [s]
     if problem_type == 5:
         return {'content': s, 'pics': [{'pic': '', 'thumb': ''}], 'videos': []}
-    return s.upper()
+    # 单选(1) / 判断(4)：服务端同样要 **JSON 数组**，不是裸字符串。
+    # 2026-12-10 实测：result 传 "B" → HTTP 500，body 是
+    #   class java.lang.String cannot be cast to io.vertx.core.json.JsonArray
+    # 改成 ["B"] → HTTP 200（code 50028 已作答，说明格式被接受）。
+    return [s.upper()]
 
 
 def _split_multi(s: str, keep_empty: bool = False):
     import re
-    return re.split(r'[,，|；; \n\r\t]+', s)
+    # 分隔符：半角逗号/分号/竖线/空白，以及全角逗号、中文分号、中文顿号。
+    # 顿号（、）必须在内：多选答案最常见的手写形态就是「A、B、C」，
+    # 少了它整串会被当成单个选项提交，服务端按集合收就变成错答。
+    return re.split(r'[,，、|；; \n\r\t]+', s)
 
 
 def norm_dt(dt: int, fallback: int) -> int:
-    """作答时间统一成秒。毫秒当秒传上去服务端会当成几万年后。"""
+    """作答时间统一成**毫秒**。
+
+    2026-12-10 用官方网页版抓包确认（HAR，POST /api/v3/lesson/problem/answer
+    返回 200）：请求体里的 dt 是 13 位毫秒时间戳，且等于**提交那一刻**：
+
+        "dt": 1796883795670   → 2026-12-10 14:23:15.670
+
+    以前这里把毫秒 //= 1000 折成秒再发，服务端格式校验不过，直接 HTTP 400
+    —— 这就是「提交和补交通道都用不了」的根因。
+    """
     dt = int(dt or 0)
-    if dt > 10_000_000_000:
-        dt //= 1000
     if dt <= 0:
         dt = int(fallback or 0)
-    if dt > 10_000_000_000:
-        dt //= 1000
+    if dt <= 0:
+        return 0
+    # 秒级（10 位）补成毫秒；已经是毫秒（13 位）就原样保留。
+    if dt < 10_000_000_000:
+        dt *= 1000
     return dt
+
+
+def now_dt_ms() -> int:
+    """当前时刻的毫秒时间戳——答题请求的 dt 就该是这个。"""
+    return int(time.time() * 1000)
 
 
 def is_already_answered(code: int | None, raw: str) -> bool:
@@ -88,18 +114,6 @@ def is_already_answered(code: int | None, raw: str) -> bool:
     up = raw.upper()
     return ('ALREADY_ANSWERED' in up or 'ALREADY' in up
             or '已作答' in raw or '已提交' in raw)
-
-
-def can_retry_channel(code: int, err: str) -> bool:
-    """时限内通道被拒之后还值不值得再走补交通道。"""
-    if code in (50026, 50005):
-        return True
-    s = (err or '').upper()
-    return any(k in s for k in ('50026', 'CLOSED', 'FINISHED', 'HTTP 500',
-                                # 题目已超时/已收题时，网关有时直接折成 4xx，
-                                # 拿不到业务 code；这种情况下补交通道才是唯一出路
-                                'HTTP 400', 'HTTP 403',
-                                '已收题', '超时', '时限'))
 
 
 # ------------------------------------------------------------------- 会话
@@ -154,6 +168,17 @@ class Ykt:
         self._courses_path = core.CONFIG_DIR / 'ykt-courses.json'
         self._names_saved_at = 0.0
         self._creds: dict[str, Cred] = {}
+        # lessonId -> (timestamp, {problemId: {type, answered, myResult}})
+        # 课件元数据缓存：题型/已作答状态只在 presentation/fetch 里有，
+        # timeline 的 problem 事件不带这些字段。TTL 5 分钟。
+        self._pres_meta_cache: dict[str, tuple] = {}
+        # 课件元数据缓存会被 autosign 线程池与 HTTP 线程同时读写，必须加锁
+        self._pres_meta_lock = threading.RLock()
+        # questions() 结果短缓存：前端「随堂题轮询 15s」和「课件放映页同步 20s」
+        # 打的是同一个接口，后端每次都要新开一条 WebSocket。缓存 5 秒能把
+        # 两条定时器的重复连接合并掉，也顺带减轻自动作答轮询的压力。
+        self._q_cache: dict[str, tuple] = {}
+        self._q_cache_lock = threading.RLock()
         self._lock = threading.RLock()
         self.user = self.store.get_user()          # 上次登录的人，先拿出来显示
         # 把 uid 交给传输层，之后每个雨课堂请求都会带 x-uid。
@@ -179,14 +204,23 @@ class Ykt:
             return self.store.get_cookie()
         return self.store.get_cookie()
 
+    def _clear_runtime_caches(self) -> None:
+        with self._q_cache_lock:
+            self._q_cache.clear()
+        with self._pres_meta_lock:
+            self._pres_meta_cache.clear()
+
     def set_cookie(self, cookie: str) -> bool:
+        self._clear_runtime_caches()
         return self.store.save_cookie(cookie)
 
     def set_app_cookie(self, cookie: str) -> bool:
+        self._clear_runtime_caches()
         return self.store.save_app_cookie(cookie)
 
     def clear_cookie(self) -> bool:
         """退出登录：清掉当前身份那套。App 身份退出连 app_cookie 一起清。"""
+        self._clear_runtime_caches()
         if core.APP_IDENTITY:
             self.store.clear_app_cookie()
             core.set_identity(False, self.store)
@@ -768,6 +802,9 @@ class Ykt:
 
         pres_ids: list[str] = []
         titles: dict[str, str] = {}
+        # 当前放映页（1-based）。timeline 里 slide 事件会一路累积，取最后一个
+        # 的 si 才是老师此刻停的那一页；只取 pres 会把这条信息丢掉。
+        current_si = 0
         ws = None
         try:
             ws = yktws.WS(_ws_endpoint(), headers, timeout=12)
@@ -801,12 +838,18 @@ class Ykt:
                             p = str(ev.get('pres') or '')
                             if p and p not in pres_ids:
                                 pres_ids.append(p)
-                # slidenav 也带当前 pres
+                            _si = _num(ev.get('si'))
+                            if _si > 0:
+                                current_si = _si
+                # slidenav 也带当前 pres 与页码
                 slide = msg.get('slide')
                 if isinstance(slide, dict):
                     p = str(slide.get('pres') or '')
                     if p and p not in pres_ids:
                         pres_ids.append(p)
+                    _si = _num(slide.get('si'))
+                    if _si > 0:
+                        current_si = _si
                 if msg.get('op') == 'hello' and isinstance(msg.get('timeline'), list):
                     break
         except Exception as exc:                          # noqa: BLE001
@@ -829,7 +872,10 @@ class Ykt:
                 log(f'[课件] pres={p} 取页失败: {exc}')
                 continue
             out.append({'id': p, 'title': title or titles.get(p) or '课堂课件',
-                        'slideCount': len(slides), 'slides': slides})
+                        'slideCount': len(slides), 'slides': slides,
+                        # currentIndex 是 0-based 页序号（-1 = 还没拿到）。
+                        # 前端用它显示「老师放映至第 N 页」并过滤历史题。
+                        'currentIndex': current_si - 1 if current_si > 0 else -1})
         if not out:
             raise RuntimeError('课件页拉取失败')
         return out
@@ -874,9 +920,15 @@ class Ykt:
                 blanks = prob.get('blanks')
                 my_res = prob.get('result')
                 has_res = bool(my_res) and str(my_res).strip() not in ('[]', '{}', 'null', 'None')
+                _pt2 = (prob.get('problemType') or prob.get('problemtype')
+                        or prob.get('problem_type'))
+                if _pt2 is None:
+                    _tp2 = prob.get('type')
+                    if isinstance(_tp2, (int, float)) or (isinstance(_tp2, str) and _tp2.isdigit()):
+                        _pt2 = _tp2
                 slide['problem'] = {
                     'problemId': str(prob.get('problemId') or ''),
-                    'type': int(prob.get('problemType') or 0),
+                    'type': int(_pt2 or 0),
                     'body': str(prob.get('body') or ''),
                     'dt': int(prob.get('dt') or 0),
                     'published': bool(prob.get('dt')),
@@ -898,13 +950,21 @@ class Ykt:
         return core.fetch_bytes(url, referer=referer, timeout=25)
 
     # -- 随堂题 -----------------------------------------------------------
-    def questions(self, lesson_id: str, wait: float = 12.0) -> tuple[list[dict], str]:
-        """拉这节课已经下发的随堂题。需要签到拿到的 lessonToken。"""
+    def questions(self, lesson_id: str, wait: float = 12.0) -> tuple[list[dict], str, int]:
+        """拉这节课已经下发的随堂题。需要签到拿到的 lessonToken。
+
+        返回 (题目列表, 错误说明, 当前放映页 si)。
+        """
         if core.replay_dir():
-            return [], '离线回放模式：随堂题需要真实网关'
+            return [], '离线回放模式：随堂题需要真实网关', 0
+        now = time.time()
+        with self._q_cache_lock:
+            hit = self._q_cache.get(str(lesson_id or ''))
+            if hit and (now - hit[0]) < 5.0:
+                return [dict(q) for q in hit[1]], hit[2], hit[3]
         cred = self.creds_for(lesson_id)
         if not cred.lesson_token:
-            return [], '没有 lessonToken（签到没成功，或这堂课不允许）'
+            return [], '没有 lessonToken（签到没成功，或这堂课不允许）', 0
         # userid 必须带对，网关按它认人。App 身份的 sessionid 是
         # "sessionid=xxx; sid=xxx"，不是 JWT，user_id_from_cookie 解不出来
         # （返回 0）——于是 hello 里 userid 为空，网关不认，连接一直等到超时。
@@ -916,65 +976,180 @@ class Ykt:
             uid = 0
         if not uid:
             uid = user_id_from_cookie(self.cookie)
-        return fetch_questions(lesson_id, cred.lesson_token, uid, self.cookie, wait)
+        qs, err, cur_si = fetch_questions(lesson_id, cred.lesson_token, uid, self.cookie, wait)
+        if qs:
+            self._merge_pres_meta(lesson_id, qs)
+        if not err:
+            with self._q_cache_lock:
+                self._q_cache[str(lesson_id or '')] = (
+                    time.time(), [dict(q) for q in qs], '', cur_si)
+        return qs, err, cur_si
+
+    def _pres_meta(self, lesson_id: str) -> dict:
+        """从课件拿每道题的权威元数据（题型 / 是否已作答）。
+
+        为什么必须合并：WS timeline 里的 problem 事件只有
+            {"type":"problem","prob":"...","si":40,"dt":...,"limit":45}
+        **没有 problemType**。题型只在 presentation/fetch 的 slide.problem 里。
+        不合并的话 parse_timeline 会把所有题默认成单选（`or 1`），多选题就
+        显示成"单选"，提交时 result 传字符串而不是数组，服务端直接 500。
+        """
+        now = time.time()
+        with self._pres_meta_lock:
+            cached = self._pres_meta_cache.get(lesson_id)
+            if cached and (now - cached[0]) < 300:
+                return cached[1]
+        meta: dict[str, dict] = {}
+        try:
+            for it in self.lesson_info(lesson_id) or []:
+                for slide in it.get('slides') or []:
+                    prob = slide.get('problem') if isinstance(slide, dict) else None
+                    if not isinstance(prob, dict):
+                        continue
+                    pid = str(prob.get('problemId') or '')
+                    if not pid:
+                        continue
+                    meta[pid] = {
+                        'type': int(prob.get('type') or 0),
+                        'answered': bool(prob.get('answered')),
+                        'myResult': prob.get('myResult'),
+                    }
+        except Exception as exc:                     # noqa: BLE001
+            # 拉课件失败时**不要写缓存**：写进去会让接下来 5 分钟所有多选题
+            # 都失去题型纠偏（退回单选），提交必然 500。这次失败，下次再试。
+            log(f'[题目] 合并课件元数据失败 {lesson_id}（不缓存，下次重试）: {exc}')
+            return {}
+        with self._pres_meta_lock:
+            self._pres_meta_cache[lesson_id] = (now, meta)
+        return meta
+
+    def _merge_pres_meta(self, lesson_id: str, qs: list) -> None:
+        """把课件里的题型/已作答状态覆盖到 timeline 题目上（原地修改）。"""
+        meta = self._pres_meta(lesson_id)
+        if not meta:
+            return
+        fixed = 0
+        for q in qs:
+            if not isinstance(q, dict):
+                continue
+            pid = str(q.get('problemId') or '')
+            m = meta.get(pid)
+            if not m:
+                continue
+            t = int(m.get('type') or 0)
+            if 1 <= t <= 5 and q.get('problemType') != t:
+                q['problemType'] = t
+                q['typeName'] = TYPE_NAME.get(t, f'类型{t}')
+                fixed += 1
+            if m.get('answered') and not q.get('answered'):
+                q['answered'] = True
+                if m.get('myResult') is not None:
+                    q['myResult'] = m['myResult']
+        if fixed:
+            log(f'[题目] {lesson_id} 用课件元数据纠正 {fixed} 道题的题型')
+
+    def _mark_pres_answered(self, lesson_id: str, problem_id: str, result=None) -> None:
+        """提交成功后把课件元数据缓存里这道题标成已作答（带锁）。"""
+        lid = str(lesson_id or '')
+        pid = str(problem_id or '')
+        if not lid or not pid:
+            return
+        with self._pres_meta_lock:
+            cached = self._pres_meta_cache.get(lid)
+            if not cached:
+                return
+            meta = cached[1]
+            item = meta.get(pid)
+            if not isinstance(item, dict):
+                return
+            item['answered'] = True
+            if item.get('myResult') is None and result is not None:
+                item['myResult'] = result
+        # 题目的短缓存也要失效，否则 5 秒内再拉还是「未作答」
+        with self._q_cache_lock:
+            self._q_cache.pop(lid, None)
 
     # -- 答题 -------------------------------------------------------------
     def submit(self, problem_id: str, problem_type: int, result, dt: int,
-               *, retry: bool = False, bearer: str = '',
+               *, bearer: str = '',
                lesson_id: str = '') -> tuple[str | None, int]:
         """返回 (错误文本|None, code)。code=-1 表示没走到服务端。
 
-        `lessonId` 必须带上：两个答题接口都按课堂定位题目，缺了它大概率被拒。
+        请求体严格照 2026-12-10 官方网页版抓包（HAR 实测 200 OK）：
+
+            POST /api/v3/lesson/problem/answer
+            X-Client: h5
+            Referer: .../lesson/fullscreen/v3/<lessonId>/exercise/<n>
+            {"problemId": "...", "problemType": 2, "dt": 1796883795670, "result": ["B"]}
+
+        要点：
+          - dt 是**毫秒**时间戳（见 norm_dt）；
+          - body 里**不带 lessonId**，课堂靠 Referer 定位（早先版本多塞了这个
+            字段，是 400 的次要原因之一）；
+          - 必须带 X-Client: h5，服务端按它选鉴权分支。
         """
         if not problem_id:
             return '题目 ID 不能为空', -1
-        item = {'problemId': problem_id, 'dt': int(dt),
-                'problemType': int(problem_type), 'result': result}
-        if lesson_id:
-            item['lessonId'] = lesson_id
-        if retry:
-            item['retry_times'] = None
-            payload = {'problems': [item]}
-            if lesson_id:
-                payload['lessonId'] = lesson_id
-            path = '/api/v3/lesson/problem/retry'
-        else:
-            payload = item
-            path = '/api/v3/lesson/problem/answer'
-        hdr = {'Accept': 'application/json'}
+        payload = {'problemId': problem_id, 'dt': int(dt),
+                   'problemType': int(problem_type), 'result': result}
+        path = '/api/v3/lesson/problem/answer'
+        hdr = {
+            'Accept': 'application/json',
+            'Origin': SERVER,
+        }
+        # X-Client 必须和当前身份配套，且**不能与 APP_HEADERS 撞出两个同名头**：
+        #   - web 身份：网页版实测就是 X-Client: h5（2026-12-10 HAR）；
+        #   - App 身份：core.request 会把 APP_HEADERS 合并进来，里面已有小写的
+        #     'x-client': 'app'。Python dict 大小写敏感，若这里再塞 'X-Client'，
+        #     curl 会同时发出 `x-client: app` 和 `X-Client: h5` 两个头，
+        #     服务端取哪个不确定——所以 App 身份下交给 APP_HEADERS，这里不塞。
+        if not core.APP_IDENTITY:
+            hdr['X-Client'] = 'h5'
         if bearer:
             hdr['Authorization'] = 'Bearer ' + bearer
-        referer = (f'{SERVER}/lesson/fullscreen/v3/{lesson_id}' if lesson_id
+        # Referer：两次成功抓包（2026-12-10 14:23 与 15:27）都是
+        #   .../lesson/fullscreen/v3/<lessonId>/exercise
+        #   .../lesson/fullscreen/v3/<lessonId>/exercise/10
+        # 关键是有 /exercise 这一段，后面的数字可有可无。以前只到 /v3/<lessonId>，
+        # 少了这一段。这里固定带上 /exercise。
+        referer = (f'{SERVER}/lesson/fullscreen/v3/{lesson_id}/exercise' if lesson_id
                    else SERVER + '/')
         r = core.request('POST', SERVER + path, cookie=self.cookie,
                          referer=referer, data=payload, timeout=25,
-                         extra_headers=hdr, tag='answer' + ('-retry' if retry else ''))
+                         extra_headers=hdr, tag='answer')
         if r.status != 200:
             return f'HTTP {r.status}' + ('（网关拦截页）' if r.looks_like_html else ''), -1
         code = core.jcode(r.body)
         msg = str(core.jstr(r.body, 'msg') or '')
         if code == 0:
+            # 提交成功：同步把课件元数据缓存里的 answered 标真。
+            # 否则 15 秒后轮询命中 5 分钟旧缓存，会把刚交的题翻回「未作答」。
+            self._mark_pres_answered(lesson_id, problem_id, result)
             return None, 0
         if is_already_answered(code, r.body):
+            self._mark_pres_answered(lesson_id, problem_id, result)
             return None, 50028
         return f'code={code} {msg or core.head(r.body, 200)}'.strip(), (code if code is not None else -1)
 
     def submit_auto(self, problem_id: str, problem_type: int, result, dt: int,
                     bearer: str = '', lesson_id: str = '') -> dict:
-        """先走时限内通道；被拒（已收题/超时/500）就自动改走补交通道。"""
+        """提交一道题的答案。
+
+        **没有「补交通道」**：实测（工小湖作者实战结论 + 2026-12-10 本地抓包
+        200）服务端在老师点「结束作答 / 生成成绩分析」之前一直收同一个
+        POST /api/v3/lesson/problem/answer，倒计时归零后还有一段容错缓冲期，
+        且多次提交幂等覆盖。早先假设的 /problem/retry 补交接口毫无必要，
+        已删除。
+
+        重试交给上层：自动作答走 _q_fail 的退避（5/10/20 秒），手动提交由
+        用户再点一次。这里只发一次，失败就把真实错误原样带回去。
+        """
         err, code = self.submit(problem_id, problem_type, result, dt,
                                 bearer=bearer, lesson_id=lesson_id)
         if err is None:
             return {'ok': True, 'code': code, 'retried': False,
                     'note': '已作答过' if code == 50028 else '提交成功'}
-        if not can_retry_channel(code, err):
-            return {'ok': False, 'code': code, 'retried': False, 'error': err}
-        log(f'[答题] 时限内通道被拒(code={code})，改走补交通道 prob={problem_id}')
-        err2, code2 = self.submit(problem_id, problem_type, result, dt,
-                                  retry=True, bearer=bearer, lesson_id=lesson_id)
-        if err2 is None:
-            return {'ok': True, 'code': code2, 'retried': True, 'note': '已走补交通道'}
-        return {'ok': False, 'code': code2, 'retried': True, 'error': err2}
+        return {'ok': False, 'code': code, 'retried': False, 'error': err}
 
 
 def _cookie_from_body(body: str) -> str:
@@ -1082,8 +1257,21 @@ def parse_timeline(items: list) -> list[dict]:
         seen.add(pid)
 
         inner = t.get('problem') if isinstance(t.get('problem'), dict) else None
-        ptype = _num(t.get('problemType') or t.get('problemtype') or t.get('problem_type')
-                     or (inner or {}).get('problemType') or (inner or {}).get('type')) or 1
+        # 题型字段可能出现在三个地方：
+        #   1) 顶层 problemType / problemtype / problem_type（最常见）
+        #   2) problem 子对象里的 problemType / type
+        #   3) 顶层 type **且值是数字**——unlockedproblem 这类条目会把题型
+        #      直接放在 type 上（'problem'/'slide' 这种事件名则是字符串）
+        # 以前只看 1、2，第 3 种会解析成 0，兜底 `or 1` 变成"单选"，多选题
+        # 就被按单选渲染、按单选提交（result 传字符串而不是数组）→ 服务端 500。
+        _pt = (t.get('problemType') or t.get('problemtype') or t.get('problem_type')
+               or (inner or {}).get('problemType') or (inner or {}).get('problemtype')
+               or (inner or {}).get('type'))
+        if _pt is None:
+            _tp = t.get('type')
+            if isinstance(_tp, (int, float)) or (isinstance(_tp, str) and _tp.isdigit()):
+                _pt = _tp
+        ptype = _num(_pt) or 1
         dt = _num(t.get('dt'))
         if dt > 10_000_000_000:
             dt //= 1000
@@ -1150,10 +1338,12 @@ def _ws_endpoint() -> str:
 
 
 def fetch_questions(lesson_id: str, lesson_token: str, user_id: int = 0,
-                    cookie: str = '', wait: float = 12.0) -> tuple[list[dict], str]:
+                    cookie: str = '', wait: float = 12.0) -> tuple[list[dict], str, int]:
     """连一次网关，收 hello 回包里的 timeline / unlockedproblem，解析成题目。
 
-    返回 (题目列表, 错误说明)。同步阻塞，调用方放后台线程。
+    返回 (题目列表, 错误说明, 当前放映页 si)。同步阻塞，调用方放后台线程。
+    si 是 1-based 的 slide 序号（0 表示没拿到），老师翻页后会变，用它过滤
+    「已经讲过去的历史题」并给前端显示「老师放映至第 N 页」。
     """
     import yktws
     headers = {
@@ -1171,6 +1361,9 @@ def fetch_questions(lesson_id: str, lesson_token: str, user_id: int = 0,
     auth_fail = ''
     got_hello = False
     ws = None
+    # 老师当前放映到第几页：timeline 里最后一个 slide 事件的 si（1-based）。
+    # 工小湖的「老师放映至第 N 页」就是这条数据；以前我们只取 pres、把 si 丢了。
+    current_si = 0
     try:
         ws = yktws.WS(_ws_endpoint(), headers, timeout=wait)
         ws.connect()
@@ -1199,19 +1392,33 @@ def fetch_questions(lesson_id: str, lesson_token: str, user_id: int = 0,
                 for one in (msg.get('timeline') or []):
                     if isinstance(one, dict):
                         collected.append(one)
+                        if str(one.get('type') or '') == 'slide':
+                            _si = _num(one.get('si'))
+                            if _si > 0:
+                                current_si = _si
                 for one in (msg.get('unlockedproblem') or []):
                     unlocked.append(one if isinstance(one, dict) else {'prob': one})
                 break
             for one in (msg.get('timeline') or []):
                 if isinstance(one, dict):
                     collected.append(one)
+                    if str(one.get('type') or '') == 'slide':
+                        _si = _num(one.get('si'))
+                        if _si > 0:
+                            current_si = _si
+            # slidenav 帧也带当前页
+            _sl = msg.get('slide')
+            if isinstance(_sl, dict):
+                _si = _num(_sl.get('si'))
+                if _si > 0:
+                    current_si = _si
             for one in (msg.get('unlockedproblem') or []):
                 unlocked.append(one if isinstance(one, dict) else {'prob': one})
 
         if auth_fail:
-            return [], f'鉴权失败：{auth_fail}（lessonToken 无效或已过期，重新签到一次再试）'
+            return [], f'鉴权失败：{auth_fail}（lessonToken 无效或已过期，重新签到一次再试）', current_si
         if not got_hello and not collected and not unlocked:
-            return [], '网关没有回 hello（可能超时或 lessonToken 不被接受）'
+            return [], '网关没有回 hello（可能超时或 lessonToken 不被接受）', current_si
 
         items = list(collected)
         for one in unlocked:
@@ -1222,9 +1429,9 @@ def fetch_questions(lesson_id: str, lesson_token: str, user_id: int = 0,
         for q in qs[:6]:
             log(f'     · {q["problemId"]} {q["typeName"]} dt={q["dt"]} '
                 f'limit={q["limitSec"]} closed={q["closed"]} answered={q["answered"]}')
-        return qs, ''
+        return qs, '', current_si
     except Exception as exc:                     # noqa: BLE001
-        return [], f'{type(exc).__name__}: {exc}'
+        return [], f'{type(exc).__name__}: {exc}', 0
     finally:
         if ws:
             try:

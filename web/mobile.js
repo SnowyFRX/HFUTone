@@ -932,6 +932,6 @@
     setTimeout(primeYkt, 60);
     setTimeout(fetchHeroAuxData, 250);
     setTimeout(refreshHeroCard, 750);
-    setInterval(refreshHeroCard, 60000);
+    TimerHub.every('mobile.hero', 60000, refreshHeroCard, { pauseOffline: false });
   });
 })();

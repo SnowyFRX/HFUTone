@@ -314,7 +314,7 @@ check(all(not (str(c.get('name') or '').startswith('课堂 ')
                and str(c.get('name') or '')[3:].isdigit())
           for c in (rep2.get('topCourses') or [])), '高频课程列表不展示 lessonId 兜底名')
 
-print('--- 11. AI 自动作答（65% 时限） ---')
+print('--- 11. AI 自动作答（自适应提交点：限时 50%~85%） ---')
 
 
 class _FakeCred:
@@ -326,9 +326,11 @@ class AiYktApi(FakeYktApi):
         super().__init__()
         self.submitted = []
         self.questions_resp = {}
+        self.cur_si = {}          # lid -> 当前放映页 si（1-based）
 
     def questions(self, lid, wait=4.0):
-        return list(self.questions_resp.get(lid) or []), ''
+        # 第三个返回值是当前放映页 si（1-based，0=没拿到）
+        return list(self.questions_resp.get(lid) or []), '', self.cur_si.get(lid, 0)
 
     def submit_auto(self, pid, ptype, result, dt, bearer='', lesson_id=''):
         self.submitted.append((pid, ptype, result, dt, lesson_id))
@@ -374,7 +376,7 @@ try:
     n = ai_engine._run_due_questions(now_box[0])
     check(n == 1 and len(ai_api.submitted) == 1 and ai_api.submitted[0][0] == 'P1',
           '65% 到点直接提交（不重新拉题）')
-    check(ai_api.submitted[0][2] == 'C', '答案映射正确')
+    check(ai_api.submitted[0][2] == ['C'], '答案映射正确（单选的 result 也是数组）')
 
     now_box[0] = base + 80
     ai_engine.poll_ykt_questions_once()
@@ -456,7 +458,7 @@ try:
           '预生成答案发现后 2 秒提交')
     now_box[0] = base + 367
     ai_engine._run_due_questions(now_box[0])
-    check(ai_api.submitted[-1][0] == 'P4' and ai_api.submitted[-1][2] == 'B',
+    check(ai_api.submitted[-1][0] == 'P4' and ai_api.submitted[-1][2] == ['B'],
           '预生成答案直接提交')
 
     # 60 秒短题：提交点提前到 30 秒（50%），留 30 秒余量
@@ -477,6 +479,82 @@ try:
     now_box[0] = base + 528
     ai_engine._run_due_questions(now_box[0])
     check(any(s[0] == 'P5' for s in ai_api.submitted), '60 秒题到点提交')
+
+    # 截止后的容错缓冲期：服务端不在倒计时归零瞬间掐接口，只要老师没结束作答
+    # 就还能收。所以 due 之后、due + AI_ANSWER_GRACE_SEC 之内依然要提交。
+    ai_api.questions_resp['Q1'] = [{
+        'problemId': 'P6', 'problemType': 1, 'typeName': '单选',
+        'body': '缓冲期题', 'options': [{'key': 'A', 'value': '甲'}],
+        'dt': base + 1000, 'limitSec': 60, 'extendSec': 0,
+        'unlimited': False, 'closed': False, 'answered': False,
+    }]
+    # 截止 = base+1000+60 = base+1060。取 base+1100（超时 40 秒，仍在缓冲期）
+    now_box[0] = base + 1100
+    before_n = len(ai_api.submitted)
+    ai_engine.poll_ykt_questions_once()
+    check(any(s[0] == 'P6' for s in ai_api.submitted[before_n:]),
+          '超时 40 秒（缓冲期内）仍然提交')
+
+    # 已发布的题**不按页过滤**：老师翻到第 11 页之后，才发布挂在第 5 页的题，
+    # 这道题仍然是"当前要作答"的，不能当历史题丢掉。
+    ai_api.cur_si['Q1'] = 11          # 老师在第 11 页（1-based）
+    ai_api.questions_resp['Q1'] = [
+        {'problemId': 'OLD1', 'problemType': 1, 'typeName': '单选',
+         'body': '第 5 页的题（老师翻页后才发布）',
+         'options': [{'key': 'A', 'value': '甲'}],
+         'dt': base + 3000, 'limitSec': 600, 'extendSec': 0,
+         'index': 4, 'unlimited': False, 'closed': False, 'answered': False},
+        {'problemId': 'NEW1', 'problemType': 1, 'typeName': '单选',
+         'body': '当前页附近的题', 'options': [{'key': 'A', 'value': '甲'}],
+         'dt': base + 3000, 'limitSec': 600, 'extendSec': 0,
+         'index': 12, 'unlimited': False, 'closed': False, 'answered': False},
+    ]
+    # 先让它在 base+3010 被发现（记 found_at），再到提交点后触发
+    now_box[0] = base + 3010
+    ai_engine.poll_ykt_questions_once()
+    now_box[0] = base + 3550          # 已过自适应提交点（约 base+3500），未到截止
+    before_n = len(ai_api.submitted)
+    ai_engine.poll_ykt_questions_once()
+    submitted_now = [x[0] for x in ai_api.submitted[before_n:]]
+    check('OLD1' in submitted_now,
+          '已发布题即使页号早于当前页也要提交（页号不能当历史判据）')
+    check('NEW1' in submitted_now, '当前页附近的题正常提交')
+
+    # 已收题 / 已作答才是真正的"历史题"：不处理
+    ai_api.questions_resp['Q1'] = [
+        {'problemId': 'DONE1', 'problemType': 1, 'typeName': '单选',
+         'body': '已收题', 'options': [{'key': 'A', 'value': '甲'}],
+         'dt': base + 3000, 'limitSec': 600, 'extendSec': 0,
+         'index': 4, 'unlimited': False, 'closed': True, 'answered': False},
+        {'problemId': 'DONE2', 'problemType': 1, 'typeName': '单选',
+         'body': '已作答', 'options': [{'key': 'A', 'value': '甲'}],
+         'dt': base + 3000, 'limitSec': 600, 'extendSec': 0,
+         'index': 12, 'unlimited': False, 'closed': False, 'answered': True},
+    ]
+    before_n = len(ai_api.submitted)
+    ai_engine.poll_ykt_questions_once()
+    now_box[0] = base + 3560
+    ai_engine.poll_ykt_questions_once()
+    ai_engine._run_due_questions(now_box[0])
+    done_ids = [x[0] for x in ai_api.submitted[before_n:]]
+    check('DONE1' not in done_ids, '已收题的题不处理')
+    check('DONE2' not in done_ids, '已作答的题不处理')
+    ai_api.cur_si['Q1'] = 0
+    ai_api.questions_resp['Q1'] = []
+
+    # 超过缓冲期（due + GRACE）就真放弃
+    ai_api.questions_resp['Q1'] = [{
+        'problemId': 'P7', 'problemType': 1, 'typeName': '单选',
+        'body': '过缓冲期题', 'options': [{'key': 'A', 'value': '甲'}],
+        'dt': base + 2000, 'limitSec': 60, 'extendSec': 0,
+        'unlimited': False, 'closed': False, 'answered': False,
+    }]
+    # 截止 = base+2060；缓冲期 = +120 → base+2180。取 base+2200 已超
+    now_box[0] = base + 2200
+    before_n = len(ai_api.submitted)
+    ai_engine.poll_ykt_questions_once()
+    check(not any(s[0] == 'P7' for s in ai_api.submitted[before_n:]),
+          '超过缓冲期不再提交')
 finally:
     autosign.aihelper.explain_question = _orig_ai
 

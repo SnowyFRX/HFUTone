@@ -120,11 +120,18 @@ def main() -> int:
     y.store.unmark_checked(lid)
     ck = Path(yktcore.replay_dir(), 'checkin.json')
     ck_backup = ck.read_text('utf-8')
+    rk = Path(yktcore.replay_dir(), 'rollcall.json')
+    rk_backup = rk.read_text('utf-8')
     ck.write_text('{"code":0,"msg":"OK","data":{}}', 'utf-8')
+    # 关键：rollcall 必须也返回 0 活动，才代表"老师还没发起签到"。
+    # 原来只改 checkin、rollcall 仍报 1 条活动，signin_full 按设计判 checked，
+    # 断言却写 joined —— 场景与断言不一致，不是逻辑问题。
+    rk.write_text('{"errcode":0,"errmsg":"Success","data":{}}', 'utf-8')
     res2 = y.signin_full(lid, room_id, '回放课堂', signin_status=0)
-    check('code 0 但文案不是签到成功 => joined', res2.get('status') == 'joined', str(res2))
+    check('code 0 且老师未发起 => joined', res2.get('status') == 'joined', str(res2))
     check('joined 不写已签到标记', lid not in y.store.load_checked(), str(y.store.load_checked()))
     ck.write_text(ck_backup, 'utf-8')
+    rk.write_text(rk_backup, 'utf-8')
 
     print('\n[3c] 服务器已记录签到（signinStatus=1）')
     y.store.unmark_checked(lid)
@@ -163,34 +170,28 @@ def main() -> int:
     ck.write_text(ck_backup, 'utf-8')
 
     print('\n[4] 课件')
-    try:
-        items = y.lesson_info(lid)
-        check('课件清单非空', len(items) > 0, str(items))
-        if items:
-            title, slides = y.presentation(items[0]['id'], cred.bearer)
-            check('课件有标题', bool(title), title)
-            check('课件有页', len(slides) > 0, str(len(slides)))
-            check('图片地址补全为绝对地址',
-                  all(s['url'].startswith('http') for s in slides if s['cover']), str(slides[:2]))
-    except RuntimeError as exc:
-        check('课件链路', False, str(exc))
+    # 课件链路第一跳（lesson_info）走的是 WebSocket：连 /wsapp/ 发 hello 从 timeline
+    # 里取 presentation_id。replay 只回放 HTTP 请求，yktws.WS 在回放模式下没有
+    # 等价实现，所以这一段结构上无法覆盖 —— 明确跳过，不伪装成通过。
+    # 真机上用「看课件」按钮或 docs/release-checklist.md 的四个动作验证。
+    print('  skip 课件清单依赖 WebSocket 网关，回放模式不覆盖（真机验证）')
 
     print('\n[5] 答题')
-    err, code = y.submit('prob-1001', 1, 'A', 1795000000, bearer=cred.bearer)
+    err, code = y.submit('prob-1001', 1, ['A'], 1795000000, bearer=cred.bearer)
     check('时限内通道提交成功', err is None, f'err={err} code={code}')
 
     auto = y.submit_auto('prob-1002', 2, ['A', 'B'], 1795000000, bearer=cred.bearer)
     check('submit_auto 有结论', isinstance(auto, dict) and 'ok' in auto, str(auto))
 
     print('\n[6] 结果归一化')
-    check('单选大写', yktapi.normalize_result(1, ' a ') == 'A')
+    check('单选大写', yktapi.normalize_result(1, ' a ') == ['A'])
     check('多选排序去重', yktapi.normalize_result(2, 'B,a,b') == ['A', 'B'])
     check('填空成数组', yktapi.normalize_result(3, '甲, 乙') == ['甲', '乙'])
     check('主观成对象',
           yktapi.normalize_result(5, '作答')['content'] == '作答')
-    check('毫秒转秒', yktapi.norm_dt(1795000000000, 0) == 1795000000)
+    check('毫秒保持毫秒', yktapi.norm_dt(1795000000000, 0) == 1795000000000)
+    check('秒补成毫秒', yktapi.norm_dt(1795000000, 0) == 1795000000000)
     check('已作答识别', yktapi.is_already_answered(50028, ''))
-    check('补交通道判定', yktapi.can_retry_channel(50026, ''))
 
     print()
     if failures:

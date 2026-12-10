@@ -110,10 +110,8 @@
   }
 
   function stopPoll() {
-    if (pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = 0;
-    }
+    TimerHub.stop('update.poll');
+    pollTimer = 0;
   }
 
   function renderDownloadState(st) {
@@ -227,7 +225,7 @@
 
   function startPoll() {
     stopPoll();
-    pollTimer = setInterval(function () {
+    pollTimer = TimerHub.every('update.poll', 450, function () {
       fetch('/api/update/status', { cache: 'no-store' })
         .then(function (r) { return r.json(); })
         .then(function (d) {
@@ -236,7 +234,7 @@
           renderDownloadState(d);
         })
         .catch(function () {});
-    }, 450);
+    }, { pauseOffline: false });
   }
 
   function openModal() {

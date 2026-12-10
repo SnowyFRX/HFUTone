@@ -24,8 +24,8 @@ android {
         // 每次发版都要动这两个数：同版本号的两个包装在手机上完全看不出来，
         // 装没装新包就成了猜谜（2026-11-24 实际踩过：APK 里代码是新的，
         // 手机上那份是旧的，版本号一样，分不清）。
-        versionCode 50
-        versionName '2.3.2'
+        versionCode 51
+        versionName '2.3.3'
         ndk {
             // 雷电是 x86_64；真机是 arm64；传 -Pabi=arm64 可打纯真机瘦身包
             if (project.hasProperty('abi') && project.property('abi') == 'arm64') {
@@ -84,6 +84,31 @@ tasks.register('copyWebAssets', Sync) {
         exclude '__pycache__/**', 'tmp*/**', '.tmp-*'
     }
     into new File(webOut, 'webassets/web')
+    // 前端资源指纹：按「所有 css/js 内容」算一个哈希写进 index.html 的 ?v=。
+    // 以前这里只 Sync 不更新指纹，安卓打包会沿用 build.py 上一次给桌面端写的
+    // 时间戳；只跑 gradle 时就是「新页面配旧样式」。内容没变时哈希不变，
+    // 缓存照常命中。
+    doLast {
+        def webDir = new File(webOut, 'webassets/web')
+        def idx = new File(webDir, 'index.html')
+        if (!idx.exists()) { return }
+        def md = java.security.MessageDigest.getInstance('SHA-256')
+        def files = []
+        webDir.eachFileRecurse { f ->
+            if (f.isFile() && (f.name.endsWith('.css') || f.name.endsWith('.js'))) {
+                files << f
+            }
+        }
+        files.sort { it.path }
+        files.each { f -> md.update(f.bytes) }
+        def stamp = md.digest().encodeHex().toString().substring(0, 12)
+        def html = idx.getText('UTF-8')
+        def updated = html.replaceAll(/(\.(?:css|js))\?v=[^"']*/, '$1?v=' + stamp)
+        if (updated != html) {
+            idx.setText(updated, 'UTF-8')
+            println "[指纹] 安卓资源 -> ${stamp}"
+        }
+    }
 }
 
 tasks.named('preBuild') { dependsOn 'copyWebAssets' }

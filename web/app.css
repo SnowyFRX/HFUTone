@@ -1176,7 +1176,7 @@ button.play {
   position: fixed;
   left: 50%;
   bottom: calc(24px + env(safe-area-inset-bottom, 0px));
-  z-index: 80;
+  z-index: 160;
   transform: translateX(-50%);
   display: flex;
   flex-direction: column;

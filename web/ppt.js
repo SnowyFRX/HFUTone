@@ -20,11 +20,11 @@
     var wrap = $('toasts');
     if (!wrap) { return; }
     var el = document.createElement('div');
-    el.className = 'toast' + (kind ? ' is-' + kind : '');
+    el.className = 'toast' + (kind ? ' ' + kind : '');
     el.textContent = msg;
     wrap.appendChild(el);
-    setTimeout(function () { el.classList.add('is-out'); }, 2600);
-    setTimeout(function () { el.remove(); }, 3100);
+    setTimeout(function () { el.classList.add('out'); }, 2600);
+    setTimeout(function () { el.remove(); }, 3000);
   }
 
   var S = {
@@ -935,7 +935,7 @@
         if (msg) { msg.textContent = '发送中…'; }
         api('/api/autosign/test_notify', { mode: mode }).then(function (d) {
           b.disabled = false;
-          if (d && d.state) { renderAutoSign(d.state); }
+          if (d && d.state && window.renderAutoSign) { window.renderAutoSign(d.state); }
           if (window.HFUTAndroid && window.HFUTAndroid.pollNow) {
             try { window.HFUTAndroid.pollNow(); } catch (_) {}
           }
@@ -1491,53 +1491,396 @@
     if (btnStart) { btnStart.hidden = !showButton; }
   }
 
-  // 点画面放大：卡片只有 310px 宽，1080p 的 PPT 小字要铺满窗口才看得清。
-  // canvas 本身搬到放大层里（同一块画布，搬运不丢像素），关掉再搬回卡片。
+  // 点画面放大：卡片宽度有限，1080p 的 PPT 小字要铺满窗口才看得清。
+  // 落实共享元素转场（FLIP）、90° 旋转、Fluid Morph 毛玻璃工具栏与双击缩放拖拽。
   var zoomLayer = $('liveZoom');
+  var zoomViewport = $('liveZoomViewport');
+  var zoomStage = $('liveZoomStage');
   var zoomCanvas = $('liveZoomCanvas');
+  var zoomTitle = $('liveZoomTitle');
+  var zoomAngleEl = $('liveZoomAngle');
+  var zoomCloseBtn = $('liveZoomClose');
+  var zoomRotateBtn = $('liveZoomRotate');
+  var zoomFitBtn = $('liveZoomFit');
+  var zoomFitLabel = $('liveZoomFitLabel');
+  var zoomScaleBtn = $('liveZoomScale');
+  var zoomScaleLabel = $('liveZoomScaleLabel');
+  var zoomGrabBtn = $('liveZoomGrab');
 
-  function setZoom(on) {
-    if (!zoomLayer) { return; }
-    zoomOn = !!on;
-    if (NV.active && videoEl) {
-      if (zoomOn) {
-        if (zoomCanvas) { zoomCanvas.hidden = true; }
-        zoomLayer.hidden = false;
-        zoomLayer.appendChild(videoEl);
-        zoomLayer.classList.add('is-on');
-      } else {
-        if (stage && videoEl.parentNode !== stage) { stage.insertBefore(videoEl, stage.firstChild); }
-        if (zoomCanvas) { zoomCanvas.hidden = false; }
-        zoomLayer.hidden = true;
-        zoomLayer.classList.remove('is-on');
-      }
+  var zoomAngle = 0;      // 归一化角度 0 | 90 | 180 | 270
+  var zoomRotDeg = 0;     // 单调递增旋转角，避免 270° -> 0° 时逆时针甩回
+  var zoomCover = false;  // contain vs cover
+  var zoomScale = 1;      // 1 vs 1.65
+  var zoomPanX = 0;
+  var zoomPanY = 0;
+  var zoomHudTimer = 0;
+  var zoomTapTimer = 0;
+  var zoomCloseTimer = 0;
+  var zoomPopPushed = false;
+  var zoomLastTapAt = 0;
+  var zoomDrag = { active: false, moved: false, startX: 0, startY: 0, baseX: 0, baseY: 0 };
+
+  function zoomReducedMotion() {
+    try {
+      return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function zoomBoxDims(angle) {
+    var vw = window.innerWidth || document.documentElement.clientWidth || 390;
+    var vh = window.innerHeight || document.documentElement.clientHeight || 844;
+    var pad = document.body.classList.contains('is-android') ? 0 : 48;
+    var availW = Math.max(160, vw - pad);
+    var availH = Math.max(160, vh - pad);
+    var swapped = (angle % 180) !== 0;
+    return {
+      vw: vw,
+      vh: vh,
+      w: swapped ? availH : availW,
+      h: swapped ? availW : availH,
+      radius: document.body.classList.contains('is-android') ? 0 : 16
+    };
+  }
+
+  function clampZoomPan() {
+    if (zoomScale <= 1) {
+      zoomPanX = 0;
+      zoomPanY = 0;
       return;
     }
-    if (!canvas) { return; }
-    if (zoomOn) {
-      zoomLayer.hidden = false;
-      zoomCanvas.width = canvas.width;
-      zoomCanvas.height = canvas.height;
-      zoomCtx.drawImage(canvas, 0, 0);
-      zoomLayer.classList.add('is-on');
-    } else {
+    var vw = window.innerWidth || 390;
+    var vh = window.innerHeight || 844;
+    var maxX = Math.round(vw * (zoomScale - 1) * 0.55);
+    var maxY = Math.round(vh * (zoomScale - 1) * 0.55);
+    zoomPanX = Math.max(-maxX, Math.min(maxX, zoomPanX));
+    zoomPanY = Math.max(-maxY, Math.min(maxY, zoomPanY));
+  }
+
+  function updateZoomControls() {
+    if (zoomTitle && title) {
+      zoomTitle.textContent = title.textContent || '直播画面 · PPT';
+    }
+    if (zoomAngleEl) {
+      zoomAngleEl.textContent = zoomAngle + '°';
+      zoomAngleEl.classList.toggle('is-rotated', zoomAngle !== 0);
+    }
+    if (zoomRotateBtn) { zoomRotateBtn.classList.toggle('is-active', zoomAngle !== 0); }
+    if (zoomFitBtn) { zoomFitBtn.classList.toggle('is-active', zoomCover); }
+    if (zoomFitLabel) { zoomFitLabel.textContent = zoomCover ? '适应' : '铺满'; }
+    if (zoomScaleBtn) { zoomScaleBtn.classList.toggle('is-active', zoomScale > 1); }
+    if (zoomScaleLabel) { zoomScaleLabel.textContent = zoomScale > 1 ? '1.6×' : '放大'; }
+    if (zoomLayer) { zoomLayer.classList.toggle('is-cover', zoomCover); }
+  }
+
+  function zoomMediaAspect() {
+    if (NV.active && videoEl && videoEl.videoWidth && videoEl.videoHeight) {
+      return videoEl.videoWidth / videoEl.videoHeight;
+    }
+    if (canvas && canvas.width && canvas.height) {
+      return canvas.width / canvas.height;
+    }
+    return 16 / 9;
+  }
+
+  function zoomUniformFlipScale(srcRect, d) {
+    var ar = zoomMediaAspect();
+    var visW = Math.min(d.w, d.h * ar);
+    if (!visW || visW <= 0) { visW = d.w; }
+    return Math.max(0.18, Math.min(1, srcRect.width / visW));
+  }
+
+  function applyZoomTransform(animate) {
+    if (!zoomStage) { return; }
+    var d = zoomBoxDims(zoomAngle);
+    clampZoomPan();
+    zoomStage.style.transition = (animate && !zoomReducedMotion())
+      ? 'transform 380ms cubic-bezier(0.22, 1, 0.36, 1), width 360ms cubic-bezier(0.22, 1, 0.36, 1), height 360ms cubic-bezier(0.22, 1, 0.36, 1), border-radius 360ms cubic-bezier(0.22, 1, 0.36, 1)'
+      : 'none';
+    zoomStage.style.width = d.w + 'px';
+    zoomStage.style.height = d.h + 'px';
+    zoomStage.style.borderRadius = d.radius + 'px';
+    zoomStage.style.transform = 'translate3d(' + zoomPanX + 'px,' + zoomPanY + 'px,0) scale(' + zoomScale + ') rotate(' + zoomRotDeg + 'deg)';
+    updateZoomControls();
+  }
+
+  function rotateZoom90() {
+    zoomRotDeg += 90;
+    zoomAngle = ((zoomRotDeg % 360) + 360) % 360;
+    zoomPanX = 0;
+    zoomPanY = 0;
+    applyZoomTransform(true);
+    showZoomHud();
+  }
+
+  function armZoomHudTimer() {
+    if (zoomHudTimer) { clearTimeout(zoomHudTimer); zoomHudTimer = 0; }
+    if (!zoomLayer || !zoomOn) { return; }
+    zoomHudTimer = setTimeout(function () {
+      if (zoomOn && zoomLayer) { zoomLayer.classList.add('is-hud-hidden'); }
+    }, 3800);
+  }
+
+  function showZoomHud() {
+    if (!zoomLayer) { return; }
+    zoomLayer.classList.remove('is-hud-hidden');
+    armZoomHudTimer();
+  }
+
+  function finishCloseZoom() {
+    if (zoomCloseTimer) { clearTimeout(zoomCloseTimer); zoomCloseTimer = 0; }
+    if (zoomHudTimer) { clearTimeout(zoomHudTimer); zoomHudTimer = 0; }
+    if (zoomTapTimer) { clearTimeout(zoomTapTimer); zoomTapTimer = 0; }
+    if (NV.active && videoEl && stage && videoEl.parentNode !== stage) {
+      stage.insertBefore(videoEl, stage.firstChild);
+    }
+    if (zoomCanvas) { zoomCanvas.hidden = false; }
+    if (zoomStage) {
+      zoomStage.style.transition = 'none';
+      zoomStage.style.transform = '';
+      zoomStage.style.width = '';
+      zoomStage.style.height = '';
+      zoomStage.style.borderRadius = '';
+    }
+    if (zoomLayer) {
+      zoomLayer.classList.remove('is-on', 'is-hud-hidden', 'is-cover');
       zoomLayer.hidden = true;
-      zoomLayer.classList.remove('is-on');
+    }
+    zoomAngle = 0;
+    zoomRotDeg = 0;
+    zoomCover = false;
+    zoomScale = 1;
+    zoomPanX = 0;
+    zoomPanY = 0;
+  }
+
+  function setZoom(on, opts) {
+    if (!zoomLayer || !zoomStage) { return; }
+    var want = !!on;
+    if (zoomCloseTimer) { clearTimeout(zoomCloseTimer); zoomCloseTimer = 0; }
+    if (zoomTapTimer) { clearTimeout(zoomTapTimer); zoomTapTimer = 0; }
+
+    if (want) {
+      var hasVideo = !!(NV.active && videoEl);
+      if (!hasVideo && !canvas) { return; }
+      var initAngle = (opts && typeof opts.angle === 'number') ? ((opts.angle % 360) + 360) % 360 : 0;
+      var srcRect = stage ? stage.getBoundingClientRect() : null;
+
+      zoomOn = true;
+      zoomAngle = initAngle;
+      zoomRotDeg = initAngle;
+      zoomCover = false;
+      zoomScale = 1;
+      zoomPanX = 0;
+      zoomPanY = 0;
+
+      if (hasVideo) {
+        if (zoomCanvas) { zoomCanvas.hidden = true; }
+        zoomStage.appendChild(videoEl);
+      } else {
+        if (zoomCanvas) {
+          zoomCanvas.hidden = false;
+          zoomCanvas.width = canvas.width;
+          zoomCanvas.height = canvas.height;
+          if (zoomCtx) { zoomCtx.drawImage(canvas, 0, 0); }
+        }
+      }
+
+      zoomLayer.classList.remove('is-hud-hidden', 'is-on');
+      zoomLayer.hidden = false;
+      updateZoomControls();
+
+      var d = zoomBoxDims(zoomAngle);
+      var canFlip = !zoomReducedMotion() && srcRect && srcRect.width > 24 && srcRect.height > 24;
+      if (canFlip) {
+        var dx = (srcRect.left + srcRect.width / 2) - (d.vw / 2);
+        var dy = (srcRect.top + srcRect.height / 2) - (d.vh / 2);
+        var uScale = zoomUniformFlipScale(srcRect, d);
+        zoomStage.style.transition = 'none';
+        zoomStage.style.width = d.w + 'px';
+        zoomStage.style.height = d.h + 'px';
+        zoomStage.style.borderRadius = '16px';
+        zoomStage.style.transform = 'translate3d(' + dx + 'px,' + dy + 'px,0) scale(' + uScale + ') rotate(0deg)';
+        void zoomStage.offsetWidth;
+        requestAnimationFrame(function () {
+          if (!zoomOn) { return; }
+          zoomLayer.classList.add('is-on');
+          zoomStage.style.transition = 'transform 420ms cubic-bezier(0.22, 1, 0.36, 1), border-radius 420ms cubic-bezier(0.22, 1, 0.36, 1)';
+          zoomStage.style.borderRadius = d.radius + 'px';
+          zoomStage.style.transform = 'translate3d(0,0,0) scale(1) rotate(' + zoomRotDeg + 'deg)';
+        });
+      } else {
+        zoomLayer.classList.add('is-on');
+        applyZoomTransform(false);
+      }
+
+      armZoomHudTimer();
+      try {
+        if (window.history && window.history.pushState && !zoomPopPushed) {
+          window.history.pushState({ liveZoom: true }, '');
+          zoomPopPushed = true;
+        }
+      } catch (_) {}
+      return;
+    }
+
+    if (!zoomOn && zoomLayer.hidden) { return; }
+    zoomOn = false;
+    if (zoomHudTimer) { clearTimeout(zoomHudTimer); zoomHudTimer = 0; }
+    zoomLayer.classList.remove('is-on');
+
+    if (zoomPopPushed && !(opts && opts.fromPop)) {
+      zoomPopPushed = false;
+      try { window.history.back(); } catch (_) {}
+    } else if (opts && opts.fromPop) {
+      zoomPopPushed = false;
+    }
+
+    var backRect = stage ? stage.getBoundingClientRect() : null;
+    var dBack = zoomBoxDims(zoomAngle);
+    var canBackFlip = !(opts && opts.immediate) && !zoomReducedMotion() && backRect && backRect.width > 24 && backRect.height > 24
+      && backRect.bottom > 0 && backRect.top < dBack.vh;
+    if (canBackFlip) {
+      var bdx = (backRect.left + backRect.width / 2) - (dBack.vw / 2);
+      var bdy = (backRect.top + backRect.height / 2) - (dBack.vh / 2);
+      var bScale = zoomUniformFlipScale(backRect, dBack);
+      var nearestZero = Math.round(zoomRotDeg / 360) * 360;
+      zoomStage.style.transition = 'transform 300ms cubic-bezier(0.22, 1, 0.36, 1), border-radius 300ms cubic-bezier(0.22, 1, 0.36, 1)';
+      zoomStage.style.borderRadius = '16px';
+      zoomStage.style.transform = 'translate3d(' + bdx + 'px,' + bdy + 'px,0) scale(' + bScale + ') rotate(' + nearestZero + 'deg)';
+      zoomCloseTimer = setTimeout(finishCloseZoom, 310);
+    } else {
+      finishCloseZoom();
     }
   }
 
   if (stage) {
     stage.addEventListener('click', function () {
       if (!stage.classList.contains('is-live')) { return; }
-      setZoom(!zoomOn);
+      setZoom(!zoomOn, { angle: 0 });
     });
   }
-  if (zoomLayer) {
-    zoomLayer.addEventListener('click', function () { setZoom(false); });
+  if (zoomCloseBtn) {
+    zoomCloseBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      setZoom(false);
+    });
+  }
+  if (zoomRotateBtn) {
+    zoomRotateBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      rotateZoom90();
+    });
+  }
+  if (zoomFitBtn) {
+    zoomFitBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      zoomCover = !zoomCover;
+      updateZoomControls();
+      showZoomHud();
+    });
+  }
+  if (zoomScaleBtn) {
+    zoomScaleBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      zoomScale = zoomScale > 1 ? 1 : 1.65;
+      if (zoomScale <= 1) { zoomPanX = 0; zoomPanY = 0; }
+      applyZoomTransform(true);
+      showZoomHud();
+    });
+  }
+  if (zoomGrabBtn) {
+    zoomGrabBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      showZoomHud();
+      if (window.HFUTCx && typeof window.HFUTCx.grabLiveNow === 'function') {
+        window.HFUTCx.grabLiveNow();
+      }
+    });
   }
 
+  // 全屏预览期间若有签到验证弹窗（如滑块/人脸/二维码框）打开，立刻自动退出全屏让位
+  if (typeof MutationObserver !== 'undefined') {
+    var modalObs = new MutationObserver(function () {
+      if (zoomOn && document.querySelector('.backdrop.open:not(.inline-subpage)')) {
+        setZoom(false);
+      }
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('.backdrop'), function (bd) {
+      modalObs.observe(bd, { attributes: true, attributeFilter: ['class'] });
+    });
+  }
+
+  if (zoomViewport) {
+    zoomViewport.addEventListener('pointerdown', function (e) {
+      if (!zoomOn) { return; }
+      if (zoomScale <= 1) { return; }
+      zoomDrag.active = true;
+      zoomDrag.moved = false;
+      zoomDrag.startX = e.clientX;
+      zoomDrag.startY = e.clientY;
+      zoomDrag.baseX = zoomPanX;
+      zoomDrag.baseY = zoomPanY;
+    });
+    zoomViewport.addEventListener('pointermove', function (e) {
+      if (!zoomDrag.active || !zoomOn) { return; }
+      var dx = e.clientX - zoomDrag.startX;
+      var dy = e.clientY - zoomDrag.startY;
+      if (Math.abs(dx) > 6 || Math.abs(dy) > 6) { zoomDrag.moved = true; }
+      if (!zoomDrag.moved) { return; }
+      zoomPanX = zoomDrag.baseX + dx;
+      zoomPanY = zoomDrag.baseY + dy;
+      applyZoomTransform(false);
+    });
+    var endDrag = function () { zoomDrag.active = false; };
+    zoomViewport.addEventListener('pointerup', endDrag);
+    zoomViewport.addEventListener('pointercancel', endDrag);
+
+    zoomViewport.addEventListener('click', function () {
+      if (!zoomOn) { return; }
+      if (zoomDrag.moved) { zoomDrag.moved = false; return; }
+      var now = Date.now();
+      if (now - zoomLastTapAt < 260) {
+        if (zoomTapTimer) { clearTimeout(zoomTapTimer); zoomTapTimer = 0; }
+        zoomLastTapAt = 0;
+        zoomScale = zoomScale > 1 ? 1 : 1.65;
+        if (zoomScale <= 1) { zoomPanX = 0; zoomPanY = 0; }
+        applyZoomTransform(true);
+        showZoomHud();
+        return;
+      }
+      zoomLastTapAt = now;
+      if (zoomTapTimer) { clearTimeout(zoomTapTimer); }
+      zoomTapTimer = setTimeout(function () {
+        zoomTapTimer = 0;
+        if (!zoomOn || !zoomLayer) { return; }
+        if (zoomLayer.classList.contains('is-hud-hidden')) {
+          showZoomHud();
+        } else {
+          if (zoomHudTimer) { clearTimeout(zoomHudTimer); zoomHudTimer = 0; }
+          zoomLayer.classList.add('is-hud-hidden');
+        }
+      }, 210);
+    });
+  }
+
+  window.addEventListener('resize', function () {
+    if (zoomOn) { applyZoomTransform(false); }
+  });
+  window.addEventListener('orientationchange', function () {
+    if (zoomOn) { setTimeout(function () { if (zoomOn) { applyZoomTransform(true); } }, 120); }
+  });
+  window.addEventListener('popstate', function () {
+    if (zoomOn) { setZoom(false, { fromPop: true }); }
+  });
+
   document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && zoomOn) { setZoom(false); }
+    if (!zoomOn) { return; }
+    if (e.key === 'Escape') { setZoom(false); }
+    else if (e.key === 'r' || e.key === 'R') {
+      rotateZoom90();
+    }
   }, true);
 
   function paintFrame(buf) {
@@ -1632,7 +1975,7 @@
   }
 
   function teardown(keepChannels) {
-    if (zoomOn) { setZoom(false); }
+    if (zoomOn) { setZoom(false, { immediate: true }); }
     teardownNativeVideo(keepChannels);
     if (S.ws) {
       try { S.ws.close(); } catch (err) { /* 已经在关了 */ }
@@ -1827,27 +2170,17 @@
     isPlaying: function () { return NV.active; },
     getLastError: function () { return NV.lastError || ''; },
     enterFullscreen: function () {
-      var target = (NV.active && videoEl) ? videoEl : stage;
-      if (!target) { return; }
-      var req = target.requestFullscreen || target.webkitRequestFullscreen;
-      if (typeof req === 'function') {
-        try {
-          var p = req.call(target);
-          if (p && p.then) {
-            p.then(function () {
-              if (screen.orientation && screen.orientation.lock) {
-                screen.orientation.lock('landscape').catch(function () {});
-              }
-            }).catch(function () { setZoom(true); });
-            return;
-          }
-          if (screen.orientation && screen.orientation.lock) {
-            screen.orientation.lock('landscape').catch(function () {});
-          }
-          return;
-        } catch (_) {}
+      if (!stage || (!NV.active && !S.drew)) { return; }
+      var vw = window.innerWidth || 390;
+      var vh = window.innerHeight || 844;
+      // 竖屏手机点「横屏全屏」直接以 90° 共享元素转场进入，避免 WebView 原生全屏无旋转/黑闪
+      var initAngle = (document.body.classList.contains('is-android') && vh > vw) ? 90 : 0;
+      setZoom(true, { angle: initAngle });
+    },
+    closeZoom: function () {
+      if (zoomOn || (zoomLayer && !zoomLayer.hidden)) {
+        setZoom(false);
       }
-      setZoom(true);
     }
   };
 
@@ -1855,9 +2188,7 @@
     || /Android/i.test(navigator.userAgent || '');
   if (card && !isAndroidUa) {
     poll();
-    setInterval(function () {
-      if (!document.hidden) { poll(); }
-    }, 3000);
+    TimerHub.every('ppt.poll', 3000, poll, { pauseOffline: false });
     document.addEventListener('visibilitychange', function () {
       if (!document.hidden) { poll(); }
     });
@@ -1908,241 +2239,6 @@
     }
   }
   window.HFUTRefreshPerms = refreshAndroidPerms;
-
-  /* ------------------------------------------------ 自动签到守护状态条 */
-  var asPanel = $('autoSignPanel');
-  var asLastId = 0;
-  var asInit = false;
-  var asQuickEvent = null;
-
-  function openNeedAction(ev) {
-    if (!ev || !ev.refId) { return; }
-    if (ev.platform === 'cx') {
-      if (window.HFUTCx && window.HFUTCx.signById) {
-        window.HFUTCx.signById(ev.refId, ev.item || null);
-      }
-    } else if (ev.platform === 'ykt') {
-      var tabYkt = $('tabYkt');
-      if (tabYkt) { tabYkt.click(); }
-    }
-  }
-
-  function renderAutoSign(d) {
-    if (!asPanel || !d || d.ok === false) { return; }
-    var dot = $('autoSignDot');
-    var title = $('autoSignTitle');
-    var meta = $('autoSignMeta');
-    var box = $('autoSignEvents');
-    var quickBtn = $('autoSignQuickBtn');
-    var active = !!(d.cxAutoSign || d.yktAutoSign);
-    var st = d.stats || {};
-
-    if (dot) {
-      dot.className = 'dot' + (active ? ' ok' : '');
-    }
-    if (window.HFUTMobileSyncGuard) {
-      window.HFUTMobileSyncGuard(d);
-    }
-    if (title) {
-      title.textContent = '';
-      title.appendChild(document.createTextNode(active ? '签到守护 · 已开启' : '签到守护 · 未开启'));
-      if (st.needAction) {
-        var cnt = document.createElement('span');
-        cnt.className = 'autosign-need-pill';
-        cnt.textContent = st.needAction + ' 待处理';
-        title.appendChild(cnt);
-      }
-    }
-    if (meta) {
-      var effSec = d.effectiveCxPollSec || d.pollIntervalSec || 180;
-      var parts = [
-        '学习通：' + (d.cxAutoSign ? '开' : '关'),
-        '雨课堂：' + (d.yktAutoSign ? '开' : '关'),
-        d.imConnected ? ('后端IM在线 · 兜底 ' + effSec + 's') : ('IM重连中 · 降级 ' + effSec + 's'),
-        '已签 ' + (st.signed || 0)
-      ];
-      if (d.scheduleLabel) { parts.push(d.scheduleLabel); }
-      if (st.imTriggered) { parts.push('IM 秒签 ' + st.imTriggered); }
-      if (d.webhookConfigured) { parts.push('推送已配'); }
-      meta.textContent = parts.join(' · ');
-    }
-
-    var events = d.events || [];
-    asQuickEvent = null;
-    for (var k = 0; k < events.length; k++) {
-      if (events[k].status === 'need_action' && events[k].refId) {
-        asQuickEvent = events[k];
-        break;
-      }
-    }
-    if (quickBtn) {
-      if (asQuickEvent) {
-        quickBtn.hidden = false;
-        quickBtn.textContent = (asQuickEvent.detail && asQuickEvent.detail.indexOf('验证码') >= 0)
-          ? '去验证' : '手动签到';
-      } else {
-        quickBtn.hidden = true;
-      }
-    }
-
-    if (events.length && events[0].id > asLastId) {
-      if (asInit) {
-        var latest = events[0];
-        if (latest.status === 'signed') {
-          toast('[' + latest.trigger + '] 已签到：' + latest.name, 'ok');
-          if (window.HFUTFun && window.HFUTFun.playSignSound) { window.HFUTFun.playSignSound(); }
-        } else if (latest.status === 'answered') {
-          toast('[AI作答] ' + latest.name + (latest.detail ? (' · ' + latest.detail) : ''), 'ok');
-        } else if (latest.status === 'need_action') {
-          toast('需人工处理：' + latest.name + '（' + latest.detail + '）');
-        } else if (latest.status === 'notice') {
-          var nHead = '课堂提醒';
-          var nTr = String(latest.trigger || '');
-          var nDt = String(latest.detail || '');
-          var nNm = String(latest.name || '');
-          if (nTr.indexOf('课表') >= 0) { nHead = '上课提醒'; }
-          else if (nTr.indexOf('考试') >= 0) { nHead = '考前提醒'; }
-          else if (nTr.indexOf('测试') >= 0) { nHead = '通知测试'; }
-          else if (nTr.indexOf('按课程') >= 0 || nDt.indexOf('手动签到') >= 0 || nDt.indexOf('仅提醒') >= 0) { nHead = '手动签到提醒'; }
-          else if (nTr.indexOf('AI') >= 0 || nNm.indexOf('新题') >= 0 || nDt.indexOf('新题') >= 0 || nDt.indexOf('主观题') >= 0 || nDt.indexOf('作答') >= 0) { nHead = '随堂题提醒'; }
-          toast('[' + nHead + '] ' + nNm + (nDt ? (' · ' + nDt) : ''));
-        }
-      }
-      asLastId = events[0].id;
-    }
-    asInit = true;
-
-    if (!box) { return; }
-    box.textContent = '';
-    if (!events.length) {
-      var empty = document.createElement('p');
-      empty.className = 'autosign-empty';
-      empty.textContent = active ? '暂无记录，等待 IM 通知或巡检。' : '暂无记录。';
-      box.appendChild(empty);
-      return;
-    }
-    var statusMap = {
-      signed: ['已签', 'is-signed'],
-      already: ['已签', 'is-signed'],
-      answered: ['AI答', 'is-signed'],
-      need_action: ['需人工', 'is-need'],
-      notice: ['提醒', 'is-notice'],
-      failed: ['失败', 'is-fail'],
-      info: ['记录', '']
-    };
-    var platMap = { cx: '学习通', ykt: '雨课堂', system: '系统' };
-
-    // 签到记录与系统提醒分组：上课/考前/随堂题/测试不再混进签到记录里
-    var catLabel = { class: '上课', exam: '考前', question: '随堂题', test: '测试', system: '系统' };
-    var signinEvents = events.filter(function (ev) {
-      if (ev.category) { return ev.category === 'signin'; }
-      return ['signed', 'already', 'need_action', 'failed', 'answered', 'info'].indexOf(ev.status) >= 0;
-    });
-    var noticeEvents = events.filter(function (ev) {
-      return signinEvents.indexOf(ev) < 0;
-    });
-
-    function appendEvent(ev) {
-      var row = document.createElement('div');
-      row.className = 'autosign-row';
-      var info = statusMap[ev.status] || ['记录', ''];
-      if (ev.status === 'notice') {
-        info = [catLabel[ev.category] || '提醒', 'is-notice'];
-      } else if (ev.status === 'info') {
-        info = ['签到记录', ''];
-      }
-
-      var badge = document.createElement('span');
-      badge.className = 'autosign-badge ' + info[1];
-      badge.textContent = info[0];
-
-      var body = document.createElement('div');
-      body.className = 'autosign-row-body';
-
-      var eye = document.createElement('div');
-      eye.className = 'autosign-row-eyebrow';
-      eye.textContent = (ev.time || '') + ' · ' + (platMap[ev.platform] || ev.platform)
-        + ' · ' + (ev.trigger || '轮询');
-
-      var head = document.createElement('div');
-      head.className = 'autosign-row-head';
-      head.textContent = ev.name || (platMap[ev.platform] || '签到事件');
-
-      var det = document.createElement('div');
-      det.className = 'autosign-row-detail';
-      det.textContent = ev.detail || '';
-
-      body.appendChild(eye);
-      body.appendChild(head);
-      if (ev.detail) { body.appendChild(det); }
-      row.appendChild(badge);
-      row.appendChild(body);
-      if (ev.status === 'need_action' && ev.refId) {
-        var actBtn = document.createElement('button');
-        actBtn.type = 'button';
-        actBtn.className = 'autosign-act-btn';
-        actBtn.textContent = (ev.detail && ev.detail.indexOf('验证码') >= 0) ? '去验证' : '手动签到';
-        actBtn.addEventListener('click', function () { openNeedAction(ev); });
-        row.appendChild(actBtn);
-      }
-      box.appendChild(row);
-    }
-
-    function appendGroup(title, list, limit) {
-      if (!list.length) { return; }
-      var gh = document.createElement('div');
-      gh.className = 'autosign-group-head';
-      gh.textContent = title + ' · ' + list.length;
-      box.appendChild(gh);
-      list.slice(0, limit).forEach(appendEvent);
-    }
-
-    appendGroup('签到记录', signinEvents, 8);
-    appendGroup('其他提醒', noticeEvents, 6);
-  }
-
-  function refreshAutoSignState() {
-    if (!asPanel) { return Promise.resolve(); }
-    return api('/api/autosign/state').then(function (d) {
-      renderAutoSign(d);
-    });
-  }
-
-  if (asPanel) {
-    var toggleBtn = $('autoSignToggleBtn');
-    var drawer = $('autoSignDrawer');
-    if (toggleBtn && drawer) {
-      toggleBtn.addEventListener('click', function () {
-        var open = drawer.hidden;
-        drawer.hidden = !open;
-        toggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
-        toggleBtn.textContent = open ? '收起 ▴' : '记录 ▾';
-      });
-    }
-    var quickBtn0 = $('autoSignQuickBtn');
-    if (quickBtn0) {
-      quickBtn0.addEventListener('click', function () {
-        if (asQuickEvent) { openNeedAction(asQuickEvent); }
-      });
-    }
-    var clearBtn = $('autoSignClearBtn');
-    if (clearBtn) {
-      clearBtn.addEventListener('click', function () {
-        api('/api/autosign/clear', {}).then(function (d) {
-          if (d && d.state) { renderAutoSign(d.state); }
-          else { refreshAutoSignState(); }
-        });
-      });
-    }
-    refreshAutoSignState();
-    setInterval(function () {
-      if (!document.hidden) { refreshAutoSignState(); }
-    }, 12000);
-    document.addEventListener('visibilitychange', function () {
-      if (!document.hidden) { refreshAutoSignState(); }
-    });
-  }
-
   // 桌面端 QtWebEngine / 浏览器网络状态同步：断网退避、恢复联网瞬间重连
   function reportOnlineState() {
     try {
@@ -2160,10 +2256,7 @@
     if (!document.hidden) { reportOnlineState(); }
   });
   // 安卓 WebView 切网时 online 事件经常不触发，前台定时补报一次兜底
-  setInterval(function () {
-    if (!document.hidden) { reportOnlineState(); }
-  }, 30000);
+  TimerHub.every('ppt.online', 30000, reportOnlineState, { pauseOffline: false });
 
-  window.refreshAutoSignState = refreshAutoSignState;
   window.HFUTLivePpt = { openSettings: openSettings, poll: poll };
 })();

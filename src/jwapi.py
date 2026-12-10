@@ -52,20 +52,27 @@ PC_UA = (
 # 每次成功请求都会滑动续期，所以只要在用它就不会走到这里。
 SESSION_TTL_SEC = 7 * 86400.0
 
-# 合工大默认 11 节作息兜底（未拿到校区 timetable-layout 时使用）
+# 合工大默认 11 节作息兜底（每节 45 分钟，未拿到校区 timetable-layout 时使用）
 DEFAULT_LAYOUT = [
-    {'index': 1, 'name': '第1节', 'startTime': '08:00', 'endTime': '08:50'},
-    {'index': 2, 'name': '第2节', 'startTime': '09:00', 'endTime': '09:50'},
-    {'index': 3, 'name': '第3节', 'startTime': '10:10', 'endTime': '11:00'},
-    {'index': 4, 'name': '第4节', 'startTime': '11:10', 'endTime': '12:00'},
-    {'index': 5, 'name': '第5节', 'startTime': '14:00', 'endTime': '14:50'},
-    {'index': 6, 'name': '第6节', 'startTime': '15:00', 'endTime': '15:50'},
-    {'index': 7, 'name': '第7节', 'startTime': '16:10', 'endTime': '17:00'},
-    {'index': 8, 'name': '第8节', 'startTime': '17:10', 'endTime': '18:00'},
-    {'index': 9, 'name': '第9节', 'startTime': '19:00', 'endTime': '19:50'},
-    {'index': 10, 'name': '第10节', 'startTime': '20:00', 'endTime': '20:50'},
-    {'index': 11, 'name': '第11节', 'startTime': '21:00', 'endTime': '21:50'},
+    {'index': 1, 'name': '第1节', 'startTime': '08:00', 'endTime': '08:45'},
+    {'index': 2, 'name': '第2节', 'startTime': '08:55', 'endTime': '09:40'},
+    {'index': 3, 'name': '第3节', 'startTime': '10:00', 'endTime': '10:45'},
+    {'index': 4, 'name': '第4节', 'startTime': '10:55', 'endTime': '11:40'},
+    {'index': 5, 'name': '第5节', 'startTime': '14:00', 'endTime': '14:45'},
+    {'index': 6, 'name': '第6节', 'startTime': '14:55', 'endTime': '15:40'},
+    {'index': 7, 'name': '第7节', 'startTime': '15:50', 'endTime': '16:35'},
+    {'index': 8, 'name': '第8节', 'startTime': '16:45', 'endTime': '17:30'},
+    {'index': 9, 'name': '第9节', 'startTime': '19:20', 'endTime': '20:05'},
+    {'index': 10, 'name': '第10节', 'startTime': '20:15', 'endTime': '21:00'},
+    {'index': 11, 'name': '第11节', 'startTime': '21:10', 'endTime': '21:55'},
 ]
+
+# 历史旧版错误的 50 分钟兜底特征，读旧缓存时自动识别并自愈校准
+_LEGACY_DEFAULT_SIG = (
+    ('08:00', '08:50'),
+    ('10:10', '11:00'),
+    ('16:10', '17:00'),
+)
 
 
 class JwError(RuntimeError):
@@ -148,11 +155,11 @@ def _compress_weeks(weeks: list[int]) -> str:
 def parse_layout_json(data: dict) -> list[dict]:
     """解析 ws/schedule-table/timetable-layout 返回的作息时段列表。"""
     if not isinstance(data, dict):
-        return list(DEFAULT_LAYOUT)
+        return [dict(u) for u in DEFAULT_LAYOUT]
     res = data.get('result') if isinstance(data.get('result'), dict) else data
     raw = res.get('courseUnitList') if isinstance(res, dict) else None
     if not isinstance(raw, list) or not raw:
-        return list(DEFAULT_LAYOUT)
+        return [dict(u) for u in DEFAULT_LAYOUT]
     out = []
     for idx, item in enumerate(raw, 1):
         if not isinstance(item, dict):
@@ -162,7 +169,86 @@ def parse_layout_json(data: dict) -> list[dict]:
         st = _fmt_hhmm(item.get('startTimeText') or item.get('startTime'))
         et = _fmt_hhmm(item.get('endTimeText') or item.get('endTime'))
         out.append({'index': no, 'name': name, 'startTime': st, 'endTime': et})
-    return out or list(DEFAULT_LAYOUT)
+    return out or [dict(u) for u in DEFAULT_LAYOUT]
+
+
+def parse_layout_name(data: dict) -> str:
+    """提取 ws/schedule-table/timetable-layout 返回的校区作息名称（如「屯溪路校区作息」）。"""
+    if not isinstance(data, dict):
+        return ''
+    res = data.get('result') if isinstance(data.get('result'), dict) else data
+    raw = str((res.get('nameZh') or res.get('name') or '') if isinstance(res, dict) else '').strip()
+    if not raw:
+        return ''
+    return raw.replace('课表布局', '作息')
+
+
+def _min_to_hhmm(m: int) -> str:
+    m = max(0, min(23 * 60 + 59, int(m)))
+    return f'{m // 60:02d}:{m % 60:02d}'
+
+
+def _is_legacy_default_layout(layout: list[dict]) -> bool:
+    if not isinstance(layout, list) or len(layout) < 7:
+        return False
+    sig = (
+        (str(layout[0].get('startTime') or ''), str(layout[0].get('endTime') or '')),
+        (str(layout[2].get('startTime') or ''), str(layout[2].get('endTime') or '')),
+        (str(layout[6].get('startTime') or ''), str(layout[6].get('endTime') or '')),
+    )
+    return sig == _LEGACY_DEFAULT_SIG
+
+
+def infer_layout_from_courses(courses: list[dict], base_layout: list[dict] | None = None) -> list[dict]:
+    """未拉到官方 timetable-layout 时，用已同步课表的真实上下课时间校准对应节次。"""
+    slots: dict[int, dict] = {
+        int(u['index']): dict(u) for u in (base_layout or DEFAULT_LAYOUT)
+        if isinstance(u, dict) and u.get('index')
+    }
+    for c in courses or []:
+        if not isinstance(c, dict):
+            continue
+        sm = _hhmm_to_minutes(str(c.get('startTime') or ''))
+        em = _hhmm_to_minutes(str(c.get('endTime') or ''))
+        if sm < 0 or em <= sm:
+            continue
+        su = int(c.get('startUnit') or 0)
+        eu = int(c.get('endUnit') or 0)
+        if su <= 0 or eu < su:
+            su, eu = _infer_units_from_time(str(c.get('startTime') or ''), str(c.get('endTime') or ''))
+        span = eu - su + 1
+        if span == 1 and su in slots:
+            slots[su]['startTime'] = _min_to_hhmm(sm)
+            slots[su]['endTime'] = _min_to_hhmm(em)
+        elif span == 2 and su in slots and eu in slots:
+            # 两节连排（合工大标准 100 分钟 = 45 + 10 课间 + 45；若总时长不足 90 分钟则均分）
+            total = em - sm
+            unit_len = 45 if total >= 90 else max(30, total // 2)
+            slots[su]['startTime'] = _min_to_hhmm(sm)
+            slots[su]['endTime'] = _min_to_hhmm(sm + unit_len)
+            slots[eu]['startTime'] = _min_to_hhmm(em - unit_len)
+            slots[eu]['endTime'] = _min_to_hhmm(em)
+    return [slots[k] for k in sorted(slots)]
+
+
+def _extract_layout_id_from_obj(obj: dict) -> int:
+    """从 get-data / datum 响应里提取 timeTableLayoutId。"""
+    if not isinstance(obj, dict):
+        return 0
+    for cand in (obj, obj.get('result')):
+        if not isinstance(cand, dict):
+            continue
+        v = cand.get('timeTableLayoutId') or cand.get('timetableLayoutId')
+        if v is not None and str(v).isdigit() and int(v) > 0:
+            return int(v)
+        vms = cand.get('studentTableVms')
+        if isinstance(vms, list):
+            for vm in vms:
+                if isinstance(vm, dict):
+                    vv = vm.get('timeTableLayoutId') or vm.get('timetableLayoutId')
+                    if vv is not None and str(vv).isdigit() and int(vv) > 0:
+                        return int(vv)
+    return 0
 
 
 def _hhmm_to_minutes(hhmm: str) -> int:
@@ -176,17 +262,17 @@ def _hhmm_to_minutes(hhmm: str) -> int:
 
 # 标准节次起始分钟（兼容屯溪路/翡翠湖/宣城校区作息）
 _STD_UNIT_STARTS = [
-    (1, 8 * 60),        # 08:00
-    (2, 9 * 60),        # 09:00
-    (3, 10 * 60),       # 10:00 / 10:10
-    (4, 11 * 60),       # 11:00 / 11:10
-    (5, 14 * 60),       # 14:00
-    (6, 15 * 60),       # 15:00
-    (7, 15 * 60 + 50),  # 15:50 / 16:10
-    (8, 17 * 60),       # 17:00
-    (9, 19 * 60),       # 19:00 / 19:20
-    (10, 20 * 60),      # 20:00 / 20:10
-    (11, 21 * 60),      # 21:00
+    (1, 8 * 60),        # 08:00 / 08:10
+    (2, 8 * 60 + 55),   # 08:55 / 09:05
+    (3, 10 * 60),       # 10:00 / 10:10 / 10:20
+    (4, 10 * 60 + 55),  # 10:55 / 11:05 / 11:15
+    (5, 14 * 60),       # 14:00 / 14:30
+    (6, 14 * 60 + 55),  # 14:55 / 15:25
+    (7, 15 * 60 + 50),  # 15:50 / 16:00 / 16:30
+    (8, 16 * 60 + 45),  # 16:45 / 16:55 / 17:25
+    (9, 19 * 60 + 20),  # 19:00 / 19:20
+    (10, 20 * 60 + 15), # 19:55 / 20:15
+    (11, 21 * 60 + 10), # 20:50 / 21:10
 ]
 
 
@@ -1046,10 +1132,11 @@ class JwClient:
         self.student_id = ''
         self.biz_type_id = ''
         self.layout_id = 0
+        self.layout_name = ''
         self.semester_id = guess_current_semester_id()
         self.week1_monday = ''
         self.semesters: list[dict] = recent_semesters(self.semester_id)
-        self.layout: list[dict] = list(DEFAULT_LAYOUT)
+        self.layout: list[dict] = [dict(u) for u in DEFAULT_LAYOUT]
         self.courses: list[dict] = []
         self.exams: list[dict] = []
         self.profile: dict = {}
@@ -1080,6 +1167,7 @@ class JwClient:
         self.student_id = str(d.get('studentId') or '')
         self.biz_type_id = str(d.get('bizTypeId') or '')
         self.layout_id = int(d.get('layoutId') or 0)
+        self.layout_name = str(d.get('layoutName') or '')
         if d.get('semesterId'):
             self.semester_id = int(d['semesterId'])
         self.week1_monday = str(d.get('week1Monday') or '')
@@ -1093,6 +1181,9 @@ class JwClient:
             self.exams = d['exams']
         if isinstance(d.get('profile'), dict):
             self.profile = d['profile']
+        # 自愈：旧版缓存里没拿到官方 layoutId 且保存着错误 50 分钟兜底表时，按真实课表时间校准
+        if self.layout_id <= 0 and _is_legacy_default_layout(self.layout):
+            self.layout = infer_layout_from_courses(self.courses, DEFAULT_LAYOUT)
         self.updated_at = float(d.get('updatedAt') or 0.0)
         self.exams_updated_at = float(d.get('examsUpdatedAt') or 0.0)
         self.profile_updated_at = float(d.get('profileUpdatedAt') or 0.0)
@@ -1116,6 +1207,7 @@ class JwClient:
                 'studentId': self.student_id,
                 'bizTypeId': self.biz_type_id,
                 'layoutId': self.layout_id,
+                'layoutName': self.layout_name,
                 'semesterId': self.semester_id,
                 'week1Monday': self.week1_monday,
                 'semesters': self.semesters,
@@ -1142,6 +1234,8 @@ class JwClient:
         self.student_id = ''
         self.biz_type_id = ''
         self.layout_id = 0
+        self.layout_name = ''
+        self.layout = [dict(u) for u in DEFAULT_LAYOUT]
         self.week1_monday = ''
         self.courses = []
         self.exams = []
@@ -1737,6 +1831,8 @@ class JwClient:
         if not any(int(s.get('id') or 0) == target_sem for s in self.semesters):
             self.semesters = recent_semesters(target_sem)
         self.courses = courses
+        if self.layout_id <= 0:
+            self.layout = infer_layout_from_courses(courses, DEFAULT_LAYOUT)
         self.updated_at = self._clock()
         self._save_cache()
         core.log(f'[教务] 已通过 UniApp 免验证码兜底同步课表（{len(courses)} 门）')
@@ -1894,6 +1990,9 @@ class JwClient:
             if code == 200:
                 data = json.loads(body.decode('utf-8', 'replace'))
                 self.layout = parse_layout_json(data)
+                nm = parse_layout_name(data)
+                if nm:
+                    self.layout_name = nm
         except Exception as e:
             core.log(f'[教务] 拉取作息时间失败，使用默认作息：{e}')
         return list(self.layout)
@@ -1925,6 +2024,9 @@ class JwClient:
                 lesson_ids = d3.get('lessonIds') if isinstance(d3, dict) else None
                 if not isinstance(lesson_ids, list):
                     raise JwError('课表 get-data 未返回 lessonIds')
+                lid_from_data = _extract_layout_id_from_obj(d3)
+                if lid_from_data > 0:
+                    self.layout_id = lid_from_data
 
                 # 步④ datum 拿完整课表（eams5 接收 {"lessonIds": [...], "studentId": ..., "weekIndex": ""}）
                 if lesson_ids:
@@ -1952,6 +2054,9 @@ class JwClient:
                         self._invalidate_session()
                         raise JwError('教务会话已失效，请重新登录统一身份认证')
                     d4 = json.loads(text4)
+                    lid_from_datum = _extract_layout_id_from_obj(d4)
+                    if lid_from_datum > 0 and self.layout_id <= 0:
+                        self.layout_id = lid_from_datum
                     courses = parse_datum_json(d4)
                     w1 = extract_week1_monday(d4)
                     if w1:
@@ -1964,6 +2069,8 @@ class JwClient:
                             'error': '这次没解析到课表，已保留上次结果'}
                 if self.layout_id:
                     self.fetch_layout(self.layout_id)
+                if courses and (not self.layout_id or _is_legacy_default_layout(self.layout)):
+                    self.layout = infer_layout_from_courses(courses, DEFAULT_LAYOUT)
 
                 self.semester_id = target_sem
                 if not any(int(s.get('id') or 0) == target_sem for s in self.semesters):
@@ -2157,6 +2264,10 @@ class JwClient:
                 'semesterName': parse_semester(self.semester_id),
                 'semesters': list(self.semesters or recent_semesters(self.semester_id)),
                 'layout': list(self.layout or DEFAULT_LAYOUT),
+                'layoutId': self.layout_id,
+                'layoutName': self.layout_name or (
+                    f'{self.profile["campus"]}作息' if self.profile.get('campus') else ''
+                ),
                 'courses': list(self.courses),
                 'exams': refresh_exam_days(self.exams),
                 'profile': dict(self.profile),
