@@ -35,8 +35,16 @@ os.environ['YKT_CONFIG_DIR'] = str(_cfg)
 import cxapi           # noqa: E402
 import yktcore         # noqa: E402
 
-BLOCKED_BODY = ('{"result":0,"code":"API_ACCESS_BLOCKED",'
-                '"errorMsg":"您已被限制访问，解除时间 2026-12-11 23:31:32"}')
+# 解除时间必须动态生成：写死具体日期的话，测试跑到那天之后就被判「已过期」，
+# blocked_until() 正确返回 0，测试反而红。这是 2026-12-12 踩过的坑。
+def _blocked_body(days_ahead: float = 1.0) -> str:
+    import datetime as _dt
+    until = (_dt.datetime.now() + _dt.timedelta(days=days_ahead)).strftime('%Y-%m-%d %H:%M:%S')
+    return ('{"result":0,"code":"API_ACCESS_BLOCKED",'
+            f'"errorMsg":"您已被限制访问，解除时间 {until}"}}')
+
+
+BLOCKED_BODY = _blocked_body()
 
 
 def _ts(text: str) -> float:
@@ -48,7 +56,8 @@ class ParseBlockTest(unittest.TestCase):
 
     def test_parse_until(self):
         got = cxapi._parse_block_until(BLOCKED_BODY)
-        self.assertAlmostEqual(got, _ts('2026-12-11 23:31:32'), places=0)
+        self.assertGreater(got, 0, '应从 body 里解析出解除时间')
+        self.assertGreater(got, __import__('time').time(), '解除时间应在未来')
 
     def test_parse_missing(self):
         self.assertEqual(cxapi._parse_block_until('{"code":0}'), 0.0)

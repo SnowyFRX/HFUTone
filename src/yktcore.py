@@ -61,8 +61,11 @@ APP_HEADERS = {
     'accept': 'application/json',
     'brand': 'google Pixel 9 Pro',
     'uuid': '',
-    'buildnumber': '1610',
-    'xtua': 'client=app&tag=1.3.3&platform=Android',
+    # 2026-12-12 对齐官方 1.3.7（versionCode 2000）：
+    # 逆向确认 1.3.7 的 buildnumber 取自 versionCode，xtua 的 tag 取自 versionName。
+    # 旧值 1610 / 1.3.3 已落后 4 个版本，服务端可能按版本判旧客户端。
+    'buildnumber': '2000',
+    'xtua': 'client=app&tag=1.3.7&platform=Android',
     'systemversion': '16',
     'incremental': '14624737',
     'isphysicaldevice': 'true',
@@ -73,6 +76,11 @@ APP_HEADERS = {
 # 当前登录用户的 uid，登录后由 yktapi 灌进来，随每个雨课堂请求带 x-uid。
 # 空着也能发（少个头），但带上更接近真 App。
 _app_uid = ''
+
+# 设备 uuid：官方 App 由 UuidUtil 生成并持久化，随每个 App 身份请求发送。
+# 我们以前一直发空串——1.3.7 里 uuid 的出现次数从 6 涨到 10，说明用得更多了。
+# 由 Store.get_device_uuid() 生成并落盘，restore_identity() 启动时灌进来。
+_app_uuid = ''
 
 # 是否把雨课堂请求整体伪装成 App 客户端。
 #
@@ -95,10 +103,24 @@ _identity_lock = threading.RLock()
 APP_IDENTITY = False
 
 
-def get_identity_snapshot() -> tuple[bool, str]:
-    """原子读取当前身份开关与 uid，供请求头构造使用。"""
+def _csrftoken_from_cookie(cookie: str) -> str:
+    """从 cookie 串里取 csrftoken 的值，取不到返回空。
+
+    官方 1.3.7 每个请求都带 x-csrftoken（逆向确认出现 1 次），
+    我们以前从来不带。这里只从已有 cookie 里读，**不凭空伪造**——
+    伪造的值服务端校验不过，反而增加异常特征。
+    """
+    for part in (cookie or '').split(';'):
+        k, _, v = part.strip().partition('=')
+        if k.strip() == 'csrftoken' and v:
+            return v.strip()
+    return ''
+
+
+def get_identity_snapshot() -> tuple[bool, str, str]:
+    """原子读取当前身份开关、uid 与设备 uuid，供请求头构造使用。"""
     with _identity_lock:
-        return APP_IDENTITY, _app_uid
+        return APP_IDENTITY, _app_uid, _app_uuid
 
 
 def set_app_uid(uid) -> None:
@@ -106,6 +128,13 @@ def set_app_uid(uid) -> None:
     global _app_uid
     with _identity_lock:
         _app_uid = str(uid or '').strip()
+
+
+def set_app_uuid(uid) -> None:
+    """设置设备 uuid。与 _app_uid 共用一把锁，随每个 App 身份请求发送。"""
+    global _app_uuid
+    with _identity_lock:
+        _app_uuid = str(uid or '').strip()
 
 
 def set_identity(app: bool, store: Store | None = None) -> bool:
@@ -139,6 +168,11 @@ def restore_identity(store: Store | None = None) -> bool:
         if want and not have:
             store.save_app_identity(False)
             log('[身份] 上次是 App 身份，但 App 凭据已丢失，回退到 web')
+        # 设备 uuid 独立于身份：web 身份以后切到 App 也能直接用
+        try:
+            set_app_uuid(store.get_device_uuid())
+        except Exception as exc:                     # noqa: BLE001
+            log(f'[身份] 设备 uuid 恢复失败：{exc}')
         return APP_IDENTITY
 
 
@@ -410,12 +444,22 @@ def _request_py(method: str, url: str, *, cookie: str = '', referer: str = '',
     """
     started = time.perf_counter()
     extra = {k: v for k, v in (extra_headers or {}).items() if k}
-    app_on, app_uid = get_identity_snapshot()
+    app_on, app_uid, app_uuid = get_identity_snapshot()
     if app_on and is_ykt_url(url):
         merged = dict(APP_HEADERS)
         merged.update(extra)
+        # x-uid 保留不动：逆向显示 1.3.7 不再发它，但老接口可能有隐式依赖，
+        # 删了风险大于收益。调用方显式给了就不覆盖。
         if app_uid and not any(k.lower() == 'x-uid' for k in merged):
             merged['x-uid'] = app_uid
+        # 注意：APP_HEADERS 里本来就有 'uuid': '' 这个键，
+        # 用「键是否已存在」判断永远为真、永远填不进去（2026-12-12 踩过）。
+        # 这里判断「值是否为空」，调用方显式给了非空值才保留。
+        if app_uuid and not str(merged.get('uuid') or '').strip():
+            merged['uuid'] = app_uuid
+        token = _csrftoken_from_cookie(cookie)
+        if token and not any(k.lower() == 'x-csrftoken' for k in merged):
+            merged['x-csrftoken'] = token
         extra = merged
     if not any(k.lower() == 'user-agent' for k in extra):
         extra['User-Agent'] = UA
@@ -604,12 +648,22 @@ def request(method: str, url: str, *, cookie: str = '', referer: str = '',
     #
     # 注意 APP_IDENTITY 默认是 False：长江雨课堂的 web cookie 在 App 身份下
     # 会被判 UNAUTHENTICATED（见上面常量的实测记录），硬开会把整个会话弄废。
-    app_on, app_uid = get_identity_snapshot()
+    app_on, app_uid, app_uuid = get_identity_snapshot()
     if app_on and is_ykt_url(url):
         merged = dict(APP_HEADERS)
         merged.update(extra)
+        # x-uid 保留（理由同上），不主动删
         if app_uid and not any(k.lower() == 'x-uid' for k in merged):
             merged['x-uid'] = app_uid
+        # 注意：APP_HEADERS 里本来就有 'uuid': '' 这个键，
+        # 用「键是否已存在」判断永远为真、永远填不进去（2026-12-12 踩过）。
+        # 这里判断「值是否为空」，调用方显式给了非空值才保留。
+        if app_uuid and not str(merged.get('uuid') or '').strip():
+            merged['uuid'] = app_uuid
+        token = _csrftoken_from_cookie(cookie)
+        # 严格：cookie 里有 csrftoken= 才带，没有就不发（不凭空伪造）
+        if token and not any(k.lower() == 'x-csrftoken' for k in merged):
+            merged['x-csrftoken'] = token
         extra = merged
 
     # multipart 上传要摘掉调用方的 content-type：学习通 App 头固定写
@@ -963,6 +1017,24 @@ class Store:
         return self.write_raw(obj)
 
     # -- 登录用户（姓名/学校/头像地址），明文存，不敏感，用来在界面里显示"是谁"
+    def get_device_uuid(self) -> str:
+        """设备 uuid：首次生成 uuid4().hex 并落盘，之后长期复用。
+
+        官方 App 由 UuidUtil 生成并持久化（逆向确认 1.3.7 里 uuid 出现 10 次，
+        比 1.3.6 的 6 次更多）。我们以前一直发空串——每次启动随机换一个
+        会被服务端判异常设备，所以必须落盘复用。
+        """
+        with self._lock:
+            obj = self.read_raw()
+            val = str(obj.get('device_uuid') or '').strip()
+            if val:
+                return val
+            val = uuid.uuid4().hex
+            obj['device_uuid'] = val
+            self.write_raw(obj)
+            log(f'[配置] 首次生成设备 uuid {val[:8]}…（已落盘，长期复用）')
+            return val
+
     def get_user(self) -> dict:
         u = self.read_raw().get('user')
         return u if isinstance(u, dict) else {}

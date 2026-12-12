@@ -176,6 +176,19 @@
   }
 
   /* ---------------------------------------------------------------- 渲染 */
+  // 官方 App 扫码探测状态（来自 /api/autosign/state 的 yktProbe）：
+  //   awaiting 里的课 = 正在每 15s/45s 轻探进班态
+  //   blocked  里的课 = 已命中 51203，停掉截帧与 qr-code/verify
+  var probeState = { awaiting: [], blocked: [], interval: 0 };
+
+  function probeOf(lessonId) {
+    var lid = String(lessonId || '');
+    if (!lid) return null;
+    if (probeState.blocked.indexOf(lid) >= 0) return 'blocked';
+    if (probeState.awaiting.indexOf(lid) >= 0) return 'probing';
+    return null;
+  }
+
   function statusOf(row) {
     if (row.checkedAt) {
       // '服务器' 是 on-lesson 的 signinStatus 来的，比本地标记更权威
@@ -183,7 +196,26 @@
       return { text: '已签到 ' + when, cls: 'is-on' };
     }
     if (row._state) return row._state;
+    var p = probeOf(row.lessonId);
+    if (p === 'probing') {
+      var sec = probeState.interval || 15;
+      return { text: '待扫码 · 每 ' + sec + 's 轻探', cls: 'is-off' };
+    }
+    if (p === 'blocked') {
+      return { text: '待扫码 · 已跳过 51203 截帧', cls: 'is-off' };
+    }
     return { text: '未签到', cls: 'is-off' };
+  }
+
+  function refreshProbeState() {
+    return api('/api/autosign/state').then(function (d) {
+      var pr = (d && d.yktProbe) || {};
+      probeState = {
+        awaiting: Array.isArray(pr.awaiting) ? pr.awaiting : [],
+        blocked: Array.isArray(pr.blocked) ? pr.blocked : [],
+        interval: Number(pr.interval) || 0
+      };
+    }).catch(function () { /* 静默：拿不到就按未签到显示 */ });
   }
 
   function render() {
@@ -1911,6 +1943,12 @@
     pull();
     // 前台保持状态同步；后台息屏由后端守护线程兜底，避免 WebView 空转耗电
     TimerHub.every('ykt.pull', 15000, pull);
+    // 探测状态同频刷新：拿到 awaiting/blocked 后重绘，让「待扫码 · 每 15s 轻探」
+    // 和「已跳过 51203 截帧」能实时出现在课程行上（参考稿明确要求这两句）。
+    refreshProbeState().then(render, render);
+    TimerHub.every('ykt.probe', 15000, function () {
+      refreshProbeState().then(render, null);
+    });
     document.addEventListener('visibilitychange', function () {
       if (!document.hidden) { pull(); }
     });

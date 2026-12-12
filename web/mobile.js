@@ -352,8 +352,17 @@
 
     function setCardTone(tone) {
       card.hidden = false;
-      card.classList.toggle('is-calm', tone === 'calm');
-      card.classList.toggle('is-exam', tone === 'exam');
+      // 参考稿：hero-card 统一炭黑底，状态不再靠整卡渐变区分，
+      // 而是靠 hero-chip 的颜色（urgent=橙 / calm=灰 / exam=蓝）。
+      // 原来这里加 is-calm / is-exam 会让卡片变成暖棕/蓝渐变，
+      // 和参考稿的纯炭黑对不上，所以去掉；倒计时逻辑仍按 tone 判断。
+      card.classList.remove('is-calm', 'is-exam');
+      if (chip) {
+        chip.classList.toggle('muted', tone === 'calm');
+        chip.classList.toggle('ok', tone === 'ok');
+        chip.classList.toggle('red', tone === 'urgent');
+        chip.classList.toggle('blue', tone === 'exam');
+      }
       if (cdBox && tone !== 'exam') {
         cdBox.hidden = true;
         cdBox.classList.remove('is-soon', 'is-today');

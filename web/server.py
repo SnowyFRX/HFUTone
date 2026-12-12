@@ -216,8 +216,9 @@ def _resolve_ppt_for_course(course_name: str = '') -> tuple[str, str]:
     return '', ''
 
 
-def grab_cx_qr_from_ppt(course_name: str = '', tries: int = 3) -> dict:
-    """专供学习通二维码签到的全自动 PPT 直播截码（安卓走 .ts 原生硬解，桌面走 ffmpeg/relay）。
+def grab_qr_from_ppt(course_name: str = '', tries: int = 3,
+                    hosts: tuple = yktqr.CX_HOSTS, label: str = '学习通') -> dict:
+    """全自动 PPT 直播截码（雨课堂/学习通共用通道）（安卓走 .ts 原生硬解，桌面走 ffmpeg/relay）。
 
     校园网门控：校内直播网不可达（校外/断网）时直接短路返回，
     不发起任何无意义的拉流与截帧。
@@ -234,12 +235,12 @@ def grab_cx_qr_from_ppt(course_name: str = '', tries: int = 3) -> dict:
             seq, frame, _at = PPT_RELAY.wait_frame(seq, timeout=0.7)
             if not frame:
                 continue
-            got = yktqr.decode_frame(frame, hosts=yktqr.CX_HOSTS, label='学习通')
+            got = yktqr.decode_frame(frame, hosts=hosts, label=label)
             if got.get('ok'):
                 return got
             last = got.get('note') or last
         return {'ok': False, 'urls': [], 'retryable': True,
-                'note': last or '画面里没找到学习通二维码'}
+                'note': last or f'画面里没找到{label}二维码'}
 
     rtmp_url, hls_url = _resolve_ppt_for_course(course_name)
     if not rtmp_url and not hls_url:
@@ -252,16 +253,17 @@ def grab_cx_qr_from_ppt(course_name: str = '', tries: int = 3) -> dict:
         last = ''
         for i in range(max(1, tries)):
             if i > 0:
-                time.sleep(2.0)
+                # 雨课堂动态码 10~30 秒刷新，桌面端压到 1.2s 抢在有效期内
+                time.sleep(1.2 if hosts == yktqr.YKT_HOSTS else 2.0)
             frame = STREAM_HUB.grab_frame(src, timeout=4.5)
             if not frame:
                 continue
-            got = yktqr.decode_frame(frame, hosts=yktqr.CX_HOSTS, label='学习通')
+            got = yktqr.decode_frame(frame, hosts=hosts, label=label)
             if got.get('ok'):
                 return got
             last = got.get('note') or last
         return {'ok': False, 'urls': [], 'retryable': True,
-                'note': last or '画面里没找到学习通二维码'}
+                'note': last or f'画面里没找到{label}二维码'}
 
     # 3) 安卓端（无 ffmpeg）：拉取 PPT HLS 最新 .ts 分片 -> 系统原生 MediaMetadataRetriever + Java ZXing
     if hls_url and yktqr._java_decoder() is not None:
@@ -271,7 +273,8 @@ def grab_cx_qr_from_ppt(course_name: str = '', tries: int = 3) -> dict:
         skips = 0
         max_tries = max(1, tries)
         max_skips = 2 if max_tries <= 2 else 3
-        wait_sec = 2.5 if max_tries <= 2 else 3.5
+        wait_sec = (1.5 if hosts == yktqr.YKT_HOSTS
+                    else (2.5 if max_tries <= 2 else 3.5))
         while decoded < max_tries and skips < max_skips:
             if decoded > 0 or skips > 0:
                 time.sleep(wait_sec)
@@ -304,7 +307,7 @@ def grab_cx_qr_from_ppt(course_name: str = '', tries: int = 3) -> dict:
                 os.close(fd)
                 with open(tmp_path, 'wb') as tf:
                     tf.write(seg_bytes)
-                got = yktqr.decode_video_file(tmp_path, hosts=yktqr.CX_HOSTS, label='学习通')
+                got = yktqr.decode_video_file(tmp_path, hosts=hosts, label=label)
                 if got.get('ok'):
                     return got
                 last = got.get('note') or last
@@ -317,58 +320,32 @@ def grab_cx_qr_from_ppt(course_name: str = '', tries: int = 3) -> dict:
                     except OSError:
                         pass
         return {'ok': False, 'urls': [], 'retryable': True,
-                'note': last or 'PPT 直播画面里暂未识别到学习通二维码'}
+                'note': last or f'PPT 直播画面里暂未识别到{label}二维码'}
 
     return {'ok': False, 'urls': [], 'retryable': False,
             'note': '课件画面没在播，先打开课件再看二维码'}
 
 
+
+def grab_cx_qr_from_ppt(course_name: str = '', tries: int = 3) -> dict:
+    """学习通专用薄封装，保留给旧调用点与测试。"""
+    return grab_qr_from_ppt(course_name=course_name, tries=tries,
+                            hosts=yktqr.CX_HOSTS, label='学习通')
+
 def qr_from_relay(tries: int = 4, gap: float = 0.6,
                   hosts=None, label: str = '雨课堂',
                   course_name: str = '') -> dict:
-    """从正在播的课件画面里读二维码（学习通优先走全自动 PPT 截码链路）。"""
-    if hosts == yktqr.CX_HOSTS:
-        return grab_cx_qr_from_ppt(course_name=course_name, tries=min(max(1, tries), 3))
-    if PPT_RELAY.running:
-        seq = int(PPT_RELAY.snapshot().get('seq') or 0)
-        last = ''
-        for _ in range(max(1, tries)):
-            seq, frame, _at = PPT_RELAY.wait_frame(seq, timeout=max(0.2, gap))
-            if not frame:
-                continue
-            got = yktqr.decode_frame(frame, hosts=hosts or yktqr.YKT_HOSTS, label=label)
-            if got.get('ok'):
-                return got
-            last = got.get('note') or last
-        return {'ok': False, 'urls': [], 'note': last or '画面里没找到二维码'}
+    """从正在播的课件画面里读二维码。
 
-    ppt_url = ''
-    try:
-        hub_chs = STREAM_HUB.snapshot().get('channels') or {}
-        if 'ppt' in hub_chs and hub_chs['ppt'].get('url'):
-            ppt_url = str(hub_chs['ppt']['url'])
-        if not ppt_url:
-            with STATE.lock:
-                st_streams = list(STATE.auto.get('streams') or [])
-            for s in st_streams:
-                if s.get('key') == 'ppt' and (s.get('rtmp') or s.get('hls')):
-                    ppt_url = str(s.get('rtmp') or s.get('hls'))
-                    break
-    except Exception:                                                # noqa: BLE001
-        ppt_url = ''
-    if ppt_url and STREAM_HUB.has_ffmpeg():
-        last = ''
-        for _ in range(max(1, min(tries, 2))):
-            frame = STREAM_HUB.grab_frame(ppt_url, timeout=4.5)
-            if not frame:
-                continue
-            got = yktqr.decode_frame(frame, hosts=hosts or yktqr.YKT_HOSTS, label=label)
-            if got.get('ok'):
-                return got
-            last = got.get('note') or last
-        return {'ok': False, 'urls': [], 'note': last or '画面里没找到二维码'}
-    return {'ok': False, 'urls': [],
-            'note': '课件画面没在播，先打开课件再看二维码'}
+    2026-12-12 起统一走 grab_qr_from_ppt：雨课堂的动态码窗口只有 10~30 秒，
+    需要桌面 ffmpeg / 安卓 HLS 两条通道都能截帧，并支持按课程名找对应教室流。
+    以前雨课堂只走 PPT_RELAY（桌面且已开播才行），安卓端等于没有截码能力。
+    """
+    return grab_qr_from_ppt(course_name=course_name,
+                            tries=min(max(1, tries), 3),
+                            hosts=hosts or yktqr.YKT_HOSTS,
+                            label=label)
+
 
 if getattr(sys, 'frozen', False):                # PyInstaller 打包后
     HERE = Path(sys._MEIPASS) / 'web'
@@ -3214,9 +3191,11 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:               # noqa: BLE001
                 self._json({'ok': False, 'error': str(e)})
                 return
-            # 需要动态码：不把球踢回给用户，直接从正在播的画面里读一次码再签
+            # 需要动态码：不把球踢回给用户，直接从正在播的画面里读一次码再签。
+            # 课程名必须传下去——一个教室可能同时有多路 PPT 流，按课名才能找对。
             if res.get('status') == 'need_scan' and not str(body.get('qr') or ''):
-                grab = qr_from_relay()
+                grab = qr_from_relay(
+                    course_name=str(known.get('name') or body.get('name') or ''))
                 if grab.get('ok'):
                     try:
                         res2 = YKT.ykt.signin_full(
@@ -3286,7 +3265,9 @@ class Handler(BaseHTTPRequestHandler):
                                'name': item.get('name') or '', 'detail': str(e)}
                     # 批量签到同样自动取码：动态码课堂不会因为"没给码"整批失败
                     if res.get('status') == 'need_scan' and not str((item or {}).get('qr') or ''):
-                        grab = qr_from_relay(tries=3)
+                        grab = qr_from_relay(
+                            tries=3,
+                            course_name=str(item.get('name') or item.get('courseName') or ''))
                         if grab.get('ok'):
                             try:
                                 res2 = YKT.ykt.signin_full(
@@ -3326,7 +3307,8 @@ class Handler(BaseHTTPRequestHandler):
             if not lid:
                 self._json({'ok': False, 'error': '缺少 lessonId'})
                 return
-            if body.get('on', True):
+            on = bool(body.get('on', True))
+            if on:
                 YKT.ykt.store.mark_checked(lid)
             else:
                 YKT.ykt.store.unmark_checked(lid)
@@ -3334,6 +3316,20 @@ class Handler(BaseHTTPRequestHandler):
                 for row in YKT.lessons:
                     if row['lessonId'] == lid:
                         row['checkedAt'] = YKT.ykt.store.load_checked().get(lid, '')
+                        row['signinStatus'] = 1 if on else 0
+            # 同步到自动签到引擎：否则「已签」只改了本地标记，
+            # 后台还挂在 need_action 上，红点不消、课件与随堂题也不会开始拉。
+            try:
+                if 'AUTOSIGN' in globals() and AUTOSIGN is not None:
+                    if on:
+                        AUTOSIGN.mark_resolved('ykt', lid, detail='已手动标记签到',
+                                               count_signed=False)
+                        # 立刻唤醒，别等下一拍 120 秒
+                        AUTOSIGN.wake_ykt_questions()
+                    else:
+                        AUTOSIGN.unmark_ykt(lid)
+            except Exception as exc:                     # noqa: BLE001
+                yktcore.log(f'[标记] 同步自动签到引擎失败：{exc}')
             self._json({'ok': True})
             return
 

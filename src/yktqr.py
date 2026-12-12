@@ -26,6 +26,15 @@ import os
 import sys
 from typing import Iterable
 
+# yktqr 顶层不 import yktcore（避免模块循环与安卓端多余依赖）。
+# 日志在函数内惰性 import，拿不到就退回 print——绝不让日志把识别流程打断。
+def _log(msg: str) -> None:
+    try:
+        import yktcore
+        yktcore.log(msg)
+    except Exception:                                # noqa: BLE001
+        print(msg)
+
 # 只认雨课堂自己的域，避免把画面里无关的二维码（公众号、支付码）当成动态码
 YKT_HOSTS = ('yuketang.cn', 'yuketang.com', 'changjiang.yuketang')
 
@@ -333,6 +342,13 @@ def decode_frame(buf: bytes, hosts: tuple = YKT_HOSTS,
     if urls:
         return {'ok': True, 'urls': urls, 'all': raw, 'note': ''}
     if raw:
+        # 解出了码但被白名单滤掉：把原文前缀记下来。
+        # 万一 1.3.7 的动态码换了域名格式，第一堂课日志里就能看到，
+        # 秒级补进白名单，不用盲猜。
+        try:
+            _log(f'[截码] 解出非{label}白名单码({len(raw)}个): {str(raw[0])[:80]}')
+        except Exception:                            # noqa: BLE001
+            pass
         return {'ok': False, 'urls': [], 'all': raw,
                 'note': f'画面里有二维码，但不是{label}的码'}
     return {'ok': False, 'urls': [], 'all': [],

@@ -1,6 +1,6 @@
 {
-  "version": "2.3.6",
-  "code": 54,
-  "notes": "学习通风控加固：封禁熔断（识别 API_ACCESS_BLOCKED 后到解除时间前零请求，状态独立存 cx-block.json 不再读改写整份配置）；取消全部自动轮询，签到改由 IM 实时推送驱动，断线只重连+拉最近活跃 10 个群的漫游；登录后 60 秒不自动扫、手动刷新 10 秒节流、并发 3 线程；失败后只重扫失败的那一门课。另修：删除危害账号的自动刷新开关、刷新按钮一直走缓存、确认框并发悬挂、更新弹窗打断刷脸/验证码流程并让摄像头不释放、IM 未登录时每 5 分钟误报。",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.3.6"
+  "version": "2.3.7",
+  "code": 55,
+  "notes": "雨课堂动态码签到改用 1.3.7 的 qr-code/verify 接口（客户端只转发二维码原文）；请求头对齐 1.3.7（xtua/buildnumber）、持久化设备 uuid、补 x-csrftoken；识别 51203「要求升级客户端」并快速失败。学习通侧：封禁熔断（到解除时间前零请求）、取消自动轮询改纯 IM 推送、失败只重扫那一门课、并发降到 3、登录后 60 秒不自动扫。",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.3.7"
 }

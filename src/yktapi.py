@@ -168,6 +168,8 @@ class Ykt:
         self._courses_path = core.CONFIG_DIR / 'ykt-courses.json'
         self._names_saved_at = 0.0
         self._creds: dict[str, Cred] = {}
+        # 上一次 scan() 的元信息（qr_expired / channel），供 signin_full 读取
+        self._last_scan_meta: dict = {}
         # lessonId -> (timestamp, {problemId: {type, answered, myResult}})
         # 课件元数据缓存：题型/已作答状态只在 presentation/fetch 里有，
         # timeline 的 problem 事件不带这些字段。TTL 5 分钟。
@@ -240,7 +242,7 @@ class Ykt:
             'Accept': 'application/json',
             'User-Agent': 'Android',
             'brand': 'google Pixel 9 Pro',
-            'xtua': 'client=app&tag=1.3.3&platform=Android',
+            'xtua': 'client=app&tag=1.3.7&platform=Android',
             'systemversion': '16',
             'xtbz': 'ykt',
             'x-client': 'app',
@@ -578,28 +580,161 @@ class Ykt:
         return {'status': 'failed', 'lat': lat, 'lng': lng, 'source': source,
                 'code': code, 'detail': msg or f'位置签到失败 code={code}'}
 
-    def scan(self, qr_url: str) -> tuple[Resp, Cred]:
-        """把扫码得到的原始 URL 交给服务器，由它解析出 lessonId 并进班。
+    def verify_qr(self, qr_text: str, lesson_id: str = '') -> tuple[Resp, Cred, dict]:
+        """官方 1.3.7 新流程：把二维码原文交给服务端校验并完成签到。
 
-        这是 course_helper 那条路（RCCourseApi.scan）：客户端不必懂二维码里
-        是什么，POST /api/v3/app/scan {url} 之后服务器回 data.value = lessonId，
-        拿它去 checkin 就行。
+        逆向 1.3.7 确认（Dart 字符串池里两个字符串紧挨着）：
+            /api/v3/app/qr-code/verify . plainText .
+        客户端不再拼 t/s/v 签名，只做转发；服务端校验通过后直接完成签到。
+
+        这是绕开 checkin 50070 的唯一路子。返回 (Resp, Cred, meta)，
+        meta 里带 qr_expired / channel 等诊断信息。
+        """
+        text = str(qr_text or '').strip()
+        if not text:
+            return Resp(0, '{"code":-1,"msg":"empty qr text"}', ''), Cred(), \
+                {'channel': 'verify', 'qr_expired': False}
+        r = core.request('POST', SERVER + '/api/v3/app/qr-code/verify',
+                         cookie=self.cookie, referer='',
+                         data={'plainText': text}, with_headers=True,
+                         timeout=20, tag='qr-verify')
+        code = core.jcode(r.body)
+        msg = str(core.jstr(r.body, 'msg') or '')
+        # 无论成败都记一行：第一堂真课跑一次就能看清服务端真实返回结构
+        log(f'[动态码校验] status={r.status} code={code} msg={msg} '
+            f'raw={core.head(r.body, 300)}')
+        meta = {'channel': 'verify', 'qr_expired': False, 'need_upgrade': False}
+        blob = f'{msg} {r.body or ""}'.upper()
+        if any(k in blob for k in ('EXPIRED', '过期', '失效', 'INVALID')):
+            meta['qr_expired'] = True
+        # 51203 实测返回："请升级到最新版本后或前往微信扫码签到"
+        #   2026-12-12 用真实 cookie 探测确认：接口存在、body 格式对，
+        #   但服务端认为客户端版本不够新。这不是「码过期」，也不能靠回退
+        #   旧接口解决（app/scan 走的是另一套，遇到动态码照样拒）。
+        if code == 51203 or '请升级' in msg or 'UPGRADE' in blob:
+            meta['need_upgrade'] = True
+        cred = Cred()
+        if code == 0:
+            # lid 优先取入参，其次响应里的 lessonId/value —— 绝不留空键，
+            # 否则课件和自动答题拿不到凭据（_creds[''] 谁都查不到）。
+            lid = str(lesson_id or self._lid_from_body(r.body) or '')
+            cred = Cred(lid,
+                        bearer=r.header('set-auth'),
+                        lesson_token=str(core.jstr(r.body, 'lessonToken') or ''))
+            if cred.ready and lid:
+                with self._lock:
+                    self._creds[lid] = cred
+            elif lid:
+                # 签到已成功但响应没返凭据：静默补调一次换 Bearer/lessonToken，
+                # 供后续看课件/自动答题。**补调失败绝不覆盖签到结论**。
+                try:
+                    if core.APP_IDENTITY:
+                        _, extra = self.app_checkin(lid)
+                    else:
+                        _, extra = self.checkin(lid, source=21)
+                    if extra.ready:
+                        cred = extra
+                        if extra.lesson_id:
+                            with self._lock:
+                                self._creds[extra.lesson_id] = extra
+                except Exception as exc:                 # noqa: BLE001
+                    log(f'[动态码校验] 补调凭据失败（不影响签到结果）：{exc}')
+        return r, cred, meta
+
+    @staticmethod
+    def _lid_from_body(body: str) -> str:
+        """从 verify 响应里捞 lessonId / value，捞不到返回空。"""
+        for key in ('lessonId', 'lesson_id', 'value'):
+            v = str(core.jstr(body, key) or '').strip()
+            if v and v.isdigit():
+                return v
+        return ''
+
+    def scan(self, qr_url: str, lesson_id: str = '') -> tuple[Resp, Cred]:
+        """二维码签到入口：优先走 1.3.7 的 qr-code/verify，接口不在才回退旧流程。
+
+        顺序很重要：verify 是官方现在的做法（服务端直接完成签到），
+        旧的两步（app/scan 拿 lessonId → lesson/checkin）在动态码课堂会 50070。
+        但旧路径不能删——普通课、老校区可能还在用。
         """
         url = str(qr_url or '').strip()
         if not url:
             return Resp(0, '{"code":-1,"msg":"empty url"}', ''), Cred()
+
+        r, cred, meta = self.verify_qr(url, lesson_id=lesson_id)
+        code = core.jcode(r.body)
+        if code == 0:
+            self._set_scan_meta(meta)
+            return r, cred
+
+        # 鉴权失效：回退也没意义，直接把错误交给上层
+        if code in AUTH_FAIL_CODES:
+            self._set_scan_meta(meta)
+            return r, Cred()
+
+        # 码已过期：正确的做法是**重抓一帧**，不是回退旧接口
+        if meta.get('qr_expired'):
+            self._set_scan_meta(meta)
+            return r, Cred()
+
+        # 服务端要求升级客户端：回退旧接口必然同样被拒，省下这次请求
+        if meta.get('need_upgrade'):
+            # 注意：scan() 作用域里没有 msg 变量（它在 verify_qr 内部），
+            # 这里必须重新从响应取，否则 NameError（2026-12-12 测试抓到）。
+            _m = str(core.jstr(r.body, 'msg') or '')
+            log(f'[扫码] 服务端要求升级客户端（code={code} {_m}），不回退旧接口')
+            self._set_scan_meta(meta)
+            return r, Cred()
+
+        # 其余情况一律回退试一次旧流程：
+        #  - HTTP 404/405（接口不存在/方法不对）
+        #  - 业务拒绝（50070 等，静态码可能仍走 app/scan）
+        #  - 服务端把静/动态码合流、行为不一致
+        # 请求量只多 1 个，但能覆盖「静态码」这一类场景，值得。
+        log(f'[扫码] verify 未通过(status={r.status} code={code})，回退 app/scan 再试')
+        lr, lcred = self._scan_legacy(url)
+        if core.jcode(lr.body) == 0:
+            self._set_scan_meta({'channel': 'scan', 'qr_expired': False})
+            return lr, lcred
+        # 两条都不通：返回信息更丰富的那个（verify 的，它带诊断日志）
+        self._set_scan_meta(meta)
+        return r, Cred()
+
+    def _set_scan_meta(self, meta: dict) -> None:
+        """写扫码元信息。轮询线程和 HTTP 线程会并发调 signin_full，
+        不加锁会出现「A 课设的 qr_expired 被 B 课读到」的错判。
+
+        用 getattr 兜底：测试里的 FakeYkt 是鸭子类型，没有 _lock，
+        不能因为测试替身缺属性就让生产路径炸掉。
+        """
+        lock = getattr(self, '_lock', None)
+        if lock is None:
+            self._last_scan_meta = dict(meta or {})
+            return
+        with lock:
+            self._last_scan_meta = dict(meta or {})
+
+    def _get_scan_meta(self) -> dict:
+        lock = getattr(self, '_lock', None)
+        raw = getattr(self, '_last_scan_meta', {}) or {}
+        if lock is None:
+            return dict(raw)
+        with lock:
+            return dict(raw)
+
+    def _scan_legacy(self, url: str) -> tuple[Resp, Cred]:
+        """旧流程（1.3.6 及以前）：app/scan 换 lessonId，再 checkin 进班。"""
         r = core.request('POST', SERVER + '/api/v3/app/scan', cookie=self.cookie,
                          referer='', data={'url': url}, with_headers=True,
-                         timeout=20, extra_headers=self.APP_HEADERS, tag='scan')
+                         timeout=20, tag='scan')
         code = core.jcode(r.body)
         msg = str(core.jstr(r.body, 'msg') or '')
-        log(f'[扫码] code={code} msg={msg} url={url[:80]}')
+        log(f'[扫码] 旧流程 code={code} msg={msg} url={url[:80]}')
         if code != 0:
             return r, Cred()
         lesson_id = str(core.jstr(r.body, 'value') or '')
         if not lesson_id:
             return r, Cred()
-        # 服务器认了这个码，接着进班拿 Bearer / lessonToken
         return self.checkin(lesson_id, source=21)
 
     def signin_full(self, lesson_id: str, classroom_id: str = '',
@@ -634,15 +769,43 @@ class Ykt:
                           detail='当前设置只走扫码通道，需要二维码')
             return result
 
-        # 有二维码 URL 且模式允许：先让服务器解析这个码（helper 那条路）
+        # 有二维码 URL 且模式允许：走扫码通道（1.3.7 verify 优先，旧流程兜底）
+        self._last_scan_meta = {}
         if qr and mode in ('scan', 'both'):
-            r, cred = self.scan(qr)
+            r, cred = self.scan(qr, lesson_id=lesson_id)
             code = core.jcode(r.body)
             msg = str(core.jstr(r.body, 'msg') or '')
+            scan_meta = self._get_scan_meta()
+            ch = scan_meta.get('channel') or 'scan'
+            result['channel'] = ch
             if code == 0:
-                result['channel'] = 'scan'
+                # verify 直接完成签到；回退到 legacy 成功时文案要如实写，
+                # 否则日志里全是"qr-code/verify 成功"，排查时被误导。
+                detail = ('动态码签到成功（qr-code/verify）' if ch == 'verify'
+                          else '动态码签到成功（scan 换房间号 → checkin）')
+                result.update(ok=True, status='checked', code=code, msg=msg,
+                              detail=detail)
+                if cred.ready:
+                    result['cred'] = cred.as_dict()
+                if lesson_id:                     # 空 lid 不写 checked，免得污染
+                    self.store.mark_checked(lesson_id)
+                return result
+            if scan_meta.get('qr_expired'):
+                # 码过期必须立刻返回给上层重抓：继续往下走会进 app 通道，
+                # 那里 allow_wait 会连等 12×5=60 秒，把轮询线程一起拖死。
+                result.update(qrExpired=True, status='need_scan',
+                              code=code, msg=msg,
+                              detail='二维码已过期，需要重新截取')
+                return result
+            if scan_meta.get('need_upgrade'):
+                # 服务端明确要求升级客户端：这不是重抓能解决的，立刻返回，
+                # 让上层提示用户，而不是继续走 app 通道白等。
+                result.update(needUpgrade=True, status='need_scan',
+                              code=code, msg=msg,
+                              detail=f'服务端要求升级客户端：{msg or code}')
+                return result
             elif mode == 'both':
-                log(f'[签到] scan 通道失败(code={code})，回退 App 头通道')
+                log(f'[签到] 扫码通道失败(code={code})，回退 App 头通道')
 
         # scan 没成（或没给码、或只走 app）：用伪装 App 头那条
         if r is None or (mode in ('app', 'both') and code != 0):
@@ -754,6 +917,85 @@ class Ykt:
         result.update(detail=f'签到失败 code={code} {msg}'.strip())
         return result
 
+    def _resolve_uid(self) -> int:
+        """当前账号 uid：优先用登录时存下的 user.userId，再退回 cookie JWT。
+
+        App 身份的 cookie 是 "sessionid=xxx; sid=xxx"，不是 JWT，
+        user_id_from_cookie 对它恒返回 0，不能作为唯一来源。
+        """
+        try:
+            uid = int(str((self.store.get_user() or {}).get('userId') or 0) or 0)
+            if uid > 0:
+                return uid
+        except (TypeError, ValueError):
+            pass
+        try:
+            return int(user_id_from_cookie(self.cookie) or 0)
+        except Exception:                            # noqa: BLE001
+            return 0
+
+    def probe_joined(self, lesson_id: str, classroom_id: str = '') -> dict:
+        """轻量探针：只回答「我到底进没进班」，顺带缓存凭据。
+
+        为什么单独一条而不是复用 signin_full：
+          signin_full 会受 sign_mode='scan'、截帧回退、qr-code/verify(51203) 牵制，
+          而这里的唯一目的是「官方 App 扫完了没有」。所以只调一次 app_checkin，
+          不截帧、不调 qr-code/verify、不混发 source=5。
+
+        返回 {ok, status, cred, code, msg}，status 取
+          checked / joined / need_scan / ended / failed
+        """
+        lid = str(lesson_id or '').strip()
+        result = {'ok': False, 'status': 'failed', 'cred': None,
+                  'code': None, 'msg': ''}
+        if not lid:
+            return result
+        try:
+            r, cred = self.app_checkin(lid, self._resolve_uid())
+        except Exception as exc:                     # noqa: BLE001
+            result['msg'] = f'{type(exc).__name__}: {exc}'[:120]
+            return result
+        code = core.jcode(r.body)
+        msg = str(core.jstr(r.body, 'msg') or '')
+        result.update(code=code, msg=msg)
+
+        # 动态码课堂被拒：等官方 App 扫完，服务端放行后再探
+        if code == 50070 or 'DYNAMIC_QR' in msg.upper():
+            result['status'] = 'need_scan'
+            return result
+        if 'LESSON_END' in msg.upper():
+            result['status'] = 'ended'
+            return result
+        if code != 0:
+            return result
+
+        # code==0：进班成功。判是否真的算签到
+        already = ('ALREADY' in msg.upper() or '已签到' in msg
+                   or '请勿重复' in msg or '签到成功' in msg)
+        # 文案已经明说签上了就不用再打一次 rollcall —— 探测每 15 秒跑一次，
+        # 省掉这个请求能把一轮从 2 个降到 1 个（40 分钟的课差 160 个请求）。
+        n_act = 0
+        if not already:
+            try:
+                n_act, _detail, _confirmed = self.rollcall(lid, classroom_id)
+            except Exception:                        # noqa: BLE001
+                n_act = -1
+        if already or n_act > 0:
+            if cred.ready:
+                with self._lock:
+                    self._creds[lid] = cred
+                result['cred'] = cred.as_dict()
+            self.store.mark_checked(lid)
+            result.update(ok=True, status='checked')
+            return result
+        # n_act == 0：进班成功但老师还没发起签到；
+        # n_act < 0：rollcall 本身失败（网络/接口异常），此时 checkin 已经
+        # code=0，不能反过来把一次成功的进班判成 failed。
+        if n_act <= 0:
+            result.update(ok=True, status='joined')
+            return result
+        return result
+
     # -- 课件 -------------------------------------------------------------
     def creds_for(self, lesson_id: str) -> Cred:
         with self._lock:
@@ -761,7 +1003,12 @@ class Ykt:
         if cred and cred.ready:
             return cred
         log('[课件] 没有凭据，静默签到一次')
-        _, cred = self.checkin(lesson_id, source=21)
+        if core.APP_IDENTITY:
+            # App 身份下普通 checkin（带桌面 Referer）会被判自相矛盾，
+            # 走 app_checkin：空 Referer + App 头才是同一种身份
+            _, cred = self.app_checkin(lesson_id, self._resolve_uid())
+        else:
+            _, cred = self.checkin(lesson_id, source=21)
         return cred
 
     def lesson_info(self, lesson_id: str) -> list[dict]:

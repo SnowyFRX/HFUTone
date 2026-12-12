@@ -32,6 +32,7 @@ import cxapi
 import jwschedule
 import yktapi
 import yktcore as core
+import yktqr
 
 # 失败重试上限与退避（秒）
 MAX_ATTEMPTS = 3
@@ -536,6 +537,13 @@ class AutoSignEngine:
             })
             was_done = bool(st.get('done'))
             st['done'] = True
+            # 清掉探测状态，杜绝「已签了还在等扫码」的僵尸跟踪
+            if platform == 'ykt':
+                st['awaiting_scan'] = False
+                st['verify_blocked'] = False
+                st['next_try'] = 0.0
+                st['probe_since'] = 0.0
+                st['probed_once'] = False
             for ev in self._events:
                 if ev.get('platform') == platform and ev.get('refId') == ref and ev.get('status') == 'need_action':
                     ev['status'] = 'signed'
@@ -1199,11 +1207,34 @@ class AutoSignEngine:
         with ykt_state.lock:
             lessons = [dict(r) for r in (ykt_state.lessons or [])]
 
+        # 下课清理：不在进行中列表里的旧课，必须清掉探测状态。
+        # 否则 awaiting_scan 会让 _next_ykt_probe 一直返回小值，
+        # _poll_loop 每 1 秒醒一次空转（2026-12-12 差点踩的死循环）。
+        # 注意：**不能**套 if lessons —— 全部课程都下课时 lessons 是空列表，
+        # 正是最该清理的时刻。套上条件会让 awaiting_scan 永久残留，
+        # _next_ykt_probe 一直返回 1.0，_poll_loop 每秒空转一次。
+        # （refresh 失败会提前 return，所以走到这里 lessons 一定是可信的。）
+        active_lids = {str(r.get('lessonId') or '') for r in lessons}
+        with self.lock:
+            for _lid, _tr in list(self._ykt_track.items()):
+                if _lid in active_lids or not _tr.get('awaiting_scan'):
+                    continue
+                _tr['awaiting_scan'] = False
+                _tr['verify_blocked'] = False
+                _tr['next_try'] = 0.0
+                _tr['probe_since'] = 0.0
+                _tr['probed_once'] = False
+
         sign_mode = ((cfg.get('ykt') or {}).get('signMode') or 'app')
         signed = need = failed = 0
         now = self._clock()
 
         for row in lessons:
+            # 每节课独立：grab 必须在这里重置。
+            # 否则第 1 节截码成功、第 2 节是 need_location 时，下面的
+            # locals().get('grab') 会拿到第 1 节的旧值，误判成「校园网可用」
+            # 而去追帧（位置签到根本不需要码）。
+            grab = None
             lid = str(row.get('lessonId') or '')
             if not lid:
                 continue
@@ -1273,8 +1304,62 @@ class AutoSignEngine:
                 tr['updated_at'] = now
                 if tr['done'] or (tr['next_try'] and now < tr['next_try']):
                     continue
-                if tr['attempts'] >= MAX_ATTEMPTS:
+                # awaiting_scan 的课在等官方 App 扫码，不是「重试失败」，
+                # 不能被 attempts 上限挡死——否则失败过 3 次的课永远进不了
+                # 探测分支，awaiting_scan 也就永远设不上（2026-12-12 审查发现）。
+                if not tr.get('awaiting_scan') and tr['attempts'] >= MAX_ATTEMPTS:
                     continue
+
+            # ── 等待官方 App 扫码的课：只做轻量探测，不重复 signin_full ──
+            # 官方 App 扫完后服务端才放行，这边提前调 qr-code/verify 只会拿
+            # 51203/50070；截帧对安卓端没用、对桌面端也可能没开播。
+            if tr.get('awaiting_scan'):
+                try:
+                    pr = ykt_state.ykt.probe_joined(lid, str(row.get('classroomId') or ''))
+                except Exception as exc:                 # noqa: BLE001
+                    pr = {'ok': False, 'status': 'failed', 'msg': str(exc)[:120]}
+                pst = str(pr.get('status') or 'failed')
+                if pst == 'checked':
+                    core.log(f'[雨课堂] {name} 官方 App 已签到，同步状态并接管课件/答题')
+                    # mark_resolved 把旧的 need_action 改写成 signed 并落盘，
+                    # 返回值是「改了几条」。>0 说明事件已经有了，不能再 _record
+                    # 一条（会变成两条 signed 重复计）；==0 说明从没通知过，
+                    # 才需要补一条。
+                    _resolved = self.mark_resolved(
+                        'ykt', lid, detail='官方 App 扫码签到已同步',
+                        count_signed=False)
+                    try:
+                        checked_at = ykt_state.ykt.store.load_checked().get(lid, '')
+                    except Exception:                    # noqa: BLE001
+                        checked_at = _now_str(now)
+                    with ykt_state.lock:
+                        for item in ykt_state.lessons:
+                            if str(item.get('lessonId') or '') == lid:
+                                item['checkedAt'] = checked_at or _now_str(now)
+                                item['signinStatus'] = 1
+                    if not _resolved:
+                        self._record('ykt', 'signed', name, '官方 App 扫码签到已同步',
+                                     trigger=trigger, notify=True, ref_id=lid)
+                    self.wake_ykt_questions()          # 同一拍立刻拉课件/随堂题
+                    signed += 1
+                    continue
+                if pst == 'ended':
+                    with self.lock:
+                        _tr = self._ykt_track.get(lid)
+                        if _tr is not None:
+                            _tr['done'] = True
+                            _tr['awaiting_scan'] = False
+                            _tr['next_try'] = 0.0
+                    continue
+                # 还没签上：前 3 分钟 15 秒一探，之后 45 秒
+                with self.lock:
+                    _tr = self._ykt_track.get(lid)
+                    if _tr is not None:
+                        since = float(_tr.get('probe_since') or now)
+                        wait = 15.0 if (now - since) < 180.0 else 45.0
+                        _tr['next_try'] = now + wait
+                need += 1
+                continue
 
             try:
                 res = ykt_state.ykt.signin_full(
@@ -1288,11 +1373,25 @@ class AutoSignEngine:
             except Exception as exc:                     # noqa: BLE001
                 res = {'ok': False, 'status': 'failed', 'detail': str(exc)[:120]}
 
-            # 桌面端有直播画面时，动态码兜底截帧
+            # 动态码兜底截帧：桌面端拉 PPT 流、安卓端拉 HLS，都由 _qr_grabber 统一处理。
+            # 二维码秒级刷新，抓到却被判过期时要立刻再抓一帧（最多 2 次），
+            # 干等下一轮轮询基本必然错过窗口。
             if res.get('status') == 'need_scan' and self._qr_grabber is not None:
-                try:
-                    grab = self._qr_grabber()
-                    if grab and grab.get('ok') and grab.get('urls'):
+                for _ in range(2):
+                    try:
+                        grab = self._qr_grabber(hosts=yktqr.YKT_HOSTS, label='雨课堂',
+                                                course_name=name)
+                    except TypeError:
+                        # 老签名（不支持 kwargs）的注入方：退回无参调用
+                        try:
+                            grab = self._qr_grabber()
+                        except Exception:                # noqa: BLE001
+                            grab = None
+                    except Exception:                    # noqa: BLE001
+                        grab = None
+                    if not (grab and grab.get('ok') and grab.get('urls')):
+                        break
+                    try:
                         res = ykt_state.ykt.signin_full(
                             lid,
                             str(row.get('classroomId') or ''),
@@ -1302,14 +1401,22 @@ class AutoSignEngine:
                             sign_mode='scan',
                             qr_url=grab['urls'][0],
                         )
-                except Exception:                        # noqa: BLE001
-                    pass
+                    except Exception:                    # noqa: BLE001
+                        break
+                    if not res.get('qrExpired'):
+                        break
+                    core.log(f'[雨课堂] {name} 二维码已过期，1.2s 后重抓一帧')
+                    time.sleep(1.2)
 
             st = str(res.get('status') or 'failed')
             detail = str(res.get('detail') or '')
 
             if st in ('checked', 'already'):
                 self.mark_resolved('ykt', lid, detail=detail or '签到成功', count_signed=False)
+                with self.lock:
+                    _tr = self._ykt_track.get(lid)
+                    if _tr is not None:
+                        _tr['scan_tries'] = 0
                 # 同步回写 YKT.lessons，前端红点立即更新
                 try:
                     checked_at = ykt_state.ykt.store.load_checked().get(lid, '')
@@ -1335,16 +1442,43 @@ class AutoSignEngine:
                     self._ykt_track[lid]['first_seen'] = 0.0
                     self._ykt_track[lid]['due_at'] = 0.0
             elif st in ('need_scan', 'need_location'):
+                # need_scan 一律进入「等官方 App 扫码」状态机：
+                #   · awaiting_scan=True 后，下一拍起只跑 probe_joined 轻量探测
+                #   · 不再递增 attempts、不置 done，避免撞 MAX_ATTEMPTS 后放弃跟踪
+                # 51203（服务端要求升级客户端）额外置 verify_blocked，彻底停掉
+                # 截帧与 qr-code/verify —— 那条路已经有确定结论，重试只会白烧。
+                # need_location 不进入该状态机（要的是坐标补录，与扫码无关）。
+                campus_ok = bool(st == 'need_scan' and self._qr_grabber is not None)
+                if campus_ok and isinstance(locals().get('grab'), dict):
+                    campus_ok = grab.get('campus', True) is not False
+                need_upgrade = bool(res.get('needUpgrade'))
                 should_notify = False
                 with self.lock:
                     tr = self._ykt_track[lid]
-                    tr['next_try'] = now + 120.0
-                    if not tr.get('notified_need'):
-                        tr['notified_need'] = True
-                        should_notify = True
+                    if st == 'need_scan':
+                        tr['awaiting_scan'] = True
+                        tr['probe_since'] = tr.get('probe_since') or now
+                        if need_upgrade:
+                            tr['verify_blocked'] = True
+                        # 首次立刻探一次，别干等 15 秒
+                        tr['next_try'] = now + (0.5 if not tr.get('probed_once') else 15.0)
+                        tr['probed_once'] = True
+                        tr['scan_tries'] = 0
+                        if not tr.get('notified_need'):
+                            tr['notified_need'] = True
+                            should_notify = True
+                    else:
+                        tr['next_try'] = now + 120.0
+                        if not tr.get('notified_need'):
+                            tr['notified_need'] = True
+                            should_notify = True
                 if should_notify:
-                    self._record('ykt', 'need_action', name,
-                                 detail or '需要手动扫码或补充位置',
+                    why = detail or '需要手动扫码或补充位置'
+                    if need_upgrade:
+                        why = '服务端要求最新版客户端扫码（51203）'
+                    elif not campus_ok and st == 'need_scan':
+                        why += '（手机官方 App 扫码后会自动同步）'
+                    self._record('ykt', 'need_action', name, why,
                                  trigger=trigger, notify=True, ref_id=lid)
                 need += 1
             else:
@@ -1950,6 +2084,90 @@ class AutoSignEngine:
         except Exception:                                # noqa: BLE001
             return False
 
+    def wake_ykt_questions(self) -> None:
+        """立刻唤醒 _poll_loop 去拉课件与随堂题。
+
+        HTTP 线程（手动标记已签）和轮询线程都可能调，所以除了改时间戳
+        还要 set 事件，否则最多要睡满 120 秒才醒。
+        """
+        with self.lock:
+            self._next_q_poll = 0.0
+        try:
+            self._wake.set()
+        except Exception:                            # noqa: BLE001
+            pass
+
+    def unmark_ykt(self, lesson_id: str) -> None:
+        """取消「已签到」标记：把跟踪状态复位，允许重新探测。"""
+        lid = str(lesson_id or '').strip()
+        if not lid:
+            return
+        with self.lock:
+            tr = self._ykt_track.setdefault(lid, {
+                'done': False, 'attempts': 0, 'next_try': 0.0,
+                'notified_need': False, 'updated_at': self._clock(),
+            })
+            tr['done'] = False
+            tr['awaiting_scan'] = False
+            tr['verify_blocked'] = False
+            tr['next_try'] = 0.0
+            tr['probe_since'] = 0.0
+            tr['probed_once'] = False
+            tr['scan_tries'] = 0
+            tr['notified_need'] = False
+            tr['updated_at'] = self._clock()
+
+    def _probe_payload(self) -> dict:
+        """给前端的探测状态快照。
+
+        awaiting: 正在等官方 App 扫码的 lessonId 列表（每 15s 探一次进班态）
+        blocked:  命中 51203（服务端要求最新版客户端）而停掉截帧的 lessonId
+        interval: 当前探测节奏（秒），3 分钟内 15s，之后 45s
+        """
+        awaiting: list[str] = []
+        blocked: list[str] = []
+        now = self._clock()
+        with self.lock:
+            for lid, tr in self._ykt_track.items():
+                if tr.get('done') or not tr.get('awaiting_scan'):
+                    continue
+                awaiting.append(lid)
+                if tr.get('verify_blocked'):
+                    blocked.append(lid)
+                _ = now
+        waiting = bool(awaiting)
+        # 节奏按「最早那节课的 probe_since」算，前端只需一句提示文案
+        interval = 0
+        if waiting:
+            since = 0.0
+            with self.lock:
+                for lid in awaiting:
+                    tr = self._ykt_track.get(lid) or {}
+                    s0 = float(tr.get('probe_since') or 0.0)
+                    if s0 and (not since or s0 < since):
+                        since = s0
+            interval = 15 if (not since or (now - since) < 180.0) else 45
+        return {'awaiting': awaiting, 'blocked': blocked,
+                'waiting': waiting, 'interval': interval}
+
+    def _next_ykt_probe(self, now: float) -> float | None:
+        """离最近一次「等待官方 App 扫码」探测还有多久（秒）。没有就返回 None。
+
+        没有这个钳制，_next_ykt_poll 在课间是 120 秒，而动态码窗口只有 10~30 秒，
+        手机扫完了这边还要傻等两分钟。
+        """
+        best = None
+        with self.lock:
+            for tr in self._ykt_track.values():
+                if tr.get('done') or not tr.get('awaiting_scan'):
+                    continue
+                nt = float(tr.get('next_try') or 0.0)
+                if nt <= 0:
+                    continue
+                rem = max(1.0, nt - now)
+                best = rem if best is None else min(best, rem)
+        return best
+
     def _effective_cx_interval(self, cfg: dict | None = None) -> float:
         """学习通轮询间隔。签到走 IM 实时推送，轮询只做兜底。"""
         base = float(self._poll_interval(cfg))
@@ -2335,6 +2553,12 @@ class AutoSignEngine:
                 ykt_rem = self._next_ykt_delay(t_after)
                 if ykt_rem is not None:
                     self._next_ykt_poll = min(self._next_ykt_poll, t_after + max(1.0, ykt_rem))
+                # 有课在等官方 App 扫码：把课间 120s 的轮询间隔钳到探测节奏，
+                # 否则手机扫完了这边要傻等两分钟。
+                probe_rem = self._next_ykt_probe(t_after)
+                if probe_rem is not None:
+                    self._next_ykt_poll = min(self._next_ykt_poll,
+                                              t_after + max(1.0, probe_rem))
 
             if ai_on and now >= self._next_q_poll:
                 qres = {}
@@ -2425,6 +2649,9 @@ class AutoSignEngine:
             'imQueued': self._im_queue.qsize(),
             'lastCxPoll': int(self._last_cx_poll),
             'lastYktPoll': int(self._last_ykt_poll),
+            # 官方 App 扫码探测状态：前端据此显示「每 15s 轻探进班」/
+            # 「已跳过 51203 截帧」，否则界面还停在旧的「需要手动扫码」。
+            'yktProbe': self._probe_payload(),
             'stats': stats,
             'events': events[:30],
         }

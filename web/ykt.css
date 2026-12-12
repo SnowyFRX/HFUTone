@@ -161,6 +161,10 @@ body.is-side-drag .side > .side-shell { transition: none; }
   flex: 0 0 auto;
   width: calc(var(--side-w) - var(--s4));
   height: auto;
+  /* --side-panel-h 以前只定义没使用，面板实际是 auto：学习通签到一多，
+     整张卡就长高，把下面的直播卡片挤到看不见（用户反馈「互相遮住下方」）。
+     这里给它一个上限，超出部分交给面板内部的列表滚动。 */
+  max-height: var(--side-panel-h);
   border: 1px solid var(--hairline);
   border-radius: var(--r-xl);
   background: var(--canvas);
@@ -206,9 +210,11 @@ body.is-side-drag .side > .side-shell { transition: none; }
 }
 
 .side-panels {
-  flex: 0 0 auto;
+  /* 原来 0 0 auto + visible：内容多就直接顶出去。改成允许收缩 + 裁切，
+     让里面的 .ykt-panel 自己拿到确定高度，列表才有空间滚动。 */
+  flex: 1 1 auto;
   min-height: 0;
-  overflow: visible;
+  overflow: hidden;
 }
 
 /* 卡片外观归 .side-shell，内层面板只留排版，别再套一层边框 */
@@ -221,7 +227,9 @@ body.is-side-drag .side > .side-shell { transition: none; }
   height: auto;
   display: flex;
   flex-direction: column;
-  overflow: visible;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
   animation: sidePanelIn .24s var(--side-ease) both;
 }
 
@@ -611,10 +619,12 @@ body.is-side-drag .side > .side-shell { transition: none; }
   display: flex;
   flex-direction: column;
   border-top: 1px solid var(--hairline);
-  /* 列表按实际条目数自适应撑开，不额外在内部上下滚动 */
-  flex: 0 0 auto;
+  /* 卡片高度有上限后，条目多就必须在列表内部滚动，否则溢出面板外。
+     滚动条默认隐藏（下面那条 ::-webkit-scrollbar），不会影响观感。 */
+  flex: 1 1 auto;
   min-height: 0;
-  overflow: visible;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .ykt-list::-webkit-scrollbar { width: 0; height: 0; display: none; }

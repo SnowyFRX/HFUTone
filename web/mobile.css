@@ -315,13 +315,13 @@ body.is-android #androidRefreshBtn {
   display: inline-flex !important;
   align-items: center;
   justify-content: center;
-  flex: 0 0 40px !important;
-  width: 40px !important;
-  min-width: 40px !important;
-  height: 40px !important;
-  min-height: 40px !important;
+  flex: 0 0 34px !important;
+  width: 34px !important;
+  min-width: 34px !important;
+  height: 34px !important;
+  min-height: 34px !important;
   padding: 0 !important;
-  border-radius: 50% !important;
+  border-radius: 11px !important;
   border: 0 !important;
   background: var(--m-surface) !important;
   color: var(--m-ink-2) !important;
@@ -342,8 +342,8 @@ body.is-android #androidRefreshBtn.is-spinning svg {
 
 body.is-android .android-pending-badge {
   position: absolute;
-  top: 2px;
-  right: 2px;
+  top: -4px;
+  right: -4px;
   min-width: 16px;
   height: 16px;
   padding: 0 4px;
@@ -393,8 +393,8 @@ body.is-android .android-nav-btn {
 }
 body.is-android .android-nav-pill {
   position: relative;
-  width: 52px;
-  height: 28px;
+  width: 46px;
+  height: 26px;
   border-radius: 999px;
   display: grid;
   place-items: center;
@@ -530,57 +530,45 @@ body.is-android.android-tab-guard #autoSignToggleBtn {
 
 /* ---------- 朱砂渐变 Hero 优先卡（有待签走朱砂紧急态；无课走优雅暖棕/松烟沉稳态） ---------- */
 body.is-android .android-hero-card {
-  background: linear-gradient(135deg, var(--m-accent) 0%, #ad4b2f 100%);
-  color: #fff;
-  border-radius: 22px;
-  padding: 15px 17px;
-  box-shadow: 0 10px 26px rgba(199, 95, 64, 0.24);
+  /* 2026-12-12 按参考稿一比一：炭黑底 + 20px 圆角 + 14/15 内距 + 浮层阴影。
+     原来是橙色渐变，参考稿改成统一炭黑，状态靠 hero-chip 的颜色区分。 */
+  background: var(--m-carbon);
+  color: var(--m-carbon-ink);
+  border-radius: 20px;
+  padding: 14px 15px;
+  box-shadow: var(--m-float);
   position: relative;
   z-index: 1;
   overflow: hidden;
   transition: background 0.25s ease, box-shadow 0.25s ease;
 }
-body.is-android .android-hero-card.is-calm {
-  background: linear-gradient(135deg, #2d2925 0%, #1c1b19 100%);
-  box-shadow: 0 10px 26px rgba(25, 24, 22, 0.16);
-}
-body.is-android .android-hero-card.is-calm .android-hero-main {
-  background: #f6f2ea;
-  color: #1c1b19;
-}
-body.is-android .android-hero-card.is-exam {
-  background: linear-gradient(135deg, #35679c 0%, #244b75 100%);
-  box-shadow: 0 10px 26px rgba(53, 103, 156, 0.24);
-}
-body.is-android .android-hero-card.is-exam .android-hero-main {
-  background: #fff;
-  color: #244b75;
-}
+/* 参考稿的 hero-card 只有一种底色（炭黑），状态靠 hero-chip 的颜色区分。
+   原来的 is-calm（暖棕渐变）/ is-exam（蓝渐变）会和炭黑打架，
+   因此这里不再定义它们的底色 —— JS 那边也不再挂这两个类。 */
 body.is-android .android-hero-card[hidden] { display: none !important; }
 body.is-android .android-hero-card::after {
-  content: "";
-  position: absolute;
-  right: -22px;
-  top: -22px;
-  width: 100px;
-  height: 100px;
-  border-radius: 50%;
-  background: rgba(255, 255, 255, 0.11);
-  pointer-events: none;
+  /* 参考稿的 hero-card 没有右上角装饰圆，这里关掉 */
+  content: none;
 }
 body.is-android .android-hero-meta {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  font-size: 11.5px;
-  margin-bottom: 7px;
+  font-size: 11px;
+  color: rgba(250, 248, 244, 0.62);
+  margin-bottom: 8px;
 }
 body.is-android .android-hero-chip {
-  background: rgba(255, 255, 255, 0.22);
-  padding: 2px 9px;
+  padding: 2px 8px;
   border-radius: 999px;
   font-weight: 650;
+  background: rgba(199, 95, 64, 0.25);
+  color: #f4a48b;
 }
+body.is-android .android-hero-chip.ok { background: rgba(37, 122, 82, 0.28); color: #86efac; }
+body.is-android .android-hero-chip.red { background: rgba(194, 60, 60, 0.30); color: #fca5a5; }
+body.is-android .android-hero-chip.muted { background: rgba(250, 248, 244, 0.14); color: rgba(250, 248, 244, 0.8); }
+body.is-android .android-hero-chip.blue { background: rgba(53, 103, 156, 0.32); color: #9cc4f0; }
 body.is-android .android-hero-body {
   display: flex;
   align-items: center;
@@ -592,31 +580,26 @@ body.is-android .android-hero-copy {
   min-width: 0;
 }
 body.is-android .android-hero-title {
-  font-size: 16.5px;
-  font-weight: 750;
-  letter-spacing: -0.02em;
+  font-size: 16px;
+  font-weight: 700;
   line-height: 1.3;
 }
 body.is-android .android-hero-sub {
-  font-size: 12.5px;
-  opacity: 0.9;
-  margin-top: 3px;
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: rgba(250, 248, 244, 0.72);
 }
 body.is-android .android-hero-countdown {
-  flex: 0 0 auto;
-  min-width: 76px;
-  padding: 9px 14px;
-  border-radius: 16px;
-  background: linear-gradient(160deg, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0.11) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.30);
+  text-align: center;
+  padding: 6px 10px;
+  border-radius: 12px;
+  background: rgba(250, 248, 244, 0.08);
   display: inline-flex;
   align-items: baseline;
   justify-content: center;
   gap: 3px;
-  text-align: center;
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.38),
-    0 6px 16px rgba(10, 25, 48, 0.18);
+  flex-shrink: 0;
 }
 body.is-android .android-hero-countdown[hidden] { display: none !important; }
 body.is-android .android-hero-countdown.is-soon {
@@ -624,39 +607,45 @@ body.is-android .android-hero-countdown.is-soon {
   border-color: rgba(255, 224, 156, 0.48);
 }
 body.is-android .android-hero-cd-num {
-  font-size: 32px;
+  font-size: 22px;
   font-weight: 800;
   line-height: 1;
-  letter-spacing: -0.03em;
   font-variant-numeric: tabular-nums;
-  color: #fff;
+  color: #f4a48b;
 }
 body.is-android .android-hero-countdown.is-today .android-hero-cd-num {
   font-size: 20px;
   letter-spacing: 0;
 }
 body.is-android .android-hero-cd-unit {
-  font-size: 12.5px;
-  font-weight: 700;
-  color: rgba(255, 255, 255, 0.92);
+  font-size: 10px;
+  color: rgba(250, 248, 244, 0.65);
+  margin-top: 2px;
 }
 body.is-android .android-hero-btns {
+  margin-top: 10px;
   display: flex;
-  gap: 8px;
-  margin-top: 12px;
+  gap: 7px;
 }
 body.is-android .android-hero-main {
   flex: 1 1 0;
-  min-height: 44px;
-  border-radius: 13px;
+  height: 34px;
+  border-radius: 10px;
   border: 0;
-  background: #fff;
-  color: #a64428;
-  font-weight: 700;
-  font-size: 13.5px;
+  background: var(--m-accent);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 650;
   cursor: pointer;
 }
 body.is-android .android-hero-subbtn {
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  background: rgba(250, 248, 244, 0.11);
+  color: var(--m-carbon-ink);
   min-height: 44px;
   padding: 0 15px;
   border-radius: 13px;
@@ -672,9 +661,10 @@ body.is-android .android-hero-subbtn[hidden] { display: none !important; }
 /* ---------- 两行式守护摘要条（解决 P1-8 360px 挤压） ---------- */
 body.is-android .android-guard-strip {
   background: var(--m-surface);
+  border: 1px solid var(--m-hairline);
   border-radius: 18px;
-  padding: 13px 15px;
-  box-shadow: var(--m-shadow-card);
+  padding: 13px;
+  box-shadow: var(--m-shadow);
 }
 body.is-android .android-guard-row1 {
   display: flex;
@@ -704,9 +694,10 @@ body.is-android .android-guard-row2 button {
 /* ---------- 守护 Tab 顶部 KPI 卡片 ---------- */
 body.is-android .android-kpi-card {
   background: var(--m-surface);
-  border-radius: 20px;
-  padding: 14px 16px;
-  box-shadow: var(--m-shadow-card);
+  border: 1px solid var(--m-hairline);
+  border-radius: 15px;
+  padding: 12px 13px;
+  box-shadow: var(--m-shadow);
 }
 body.is-android .android-kpi-label {
   font-size: 12px;
@@ -724,9 +715,9 @@ body.is-android .android-kpi-val.is-accent { color: var(--m-accent); }
 /* ---------- 通用胶囊标签与按钮 ---------- */
 body.is-android .android-pill {
   display: inline-block;
-  font-size: 11.5px;
+  font-size: 10.5px;
   font-weight: 650;
-  padding: 3px 9px;
+  padding: 2px 7px;
   border-radius: 999px;
   white-space: nowrap;
 }
@@ -737,11 +728,12 @@ body.is-android .android-pill.is-idle { background: var(--m-surface-2); color: v
 body.is-android .android-btn-carbon,
 body.is-android .android-btn-soft,
 body.is-android .android-btn-accent {
-  min-height: 44px;
-  padding: 0 15px;
-  border-radius: 12px;
-  font-size: 13px;
-  font-weight: 650;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: 9px;
+  font-size: 11.5px;
+  font-weight: 600;
   border: 0;
   display: inline-flex;
   align-items: center;
@@ -757,14 +749,14 @@ body.is-android .android-btn-accent { background: var(--m-accent-soft); color: v
 body.is-android .android-live-card {
   display: block;
   background: var(--m-surface);
-  border-radius: 20px;
-  box-shadow: var(--m-shadow-card);
+  border: 1px solid var(--m-hairline);
+  border-radius: 18px;
+  box-shadow: var(--m-shadow);
   overflow: hidden;
 }
 body.is-android .android-live-bar {
   width: 100%;
-  min-height: 48px;
-  padding: 11px 15px;
+  padding: 12px 13px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -792,7 +784,7 @@ body.is-android .android-live-dot {
 }
 body.is-android .android-live-dot.is-err { background: var(--m-red); box-shadow: 0 0 0 3px var(--m-red-soft); }
 body.is-android .android-live-dot.is-idle { background: #9b9589; box-shadow: none; }
-body.is-android .android-live-label { font-size: 13.5px; font-weight: 700; }
+body.is-android .android-live-label { font-size: 13px; font-weight: 700; }
 body.is-android .android-live-sub { font-size: 12px; color: var(--m-muted); font-weight: 500; }
 body.is-android .android-live-chevron {
   width: 17px;
@@ -803,7 +795,7 @@ body.is-android .android-live-chevron {
 }
 body.is-android.android-live-open .android-live-chevron { transform: rotate(180deg); }
 body.is-android .android-live-body {
-  padding: 0 14px 14px;
+  padding: 0 13px 13px;
   border-top: 1px solid var(--m-hairline);
 }
 body.is-android .android-live-body:not([hidden]) {
@@ -921,9 +913,10 @@ body.is-android .side-tabs {
   border: 0 !important;
 }
 body.is-android .side-tabs button {
-  min-height: 42px !important;
-  border-radius: 12px !important;
-  font-size: 13.5px !important;
+  height: 33px !important;
+  min-height: 33px !important;
+  border-radius: 11px !important;
+  font-size: 12.5px !important;
   font-weight: 600 !important;
   color: var(--m-muted) !important;
   background: transparent !important;
@@ -948,10 +941,10 @@ body.is-android .side-panels > .ykt-panel {
   max-height: none !important;
   overflow: visible !important;
   background: var(--m-surface) !important;
-  border: 0 !important;
-  border-radius: 20px !important;
-  box-shadow: var(--m-shadow-card) !important;
-  padding: 15px 16px !important;
+  border: 1px solid var(--m-hairline) !important;
+  border-radius: 18px !important;
+  box-shadow: var(--m-shadow) !important;
+  padding: 13px !important;
 }
 body.is-android .ykt-titlerow {
   flex-direction: column;
@@ -1287,10 +1280,10 @@ body.is-android .backdrop:not(.inline-subpage) .sheet {
   max-width: 640px !important;
   max-height: var(--kb-sheet-max, 84vh) !important;
   margin: 0 !important;
-  border-radius: 26px 26px 0 0 !important;
+  border-radius: 22px 22px 0 0 !important;
   background: var(--m-surface) !important;
-  box-shadow: var(--m-shadow-float) !important;
-  padding: 12px 20px calc(24px + env(safe-area-inset-bottom, 0px)) !important;
+  box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.18) !important;
+  padding: 12px 15px calc(20px + env(safe-area-inset-bottom, 0px)) !important;
   overflow-y: auto !important;
   overscroll-behavior: contain !important;
   -webkit-overflow-scrolling: touch;
@@ -1355,7 +1348,10 @@ body.is-android .toast-wrap {
 body.is-android .toast {
   max-width: 100% !important;
   border-radius: 999px !important;
-  font-size: 13px !important;
+  font-size: 11.5px !important;
+  padding: 7px 13px !important;
+  background: var(--m-carbon) !important;
+  color: var(--m-carbon-ink) !important;
   text-align: center;
 }
 

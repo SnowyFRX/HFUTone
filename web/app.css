@@ -620,7 +620,10 @@ button.deck-arrow:disabled { opacity: 0.28; }
   left: 50%;
   top: 50%;
   width: min(610px, 58vw);
-  height: clamp(292px, 38vh, 340px);
+  /* 2026-12-12：原来 clamp(292px, 38vh, 340px) 太矮 —— 764px 的窗口只有 292px，
+     卡片里的标题/教师/时间/按钮叠起来装不下，被下面的 overflow: hidden 直接裁掉。
+     抬到 320~400，并把 38vh 提到 46vh，常见窗口都能拿到 340+ 的实际高度。 */
+  height: clamp(320px, 46vh, 400px);
   border: 1px solid rgba(255, 255, 255, 0.86);
   border-radius: 28px;
   overflow: hidden;
@@ -1353,7 +1356,7 @@ button.play {
   .deck-heading { gap: var(--s2); }
   .deck-heading h2 { font-size: 18px; }
   .eyebrow { font-size: 9px; letter-spacing: 1.6px; }
-  .course-card { width: 80vw; height: 306px; border-radius: 24px; }
+  .course-card { width: 80vw; height: 340px; border-radius: 24px; }
   .card-inner { padding: 22px 22px 20px; }
   .card-title-wrap { margin-top: 23px; }
   .card-title { font-size: 24px; max-width: 100%; }
@@ -1374,8 +1377,12 @@ button.play {
 }
 
 @media (max-height: 720px) and (min-width: 641px) {
-  .deck-panel { grid-template-rows: auto minmax(220px, 1fr) auto; }
-  .course-card { height: 270px; }
+  /* 270px 装不下卡片内容（标题 25px + 教师 + 两行 meta + 按钮），
+     底部按钮会被裁掉。抬到 330，容器行高同步抬。 */
+  /* 行高下限必须 ≥ 卡片高度，否则 .deck-stage 的 overflow:hidden 会把卡片
+     上下各裁掉一截（容器 280 < 卡片 330 = 各裁 25px）。 */
+  .deck-panel { grid-template-rows: auto minmax(340px, 1fr) auto; }
+  .course-card { height: 330px; }
   .card-inner { padding: 21px 26px 19px; }
   .card-title-wrap { margin-top: 17px; }
   .card-title { font-size: 25px; }
