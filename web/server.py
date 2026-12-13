@@ -42,6 +42,7 @@ import yktapplogin                                                  # noqa: E402
 import yktqr                                                        # noqa: E402
 import autosign                                                     # noqa: E402
 import updater                                                      # noqa: E402
+import cloud                                                        # noqa: E402
 import diag                                                         # noqa: E402
 import webvpn                                                       # noqa: E402
 import jwapi                                                        # noqa: E402
@@ -3566,6 +3567,12 @@ class Handler(BaseHTTPRequestHandler):
             inc = '1' in (qs.get('secrets') or []) or 'true' in (qs.get('secrets') or [])
             self._json({'ok': True, **export_settings(include_secrets=inc)})
             return
+        if path == '/api/cloud/notices':
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            force = '1' in (qs.get('force') or []) or 'true' in (qs.get('force') or [])
+            self._cloud_notices(force=force)
+            return
+
         if path == '/api/update/check':
             # force=1 是用户手动点「检查更新」，否则走 30 分钟缓存
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -3763,6 +3770,27 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):                               # noqa: N802
         self.do_GET()
 
+    def _cloud_notices(self, force: bool = False) -> None:
+        """公告查询：合并网络拉取结果与本机已读，同时返回未读列表与全部有效公告。"""
+        ver = ''
+        try:
+            ver = str(json.loads((HERE / 'version.json').read_text('utf-8'))
+                      .get('version') or '')
+        except (OSError, ValueError):
+            ver = ''
+        plat = 'android' if cloud.is_android() else 'windows'
+        cfg_dir = yktcore.CONFIG_FILE.parent
+        got = cloud.fetch_notices(cfg_dir, yktcore.request, force=bool(force))
+        rids = cloud.read_ids(cfg_dir)
+        all_active = cloud.active_notices(got.get('notices') or [], plat, ver, rids)
+        shown = [n for n in all_active if not n.get('read')]
+        self._json({'ok': True, 'notices': shown,
+                    'allNotices': all_active,
+                    'unreadCount': len(shown),
+                    'pollIntervalSec': int(got.get('poll_interval_sec') or 300),
+                    'cached': bool(got.get('cached')),
+                    'error': str(got.get('error') or '')})
+
     def _origin_ok(self) -> bool:
         """拦截来自第三方网页的跨站 POST（防本地服务 CSRF）。无 Origin 的本机调用放行。"""
         origin = (self.headers.get('Origin') or '').strip()
@@ -3787,6 +3815,61 @@ class Handler(BaseHTTPRequestHandler):
             self._jw_post(path)
             return
         body = self._body()
+        if not isinstance(body, dict):
+            body = {}
+
+        if path == '/api/cloud/notices':
+            self._cloud_notices(force=bool(body.get('force')))
+            return
+
+        if path == '/api/cloud/read':
+            raw_ids = body.get('ids')
+            if isinstance(raw_ids, list) and raw_ids:
+                ids = [str(x or '').strip() for x in raw_ids if str(x or '').strip()]
+            else:
+                nid = str(body.get('id') or '').strip()
+                ids = [nid] if nid else []
+            if not ids:
+                self._json({'ok': False, 'error': '缺少 id'})
+                return
+            cloud.mark_read_many(yktcore.CONFIG_FILE.parent, ids)
+            self._json({'ok': True})
+            return
+
+        if path == '/api/cloud/telemetry':
+            # 统计：按需触发一次（前端在冷启动/登录态变化时调）
+            ver = ''
+            try:
+                ver = str(json.loads((HERE / 'version.json').read_text('utf-8'))
+                          .get('version') or '')
+            except (OSError, ValueError):
+                ver = ''
+            ykt_uid = cx_uid = ''
+            try:
+                ykt_uid = str((YKT.ykt.user or {}).get('userId') or '')
+            except Exception:                        # noqa: BLE001
+                ykt_uid = ''
+            try:
+                cx_uid = str((CX.signer.api.store.get_user() or {}).get('uid') or '')
+            except Exception:                        # noqa: BLE001
+                cx_uid = ''
+            jw_on = False
+            try:
+                jw_on = bool(read_creds()[0])
+            except Exception:                        # noqa: BLE001
+                jw_on = False
+            counts = body.get('counts') if isinstance(body.get('counts'), dict) else {}
+            if not counts:
+                try:
+                    counts = AUTOSIGN.today_counts()
+                except Exception:                    # noqa: BLE001
+                    counts = {}
+            out = cloud.send_ping(yktcore.CONFIG_FILE.parent, yktcore.request, ver,
+                                  ykt_uid=ykt_uid, cx_uid=cx_uid,
+                                  jw_logged_in=jw_on, counts=counts,
+                                  force=bool(body.get('force')))
+            self._json(out)
+            return
 
         if path == '/api/settings':
             force_ai = bool((body or {}).get('forceThinking'))

@@ -2927,6 +2927,48 @@ class AutoSignEngine:
             'events': events[:30],
         }
 
+    def today_counts(self) -> dict:
+        """汇总今日去重后的雨课堂签到、学习通签到与 AI 答题次数（供匿名统计上报）。"""
+        now_dt = datetime.fromtimestamp(self._clock())
+        today_ymd = now_dt.strftime('%Y-%m-%d')
+        today_md = now_dt.strftime('%m-%d')
+        records = self._read_persisted_events()
+        with self.lock:
+            mem = list(self._events)
+        combined = list(records) + mem
+        ykt_refs: set[str] = set()
+        cx_refs: set[str] = set()
+        ai_refs: set[str] = set()
+        for ev in combined:
+            if not isinstance(ev, dict):
+                continue
+            if '测试' in str(ev.get('trigger') or ''):
+                continue
+            is_today = False
+            try:
+                ts_val = float(ev.get('ts') or 0.0)
+            except (TypeError, ValueError):
+                ts_val = 0.0
+            if ts_val > 0:
+                is_today = datetime.fromtimestamp(ts_val).strftime('%Y-%m-%d') == today_ymd
+            else:
+                tm = str(ev.get('time') or '')
+                is_today = tm.startswith(today_ymd) or tm.startswith(today_md)
+            if not is_today:
+                continue
+            st = str(ev.get('status') or '')
+            pl = str(ev.get('platform') or '')
+            key = str(ev.get('refId') or ev.get('name') or ev.get('time') or '')
+            if not key:
+                continue
+            if pl == 'ykt' and st in ('signed', 'already'):
+                ykt_refs.add(key)
+            elif pl == 'cx' and st in ('signed', 'already'):
+                cx_refs.add(key)
+            elif st == 'answered':
+                ai_refs.add(key)
+        return {'ykt_sign': len(ykt_refs), 'cx_sign': len(cx_refs), 'ai_ask': len(ai_refs)}
+
     def report_payload(self) -> dict:
         """汇总近 30 天持久化签到事件（严格按活动去重、排除系统/测试事件、先失败后成功不重复算失败）。"""
         now = self._clock()

@@ -51,3 +51,10 @@ assets/user-path-backup.txt
 
 # 本地导出的诊断包，别提交
 hfutone-diag-*.txt
+
+# 服务端部署文件与含后台密钥的交接文档，绝不入库
+_deploy/
+docs/交接-公告与统计.md
+
+# 测试临时配置目录（test_cxblock 用 mkdtemp 生成，含 cookie）
+hfutone-cxblock-*/

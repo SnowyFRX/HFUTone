@@ -406,9 +406,13 @@ class Ykt:
 
     # -- 签到 -------------------------------------------------------------
     def checkin(self, lesson_id: str, source: int = 21,
-                extra_headers: dict | None = None) -> tuple[Resp, Cred]:
+                extra_headers: dict | None = None,
+                ticket: str = '') -> tuple[Resp, Cred]:
         """进班。默认 source=21，带课堂 Referer（web 身份的正常形态）。"""
         data = {'source': source, 'lessonId': lesson_id, 'joinIfNotIn': True}
+        t = str(ticket or '').strip()
+        if t:
+            data['ticket'] = t
         r = core.request('POST', SERVER + '/api/v3/lesson/checkin', cookie=self.cookie,
                          referer=SERVER + '/lesson/fullscreen/v3/' + lesson_id,
                          data=data, with_headers=True, timeout=25,
@@ -428,7 +432,8 @@ class Ykt:
     # App 头现在由 yktcore 统一带（每个雨课堂请求都带），这里留个引用方便阅读
     APP_HEADERS = core.APP_HEADERS
 
-    def app_checkin(self, lesson_id: str, user_id=None) -> tuple[Resp, Cred]:
+    def app_checkin(self, lesson_id: str, user_id=None,
+                    ticket: str = '') -> tuple[Resp, Cred]:
         """伪装 App 客户端进班（设置里 signMode=app 或 both 走这条）。
 
         只在这一次请求上换 App 头 + 空 Referer，不动整个会话：
@@ -436,9 +441,9 @@ class Ykt:
         所以不能全局伪装，只能"借"一次。能不能过 50070 要看真课。
         """
         uid = str(user_id or '').strip()
-        if not uid:
+        if not uid or uid == '0':
             try:
-                uid = str(user_id_from_cookie(self.cookie) or '')
+                uid = str(self._resolve_uid() or '')
             except Exception:
                 uid = ''
         hdr = {}
@@ -446,6 +451,9 @@ class Ykt:
             hdr['x-uid'] = uid
 
         data = {'source': 21, 'lessonId': str(lesson_id), 'joinIfNotIn': True}
+        t = str(ticket or '').strip()
+        if t:
+            data['ticket'] = t
         # referer 必须留空：App 不会带桌面 Referer，带了就自相矛盾
         r = core.request('POST', SERVER + '/api/v3/lesson/checkin',
                          cookie=self.cookie, referer='',
@@ -457,8 +465,8 @@ class Ykt:
         if cred.ready:
             with self._lock:
                 self._creds[lesson_id] = cred
-        log(f'[App签到] lesson={lesson_id} uid={uid or "?"} code={core.jcode(r.body)} '
-            f'msg={core.jstr(r.body, "msg") or ""}')
+        log(f'[App签到] lesson={lesson_id} uid={uid or "?"} ticket={"有" if t else "无"} '
+            f'code={core.jcode(r.body)} msg={core.jstr(r.body, "msg") or ""}')
         return r, cred
 
     def rollcall(self, lesson_id: str, classroom_id: str) -> tuple[int, str, bool]:
@@ -581,44 +589,99 @@ class Ykt:
                 'code': code, 'detail': msg or f'位置签到失败 code={code}'}
 
     def verify_qr(self, qr_text: str, lesson_id: str = '') -> tuple[Resp, Cred, dict]:
-        """官方 1.3.7 新流程：把二维码原文交给服务端校验并完成签到。
+        """官方 1.3.7 动态码校验与进班链路：
 
-        逆向 1.3.7 确认（Dart 字符串池里两个字符串紧挨着）：
-            /api/v3/app/qr-code/verify . plainText .
-        客户端不再拼 t/s/v 签名，只做转发；服务端校验通过后直接完成签到。
+        2026-12-13 实测更正：
+          POST /api/v3/app/qr-code/verify 必须带请求头 ``X-App-Flow: v3``，
+          且 body 字段名为 ``qrContent``（附带毫秒级 ``qrTime``），而非 ``plainText``。
+          带齐这两项后，假码响应由 51203（请升级）转为 51201（动态二维码不合规范），
+          确认已进入动态码业务逻辑。
 
-        这是绕开 checkin 50070 的唯一路子。返回 (Resp, Cred, meta)，
-        meta 里带 qr_expired / channel 等诊断信息。
+        完整三段链路：
+          1. （若缺 lessonId）POST /api/v3/app/scan ``{"url": qr}`` → lessonId
+          2. POST /api/v3/app/qr-code/verify（头 X-App-Flow: v3）
+             ``{"qrContent": qr, "qrTime": <ms>}`` → ticket
+          3. POST /api/v3/lesson/checkin ``{..., "ticket": ticket}`` → 完成签到
+
+        严格兜底：若返回 ticket，**仅当** ``checkin(ticket)`` 返回 ``code == 0``
+        才算签到成功；任何失败均原样返回错误，由上层无痛落入路线②（放大扫码 +
+        手机官方 App 扫 + 自动探测同步）。
         """
         text = str(qr_text or '').strip()
         if not text:
             return Resp(0, '{"code":-1,"msg":"empty qr text"}', ''), Cred(), \
-                {'channel': 'verify', 'qr_expired': False}
-        extra = None if core.APP_IDENTITY else self.APP_HEADERS
+                {'channel': 'verify', 'qr_expired': False, 'need_upgrade': False,
+                 'qr_invalid': False, 'ticket_checked': False}
+        extra = ({'X-App-Flow': 'v3'} if core.APP_IDENTITY
+                 else {**self.APP_HEADERS, 'X-App-Flow': 'v3'})
         r = core.request('POST', SERVER + '/api/v3/app/qr-code/verify',
                          cookie=self.cookie, referer='',
-                         data={'plainText': text}, with_headers=True,
-                         extra_headers=extra, timeout=20, tag='qr-verify')
+                         data={'qrContent': text, 'qrTime': int(time.time() * 1000)},
+                         with_headers=True, extra_headers=extra,
+                         timeout=20, tag='qr-verify')
         code = core.jcode(r.body)
         msg = str(core.jstr(r.body, 'msg') or '')
-        # 无论成败都记一行：第一堂真课跑一次就能看清服务端真实返回结构
+        # 无论成败都记一行完整前缀：第一堂真课跑一次就能看清服务端真实返回结构
         log(f'[动态码校验] status={r.status} code={code} msg={msg} '
-            f'raw={core.head(r.body, 300)}')
-        meta = {'channel': 'verify', 'qr_expired': False, 'need_upgrade': False}
+            f'raw={core.head(r.body, 400)}')
+        meta = {'channel': 'verify', 'qr_expired': False, 'need_upgrade': False,
+                'qr_invalid': False, 'ticket_checked': False}
         blob = f'{msg} {r.body or ""}'.upper()
-        if any(k in blob for k in ('EXPIRED', '过期', '失效', 'INVALID')):
+        if code == 51201:
+            # 51201「动态二维码不合规范」：已进动态码业务逻辑，既不是客户端过期(51203)，
+            # 也不是码超时过期(qr_expired)，不要误置 verify_blocked。
+            meta['qr_invalid'] = True
+        elif any(k in blob for k in ('EXPIRED', '过期', '失效', 'INVALID')):
             meta['qr_expired'] = True
-        # 51203 实测返回："请升级到最新版本后或前往微信扫码签到"
-        #   2026-12-12 用真实 cookie 探测确认：接口存在、body 格式对，
-        #   但服务端认为客户端版本不够新。这不是「码过期」，也不能靠回退
-        #   旧接口解决（app/scan 走的是另一套，遇到动态码照样拒）。
+        # 51203「请升级到最新版本后或前往微信扫码签到」：保留快速失败防白等。
         if code == 51203 or '请升级' in msg or 'UPGRADE' in blob:
             meta['need_upgrade'] = True
         cred = Cred()
         if code == 0:
+            ticket = self._ticket_from_body(r.body)
             # lid 优先取入参，其次响应里的 lessonId/value —— 绝不留空键，
             # 否则课件和自动答题拿不到凭据（_creds[''] 谁都查不到）。
-            lid = str(lesson_id or self._lid_from_body(r.body) or '')
+            lid = str(lesson_id or self._lid_from_body(r.body) or '').strip()
+            if ticket:
+                meta['ticket_checked'] = True
+                if not lid:
+                    lid = self._resolve_lid_via_scan(text)
+                if not lid:
+                    log('[动态码进班] 拿到 ticket 但解析不到 lessonId，不误报已签')
+                    return (Resp(r.status,
+                                 '{"code":-1,"msg":"missing lessonId for ticket checkin"}', ''),
+                            Cred(), meta)
+                try:
+                    if core.APP_IDENTITY:
+                        cr, ccred = self.app_checkin(lid, self._resolve_uid(), ticket=ticket)
+                    else:
+                        cr, ccred = self.checkin(lid, source=21, ticket=ticket)
+                except Exception as exc:                 # noqa: BLE001
+                    log(f'[动态码进班] lid={lid} ticket=有 请求异常：{exc}')
+                    err = json.dumps({'code': -1, 'msg': str(exc)}, ensure_ascii=False)
+                    return Resp(0, err, ''), Cred(), meta
+                ccode = core.jcode(cr.body)
+                cmsg = str(core.jstr(cr.body, 'msg') or '')
+                log(f'[动态码进班] lid={lid} ticket=有 status={cr.status} code={ccode} '
+                    f'msg={cmsg} raw={core.head(cr.body, 400)}')
+                cblob = f'{cmsg} {cr.body or ""}'.upper()
+                if ccode == 51203 or '请升级' in cmsg or 'UPGRADE' in cblob:
+                    meta['need_upgrade'] = True
+                elif ccode != 0 and any(k in cblob for k in ('EXPIRED', '过期', '失效')):
+                    meta['qr_expired'] = True
+                if ccode == 0:
+                    if not ccred.ready:
+                        vcred = Cred(lid,
+                                     bearer=r.header('set-auth'),
+                                     lesson_token=str(core.jstr(r.body, 'lessonToken') or ''))
+                        if vcred.ready:
+                            ccred = vcred
+                            with self._lock:
+                                self._creds[lid] = vcred
+                    return cr, ccred, meta
+                return cr, Cred(), meta
+
+            # 兼容服务端直接完成签到（未返回 ticket）的响应形态
             cred = Cred(lid,
                         bearer=r.header('set-auth'),
                         lesson_token=str(core.jstr(r.body, 'lessonToken') or ''))
@@ -630,14 +693,14 @@ class Ykt:
                 # 供后续看课件/自动答题。**补调失败绝不覆盖签到结论**。
                 try:
                     if core.APP_IDENTITY:
-                        _, extra = self.app_checkin(lid)
+                        _, extra_cred = self.app_checkin(lid)
                     else:
-                        _, extra = self.checkin(lid, source=21)
-                    if extra.ready:
-                        cred = extra
-                        if extra.lesson_id:
+                        _, extra_cred = self.checkin(lid, source=21)
+                    if extra_cred.ready:
+                        cred = extra_cred
+                        if extra_cred.lesson_id:
                             with self._lock:
-                                self._creds[extra.lesson_id] = extra
+                                self._creds[extra_cred.lesson_id] = extra_cred
                 except Exception as exc:                 # noqa: BLE001
                     log(f'[动态码校验] 补调凭据失败（不影响签到结果）：{exc}')
         return r, cred, meta
@@ -651,12 +714,55 @@ class Ykt:
                 return v
         return ''
 
-    def scan(self, qr_url: str, lesson_id: str = '') -> tuple[Resp, Cred]:
-        """二维码签到入口：优先走 1.3.7 的 qr-code/verify，接口不在才回退旧流程。
+    @staticmethod
+    def _ticket_from_body(body: str) -> str:
+        """从 verify 响应里提取 ticket（兼容 data.ticket / data.ScanBean.ticket / 顶层）。"""
+        keys = ('ticket', 'scanTicket', 'checkinTicket', 'qrTicket')
+        try:
+            obj = json.loads(body or '')
+        except Exception:                                # noqa: BLE001
+            obj = None
+        if isinstance(obj, dict):
+            containers = [obj]
+            data = obj.get('data')
+            if isinstance(data, dict):
+                containers.insert(0, data)
+                for sub_k in ('scanBean', 'ScanBean', 'qrCode', 'qr', 'result'):
+                    sub = data.get(sub_k)
+                    if isinstance(sub, dict):
+                        containers.insert(0, sub)
+            for box in containers:
+                for k in keys:
+                    v = box.get(k)
+                    if isinstance(v, str) and v.strip():
+                        return v.strip()
+        for k in keys:
+            v = str(core.jstr(body, k) or '').strip()
+            if v:
+                return v
+        return ''
 
-        顺序很重要：verify 是官方现在的做法（服务端直接完成签到），
-        旧的两步（app/scan 拿 lessonId → lesson/checkin）在动态码课堂会 50070。
-        但旧路径不能删——普通课、老校区可能还在用。
+    def _resolve_lid_via_scan(self, url: str) -> str:
+        """拿到 ticket 但缺 lessonId 时，按官方链路步骤①调一次 app/scan 换 lessonId。"""
+        extra = None if core.APP_IDENTITY else self.APP_HEADERS
+        try:
+            r = core.request('POST', SERVER + '/api/v3/app/scan', cookie=self.cookie,
+                             referer='', data={'url': url}, with_headers=True,
+                             extra_headers=extra, timeout=20, tag='scan-lid')
+        except Exception as exc:                         # noqa: BLE001
+            log(f'[动态码换课号] 请求异常：{exc}')
+            return ''
+        code = core.jcode(r.body)
+        lid = str(core.jstr(r.body, 'value') or '').strip() if code == 0 else ''
+        log(f'[动态码换课号] status={r.status} code={code} lid={lid or "?"} '
+            f'raw={core.head(r.body, 200)}')
+        return lid
+
+    def scan(self, qr_url: str, lesson_id: str = '') -> tuple[Resp, Cred]:
+        """二维码签到入口：优先走 1.3.7 的 qr-code/verify（含 ticket 进班），接口不在才回退旧流程。
+
+        顺序很重要：verify + ticket 是官方 1.3.7 链路，旧两步（app/scan 拿 lessonId →
+        裸 lesson/checkin）在动态码课堂会 50070。但旧路径不能删——普通课、静态码可能还在用。
         """
         url = str(qr_url or '').strip()
         if not url:
@@ -670,6 +776,11 @@ class Ykt:
 
         # 鉴权失效：回退也没意义，直接把错误交给上层
         if code in AUTH_FAIL_CODES:
+            self._set_scan_meta(meta)
+            return r, Cred()
+
+        # 已拿 ticket 并完成 checkin 尝试但被拒：不再回退旧接口（无 ticket 更过不了）
+        if meta.get('ticket_checked'):
             self._set_scan_meta(meta)
             return r, Cred()
 
@@ -689,7 +800,7 @@ class Ykt:
 
         # 其余情况一律回退试一次旧流程：
         #  - HTTP 404/405（接口不存在/方法不对）
-        #  - 业务拒绝（50070 等，静态码可能仍走 app/scan）
+        #  - 业务拒绝（50070 / 51201 等，静态码可能仍走 app/scan）
         #  - 服务端把静/动态码合流、行为不一致
         # 请求量只多 1 个，但能覆盖「静态码」这一类场景，值得。
         log(f'[扫码] verify 未通过(status={r.status} code={code})，回退 app/scan 再试')
@@ -781,10 +892,14 @@ class Ykt:
             ch = scan_meta.get('channel') or 'scan'
             result['channel'] = ch
             if code == 0:
-                # verify 直接完成签到；回退到 legacy 成功时文案要如实写，
+                # verify 直接完成签到或 ticket 进班成功；回退到 legacy 成功时文案要如实写，
                 # 否则日志里全是"qr-code/verify 成功"，排查时被误导。
-                detail = ('动态码签到成功（qr-code/verify）' if ch == 'verify'
-                          else '动态码签到成功（scan 换房间号 → checkin）')
+                if scan_meta.get('ticket_checked'):
+                    detail = '动态码签到成功（qr-code/verify → ticket checkin）'
+                elif ch == 'verify':
+                    detail = '动态码签到成功（qr-code/verify）'
+                else:
+                    detail = '动态码签到成功（scan 换房间号 → checkin）'
                 result.update(ok=True, status='checked', code=code, msg=msg,
                               detail=detail)
                 if cred.ready:
@@ -806,6 +921,19 @@ class Ykt:
                               code=code, msg=msg,
                               detail=f'服务端要求升级客户端：{msg or code}')
                 return result
+            if mode == 'scan' and (scan_meta.get('qr_invalid') or scan_meta.get('ticket_checked')):
+                # 严格兜底：51201 或 ticket 进班未过（排除登录失效/已签到/已结束），
+                # 统一转入 need_scan，无痛衔接路线②（放大扫码 + 官方 App 扫 + 轻探同步）。
+                if (code not in AUTH_FAIL_CODES
+                        and 'LESSON_END' not in msg.upper()
+                        and not ('ALREADY' in msg.upper() or '已签到' in msg or '请勿重复' in msg)):
+                    if scan_meta.get('qr_invalid'):
+                        result['qrInvalid'] = True
+                        why = f'动态码格式未通过校验（{msg or code}），请用手机官方 App 扫码'
+                    else:
+                        why = f'动态码 ticket 进班未通过（{msg or code}），请用手机官方 App 扫码'
+                    result.update(status='need_scan', code=code, msg=msg, detail=why)
+                    return result
             elif mode == 'both':
                 log(f'[签到] 扫码通道失败(code={code})，回退 App 头通道')
 

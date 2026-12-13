@@ -280,3 +280,116 @@ test('cx.js 封禁状态：状态轮询同步 blockedUntil、自动扫描静默�
   assert.match(fn, /platform \|\| ''\) !== 'cx'/);
   assert.match(fn, /st !== 'signed' && st !== 'already'/);
 });
+
+test('cloud.js 安卓公告红点、回看列表与紧急公告中心弹窗（Chromium 83 兼容）', () => {
+  const src = fs.readFileSync(path.join(WEB, 'cloud.js'), 'utf8');
+  const codeOnly = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+  assert.doesNotMatch(codeOnly, /\?\?/);
+  assert.doesNotMatch(codeOnly, /\?\./);
+
+  const elements = {};
+  function makeEl(id) {
+    const cls = new Set();
+    const attrs = {};
+    const listeners = {};
+    const el = {
+      id,
+      hidden: false,
+      disabled: false,
+      title: '',
+      textContent: '',
+      innerHTML: '',
+      className: '',
+      classList: {
+        add(c) { cls.add(c); },
+        remove(c) { cls.delete(c); },
+        contains(c) { return cls.has(c); },
+        toggle(c, on) { if (on) { cls.add(c); } else { cls.delete(c); } },
+      },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k] || ''; },
+      removeAttribute(k) { delete attrs[k]; },
+      addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+      click() { (listeners.click || []).forEach((fn) => fn({ target: el })); },
+    };
+    elements[id] = el;
+    return el;
+  }
+
+  for (const id of [
+    'cloudBar', 'androidNoticeBtn', 'androidNoticeDot', 'cloudBackdrop', 'cloudList',
+    'cloudClose', 'cloudRefreshBtn', 'cloudUrgentBackdrop', 'cloudUrgentKicker',
+    'cloudUrgentBadge', 'cloudUrgentCount', 'cloudUrgentTitle', 'cloudUrgentMeta',
+    'cloudUrgentBody', 'cloudUrgentActBtn', 'cloudUrgentClose',
+  ]) {
+    makeEl(id);
+  }
+  elements.androidNoticeDot.hidden = true;
+  elements.cloudBar.hidden = true;
+
+  const readPosts = [];
+  const doc = {
+    readyState: 'complete',
+    getElementById: (id) => elements[id] || null,
+    querySelector: () => null,
+    addEventListener: () => {},
+  };
+  const win = {
+    document: doc,
+    fetch: (url, opts) => {
+      if (url === '/api/cloud/read') {
+        readPosts.push(JSON.parse(opts.body));
+        return Promise.resolve({ json: () => Promise.resolve({ ok: true }) });
+      }
+      return Promise.resolve({
+        json: () => Promise.resolve({ ok: true, notices: [], allNotices: [], pollIntervalSec: 300 }),
+      });
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    open: () => {},
+  };
+  win.window = win;
+
+  vm.runInNewContext(src, win, { filename: 'cloud.js' });
+  assert.ok(win.HFUTCloud && typeof win.HFUTCloud._apply === 'function');
+
+  // 1. 普通未读公告：点亮红点，不弹紧急弹窗
+  win.HFUTCloud._apply({
+    allNotices: [
+      { id: 'n-info-1', title: '常规公告', level: 'info', content: '内容A', read: false },
+      { id: 'n-old-1', title: '历史公告', level: 'info', content: '内容B', read: true },
+    ],
+    pollIntervalSec: 300,
+  });
+  assert.equal(elements.androidNoticeDot.hidden, false, '有未读普通公告时红点应显示');
+  assert.equal(elements.cloudUrgentBackdrop.classList.contains('open'), false, '普通公告不应弹中心紧急弹窗');
+
+  // 点击安卓右上角公告按钮：打开列表且保留历史已读公告，并清除红点
+  elements.androidNoticeBtn.click();
+  assert.equal(elements.cloudBackdrop.classList.contains('open'), true);
+  assert.match(elements.cloudList.innerHTML, /常规公告/);
+  assert.match(elements.cloudList.innerHTML, /历史公告/);
+  assert.equal(elements.androidNoticeDot.hidden, true, '点开公告后红点应清除');
+  assert.equal(readPosts.length, 1);
+  assert.deepEqual(readPosts[0], { id: 'n-info-1' });
+
+  // 2. 服务端下发紧急公告：自动弹出中心弹窗，关闭后标已读
+  win.HFUTCloud._apply({
+    allNotices: [
+      { id: 'n-urg-1', title: '停服维护', level: 'urgent', content: '今晚 23:00 维护', read: false },
+      { id: 'n-info-1', title: '常规公告', level: 'info', content: '内容A', read: true },
+    ],
+    pollIntervalSec: 300,
+  });
+  assert.equal(elements.cloudUrgentBackdrop.classList.contains('open'), true, '紧急公告应自动居中弹窗');
+  assert.equal(elements.cloudUrgentTitle.textContent, '停服维护');
+  assert.equal(elements.cloudUrgentBody.textContent, '今晚 23:00 维护');
+  assert.equal(elements.cloudBackdrop.classList.contains('open'), false, '弹出紧急公告时应收起底部普通列表');
+  assert.equal(elements.androidNoticeDot.hidden, false, '紧急公告未确认前红点保持可见');
+
+  elements.cloudUrgentClose.click();
+  assert.equal(elements.cloudUrgentBackdrop.classList.contains('open'), false);
+  assert.equal(elements.androidNoticeDot.hidden, true, '确认紧急公告后红点应清除');
+  assert.deepEqual(readPosts[readPosts.length - 1], { id: 'n-urg-1' });
+});

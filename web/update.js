@@ -269,7 +269,7 @@
     }
     // 弹到最前：关掉静态弹层（设置/说明/战报…）。人工流程已在入口拦住，
     // 这里再加一层白名单，防止将来新增的弹层被误关。
-    var KEEP = { cxFaceBackdrop: 1, cxCapBackdrop: 1, yktAppBackdrop: 1, cxInputBackdrop: 1 };
+    var KEEP = { cxFaceBackdrop: 1, cxCapBackdrop: 1, yktAppBackdrop: 1, cxInputBackdrop: 1, cloudUrgentBackdrop: 1 };
     var others = document.querySelectorAll('.backdrop.open');
     for (var i = 0; i < others.length; i++) {
       if (others[i] === bd) { continue; }

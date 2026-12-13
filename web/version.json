@@ -1,6 +1,6 @@
 {
-  "version": "3.1.1",
-  "code": 56,
-  "notes": "3.x 首个版本：安卓端 UI 按新参考稿一比一重做（炭黑 Hero、状态徽标五色、控件尺寸统一）；雨课堂动态码签到改为「官方 App 扫码后自动同步」（每 15s 轻探进班态，扫完立刻接管课件与 AI 随堂题）；学习通封禁熔断与纯 IM 推送；软件内说明与 README 按当前实际能力全面重写。",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v3.1.1"
+  "version": "3.1.2",
+  "code": 57,
+  "notes": "新增联网公告：服务端可远程下发 info/warning/urgent 三级公告，客户端冷启动与每 3 分钟拉取（ETag 条件请求，无更新 304 零负载），顶部横幅 + 详情弹层，支持按平台/版本区间/有效期过滤。新增匿名使用统计：设备随机 UUID + PBKDF2 哈希的账号指纹 + 每日签到次数，不含学号/手机号/姓名/Cookie；同日同登录态只上报一次。后台为路径密钥保护，并绑定首次访问的设备指纹。",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v3.1.2"
 }

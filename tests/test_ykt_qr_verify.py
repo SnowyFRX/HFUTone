@@ -1,16 +1,15 @@
-"""1.3.7 动态码签到链路（qr-code/verify）的离线验证。
+"""1.3.7 动态码签到链路（qr-code/verify → ticket → checkin）的离线验证。
 
-背景：2026-12-11 起雨课堂把动态码签到从「app/scan 换 lessonId → checkin」
-改成「二维码原文直接 POST /api/v3/app/qr-code/verify」。逆向 1.3.7 确认：
+背景：2026-12-11 起雨课堂将动态码签到改为 1.3.7 三段链路；2026-12-13 实测更正：
+  - 请求头必须带 X-App-Flow: v3
+  - 请求体字段名为 qrContent（附带毫秒级 qrTime），而非 plainText
+  - 校验通过后返回 ticket，须携 ticket 调 /api/v3/lesson/checkin 完成进班
 
-    Dart 字符串池里 /api/v3/app/qr-code/verify 与 plainText 紧邻
-    → 请求体就是 {"plainText": "<二维码原文>"}
-
-这组测试锁住四件事：
-  1. App 身份下 verify_qr 打到正确的 URL、body，并自动带上 1.3.7 的头；
-  2. verify 失败（非 404）时回退旧流程；
-  3. verify 成功但没返 lessonToken 时补调换凭据，且补调失败不影响签到结论；
-  4. autosign 遇 need_scan 时向截码器透传 course_name，遇 qrExpired 当场重抓。
+这组测试锁住：
+  1. verify_qr 打到正确的 URL、携带 X-App-Flow: v3 与 qrContent/qrTime 及 1.3.7 头；
+  2. 返回 ticket 时携 ticket 调 checkin（缺 lessonId 时先调 app/scan），仅 code=0 算已签；
+  3. 51201 与 ticket 进班失败均平稳落入 need_scan（路线②兜底），且 51201 不误触 51203 熔断；
+  4. autosign 遇 need_scan 透传 course_name、遇 qrExpired 重抓、三档退避、多模态 AI 等。
 """
 from __future__ import annotations
 
@@ -64,8 +63,8 @@ class VerifyQRTest(unittest.TestCase):
             return _resp(**kw)
         yktcore.request = fake
 
-    def test_posts_to_verify_with_plaintext(self):
-        """应该 POST 到 qr-code/verify，body 是 {"plainText": ...}。"""
+    def test_posts_to_verify_with_qrcontent_and_flow_header(self):
+        """应该 POST 到 qr-code/verify，带 X-App-Flow: v3 和 {"qrContent": ..., "qrTime": <ms>}。"""
         self._fake(code=0, msg='OK', body_extra={'lessonToken': 'tok123',
                                                  'lessonId': 888})
         y = yktapi.Ykt()
@@ -74,11 +73,117 @@ class VerifyQRTest(unittest.TestCase):
         method, url, kw = self.calls[0]
         self.assertEqual(method, 'POST')
         self.assertTrue(url.endswith('/api/v3/app/qr-code/verify'), url)
-        self.assertEqual(kw.get('data'), {'plainText': 'https://www.yuketang.cn/xxx'})
+        data = kw.get('data') or {}
+        self.assertEqual(data.get('qrContent'), 'https://www.yuketang.cn/xxx')
+        self.assertIsInstance(data.get('qrTime'), int)
+        self.assertGreater(data.get('qrTime'), 1_000_000_000_000)
+        self.assertNotIn('plainText', data)
+        self.assertEqual((kw.get('extra_headers') or {}).get('X-App-Flow'), 'v3')
         self.assertEqual(meta.get('channel'), 'verify')
         self.assertFalse(meta.get('qr_expired'))
         self.assertEqual(cred.lesson_token, 'tok123')
         self.assertIn('888', y._creds, '有凭据时应缓存到 _creds')
+
+    def test_51201_marked_qr_invalid_without_need_upgrade(self):
+        """51201「动态二维码不合规范」说明已进业务逻辑：标 qr_invalid，不标 need_upgrade/qr_expired。"""
+        self._fake(code=51201, msg='动态二维码不合规范')
+        y = yktapi.Ykt()
+        _, _, meta = y.verify_qr('https://www.yuketang.cn/fake')
+        self.assertTrue(meta.get('qr_invalid'))
+        self.assertFalse(meta.get('need_upgrade'), '51201 不能误触 51203 熔断')
+        self.assertFalse(meta.get('qr_expired'), '51201 不是码超时过期')
+
+    def test_verify_with_ticket_calls_checkin_and_caches_cred(self):
+        """verify 返回 ticket 时，必须携 ticket 调 checkin 完成进班，并缓存凭据。"""
+        seq = []
+
+        def fake(method, url, **kwargs):
+            seq.append((url, kwargs.get('data'), kwargs.get('extra_headers')))
+            if 'qr-code/verify' in url:
+                return _resp(0, 'OK', body_extra={'ticket': 'TK-99', 'lessonId': 888})
+            if 'lesson/checkin' in url:
+                return _resp(0, 'OK', headers='set-auth: Bearer-99',
+                             body_extra={'lessonToken': 'ltok-99'})
+            raise AssertionError(f'unexpected url: {url}')
+
+        yktcore.request = fake
+        y = yktapi.Ykt()
+        r, cred, meta = y.verify_qr('https://www.yuketang.cn/qr', lesson_id='888')
+        self.assertEqual(yktapi.core.jcode(r.body), 0)
+        self.assertTrue(meta.get('ticket_checked'))
+        self.assertEqual(len(seq), 2)
+        self.assertTrue(seq[1][0].endswith('/api/v3/lesson/checkin'))
+        self.assertEqual((seq[1][1] or {}).get('ticket'), 'TK-99')
+        self.assertEqual((seq[1][1] or {}).get('lessonId'), '888')
+        self.assertEqual(cred.bearer, 'Bearer-99')
+        self.assertEqual(cred.lesson_token, 'ltok-99')
+        self.assertIn('888', y._creds)
+
+    def test_verify_with_nested_scanbean_ticket(self):
+        """兼容 data.ScanBean.ticket 嵌套结构。"""
+        seen_ticket = []
+
+        def fake(method, url, **kwargs):
+            if 'qr-code/verify' in url:
+                return yktcore.Resp(
+                    200,
+                    json.dumps({'code': 0, 'msg': 'OK',
+                                'data': {'ScanBean': {'ticket': 'TK-NEST'}}}),
+                    '',
+                )
+            seen_ticket.append((kwargs.get('data') or {}).get('ticket'))
+            return _resp(0, 'OK', body_extra={'lessonToken': 'ltok-n'})
+
+        yktcore.request = fake
+        y = yktapi.Ykt()
+        r, cred, meta = y.verify_qr('https://www.yuketang.cn/qr', lesson_id='889')
+        self.assertEqual(yktapi.core.jcode(r.body), 0)
+        self.assertEqual(seen_ticket, ['TK-NEST'])
+        self.assertEqual(cred.lesson_token, 'ltok-n')
+
+    def test_verify_ticket_resolves_lid_via_app_scan_when_missing(self):
+        """拿到 ticket 但缺 lessonId 时，先调 app/scan(url) 拿 lessonId，再 checkin(ticket)。"""
+        seq = []
+
+        def fake(method, url, **kwargs):
+            seq.append((url, kwargs.get('data')))
+            if 'qr-code/verify' in url:
+                return _resp(0, 'OK', body_extra={'ticket': 'TK-707'})
+            if 'app/scan' in url:
+                return _resp(0, 'OK', body_extra={'value': 707})
+            if 'lesson/checkin' in url:
+                return _resp(0, 'OK', body_extra={'lessonToken': 'ltok-707'})
+            raise AssertionError(f'unexpected url: {url}')
+
+        yktcore.request = fake
+        y = yktapi.Ykt()
+        r, cred, meta = y.verify_qr('https://www.yuketang.cn/qr', lesson_id='')
+        self.assertEqual(yktapi.core.jcode(r.body), 0)
+        self.assertEqual([u.split('/api/v3/')[-1] for u, _ in seq],
+                         ['app/qr-code/verify', 'app/scan', 'lesson/checkin'])
+        self.assertEqual(seq[1][1], {'url': 'https://www.yuketang.cn/qr'})
+        self.assertEqual((seq[2][1] or {}).get('lessonId'), '707')
+        self.assertEqual((seq[2][1] or {}).get('ticket'), 'TK-707')
+        self.assertIn('707', y._creds)
+
+    def test_verify_ticket_checkin_failure_never_reports_signed(self):
+        """verify 返回 ticket 但 checkin(ticket) 失败时，绝不能误报已签，且 scan 不回退旧流程。"""
+        urls = []
+
+        def fake(method, url, **kwargs):
+            urls.append(url)
+            if 'qr-code/verify' in url:
+                return _resp(0, 'OK', body_extra={'ticket': 'TK-BAD', 'lessonId': 555})
+            if 'lesson/checkin' in url:
+                return _resp(50070, 'DYNAMIC_QR')
+            raise AssertionError(f'不应回退调用 {url}')
+
+        yktcore.request = fake
+        y = yktapi.Ykt()
+        r, cred = y.scan('https://www.yuketang.cn/qr', lesson_id='555')
+        self.assertEqual(yktapi.core.jcode(r.body), 50070)
+        self.assertFalse(cred.ready)
+        self.assertFalse(any('app/scan' in u for u in urls), '已尝试 ticket checkin 不应再回退 app/scan')
 
     def test_headers_use_137_values(self):
         """App 身份下请求头必须是 1.3.7 的 buildnumber / xtua / uuid。"""
@@ -220,6 +325,42 @@ class SigninFullVerifyTest(unittest.TestCase):
         self.assertIn('qr-code/verify', res.get('detail') or '')
         self.assertIn('555', self.marked, '应写入 checked 标记')
 
+    def test_ticket_checkin_failure_falls_back_to_need_scan(self):
+        """ticket 进班被拒时，signin_full(scan) 必须平稳落入 need_scan（路线②兜底），绝不误报已签。"""
+        def fake(method, url, **kwargs):
+            if 'qr-code/verify' in url:
+                return _resp(0, 'OK', body_extra={'ticket': 'TK-FAIL', 'lessonId': 557})
+            if 'lesson/checkin' in url:
+                return _resp(51202, 'TICKET_REJECTED')
+            return _resp(50070, 'DYNAMIC_QR')
+
+        yktcore.request = fake
+        y = yktapi.Ykt()
+        y.store.mark_checked = lambda lid: self.marked.append(lid) or True
+        res = y.signin_full('557', '999', '高数', sign_mode='scan',
+                            qr_url='https://www.yuketang.cn/qr')
+        self.assertFalse(res.get('ok'))
+        self.assertEqual(res.get('status'), 'need_scan')
+        self.assertEqual(self.marked, [], '进班失败绝不能写已签标记')
+
+    def test_51201_falls_back_to_need_scan_without_upgrade_flag(self):
+        """51201 未通过时应平稳落入 need_scan 且不置 needUpgrade（不永久熔断 verify）。"""
+        def fake(method, url, **kwargs):
+            if 'qr-code/verify' in url:
+                return _resp(51201, '动态二维码不合规范')
+            if 'app/scan' in url:
+                return _resp(50033, 'QR_CODE_NOT_FOUND')
+            return _resp(50070, 'DYNAMIC_QR')
+
+        yktcore.request = fake
+        y = yktapi.Ykt()
+        res = y.signin_full('558', '999', '高数', sign_mode='scan',
+                            qr_url='https://www.yuketang.cn/qr')
+        self.assertFalse(res.get('ok'))
+        self.assertEqual(res.get('status'), 'need_scan')
+        self.assertTrue(res.get('qrInvalid'))
+        self.assertFalse(res.get('needUpgrade'))
+
     def test_legacy_success_detail_not_misleading(self):
         """回退到旧流程成功时，文案不能写成 qr-code/verify。"""
         def fake(method, url, **kwargs):
@@ -271,7 +412,9 @@ class RealHeaderTest(unittest.TestCase):
         try:
             yktcore._request_py(
                 'POST', 'https://www.yuketang.cn/api/v3/app/qr-code/verify',
-                cookie=cookie, referer='', data={'plainText': 'qr'},
+                cookie=cookie, referer='',
+                data={'qrContent': 'qr', 'qrTime': 1700000000000},
+                extra_headers={'X-App-Flow': 'v3'},
                 with_headers=True)
         except Exception:                            # noqa: BLE001
             pass
@@ -280,6 +423,7 @@ class RealHeaderTest(unittest.TestCase):
     def test_all_137_headers_present(self):
         h = self._capture('sessionid=abc; csrftoken=CSRF-TOKEN')
         self.assertEqual(h.get('x-client'), 'app')
+        self.assertEqual(h.get('x-app-flow'), 'v3')
         self.assertIn('tag=1.3.7', h.get('xtua') or '')
         self.assertEqual(h.get('buildnumber'), '2000')
         self.assertEqual(h.get('uuid'), '0123456789abcdef0123456789abcdef')
@@ -614,6 +758,7 @@ class AwaitingScanStateTest(unittest.TestCase):
             self.assertEqual(len(verify_calls), 1)
             self.assertIsInstance(verify_calls[0], dict)
             self.assertEqual(verify_calls[0].get('x-client'), 'app')
+            self.assertEqual(verify_calls[0].get('X-App-Flow'), 'v3')
             self.assertIn('1.3.7', verify_calls[0].get('xtua', ''))
         finally:
             yktcore.request = orig_req
