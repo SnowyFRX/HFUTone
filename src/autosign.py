@@ -330,8 +330,30 @@ class AutoSignEngine:
             return
         if not loaded:
             return
+        # 收集文件中后续已解决的 (platform, refId)，避免同一活动的旧 need_action 复活
+        resolved_keys: set[tuple[str, str]] = set()
+        for rec in loaded:
+            st = str(rec.get('status') or '')
+            ref = str(rec.get('refId') or '').strip()
+            pl = str(rec.get('platform') or '').strip()
+            if ref and st in ('signed', 'already', 'ended', 'answered'):
+                resolved_keys.add((pl, ref))
         with self.lock:
             for rec in loaded[-60:]:
+                st = str(rec.get('status') or '')
+                pl = str(rec.get('platform') or '').strip()
+                ref = str(rec.get('refId') or '').strip()
+                if st == 'need_action':
+                    # 重启后不复活历史「需人工」红点：
+                    # 1) 已有后续已签/结束记录的直接跳过（历史日志只追加不改行）；
+                    # 2) 其余历史会话遗留的 need_action 没有实时 item 载荷，降级为历史展示态，
+                    #    若签到此刻仍在继续，下一拍实时巡检/IM 会重新生成带实况的 need_action。
+                    if ref and (pl, ref) in resolved_keys:
+                        continue
+                    cat = rec.get('category') or _event_category(
+                        st, rec.get('trigger', ''), rec.get('name', ''), rec.get('detail', ''))
+                    rec['status'] = 'notice' if cat == 'question' else 'ended'
+                    rec['category'] = cat
                 self._event_seq += 1
                 rec['id'] = self._event_seq
                 if not rec.get('category'):

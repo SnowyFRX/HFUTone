@@ -24,6 +24,8 @@
   var busy = false;
   var loadedOnce = false;
   var lastError = '';
+  var lastCheckAt = 0;
+  var bootRetried = false;
 
   function $(id) { return document.getElementById(id); }
 
@@ -389,6 +391,7 @@
   function load(force) {
     if (busy) { return Promise.resolve(); }
     busy = true;
+    lastCheckAt = Date.now();
     setRefreshBusy(true);
     var applied = false;
     return fetch('/api/cloud/notices', {
@@ -414,6 +417,11 @@
           var sheetBd = $('cloudBackdrop');
           if (sheetBd && sheetBd.classList.contains('open')) {
             renderSheet(allNotices, null);
+          }
+          // 冷启动或唤醒瞬间可能网络未就绪：4 秒后自动重试一次，避免用户必须手动刷新
+          if (!bootRetried) {
+            bootRetried = true;
+            setTimeout(function () { load(true); }, 4000);
           }
         }
       });
@@ -493,8 +501,18 @@
 
   function start() {
     wire();
-    // 冷启动先拉一次（不 force，走本地缓存与 ETag 判断）
-    load(false).then(schedule, schedule);
+    // 冷启动直接 force=true 校验一次（仍走 ETag/304，无更新仅 0 字节），
+    // 确保重启或刚进入应用时能立刻弹出紧急公告，不被 300s 本地缓存闷住。
+    load(true).then(schedule, schedule);
+    // 切回前台时若距上次校验 >= 15s，自动校验一次（ETag/304 零负担）
+    var onResume = function () {
+      if (document.hidden) { return; }
+      if ((Date.now() - lastCheckAt) >= 15000) {
+        load(true);
+      }
+    };
+    if (document.addEventListener) { document.addEventListener('visibilitychange', onResume); }
+    if (window.addEventListener) { window.addEventListener('pageshow', onResume); }
     // 匿名统计：冷启动后 5s 与 30s 各触发一次（服务端/本地按日+登录态自动去重）
     setTimeout(pingTelemetry, 5000);
     setTimeout(pingTelemetry, 30000);

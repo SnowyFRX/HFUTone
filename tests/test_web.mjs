@@ -328,21 +328,34 @@ test('cloud.js 安卓公告红点、回看列表与紧急公告中心弹窗（Ch
   elements.cloudBar.hidden = true;
 
   const readPosts = [];
+  const noticePosts = [];
   const doc = {
     readyState: 'complete',
+    hidden: false,
     getElementById: (id) => elements[id] || null,
     querySelector: () => null,
     addEventListener: () => {},
   };
   const win = {
     document: doc,
+    addEventListener: () => {},
     fetch: (url, opts) => {
       if (url === '/api/cloud/read') {
         readPosts.push(JSON.parse(opts.body));
         return Promise.resolve({ json: () => Promise.resolve({ ok: true }) });
       }
+      if (url === '/api/cloud/notices') {
+        noticePosts.push(JSON.parse(opts.body));
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ ok: true, notices: [], allNotices: [], pollIntervalSec: 300 }),
+        });
+      }
       return Promise.resolve({
-        json: () => Promise.resolve({ ok: true, notices: [], allNotices: [], pollIntervalSec: 300 }),
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ ok: true }),
       });
     },
     setTimeout: () => 1,
@@ -353,6 +366,8 @@ test('cloud.js 安卓公告红点、回看列表与紧急公告中心弹窗（Ch
 
   vm.runInNewContext(src, win, { filename: 'cloud.js' });
   assert.ok(win.HFUTCloud && typeof win.HFUTCloud._apply === 'function');
+  assert.equal(noticePosts.length, 1, '冷启动必须立刻拉一次公告');
+  assert.deepEqual(noticePosts[0], { force: true }, '冷启动应传 force:true 走 ETag/304 实时检查，不被 300s 缓存闷住');
 
   // 1. 普通未读公告：点亮红点，不弹紧急弹窗
   win.HFUTCloud._apply({

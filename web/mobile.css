@@ -1332,6 +1332,21 @@ body.is-android .backdrop:not(.inline-subpage) .sheet-actions button {
   font-size: 14px !important;
 }
 
+/* ---------- 公告列表底抽屉：原生高阻尼弹性上滑 ---------- */
+body.is-android #cloudBackdrop {
+  transition: opacity 240ms ease;
+}
+body.is-android #cloudBackdrop .cloud-list-sheet {
+  transform: translate3d(0, 100%, 0);
+  opacity: 0.92;
+  will-change: transform, opacity;
+  transition: transform 340ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease;
+}
+body.is-android #cloudBackdrop.open .cloud-list-sheet {
+  transform: translate3d(0, 0, 0);
+  opacity: 1;
+}
+
 /* ---------- 紧急公告中心弹窗（安卓端保持居中，类似更新弹窗） ---------- */
 body.is-android #cloudUrgentBackdrop {
   display: flex !important;
@@ -1340,6 +1355,7 @@ body.is-android #cloudUrgentBackdrop {
   padding: 18px !important;
   background: rgba(17, 17, 16, 0.56) !important;
   z-index: 80 !important;
+  transition: opacity 240ms ease;
 }
 body.is-android #cloudUrgentBackdrop .cloud-urgent-sheet {
   width: min(420px, calc(100vw - 32px)) !important;
@@ -1354,6 +1370,14 @@ body.is-android #cloudUrgentBackdrop .cloud-urgent-sheet {
   box-shadow:
     0 24px 60px -12px rgba(20, 18, 14, 0.34),
     0 4px 16px -4px rgba(20, 18, 14, 0.12) !important;
+  transform: translate3d(0, 22px, 0) scale(0.88);
+  opacity: 0;
+  will-change: transform, opacity;
+  transition: transform 380ms cubic-bezier(0.34, 1.32, 0.64, 1), opacity 240ms ease;
+}
+body.is-android #cloudUrgentBackdrop.open .cloud-urgent-sheet {
+  transform: translate3d(0, 0, 0) scale(1);
+  opacity: 1;
 }
 body.is-android #cloudUrgentBackdrop.is-critical .cloud-urgent-sheet {
   background:
@@ -1467,7 +1491,9 @@ body.is-android .side-panels > .ykt-panel {
   body.is-android .android-nav-btn.is-active .android-nav-pill,
   body.is-android .android-nav-btn.is-active .android-nav-pill svg,
   body.is-android .android-live-body:not([hidden]),
-  body.is-android .android-notice-dot.is-urgent {
+  body.is-android .android-notice-dot.is-urgent,
+  #cloudUrgentBackdrop.open .cloud-urgent-orb,
+  #cloudUrgentBackdrop.open .cloud-urgent-body {
     animation: none !important;
   }
 }

@@ -922,6 +922,31 @@ class AwaitingScanStateTest(unittest.TestCase):
         self.assertNotIn('P_TLOW', eng._q_pending, '不应再挂进延迟提交队列')
         self.assertTrue(eng._q_track['P_TLOW']['notified'], '应立即发出人工确认通知')
 
+    def test_restart_does_not_resurrect_stale_need_action_red_dot(self):
+        """重启应用加载 cx-events.jsonl 历史记录时，绝不能复活旧 need_action 导致守护页卡红点。"""
+        import autosign
+        import time as _time
+        now = _time.time()
+        ev_file = _cfg / 'cx-events.jsonl'
+        lines = [
+            json.dumps({'ts': now - 3600, 'time': '12-13 10:00:00', 'platform': 'ykt',
+                        'status': 'need_action', 'name': '高数', 'detail': '需扫码', 'refId': 'L_OLD1'}),
+            json.dumps({'ts': now - 3500, 'time': '12-13 10:01:40', 'platform': 'ykt',
+                        'status': 'signed', 'name': '高数', 'detail': '已签', 'refId': 'L_OLD1'}),
+            json.dumps({'ts': now - 7200, 'time': '12-13 09:00:00', 'platform': 'cx',
+                        'status': 'need_action', 'name': '线代', 'detail': '需验证码', 'refId': 'A_OLD2'}),
+        ]
+        ev_file.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        try:
+            eng = autosign.AutoSignEngine(
+                get_settings=lambda: {'cx': {'autoSign': True}, 'ykt': {'autoSign': True}},
+                get_cx=lambda: None, get_ykt=lambda: None,
+            )
+            st = eng.status_payload()['stats']
+            self.assertEqual(st['needAction'], 0, '重启后历史 need_action 绝不能导致守护页卡红点')
+        finally:
+            ev_file.unlink(missing_ok=True)
+
 if __name__ == '__main__':
     try:
         sys.stdout.reconfigure(encoding='utf-8')

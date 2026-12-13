@@ -790,6 +790,9 @@
     if (window.HFUTCx && typeof window.HFUTCx.scan === 'function') {
       try { window.HFUTCx.scan(false); } catch (_) {}
     }
+    if (window.HFUTCloud && typeof window.HFUTCloud.reload === 'function') {
+      try { window.HFUTCloud.reload(); } catch (_) {}
+    }
     fetch('/api/autosign/trigger', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
