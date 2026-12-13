@@ -83,7 +83,8 @@ SYSTEM_PROMPT = (
     '请严格按如下格式回复：\n'
     '推荐答案：<如 A、AB、正确，或简短填空/要点>\n'
     '解析：<简洁明了的推理过程，不超过 120 字>\n'
-    '预计耗时：<普通中等水平学生独立完成本题大约需要几分钟，只写整数>'
+    '预计耗时：<普通中等水平学生独立完成本题大约需要几分钟，只写整数>\n'
+    '置信度：<高/中/低，仅写一个字；若题干残缺、公式图片模糊或依赖老师口述请写低>'
 )
 
 # 按题型补充约束：让同一套 SYSTEM_PROMPT 在不同题型下给出可用的答案形态。
@@ -559,6 +560,18 @@ def _norm_letters(raw: str) -> str:
     return re.sub(r'[\s,，、]+', ',', m.group(0).upper())
 
 
+def extract_confidence(text: str) -> str:
+    """从 AI 回复中解析置信度：返回 'high' / 'medium' / 'low' / ''。"""
+    s = (text or '').strip()
+    if not s:
+        return ''
+    m = re.search(r'置信度\s*[:：]\s*(高|中|低|high|medium|low)', s, re.I)
+    if not m:
+        return ''
+    raw = m.group(1).strip().lower()
+    return {'高': 'high', '中': 'medium', '低': 'low'}.get(raw, raw)
+
+
 def extract_answer_and_reason(text: str) -> tuple[str, str, float]:
     """从模型回复中提取「推荐答案」与「解析」。
 
@@ -603,14 +616,15 @@ def extract_answer_and_reason(text: str) -> tuple[str, str, float]:
     m_exp = re.search(r'(?:解析|理由|分析)\s*[:：]\s*([\s\S]+)', s)
     if m_exp:
         reason = m_exp.group(1).strip()
-        # 解析正文里可能粘着「预计耗时：N」，剔掉
-        reason = re.sub(r'\n?\s*预计耗时\s*[:：]\s*\d+(?:\.\d+)?\s*分钟?[^\n]*', '', reason).strip()
+        # 解析正文里可能粘着「预计耗时：N」和「置信度：高」，剔掉
+        reason = re.sub(r'\n?\s*预计耗时\s*[:：]\s*\d+(?:\.\d+)?\s*分钟?[^\n]*', '', reason)
+        reason = re.sub(r'\n?\s*置信度\s*[:：]\s*[^\n]*', '', reason).strip()
     elif suggested:
         cleaned = re.sub(
             r'^.*?(?:推荐答案|参考答案|正确答案|答案|应选|正确选项)\s*[:：]?[^\n\r]*[\r\n]*',
             '', s, count=1).strip()
         if cleaned:
-            reason = cleaned
+            reason = re.sub(r'\n?\s*置信度\s*[:：]\s*[^\n]*', '', cleaned).strip()
     return suggested, reason, est_minutes
 
 
@@ -769,6 +783,7 @@ def explain_question(cfg: dict, *,
                 'protocol': proto,
                 'cached': True,
                 'estMinutes': float(cached.get('estMinutes') or 0),
+                'confidence': str(cached.get('confidence') or ''),
             }
 
     base = str((cfg or {}).get('baseUrl') or '').strip()
@@ -828,11 +843,13 @@ def explain_question(cfg: dict, *,
     if not raw_reply:
         return error_result('bad_request', 'AI 未返回有效解析内容', model=model, protocol=proto)
     suggested, reason, est_minutes = extract_answer_and_reason(raw_reply)
+    confidence = extract_confidence(raw_reply)
     if vision_fallback:
         reason = '（当前模型不支持识图，已按文字题干解析）\n' + (reason or '')
     if pid:
         aicache.put(pid, suggested=suggested, explanation=reason,
-                    model=model, h=h, est_minutes=est_minutes)
+                    model=model, h=h, est_minutes=est_minutes,
+                    confidence=confidence)
     return {
         'ok': True,
         'suggested': suggested,
@@ -842,6 +859,7 @@ def explain_question(cfg: dict, *,
         'protocol': proto,
         'visionFallback': vision_fallback,
         'estMinutes': est_minutes,
+        'confidence': confidence,
     }
 
 
@@ -879,6 +897,7 @@ def explain_question_stream(cfg: dict, *,
                 'protocol': proto,
                 'cached': True,
                 'estMinutes': float(cached.get('estMinutes') or 0),
+                'confidence': str(cached.get('confidence') or ''),
             }
 
     base = str((cfg or {}).get('baseUrl') or '').strip()
@@ -946,10 +965,11 @@ def explain_question_stream(cfg: dict, *,
             image_mime=image_mime, problem_id=problem_id,
             use_cache=use_cache, post_fn=post_fn)
     suggested, reason, est_minutes = extract_answer_and_reason(raw_reply)
+    confidence = extract_confidence(raw_reply)
     if problem_id:
         aicache.put(str(problem_id), suggested=suggested, explanation=reason,
                     model=model, h=aicache.body_hash(body, options),
-                    est_minutes=est_minutes)
+                    est_minutes=est_minutes, confidence=confidence)
     return {
         'ok': True,
         'suggested': suggested,
@@ -958,4 +978,5 @@ def explain_question_stream(cfg: dict, *,
         'model': model,
         'protocol': proto,
         'estMinutes': est_minutes,
+        'confidence': confidence,
     }

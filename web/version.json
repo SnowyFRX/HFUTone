@@ -1,6 +1,6 @@
 {
-  "version": "2.3.7",
-  "code": 55,
-  "notes": "雨课堂动态码签到改用 1.3.7 的 qr-code/verify 接口（客户端只转发二维码原文）；请求头对齐 1.3.7（xtua/buildnumber）、持久化设备 uuid、补 x-csrftoken；识别 51203「要求升级客户端」并快速失败。学习通侧：封禁熔断（到解除时间前零请求）、取消自动轮询改纯 IM 推送、失败只重扫那一门课、并发降到 3、登录后 60 秒不自动扫。",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v2.3.7"
+  "version": "3.1.1",
+  "code": 56,
+  "notes": "3.x 首个版本：安卓端 UI 按新参考稿一比一重做（炭黑 Hero、状态徽标五色、控件尺寸统一）；雨课堂动态码签到改为「官方 App 扫码后自动同步」（每 15s 轻探进班态，扫完立刻接管课件与 AI 随堂题）；学习通封禁熔断与纯 IM 推送；软件内说明与 README 按当前实际能力全面重写。",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v3.1.1"
 }

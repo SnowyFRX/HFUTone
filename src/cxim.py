@@ -54,6 +54,7 @@ APP_KEY = cxchat.APP_KEY          # 'cx-dev#cxstudy'
 SDK_VERSION = '3.6.3'
 OS_TYPE_OTHER = 16
 HEARTBEAT_INTERVAL = 25.0
+HEARTBEAT_ACK_TIMEOUT = 15.0
 RX_IDLE_TIMEOUT = 50.0
 SIGN_ATYPES = (2, 74, 54)
 WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
@@ -628,10 +629,12 @@ class BackendIMClient:
         get_cx_state: Callable[[], Any],
         on_activities: Callable[[list[dict], bool], None],
         should_connect: Callable[[], tuple[bool, str]] | None = None,
+        priority_courses_fn: Callable[[], list[str]] | None = None,
     ):
         self._get_cx = get_cx_state
         self._on_activities = on_activities
         self._should_connect = should_connect
+        self._priority_courses_fn = priority_courses_fn
 
         self.lock = threading.RLock()
         self._stop = threading.Event()
@@ -835,6 +838,9 @@ class BackendIMClient:
         first_unread_done = False
         last_hb = time.time()
         last_rx = time.time()
+        # 发完心跳包后开始计等待回执时间：15 秒无任何下行帧即判定假活，
+        # 主动断连走指数退避重连，比等 50 秒 RX_IDLE_TIMEOUT 快 3 倍以上。
+        hb_waiting_since = 0.0
         # 非阻塞按队列防抖与分页计数：避免旧串行 pending_queues 因单条回包未匹配而永久死锁
         last_sync_at: dict[tuple[str, str], float] = {}
         page_hops: dict[tuple[str, str], int] = {}
@@ -871,14 +877,22 @@ class BackendIMClient:
                 if provisioned and now - last_hb >= HEARTBEAT_INTERVAL:
                     self._send_pb(ws, encode_unread())
                     last_hb = now
+                    if not hb_waiting_since:
+                        hb_waiting_since = now
                     with self.lock:
                         self._last_heartbeat = now
+                # 发心跳后 15s 内无任何下行回执，立即判定连接假活并重连
+                if hb_waiting_since and (now - hb_waiting_since) >= HEARTBEAT_ACK_TIMEOUT:
+                    raise ConnectionError(
+                        f'心跳回执超时（{int(HEARTBEAT_ACK_TIMEOUT)}s 无响应，判定假活重连）'
+                    )
                 # 超过 RX_IDLE_TIMEOUT（50s）无任何下行帧则判定断流并快速重连
                 if now - last_rx > RX_IDLE_TIMEOUT:
                     raise ConnectionError(f'心跳超时（{int(RX_IDLE_TIMEOUT)}s 无下行）')
                 continue
 
             last_rx = now
+            hb_waiting_since = 0.0
             if frame == 'h':
                 with self.lock:
                     self._last_heartbeat = now
@@ -923,18 +937,15 @@ class BackendIMClient:
                     core.log(f'[后端IM] 环信长连接已就绪（{self._groups_count} 个群）')
                     # 鉴权成功后立刻拉未读 + 发统计重建 + 后台补一次漫游历史
                     self._send_pb(ws, encode_unread())
+                    hb_waiting_since = now
                     self._send_pb(ws, encode_rebuild())
                     now_roam = time.time()
                     if groups and (now_roam - self._last_roaming_at) >= 300:
                         self._last_roaming_at = now_roam
                         self._roaming_done_uid = uid
-                        # 按「最近收到过消息」排序，只拉最活跃的 10 个群：
-                        # 一般签到只会发在活跃群里，20 个里大半是死群，白花请求。
-                        ranked = sorted(
-                            groups,
-                            key=lambda g: -self._group_last_active.get(
-                                str(g.get('groupId') or ''), 0.0),
-                        )
+                        # 课表优先 + 活跃度排序：今天有课的班级群强制置顶进前 10，
+                        # 其余按最近收到消息时间排序（新学期零历史消息的课也不会漏补）。
+                        ranked = self._rank_groups(groups)
                         threading.Thread(
                             target=self._pull_roaming_bg,
                             args=(token, uid, ranked),
@@ -1004,10 +1015,52 @@ class BackendIMClient:
             if provisioned and now - last_hb >= HEARTBEAT_INTERVAL:
                 self._send_pb(ws, encode_unread())
                 last_hb = now
+                if not hb_waiting_since:
+                    hb_waiting_since = now
                 with self.lock:
                     self._last_heartbeat = now
 
         return provisioned
+
+    def _rank_groups(self, groups: list[dict]) -> list[dict]:
+        """漫游群排序：命中今日教务课表的班级群强制置顶，其余按最近活跃时间降序。"""
+        priority_names: list[str] = []
+        if self._priority_courses_fn is not None:
+            try:
+                raw_names = self._priority_courses_fn() or []
+                priority_names = [str(n or '').strip() for n in raw_names if str(n or '').strip()]
+            except Exception:                            # noqa: BLE001
+                priority_names = []
+
+        match_fn = None
+        if priority_names:
+            try:
+                import jwschedule
+                match_fn = jwschedule.course_names_match
+            except Exception:                            # noqa: BLE001
+                match_fn = lambda a, b: (a.lower() in b.lower()) or (b.lower() in a.lower())
+
+        def _is_today(g: dict) -> int:
+            if not priority_names or match_fn is None:
+                return 1
+            gname = str(g.get('groupName') or g.get('name') or '').strip()
+            if not gname:
+                return 1
+            for cname in priority_names:
+                try:
+                    if match_fn(cname, gname):
+                        return 0
+                except Exception:                        # noqa: BLE001
+                    continue
+            return 1
+
+        return sorted(
+            groups,
+            key=lambda g: (
+                _is_today(g),
+                -self._group_last_active.get(str(g.get('groupId') or ''), 0.0),
+            ),
+        )
 
     def _remember_msg_id(self, mid: str, limit: int = 500) -> bool:
         """FIFO 去重：已见过返回 False；新消息记入并按先进先出淘汰最老记录。"""

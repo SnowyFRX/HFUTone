@@ -1397,6 +1397,7 @@
       ['cxGestureBackdrop', ''],
       ['cxInputBackdrop', 'cxInputCancel'],
       ['cxLocBackdrop', 'cxLocCancel'],
+      ['yktLiveQrBackdrop', 'yktLiveQrClose'],
       ['yktQBackdrop', 'yktQClose'],
       ['yktPresBackdrop', 'yktPresClose'],
       ['diagBackdrop', 'diagClose'],

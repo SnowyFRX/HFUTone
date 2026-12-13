@@ -641,19 +641,12 @@ body.is-android .android-hero-main {
 body.is-android .android-hero-subbtn {
   height: 34px;
   padding: 0 12px;
+  border: 0;
   border-radius: 10px;
   font-size: 12px;
   font-weight: 600;
   background: rgba(250, 248, 244, 0.11);
   color: var(--m-carbon-ink);
-  min-height: 44px;
-  padding: 0 15px;
-  border-radius: 13px;
-  border: 0;
-  background: rgba(255, 255, 255, 0.22);
-  color: #fff;
-  font-weight: 650;
-  font-size: 13px;
   cursor: pointer;
 }
 body.is-android .android-hero-subbtn[hidden] { display: none !important; }
@@ -1038,9 +1031,17 @@ body.is-android .ykt-row-btns button.cx-sign-btn:not(:disabled) {
   color: var(--m-carbon-ink) !important;
   font-weight: 700 !important;
 }
-body.is-android .ykt-row-btns button.cx-sign-btn.is-need:not(:disabled) {
+body.is-android .ykt-row-btns button.cx-sign-btn.is-need:not(:disabled),
+body.is-android .ykt-row-btns button[data-act="probenow"]:not(:disabled) {
+  flex: 2 1 100% !important;
   background: var(--m-accent) !important;
   color: #fff !important;
+  font-weight: 700 !important;
+}
+body.is-android .ykt-row-btns button.is-qr-cta:not(:disabled) {
+  background: var(--m-accent-soft) !important;
+  color: var(--m-accent) !important;
+  font-weight: 650 !important;
 }
 body.is-android .ykt-row-btns button[data-act="check"]:disabled,
 body.is-android .ykt-row-btns button[data-act="mark"]:disabled {

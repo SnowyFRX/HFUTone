@@ -97,7 +97,8 @@ def get(problem_id: str, h: str = '') -> dict | None:
 
 
 def put(problem_id: str, *, suggested: str, explanation: str = '',
-        model: str = '', h: str = '', est_minutes: float = 0) -> dict:
+        model: str = '', h: str = '', est_minutes: float = 0,
+        confidence: str = '') -> dict:
     pid = str(problem_id or '')
     if not pid:
         return {}
@@ -110,6 +111,8 @@ def put(problem_id: str, *, suggested: str, explanation: str = '',
         # AI 对「普通中等水平学生完成本题预计耗时（分钟）」的估算；
         # 只在不限时题的「AI 推测提交」模式下用到，0 表示没估。
         'estMinutes': float(est_minutes or 0),
+        # AI 置信度：high / medium / low / ''；低置信度在自动提交时降级为人工确认
+        'confidence': str(confidence or '').strip().lower(),
     }
     with _lock:
         _load_locked()

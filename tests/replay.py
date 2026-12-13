@@ -189,7 +189,7 @@ def main() -> int:
     check('填空成数组', yktapi.normalize_result(3, '甲, 乙') == ['甲', '乙'])
     check('主观成对象',
           yktapi.normalize_result(5, '作答')['content'] == '作答')
-    check('毫秒保持毫秒', yktapi.norm_dt(1795000000000, 0) == 1795000000000)
+    check('毫秒保持毫秒', yktapi.norm_dt(1795000000000, 0) == 1795000000000)
     check('秒补成毫秒', yktapi.norm_dt(1795000000, 0) == 1795000000000)
     check('已作答识别', yktapi.is_already_answered(50028, ''))
 

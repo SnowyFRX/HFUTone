@@ -520,6 +520,263 @@ class AwaitingScanStateTest(unittest.TestCase):
         eng.wake_ykt_questions()
         self.assertTrue(eng._wake.is_set(), '必须 set 事件，否则要睡满 120 秒')
 
+    def test_delay_rule_does_not_block_awaiting_scan_probe(self):
+        """按课程延迟的动态码课堂进入 awaiting_scan 后，探测期不能再被延迟逻辑拦截或重复 rollcall。"""
+        import autosign
+        import threading
+        calls = {'rollcall': 0, 'probe': 0}
+
+        class _FakeYkt:
+            def rollcall(self, lid, cid):
+                calls['rollcall'] += 1
+                return 0, '', False
+
+            def probe_joined(self, lid, cid=''):
+                calls['probe'] += 1
+                return {'ok': False, 'status': 'need_scan', 'cred': None, 'code': 50070, 'msg': 'DYNAMIC_QR'}
+
+        class _FakeState:
+            logged_in = True
+            busy = False
+            lock = threading.Lock()
+            lessons = [{'lessonId': 'L_D1', 'courseId': 'C_D1', 'classroomId': 'CR1',
+                        'name': '高数', 'checkedAt': '', 'signinStatus': 0}]
+            ykt = _FakeYkt()
+
+            def refresh(self, force=False):
+                pass
+
+        eng = autosign.AutoSignEngine(
+            get_settings=lambda: {
+                'cx': {'autoSign': False},
+                'ykt': {'autoSign': True, 'signMode': 'app'},
+                'autoSign': {'pollIntervalSec': 180,
+                             'courseRules': {'C_D1': {'mode': 'delay', 'delaySec': 180, 'courseName': '高数'}}},
+            },
+            get_cx=lambda: None, get_ykt=lambda: _FakeState(),
+        )
+        now = eng._clock()
+        with eng.lock:
+            eng._ykt_track['L_D1'] = {'done': False, 'attempts': 0, 'awaiting_scan': True,
+                                      'next_try': now - 1.0, 'probe_since': now - 10.0,
+                                      'notified_need': True, 'updated_at': now}
+        eng.poll_ykt_once()
+        self.assertEqual(calls['rollcall'], 0, 'awaiting_scan 期间不应重复走 delay rollcall')
+        self.assertEqual(calls['probe'], 1, 'awaiting_scan 应直接执行 probe_joined')
+
+    def test_on_lesson_signed_wakes_questions_from_awaiting_scan(self):
+        """on-lesson 率先同步到已签时，必须立刻唤醒课件与随堂题。"""
+        import autosign
+        import threading
+
+        class _FakeState:
+            logged_in = True
+            busy = False
+            lock = threading.Lock()
+            lessons = [{'lessonId': 'L_W1', 'courseId': 'C_W1', 'classroomId': 'CR1',
+                        'name': '线代', 'checkedAt': '10:00', 'signinStatus': 1}]
+            ykt = None
+
+            def refresh(self, force=False):
+                pass
+
+        eng = autosign.AutoSignEngine(
+            get_settings=lambda: {'cx': {'autoSign': False}, 'ykt': {'autoSign': True}},
+            get_cx=lambda: None, get_ykt=lambda: _FakeState(),
+        )
+        now = eng._clock()
+        with eng.lock:
+            eng._ykt_track['L_W1'] = {'done': False, 'attempts': 0, 'awaiting_scan': True,
+                                      'next_try': now + 10.0, 'probe_since': now - 5.0,
+                                      'notified_need': True, 'updated_at': now}
+        eng._next_q_poll = now + 120.0
+        eng._wake.clear()
+        eng.poll_ykt_once()
+        self.assertEqual(eng._next_q_poll, 0.0, '已签同步后必须清零 _next_q_poll')
+        self.assertTrue(eng._wake.is_set(), '已签同步后必须唤醒轮询线程')
+
+    def test_verify_qr_keeps_app_headers_under_web_identity(self):
+        """Web 身份（APP_IDENTITY=False）下调 /api/v3/app/qr-code/verify 仍需带 App 头。"""
+        seen = []
+        orig_req = yktcore.request
+        orig_id = yktcore.APP_IDENTITY
+        try:
+            yktcore.APP_IDENTITY = False
+
+            def _fake_req(method, url, **kw):
+                seen.append((url, kw.get('extra_headers')))
+                return yktcore.Resp(200, '{"code":0,"msg":"ok"}', '')
+
+            yktcore.request = _fake_req
+            y = yktapi.Ykt()
+            y.verify_qr('https://www.yuketang.cn/v2/qr/abc', lesson_id='1')
+            verify_calls = [hdr for u, hdr in seen if '/qr-code/verify' in u]
+            self.assertEqual(len(verify_calls), 1)
+            self.assertIsInstance(verify_calls[0], dict)
+            self.assertEqual(verify_calls[0].get('x-client'), 'app')
+            self.assertIn('1.3.7', verify_calls[0].get('xtua', ''))
+        finally:
+            yktcore.request = orig_req
+            yktcore.APP_IDENTITY = orig_id
+
+    def test_probe_three_tier_backoff_and_reset(self):
+        """探测三档退避：3 分钟内 15s，3~15 分钟 45s，15 分钟后 120s；reset 恢复 15s。"""
+        eng = self._engine()
+        self.assertEqual(eng._probe_interval_for(10), 15.0)
+        self.assertEqual(eng._probe_interval_for(200), 45.0)
+        self.assertEqual(eng._probe_interval_for(1000), 120.0)
+        now = eng._clock()
+        with eng.lock:
+            eng._ykt_track['L_B3'] = {'done': False, 'awaiting_scan': True,
+                                      'probe_since': now - 1000.0, 'next_try': now + 120.0}
+        self.assertEqual(eng._probe_payload()['interval'], 120)
+        eng.reset_ykt_probe('L_B3')
+        self.assertEqual(eng._probe_payload()['interval'], 15)
+
+    def test_ai_auto_answer_sends_slide_image_and_context(self):
+        """AI 预解析与自动作答必须带上 PPT 原图字节与相邻页课件上下文（纯图题也要解析）。"""
+        import aihelper
+        import autosign
+        captured = {}
+        orig_fetch = yktcore.fetch_bytes
+        orig_exp = aihelper.explain_question
+        try:
+            def _fake_fetch(url, **kw):
+                if 'slide-2.png' in url:
+                    return b'\x89PNG\r\n\x1a\nfake-slide-png-bytes'
+                return None
+
+            def _fake_exp(cfg, **kw):
+                captured.update(kw)
+                return {'ok': True, 'suggested': 'A', 'explanation': '看图得 A',
+                        'estMinutes': 2, 'confidence': 'high'}
+
+            yktcore.fetch_bytes = _fake_fetch
+            aihelper.explain_question = _fake_exp
+
+            eng = autosign.AutoSignEngine(
+                get_settings=lambda: {'ykt': {'aiAutoAnswer': True}, 'ai': {'model': 'gemini-2.5-flash'}},
+                get_cx=lambda: None, get_ykt=lambda: None,
+            )
+            eng._index_presentation_media([{
+                'slides': [
+                    {'index': 1, 'title': '基尔霍夫定律', 'text': '节点电流之和为零'},
+                    {'index': 2, 'url': 'https://cdn.example.com/slide-2.png',
+                     'problem': {'problemId': 'P_IMG', 'problemType': 1, 'body': '', 'options': []}},
+                ]
+            }])
+            ok = eng._prepare_one('P_IMG', {'problemId': 'P_IMG', 'problemType': 1, 'body': '', 'options': []})
+            self.assertTrue(ok)
+            self.assertEqual(captured.get('image_mime'), 'image/png')
+            self.assertTrue((captured.get('image_bytes') or b'').startswith(b'\x89PNG'))
+            self.assertIn('基尔霍夫定律', captured.get('context_text') or '')
+        finally:
+            yktcore.fetch_bytes = orig_fetch
+            aihelper.explain_question = orig_exp
+
+    def test_ai_low_confidence_downgrades_to_manual_notice(self):
+        """AI 返回低置信度时，自动作答必须暂停提交并降级为人工确认提醒。"""
+        import aihelper
+        import autosign
+        submitted = []
+        orig_exp = aihelper.explain_question
+        try:
+            aihelper.explain_question = lambda cfg, **kw: {
+                'ok': True, 'suggested': 'C', 'explanation': '图太模糊不确定',
+                'estMinutes': 3, 'confidence': 'low',
+            }
+
+            class _FakeYkt:
+                def creds_for(self, lid):
+                    return type('C', (), {'bearer': 'b'})()
+
+                def submit_auto(self, *a, **k):
+                    submitted.append(a)
+                    return {'ok': True}
+
+            class _FakeState:
+                ykt = _FakeYkt()
+
+            eng = autosign.AutoSignEngine(
+                get_settings=lambda: {'ykt': {'aiAutoAnswer': True}, 'ai': {'model': 'gemini-2.5-flash'}},
+                get_cx=lambda: None, get_ykt=lambda: _FakeState(),
+            )
+            tr = {'answered': False, 'notified': False, 'attempts': 0, 'next_try': 0.0}
+            ok = eng._submit_answer(
+                _FakeState(), {'problemId': 'P_LOW', 'problemType': 1, 'body': '如图求值',
+                               'options': [{'key': 'C', 'value': '5'}]},
+                {'lessonId': 'L1'}, {'model': 'gemini-2.5-flash'}, 'AI', 'P_LOW', '电路', 1, tr,
+            )
+            self.assertFalse(ok)
+            self.assertEqual(submitted, [], '低置信度绝不能盲交')
+            self.assertTrue(tr['notified'])
+        finally:
+            aihelper.explain_question = orig_exp
+
+    def test_im_roaming_pins_today_schedule_courses_first(self):
+        """学习通 IM 漫游排序：命中今日教务课表的班级群必须置顶，哪怕零历史消息。"""
+        import cxim
+        cli = cxim.BackendIMClient(
+            get_cx_state=lambda: None,
+            on_activities=lambda *a: None,
+            priority_courses_fn=lambda: ['概率论与数理统计'],
+        )
+        cli._group_last_active['G_OLD'] = 9999999.0
+        groups = [
+            {'groupId': 'G_OLD', 'groupName': '闲聊老群'},
+            {'groupId': 'G_NEW', 'groupName': '概率论与数理统计（2026秋）'},
+            {'groupId': 'G_DEAD', 'groupName': '上学期死群'},
+        ]
+        ranked = cli._rank_groups(groups)
+        self.assertEqual(ranked[0]['groupId'], 'G_NEW', '今日课表课程必须排第一')
+        self.assertEqual(ranked[1]['groupId'], 'G_OLD', '其余按最近活跃时间降序')
+
+    def test_prepare_respects_presentation_type_key(self):
+        """presentation/fetch 的题型键是 'type'（非 'problemType'）：多选要完整保留，主观题要跳过。"""
+        import aihelper
+        import autosign
+        calls = []
+        orig_exp = aihelper.explain_question
+        try:
+            def _fake_exp(cfg, **kw):
+                calls.append(kw.get('type_name'))
+                return {'ok': True, 'suggested': 'A,C', 'explanation': '多选',
+                        'estMinutes': 2, 'confidence': 'high'}
+
+            aihelper.explain_question = _fake_exp
+            eng = autosign.AutoSignEngine(
+                get_settings=lambda: {'ykt': {'aiAutoAnswer': True}, 'ai': {'model': 'gemini-2.5-flash'}},
+                get_cx=lambda: None, get_ykt=lambda: None,
+            )
+            # type=5 主观题：必须跳过，不调 AI
+            self.assertTrue(eng._prepare_one('P_SUBJ', {'problemId': 'P_SUBJ', 'type': 5, 'body': '简述'}))
+            self.assertEqual(calls, [])
+            # type=2 多选题：必须按多选保留 A,C（不能被当单选截成 A）
+            self.assertTrue(eng._prepare_one('P_MULTI', {'problemId': 'P_MULTI', 'type': 2, 'body': '多选'}))
+            self.assertEqual(eng._q_answers['P_MULTI']['answer'], 'A,C')
+            self.assertEqual(calls, ['多选'])
+        finally:
+            aihelper.explain_question = orig_exp
+
+    def test_timed_question_cached_low_confidence_notifies_immediately(self):
+        """限时题若预生成已判低置信度，必须立刻通知人工确认，不能白等到 85% 提交点。"""
+        import autosign
+        now = 10000.0
+        eng = autosign.AutoSignEngine(
+            get_settings=lambda: {'ykt': {'aiAutoAnswer': True}},
+            get_cx=lambda: None, get_ykt=lambda: None, clock=lambda: now,
+        )
+        q = {'problemId': 'P_TLOW', 'problemType': 1, 'typeName': '单选',
+             'body': '如图', 'options': [{'key': 'A', 'value': '1'}],
+             'dt': int(now) - 5, 'limitSec': 300, 'extendSec': 0,
+             'unlimited': False, 'closed': False, 'answered': False}
+        eng._q_answers['P_TLOW'] = {'answer': 'A', 'hash': eng._body_hash(q),
+                                    'at': now, 'est': 2, 'confidence': 'low'}
+        ok = eng._handle_ykt_question(None, q, {'lessonId': 'L1', 'name': '模电'}, {}, 'AI')
+        self.assertFalse(ok)
+        self.assertNotIn('P_TLOW', eng._q_pending, '不应再挂进延迟提交队列')
+        self.assertTrue(eng._q_track['P_TLOW']['notified'], '应立即发出人工确认通知')
+
 if __name__ == '__main__':
     try:
         sys.stdout.reconfigure(encoding='utf-8')

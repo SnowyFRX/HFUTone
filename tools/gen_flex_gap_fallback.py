@@ -150,7 +150,7 @@ def main() -> int:
             return 1
         print('flex-gap-fallback.css 是最新的')
         return 0
-    OUT.write_text(content, 'utf-8')
+    OUT.write_text(content, 'utf-8', newline='\n')
     print(f'已写 {OUT} ({OUT.stat().st_size:,} B)')
     return 0
 

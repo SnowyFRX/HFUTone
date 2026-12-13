@@ -357,6 +357,8 @@
       // 原来这里加 is-calm / is-exam 会让卡片变成暖棕/蓝渐变，
       // 和参考稿的纯炭黑对不上，所以去掉；倒计时逻辑仍按 tone 判断。
       card.classList.remove('is-calm', 'is-exam');
+      // 保留语义色调属性供 motion.js 同步底部呼吸弥散背光，不改变炭黑卡面本身
+      card.setAttribute('data-tone', tone || 'calm');
       if (chip) {
         chip.classList.toggle('muted', tone === 'calm');
         chip.classList.toggle('ok', tone === 'ok');

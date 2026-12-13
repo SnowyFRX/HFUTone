@@ -210,8 +210,10 @@ body.is-side-drag .side > .side-shell { transition: none; }
 }
 
 .side-panels {
-  /* 原来 0 0 auto + visible：内容多就直接顶出去。改成允许收缩 + 裁切，
-     让里面的 .ykt-panel 自己拿到确定高度，列表才有空间滚动。 */
+  /* 原来 0 0 auto + visible：内容多就直接顶出去。改成 flex 列容器 + 允许收缩 + 裁切，
+     让里面的 .ykt-panel 自己拿到确定高度，.ykt-list 才能真正内部滚动。 */
+  display: flex;
+  flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
@@ -1337,6 +1339,145 @@ body.is-side-drag .side > .side-shell { transition: none; }
   color: var(--ink-soft);
   font-size: 12.5px;
   line-height: 1.5;
+}
+/* AI 置信度标签 */
+.q-ai-conf {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  margin-left: 6px;
+}
+.q-ai-conf.is-high {
+  background: rgba(37, 122, 82, 0.12);
+  color: #257a52;
+}
+.q-ai-conf.is-mid {
+  background: rgba(180, 122, 92, 0.14);
+  color: #8c5233;
+}
+.q-ai-conf.is-low {
+  background: rgba(202, 112, 34, 0.16);
+  color: #b45309;
+  border: 1px solid rgba(202, 112, 34, 0.35);
+}
+/* 随堂题头部导出题解按钮（与 32px 工具按钮等高对齐） */
+.pres-head .ykt-q-export-btn {
+  width: auto !important;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(204, 120, 92, 0.30);
+  background: rgba(204, 120, 92, 0.08);
+  color: #a94e30;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background 160ms ease, border-color 160ms ease;
+}
+.pres-head .ykt-q-export-btn:hover {
+  background: rgba(204, 120, 92, 0.15);
+  border-color: rgba(204, 120, 92, 0.45);
+}
+/* 课程行「放大扫码」暖陶土强调按钮 */
+.ykt-row-btns button.is-qr-cta {
+  border-color: rgba(204, 120, 92, 0.40);
+  background: rgba(204, 120, 92, 0.09);
+  color: #a94e30;
+  font-weight: 600;
+}
+.ykt-row-btns button.is-qr-cta:hover {
+  background: rgba(204, 120, 92, 0.16);
+  border-color: rgba(204, 120, 92, 0.52);
+}
+/* 动态码纯净放大弹窗 */
+.ykt-liveqr-sheet {
+  max-width: 420px;
+  padding: 20px 22px 18px;
+  border-radius: 22px;
+  box-shadow: 0 20px 54px rgba(25, 24, 22, 0.16);
+}
+.ykt-liveqr-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.ykt-liveqr-titlewrap {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.ykt-liveqr-titlewrap h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ykt-liveqr-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.ykt-liveqr-badge.is-live {
+  color: #257a52;
+  font-weight: 600;
+}
+.ykt-liveqr-badge.is-live::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #257a52;
+  box-shadow: 0 0 0 3px rgba(37, 122, 82, 0.18);
+  flex: none;
+}
+.ykt-liveqr-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 260px;
+  padding: 14px;
+  border-radius: 18px;
+  border: 1px solid var(--hairline);
+  background: #ffffff;
+  box-shadow: inset 0 1px 4px rgba(25, 24, 22, 0.04);
+  overflow: hidden;
+}
+.ykt-liveqr-stage img {
+  display: block;
+  max-width: 100%;
+  max-height: 320px;
+  width: auto;
+  height: auto;
+  border-radius: 10px;
+  image-rendering: pixelated;
+}
+.ykt-liveqr-stage img.is-fullframe {
+  image-rendering: auto;
+}
+.ykt-liveqr-empty {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+  text-align: center;
+  line-height: 1.6;
+}
+.ykt-liveqr-note {
+  margin: 10px 0 0;
+}
+.ykt-liveqr-actions {
+  margin-top: 14px;
 }
 /* ------------------------------------------------------------ 直播画面卡片
    PPT 流为什么不用 <video src="...m3u8">：QtWebEngine 5.15 是 Chromium 83，

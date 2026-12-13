@@ -537,6 +537,17 @@ class ThinkingEffortTest(unittest.TestCase):
         self.assertFalse(aihelper.model_supports_thinking('deepseek-chat'))
         self.assertFalse(aihelper.model_supports_thinking('gpt-4o-mini'))
 
+    def test_extract_confidence_and_strip_from_reason(self):
+        raw = '推荐答案：B\n解析：根据基尔霍夫电流定律可得。\n预计耗时：3\n置信度：低'
+        ans, reason, est = aihelper.extract_answer_and_reason(raw)
+        conf = aihelper.extract_confidence(raw)
+        self.assertEqual(ans, 'B')
+        self.assertEqual(est, 3.0)
+        self.assertEqual(conf, 'low')
+        self.assertNotIn('置信度', reason)
+        self.assertEqual(aihelper.extract_confidence('置信度：高'), 'high')
+        self.assertEqual(aihelper.extract_confidence('置信度: 中'), 'medium')
+
 
 if __name__ == '__main__':
     unittest.main()

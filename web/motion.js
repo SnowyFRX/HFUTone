@@ -311,7 +311,9 @@
       '.live-zoom-icon-btn',
       '.rule-course-pick',
       '.rule-pick-row',
-      '.rule-picker-close'
+      '.rule-picker-close',
+      '.ykt-liveqr-btn',
+      '.ykt-q-export-btn'
     ].join(', ');
     document.addEventListener('pointerdown', function (e) {
       if (reducedMotion()) { return; }
@@ -572,14 +574,15 @@
       wrap.appendChild(cardEl);
 
       var syncGlowTone = function () {
+        var tone = cardEl.getAttribute ? (cardEl.getAttribute('data-tone') || '') : '';
         wrap.hidden = !!cardEl.hidden;
-        wrap.classList.toggle('is-glow-exam', cardEl.classList.contains('is-exam'));
-        wrap.classList.toggle('is-glow-calm', cardEl.classList.contains('is-calm'));
+        wrap.classList.toggle('is-glow-exam', cardEl.classList.contains('is-exam') || tone === 'exam');
+        wrap.classList.toggle('is-glow-calm', cardEl.classList.contains('is-calm') || tone === 'calm');
       };
       syncGlowTone();
       if (typeof MutationObserver !== 'undefined') {
         new MutationObserver(syncGlowTone).observe(cardEl, {
-          attributes: true, attributeFilter: ['class', 'hidden']
+          attributes: true, attributeFilter: ['class', 'hidden', 'data-tone']
         });
       }
     }

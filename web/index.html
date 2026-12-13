@@ -53,12 +53,12 @@
   window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
 })();
 </script>
-<link rel="stylesheet" href="app.css?v=2026.12.12.1353">
-<link rel="stylesheet" href="ykt.css?v=2026.12.12.1353">
-<link rel="stylesheet" href="jw.css?v=2026.12.12.1353">
-<link rel="stylesheet" href="motion.css?v=2026.12.12.1353">
-<link rel="stylesheet" href="mobile.css?v=2026.12.12.1353">
-<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.12.1353" id="flexGapFallback" disabled>
+<link rel="stylesheet" href="app.css?v=2026.12.13.1350">
+<link rel="stylesheet" href="ykt.css?v=2026.12.13.1350">
+<link rel="stylesheet" href="jw.css?v=2026.12.13.1350">
+<link rel="stylesheet" href="motion.css?v=2026.12.13.1350">
+<link rel="stylesheet" href="mobile.css?v=2026.12.13.1350">
+<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.13.1350" id="flexGapFallback" disabled>
 <script>
 /* flex 布局的 gap 从 Chromium 84 才支持；桌面端 QtWebEngine 5.15.2 内核是
    Chromium 83.0.4103.122（从 Qt5WebEngineCore.dll 实测），170 处 flex+gap
@@ -655,10 +655,35 @@
     <header class="pres-head">
       <h2 id="yktQTitle">随堂题</h2>
       <span class="pres-count" id="yktQCount"></span>
+      <button type="button" class="ykt-q-export-btn" id="yktQExport" title="导出本节随堂题与 AI 题解（Markdown）">导出题解</button>
       <button type="button" id="yktQReload" aria-label="重新拉取">↻</button>
       <button type="button" id="yktQClose" aria-label="关闭">×</button>
     </header>
     <div class="pres-stage q-list" id="yktQStage"></div>
+  </div>
+</div>
+
+<!-- 雨课堂 · 动态码纯净放大弹窗（路线 ②：手机官方 App 对屏直扫 + 一键立即接管） -->
+<div class="backdrop" id="yktLiveQrBackdrop" role="dialog" aria-modal="true" aria-labelledby="yktLiveQrTitle">
+  <div class="sheet ykt-liveqr-sheet">
+    <div class="ykt-liveqr-head">
+      <div class="ykt-liveqr-titlewrap">
+        <h2 id="yktLiveQrTitle">动态码放大扫码</h2>
+        <span class="ykt-liveqr-badge" id="yktLiveQrBadge">随 PPT 画面实时更新</span>
+      </div>
+      <button type="button" class="rule-picker-close" id="yktLiveQrClose" aria-label="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+      </button>
+    </div>
+    <div class="ykt-liveqr-stage" id="yktLiveQrStage">
+      <img id="yktLiveQrImg" alt="雨课堂动态码" hidden>
+      <p class="ykt-liveqr-empty" id="yktLiveQrEmpty">正在从教室 PPT 直播提取二维码…</p>
+    </div>
+    <p class="q-note is-hint ykt-liveqr-note" id="yktLiveQrNote" role="status">打开手机「雨课堂」官方 App 扫一扫，扫完点下方按钮立即接管课件与 AI 随堂题。</p>
+    <div class="sheet-actions ykt-liveqr-actions">
+      <button type="button" class="ykt-liveqr-btn" id="yktLiveQrRefreshBtn">刷新画面</button>
+      <button type="button" class="primary ykt-liveqr-btn" id="yktLiveQrProbeBtn">我已扫码，立即接管</button>
+    </div>
   </div>
 </div>
 
@@ -1324,9 +1349,16 @@
     <div class="set-group">
       <p class="set-title">四大核心板块</p>
       <ul class="about-list">
-        <li><b>课堂</b>：聚合长江雨课堂（App 身份免扫码签到、课件浏览与放映页跟随、随堂题作答）与学习通（五类签到、班级群 IM 秒签），下方收纳校园网教室 PPT 直播。</li>
+        <li><b>课堂</b>：聚合长江雨课堂与学习通，下方收纳校园网教室 PPT 直播。
+          <br>· <b>雨课堂</b>：动态码课堂不再自行签到（服务端对非官方客户端返回 <code>50070</code> / <code>51203</code>，实测为纯客户端身份校验）。
+          <br>　 做法：课程行点「<b>看码</b>」→ 从正在播的 PPT 画面截一帧并<b>自动定位、裁剪、放大二维码</b>，手机官方 App 对屏扫；
+          <br>　 扫完点「<b>立即探测</b>」秒级同步，不点也会 <b>15 秒内自动同步</b>，随即接管课件预加载与 AI 随堂题。
+          <br>　 也可点课程行「标记已签」直接接管。
+          <br>· <b>学习通</b>：五类签到（普通/位置/手势/签到码/二维码），班级群环信 IM 实时秒签。</li>
         <li><b>教务</b>：一站同步周课表、分校区真实作息时间表、考试倒计时、成绩、培养方案、教务通知与学籍档案；支持 CAS <code>TGC</code> 免验证码无感续签与 <code>UniApp</code> 移动端兜底，断网也可离线查阅缓存。</li>
-        <li><b>守护</b>：后台常驻自动签到与随堂题提醒状态总览，近 30 天签到事件持久化落盘，支持活动级精准去重战报与复古车票 PNG 导出。</li>
+        <li><b>守护</b>：后台常驻自动签到与随堂题提醒状态总览，近 30 天签到事件持久化落盘，支持活动级精准去重战报与复古车票 PNG 导出。
+          <br>· 学习通已取消全量轮询（改纯 IM 推送），并对服务端封禁做<b>熔断</b>：识别到「限制访问」后到解除时间前不发任何请求。
+          <br>· 雨课堂动态码的「等待扫码」「已跳过 51203 截帧」状态会实时显示在课程行上。</li>
         <li><b>设置</b>：统一管理自动守护开关、位置记忆、AI 随堂题辅助（支持四协议与流式解析）、安卓后台保活权限、应用内更新与脱敏诊断日志。</li>
       </ul>
     </div>
@@ -1336,7 +1368,8 @@
       <ul class="about-list">
         <li><b>校园网门控与零流量折叠</b>：教室直播仅在校园网 WiFi 或 EasyConnect VPN 下可用；折叠态与校外网络均零拉流请求，收起即自动停流。</li>
         <li><b>全屏预览与 90° 旋转</b>：点击直播画面或「横屏全屏」平滑展开，支持 90° 旋转铺满、适应/铺满切换、双击 1.65× 缩放拖拽查看小字，以及全屏内一键截帧。</li>
-        <li><b>截帧识码机制</b>：遇到学习通二维码签到时可自动或手动从当前播放帧本地解码；若列表尚未刷新出该活动，会自动补刷一次列表并尝试直接提交。无签到活动时点击仅做单帧本地识图，不会发签到请求，也不会影响教师端 <code>enc</code> 轮换。</li>
+        <li><b>截帧识码机制（仅学习通）</b>：遇到学习通二维码签到时可自动或手动从当前播放帧本地解码；若列表尚未刷新出该活动，会自动补刷一次列表并尝试直接提交。无签到活动时点击仅做单帧本地识图，不会发签到请求，也不会影响教师端 <code>enc</code> 轮换。</li>
+        <li><b>雨课堂动态码不再截帧</b>：<code>qr-code/verify</code> 命中 <code>51203</code> 后会自动停掉截帧与转发（该通道已确认无法通过），课程行显示「已跳过 51203 截帧」。手机官方 App 扫码是唯一出路。</li>
       </ul>
     </div>
 
@@ -1344,6 +1377,7 @@
       <p class="set-title">自动守护、随堂题与人工边界</p>
       <ul class="about-list">
         <li><b>自动化默认关闭</b>：学习通/雨课堂自动签到、雨课堂 AI 自动作答均需在「设置 → 签到」里按需手动开启；AI 仅辅助限时客观题，主观题与填空题只发提醒不代答。</li>
+        <li><b>雨课堂动态码的人工边界</b>：服务端要求「官方客户端扫」这一环节无法自动完成，本应用只负责<b>扫完之后</b>的同步与接管。这不是配置问题，是上游校验。</li>
         <li><b>随堂题防丢失</b>：草稿实时本地保存、输入框聚焦时暂缓轮询重绘防打断、翻页后已出现的题目只增不删，并保留截止后的服务端缓冲期提交通道。</li>
         <li><b>安卓后台保活</b>：自动化跑在本机前台服务中，国产系统省电策略可能将其回收——请前往「设置 → 其他」关闭电池优化并允许后台活动与悬浮/通知权限。</li>
         <li><b>不绕过人工环节</b>：手势、签到码、需手动确认的人机验证或未截到码的动态二维码会记为「需人工」并第一时间提醒，绝不盲目重试。</li>
@@ -1353,7 +1387,7 @@
     <div class="set-group">
       <p class="set-title">位置签到与人脸核验</p>
       <ul class="about-list">
-        <li><b>位置策略</b>：学习通位置签到按「课程记忆 → 主地点 → 次地点」依次命中，内置腾讯 + 高德双路公共地图 key（也可替换为自己的 key）；坐标偏差触发的三角定位会在老师后台留下真实试探记录，自动模式下单课失败后冷却 30 分钟，手动点击不受限。</li>
+        <li><b>位置策略</b>：学习通位置签到按「课程记忆 → 主地点 → 次地点」依次命中，内置腾讯 + 高德双路公共地图 key（也可替换为自己的 key）；坐标偏差触发的三角定位会在老师后台留下真实试探记录，自动模式下单课失败后按退避冷却（60s → 180s → 600s），手动点击不受限。</li>
         <li><b>人脸核验</b>：支持现场拍摄、选图或复用本机底图（<code>.config/cx-face.jpg</code>）；无原生人脸检测的 WebView 会回退为画面分析，最终以服务端比对为准，不会签错人。</li>
       </ul>
     </div>
@@ -1500,18 +1534,18 @@
 
 <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 
-<script src="timer-hub.js?v=2026.12.12.1353"></script>
-<script src="select-enhance.js?v=2026.12.12.1353"></script>
-<script src="ascii-sharks.bundle.js?v=2026.12.12.1353"></script>
-<script src="app.js?v=2026.12.12.1353"></script>
-<script src="ykt.js?v=2026.12.12.1353"></script>
-<script src="cxgap.js?v=2026.12.12.1353"></script>
-<script src="gesture.js?v=2026.12.12.1353"></script>
-<script src="location.js?v=2026.12.12.1353"></script>
-<script src="cx.js?v=2026.12.12.1353"></script>
-<script src="im.js?v=2026.12.12.1353"></script>
-<script src="ppt.js?v=2026.12.12.1353"></script>
-<script src="ppt-guard.js?v=2026.12.12.1353"></script>
+<script src="timer-hub.js?v=2026.12.13.1350"></script>
+<script src="select-enhance.js?v=2026.12.13.1350"></script>
+<script src="ascii-sharks.bundle.js?v=2026.12.13.1350"></script>
+<script src="app.js?v=2026.12.13.1350"></script>
+<script src="ykt.js?v=2026.12.13.1350"></script>
+<script src="cxgap.js?v=2026.12.13.1350"></script>
+<script src="gesture.js?v=2026.12.13.1350"></script>
+<script src="location.js?v=2026.12.13.1350"></script>
+<script src="cx.js?v=2026.12.13.1350"></script>
+<script src="im.js?v=2026.12.13.1350"></script>
+<script src="ppt.js?v=2026.12.13.1350"></script>
+<script src="ppt-guard.js?v=2026.12.13.1350"></script>
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
@@ -1553,10 +1587,10 @@
   </div>
 </div>
 
-<script src="mobile.js?v=2026.12.12.1353"></script>
-<script src="update.js?v=2026.12.12.1353"></script>
-<script src="fun.js?v=2026.12.12.1353"></script>
-<script src="jw.js?v=2026.12.12.1353"></script>
-<script src="motion.js?v=2026.12.12.1353"></script>
+<script src="mobile.js?v=2026.12.13.1350"></script>
+<script src="update.js?v=2026.12.13.1350"></script>
+<script src="fun.js?v=2026.12.13.1350"></script>
+<script src="jw.js?v=2026.12.13.1350"></script>
+<script src="motion.js?v=2026.12.13.1350"></script>
 </body>
 </html>

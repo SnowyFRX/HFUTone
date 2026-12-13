@@ -80,7 +80,7 @@
 ## 测试
 
 ```
-check_all      28/28（新增 test_ykt_qr_verify 20 项）
+check_all      28/28（新增 test_ykt_qr_verify 40 项）
 test_web       8/8
 replay         全部通过
 ```

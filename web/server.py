@@ -508,7 +508,9 @@ def _ai_request_params(body) -> tuple[dict, dict, str]:
     q_ctx = str(body.get('context') or '').strip()
     img_data = str(body.get('imageData') or '').strip()
     img_url = str(body.get('imageUrl') or '').strip()
-    use_vis = bool(body.get('useVision'))
+    # 默认启用识图：带公式/电路/图表的 PPT 题只看文字极易误判；
+    # 若用户的模型不支持识图，aihelper.explain_question 会自动无缝降级纯文本重试。
+    use_vis = body.get('useVision') is not False
     force = bool(body.get('force'))
     img_bytes = None
     img_mime = 'image/jpeg'
@@ -534,9 +536,12 @@ def _ai_request_params(body) -> tuple[dict, dict, str]:
     elif img_url and (use_vis or not q_body):
         try:
             if img_url.startswith(('http://', 'https://')):
-                r_img = yktcore.request('GET', img_url, timeout=12)
-                if r_img.status == 200 and r_img.raw:
-                    img_bytes, img_mime, err = _prepare_ai_image(r_img.raw)
+                # 注意：yktcore.Resp 无 .raw 属性（__slots__ 仅含文本 body），
+                # 下载二进制 PPT 课件图必须走 fetch_bytes，且附带雨课堂 Referer 防七牛 CDN 403。
+                raw_img = yktcore.fetch_bytes(
+                    img_url, referer=yktcore.SERVER + '/', timeout=12)
+                if raw_img:
+                    img_bytes, img_mime, err = _prepare_ai_image(raw_img)
         except Exception:                            # noqa: BLE001
             img_bytes = None
     kwargs = dict(type_name=q_type, body=q_body, options=q_opts, context_text=q_ctx,
@@ -2000,10 +2005,32 @@ def _set_power_state(foreground=None, online=None) -> dict:
     return dict(_POWER_STATE)
 
 
+def _today_priority_courses() -> list[str]:
+    """返回今日教务课表（优先正在上/即将上的课）课程名列表，供 IM 漫游置顶排序。"""
+    try:
+        jw_data = JW.cached_payload(cached=True)
+        out: list[str] = []
+        seen: set[str] = set()
+        for nm in (jwschedule.schedule_context(jw_data).get('activeNames') or []):
+            s = str(nm or '').strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+        for row in (jwschedule.today_courses(jw_data) or []):
+            s = str((row or {}).get('name') or '').strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+        return out
+    except Exception:                                  # noqa: BLE001
+        return []
+
+
 CX_IM = cxim.BackendIMClient(
     get_cx_state=lambda: CX,
     on_activities=_on_backend_im_activities,
     should_connect=_cx_im_should_connect,
+    priority_courses_fn=_today_priority_courses,
 )
 
 JW = jwapi.JwClient(get_credentials=read_creds)
@@ -2931,6 +2958,53 @@ class Handler(BaseHTTPRequestHandler):
             self._json(qr_from_relay(tries=4))
             return
 
+        if path == '/api/ykt/live_qr':
+            # 路线 ② 辅助：从正在播的 PPT 画面里截取并放大二维码区域，
+            # 供用户用手机官方 App 对屏直扫（绝不向雨课堂提交 qr-code/verify）。
+            course_name = one('course')
+            force = one('force') in ('1', 'true', 'yes')
+            try:
+                since = int(one('since') or 0)
+            except ValueError:
+                since = 0
+            frame = b''
+            seq = 0
+            if PPT_RELAY.running:
+                cur_seq = int(PPT_RELAY.snapshot().get('seq') or 0)
+                if since > 0 and cur_seq == since and not force:
+                    self._json({'ok': True, 'unchanged': True, 'seq': cur_seq})
+                    return
+                seq, frame, _at = PPT_RELAY.wait_frame(0, timeout=1.0)
+                frame = frame or b''
+            if not frame and force and _is_campus_live_reachable():
+                rtmp_url, hls_url = _resolve_ppt_for_course(course_name)
+                src = rtmp_url or hls_url
+                if src and STREAM_HUB.has_ffmpeg():
+                    frame = STREAM_HUB.grab_frame(src, timeout=4.5) or b''
+            if not frame:
+                self._json({
+                    'ok': True, 'found': False, 'cropped': False,
+                    'relayStopped': not PPT_RELAY.running,
+                    'dataUrl': '', 'seq': seq,
+                    'at': time.strftime('%H:%M:%S'),
+                    'note': 'PPT 直播画面未开启，请先点击开始播放 PPT 画面',
+                })
+                return
+            got = yktqr.crop_qr_from_frame(frame, hosts=yktqr.YKT_HOSTS, label='雨课堂')
+            img_raw = got.get('image') or b''
+            mime = got.get('mime') or 'image/jpeg'
+            data_url = (f'data:{mime};base64,' + base64.b64encode(img_raw).decode('ascii')) if img_raw else ''
+            self._json({
+                'ok': True,
+                'found': bool(got.get('found')),
+                'cropped': bool(got.get('cropped')),
+                'dataUrl': data_url,
+                'seq': seq,
+                'at': time.strftime('%H:%M:%S'),
+                'note': str(got.get('note') or ''),
+            })
+            return
+
         if path == '/api/ykt/img':
             # 课件页/二维码图片是七牛上的外链，走本地代理避开前端跨域/防盗链
             url = one('u')
@@ -3233,6 +3307,12 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 except Exception:                    # noqa: BLE001
                     pass
+            elif res.get('status') == 'need_scan':
+                try:
+                    AUTOSIGN.mark_ykt_awaiting_scan(
+                        lid, verify_blocked=bool(res.get('needUpgrade')))
+                except Exception:                    # noqa: BLE001
+                    pass
             self._json(res)
             return
 
@@ -3294,6 +3374,12 @@ class Handler(BaseHTTPRequestHandler):
                             )
                         except Exception:            # noqa: BLE001
                             pass
+                    elif str(res.get('status') or '') == 'need_scan':
+                        try:
+                            AUTOSIGN.mark_ykt_awaiting_scan(
+                                lid, verify_blocked=bool(res.get('needUpgrade')))
+                        except Exception:            # noqa: BLE001
+                            pass
                     results.append(res)
             finally:
                 with YKT.lock:
@@ -3331,6 +3417,69 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:                     # noqa: BLE001
                 yktcore.log(f'[标记] 同步自动签到引擎失败：{exc}')
             self._json({'ok': True})
+            return
+
+        if path == '/api/ykt/probe_now':
+            # 路线 ② 极速接管：手机官方 App 扫完动态码后，一键立即探一次进班态，
+            # 不用干等 15s/45s/120s 下一拍；确认已签后立刻唤醒课件与 AI 随堂题。
+            lid = str(body.get('lessonId') or '').strip()
+            cid = str(body.get('classroomId') or '').strip()
+            cname = str(body.get('name') or '').strip()
+            if not lid:
+                self._json({'ok': False, 'error': '缺少 lessonId'})
+                return
+            if not YKT.logged_in:
+                self._json({'ok': False, 'error': '雨课堂未登录'})
+                return
+            if not cid or not cname:
+                with YKT.lock:
+                    for row in YKT.lessons:
+                        if str(row.get('lessonId') or '') == lid:
+                            cid = cid or str(row.get('classroomId') or '')
+                            cname = cname or str(row.get('name') or row.get('courseName') or '')
+                            break
+            pr = YKT.ykt.probe_joined(lid, cid)
+            pst = str(pr.get('status') or 'failed')
+            if pst == 'checked':
+                checked_at = ''
+                try:
+                    checked_at = YKT.ykt.store.load_checked().get(lid, '')
+                except Exception:                        # noqa: BLE001
+                    checked_at = time.strftime('%H:%M')
+                with YKT.lock:
+                    for row in YKT.lessons:
+                        if str(row.get('lessonId') or '') == lid:
+                            row['checkedAt'] = checked_at or time.strftime('%H:%M')
+                            row['signinStatus'] = 1
+                try:
+                    if 'AUTOSIGN' in globals() and AUTOSIGN is not None:
+                        AUTOSIGN.mark_resolved('ykt', lid, detail='官方 App 扫码签到已同步',
+                                               count_signed=False)
+                        AUTOSIGN.wake_ykt_questions()
+                except Exception:                        # noqa: BLE001
+                    pass
+                self._json({'ok': True, 'status': 'checked',
+                            'detail': '已确认签到，正在接管课件与 AI 随堂题'})
+                return
+            if pst == 'need_scan':
+                try:
+                    if 'AUTOSIGN' in globals() and AUTOSIGN is not None:
+                        AUTOSIGN.reset_ykt_probe(lid)
+                except Exception:                        # noqa: BLE001
+                    pass
+                self._json({'ok': True, 'status': 'need_scan',
+                            'detail': '服务端尚未同步扫码结果，已切回 15s 快速探测'})
+                return
+            if pst == 'joined':
+                self._json({'ok': True, 'status': 'joined',
+                            'detail': '已进班（老师暂未开启考勤活动）'})
+                return
+            if pst == 'ended':
+                self._json({'ok': True, 'status': 'ended',
+                            'detail': '该课堂已结束'})
+                return
+            self._json({'ok': False, 'status': pst,
+                        'detail': str(pr.get('msg') or '探测未成功，请稍后再试')})
             return
 
         if path == '/api/ykt/answer':
@@ -3715,7 +3864,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/ai/test':
             cfg_ai = dict((read_settings().get('ai') or {}))
             if isinstance(body, dict):
-                for k in ('protocol', 'baseUrl', 'model', 'apiKey'):
+                for k in ('protocol', 'baseUrl', 'model', 'apiKey', 'reasoningEffort'):
                     if isinstance(body.get(k), str) and body.get(k).strip():
                         cfg_ai[k] = body[k].strip()
             self._json(aihelper.test_connection(cfg_ai))

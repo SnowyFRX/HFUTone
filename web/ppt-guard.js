@@ -95,6 +95,10 @@
     if (window.HFUTCx && window.HFUTCx.applySignedEvents) {
       try { window.HFUTCx.applySignedEvents(events); } catch (e) { /* 忽略 */ }
     }
+    // 同步雨课堂官方 App 扫码探测状态到课程行（复用本轮 /api/autosign/state，零额外请求）
+    if (window.HFUTYkt && window.HFUTYkt.applyProbeState) {
+      try { window.HFUTYkt.applyProbeState(d.yktProbe || {}); } catch (e) { /* 忽略 */ }
+    }
     asQuickEvent = null;
     for (var k = 0; k < events.length; k++) {
       if (events[k].status === 'need_action' && events[k].refId) {

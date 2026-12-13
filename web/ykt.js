@@ -197,24 +197,55 @@
     }
     if (row._state) return row._state;
     var p = probeOf(row.lessonId);
+    if (p === 'blocked') {
+      var bsec = probeState.interval || 15;
+      return { text: '待扫码 · 每 ' + bsec + 's 轻探 · 已跳过 51203', cls: 'is-warn' };
+    }
     if (p === 'probing') {
       var sec = probeState.interval || 15;
-      return { text: '待扫码 · 每 ' + sec + 's 轻探', cls: 'is-off' };
+      return { text: '待扫码 · 每 ' + sec + 's 轻探', cls: 'is-warn' };
     }
-    if (p === 'blocked') {
-      return { text: '待扫码 · 已跳过 51203 截帧', cls: 'is-off' };
+    if (row._needScan) {
+      return { text: '待扫码 · 请用官方 App 扫码', cls: 'is-warn' };
     }
     return { text: '未签到', cls: 'is-off' };
   }
 
+  function applyProbeState(pr) {
+    var src = (pr && typeof pr === 'object') ? pr : {};
+    var nextAwaiting = Array.isArray(src.awaiting) ? src.awaiting.map(String) : [];
+    var nextBlocked = Array.isArray(src.blocked) ? src.blocked.map(String) : [];
+    var nextInterval = Number(src.interval) || 0;
+    var prevAwaiting = probeState.awaiting || [];
+    var changed = nextInterval !== probeState.interval
+      || nextAwaiting.join(',') !== prevAwaiting.join(',')
+      || nextBlocked.join(',') !== probeState.blocked.join(',');
+    probeState = {
+      awaiting: nextAwaiting,
+      blocked: nextBlocked,
+      interval: nextInterval
+    };
+    if (changed) { render(); }
+    // 如果之前在等扫码的课刚刚离开了 awaiting（后端 probe_joined 已确认签上），
+    // 立刻 pull() 同步最新课程列表，自动变绿并收起放大扫码弹窗。
+    var leftAwaiting = prevAwaiting.some(function (id) {
+      return nextAwaiting.indexOf(id) < 0;
+    });
+    if (leftAwaiting) {
+      pull();
+    } else if (liveQrRow && liveQrRow.lessonId) {
+      var rowNow = rowById(String(liveQrRow.lessonId));
+      if (rowNow && rowNow.checkedAt) {
+        closeLiveQr();
+        toast('官方 App 扫码已同步，已自动接管课件', 'ok');
+      }
+    }
+    return changed;
+  }
+
   function refreshProbeState() {
     return api('/api/autosign/state').then(function (d) {
-      var pr = (d && d.yktProbe) || {};
-      probeState = {
-        awaiting: Array.isArray(pr.awaiting) ? pr.awaiting : [],
-        blocked: Array.isArray(pr.blocked) ? pr.blocked : [],
-        interval: Number(pr.interval) || 0
-      };
+      applyProbeState(d && d.yktProbe);
     }).catch(function () { /* 静默：拿不到就按未签到显示 */ });
   }
 
@@ -283,6 +314,8 @@
     }
     box.innerHTML = state.lessons.map(function (row) {
       var st = statusOf(row);
+      var p = probeOf(row.lessonId);
+      var needQrHelp = !row.checkedAt && (p === 'probing' || p === 'blocked' || !!row._needScan);
       return '<div class="ykt-row" data-id="' + esc(row.lessonId) + '">'
         + '<div class="ykt-row-main">'
         + '<div class="ykt-row-name">' + esc(row.name || row.courseName || row.lessonId) + '</div>'
@@ -292,7 +325,10 @@
         + '</div>'
         + '<span class="ykt-row-state ' + st.cls + '">' + esc(st.text) + '</span>'
         + '<div class="ykt-row-btns">'
-        + '<button data-act="check" type="button"' + (row.checkedAt ? ' disabled' : '') + '>签到</button>'
+        + (needQrHelp
+            ? '<button data-act="liveqr" type="button" class="is-qr-cta">放大扫码</button>'
+              + '<button data-act="probenow" type="button">我已扫码</button>'
+            : '<button data-act="check" type="button"' + (row.checkedAt ? ' disabled' : '') + '>签到</button>')
         + '<button data-act="pres" type="button">看课件</button>'
         + '<button data-act="q" type="button">题目</button>'
         + (row.checkedAt === '服务器'
@@ -321,6 +357,14 @@
         state.user = d.user || {};
         state.identity = d.identity || 'web';
         render();
+        // 放大扫码弹窗打开期间，如果 pull 发现该课已签上，自动收起弹窗
+        if (liveQrRow && liveQrRow.lessonId) {
+          var curQrRow = rowById(liveQrRow.lessonId);
+          if (curQrRow && curQrRow.checkedAt) {
+            closeLiveQr();
+            toast('官方 App 扫码已同步，已自动接管课件', 'ok');
+          }
+        }
         if (state.loggedIn && !(state.user.name || '').trim()) {
           // 登录态在、但还不知道是谁（例如上次没拉到）——补拉一次
           api('/api/ykt/profile').then(function (u) {
@@ -543,9 +587,19 @@
         + '<button type="button" class="q-ai-act" data-act="ai-settings">去设置</button>'
         + '</div></div>';
     }
+    var confMap = {
+      high: { label: '高置信', cls: 'is-high' },
+      medium: { label: '中置信', cls: 'is-mid' },
+      low: { label: '低置信·建议复核', cls: 'is-low' }
+    };
+    var confInfo = cached.confidence && confMap[String(cached.confidence).toLowerCase()];
+    var confHtml = confInfo
+      ? '<span class="q-ai-conf ' + confInfo.cls + '">' + confInfo.label + '</span>'
+      : '';
     return '<div class="q-ai-box" data-ai-box="' + esc(pid) + '">'
       + '<div class="q-ai-hd">'
       + (cached.suggested ? '<span class="q-ai-ans">AI 建议：' + esc(cached.suggested) + '</span>' : '<span class="q-ai-ans">AI 解析</span>')
+      + confHtml
       + (cached.model ? '<span class="q-ai-model">' + esc(cached.model) + '</span>' : '')
       + '</div>'
       + '<p class="q-ai-text">' + esc(cached.explanation || '') + '</p>'
@@ -595,7 +649,8 @@
             AI_CACHE[pid] = {
               suggested: a.suggested,
               explanation: a.explanation || '',
-              model: a.model || ''
+              model: a.model || '',
+              confidence: a.confidence || ''
             };
             hit = true;
           }
@@ -642,7 +697,8 @@
       AI_CACHE[pid] = {
         suggested: d.suggested || '',
         explanation: d.explanation || d.raw || '',
-        model: d.model || ''
+        model: d.model || '',
+        confidence: d.confidence || ''
       };
     } else {
       AI_CACHE[pid] = {
@@ -1677,14 +1733,20 @@
           } else if (r.ok) {
             row.checkedAt = '刚刚';
             delete row._state;
+            delete row._needScan;
+          } else if (r.status === 'need_scan') {
+            row._needScan = true;
+            delete row._state;
           } else {
-            var badText = r.status === 'need_scan' ? '需手机扫码'
-              : (r.status === 'need_location' ? '需位置签到' : (r.detail || '失败'));
+            var badText = r.status === 'need_location' ? '需位置签到' : (r.detail || '失败');
             row._state = { text: badText, cls: 'is-warn' };
           }
         });
         state.lessons = d.lessons || state.lessons;
         render();
+        if (res.some(function (r) { return r && r.status === 'need_scan'; })) {
+          refreshProbeState();
+        }
         toast('签到完成：成功 ' + ok
               + (joined ? '，已进班待签到 ' + joined : '')
               + (bad.length ? '，失败 ' + bad.length : ''), bad.length ? 'warn' : 'ok');
@@ -1713,17 +1775,26 @@
           } else if (d && d.ok) {
             row.checkedAt = '刚刚';
             delete row._state;
+            delete row._needScan;
             toast((row.name || '') + ' 已签到', 'ok');
+          } else if (d && d.status === 'need_scan') {
+            row._needScan = true;
+            delete row._state;
+            refreshProbeState();
+            toast('动态码课堂：可点「放大扫码」用官方 App 扫，扫完点「我已扫码」', 'warn');
           } else {
             row._state = {
-              text: (d && d.status === 'need_scan') ? '需手机扫码'
-                : ((d && d.status === 'need_location') ? '需位置签到' : ((d && d.detail) || '失败')),
+              text: (d && d.status === 'need_location') ? '需位置签到' : ((d && d.detail) || '失败'),
               cls: 'is-warn'
             };
             toast('签到失败：' + ((d && d.detail) || (d && d.error) || '未知'), 'warn');
           }
           render();
         });
+      } else if (act === 'liveqr') {
+        openLiveQr(row);
+      } else if (act === 'probenow') {
+        probeNowFor(row, btn);
       } else if (act === 'pres') {
         openPres(row);
       } else if (act === 'q') {
@@ -1765,6 +1836,25 @@
       TimerHub.stop('ykt.qtick'); qTimer = null;
     });
     $('yktQReload').addEventListener('click', function () { loadQuestions(qLesson); });
+    if ($('yktQExport')) {
+      $('yktQExport').addEventListener('click', exportQuestionsMarkdown);
+    }
+    if ($('yktLiveQrClose')) {
+      $('yktLiveQrClose').addEventListener('click', closeLiveQr);
+    }
+    if ($('yktLiveQrRefreshBtn')) {
+      $('yktLiveQrRefreshBtn').addEventListener('click', function () { fetchLiveQr(true); });
+    }
+    if ($('yktLiveQrProbeBtn')) {
+      $('yktLiveQrProbeBtn').addEventListener('click', function () {
+        if (liveQrRow) { probeNowFor(liveQrRow, $('yktLiveQrProbeBtn')); }
+      });
+    }
+    if ($('yktLiveQrBackdrop')) {
+      $('yktLiveQrBackdrop').addEventListener('click', function (e) {
+        if (e.target === this) { closeLiveQr(); }
+      });
+    }
 
     $('yktQStage').addEventListener('click', function (e) {
       // 0. 点击题目里的课件图 → 单页大图放大查看
@@ -1819,14 +1909,18 @@
         var prob = slide && slide.problem ? slide.problem : null;
         var isForce = actName === 'ai-force' || actName === 'ai-vision';
         var forceVis = actName === 'ai-vision';
+        var slidePos = slide ? slides.indexOf(slide) : -1;
+        var adjCtx = buildSlideContextText(slides, slidePos);
         if (isForce) { delete AI_CACHE[apid]; }
         aiAsk(apid, {
           problemId: apid,
           typeName: aiBtn.dataset.type || '随堂题',
           body: (prob && prob.body) || '',
           options: (prob && prob.options) || [],
+          context: adjCtx,
           imageUrl: (slide && slide.url) || '',
-          useVision: forceVis || aiIsImageQuestion(prob && prob.body),
+          // 有 PPT 原图就默认开启多模态识图（模型不支持识图时后端自动降级纯文本）
+          useVision: forceVis || !!(slide && slide.url) || aiIsImageQuestion(prob && prob.body),
           force: isForce
         }, actName === 'ai' ? aiBtn : null);
         return;
@@ -1910,6 +2004,10 @@
         setSide(false);
         return;
       }
+      if ($('yktLiveQrBackdrop') && $('yktLiveQrBackdrop').classList.contains('open')) {
+        closeLiveQr();
+        return;
+      }
       if ($('yktQBackdrop').classList.contains('open')) {
         closeBackdrop('yktQBackdrop');
         TimerHub.stop('ykt.qtick'); qTimer = null;
@@ -1936,6 +2034,223 @@
     });
   }
 
+  /* ------------------------------------------------ 路线 ②：动态码放大 & 立即接管 */
+  var liveQrRow = null;
+  var liveQrBusy = false;
+  var liveQrSeq = 0;
+
+  function buildSlideContextText(slides, pos) {
+    var out = [];
+    var deckTitle = (PRES_CACHE[qLesson] && PRES_CACHE[qLesson].title) || '';
+    if (deckTitle) { out.push('课件：' + String(deckTitle).trim()); }
+    if (!Array.isArray(slides) || pos < 0) { return out.join('\n').slice(0, 600); }
+    var lo = Math.max(0, pos - 2);
+    var hi = Math.min(slides.length, pos + 2);
+    for (var i = lo; i < hi; i++) {
+      if (i === pos) { continue; }
+      var s = slides[i];
+      if (!s) { continue; }
+      var bits = [];
+      if (s.title) { bits.push(String(s.title).trim()); }
+      if (s.text) { bits.push(String(s.text).trim()); }
+      if (s.problem && s.problem.body) { bits.push(String(s.problem.body).trim()); }
+      if (bits.length) {
+        out.push('[第' + (s.index || (i + 1)) + '页] ' + bits.join(' '));
+      }
+    }
+    return out.join('\n').slice(0, 600);
+  }
+
+  function fetchLiveQr(force) {
+    if (!liveQrRow || liveQrBusy) { return; }
+    liveQrBusy = true;
+    if (force) { liveQrSeq = 0; }
+    var course = liveQrRow.name || liveQrRow.courseName || '';
+    var url = '/api/ykt/live_qr?course=' + encodeURIComponent(course)
+      + (force ? '&force=1' : '')
+      + ((!force && liveQrSeq > 0) ? ('&since=' + liveQrSeq) : '');
+    api(url).then(function (d) {
+      liveQrBusy = false;
+      if (!liveQrRow) { return; }
+      if (d && d.unchanged) { return; }
+      if (d && typeof d.seq === 'number' && d.seq > 0) { liveQrSeq = d.seq; }
+      var img = $('yktLiveQrImg');
+      var empty = $('yktLiveQrEmpty');
+      var badge = $('yktLiveQrBadge');
+      var note = $('yktLiveQrNote');
+      if (d && d.ok && d.dataUrl) {
+        if (img) {
+          img.src = d.dataUrl;
+          img.hidden = false;
+          img.classList.toggle('is-fullframe', !d.cropped);
+        }
+        if (empty) { empty.hidden = true; }
+        if (badge) {
+          badge.textContent = (d.found ? '已定位动态码 · ' : 'PPT 画面 · ')
+            + (d.at || '刚刚');
+          badge.classList.toggle('is-live', !!d.found);
+        }
+        if (note && d.note) { note.textContent = d.note; }
+      } else if (d && d.relayStopped && img && !img.hidden && img.getAttribute('src')) {
+        // 非连续播流模式下已通过单次截帧展示出图：轮询不要把已有画面抹成空态
+        if (badge) {
+          badge.textContent = '已截取当前帧 · 点「刷新画面」更新';
+        }
+      } else {
+        if (img) { img.hidden = true; }
+        if (empty) {
+          empty.hidden = false;
+          empty.textContent = (d && d.note) || 'PPT 直播画面未开启，请先开始播放 PPT 画面';
+        }
+        if (badge) {
+          badge.textContent = '等待 PPT 画面';
+          badge.classList.remove('is-live');
+        }
+      }
+    }, function () {
+      liveQrBusy = false;
+    });
+  }
+
+  function openLiveQr(row) {
+    if (!row || !$('yktLiveQrBackdrop')) { return; }
+    liveQrRow = row;
+    liveQrSeq = 0;
+    var titleEl = $('yktLiveQrTitle');
+    if (titleEl) { titleEl.textContent = (row.courseName || row.name || '课堂') + ' · 放大扫码'; }
+    var img = $('yktLiveQrImg');
+    var empty = $('yktLiveQrEmpty');
+    if (img) { img.hidden = true; img.removeAttribute('src'); }
+    if (empty) { empty.hidden = false; empty.textContent = '正在从教室 PPT 直播提取二维码…'; }
+    openBackdrop('yktLiveQrBackdrop');
+    fetchLiveQr(true);
+    TimerHub.every('ykt.liveqr', 1800, function () { fetchLiveQr(false); });
+  }
+
+  function closeLiveQr() {
+    liveQrRow = null;
+    liveQrBusy = false;
+    liveQrSeq = 0;
+    TimerHub.stop('ykt.liveqr');
+    closeBackdrop('yktLiveQrBackdrop');
+  }
+
+  function probeNowFor(row, btn) {
+    if (!row || !row.lessonId) { return; }
+    var oldText = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = '同步中…'; }
+    api('/api/ykt/probe_now', {
+      lessonId: row.lessonId,
+      classroomId: row.classroomId || '',
+      name: row.name || row.courseName || ''
+    }).then(function (d) {
+      if (btn) { btn.disabled = false; btn.textContent = oldText || '我已扫码'; }
+      if (d && d.ok && d.status === 'checked') {
+        closeLiveQr();
+        toast(d.detail || '已确认签到，正在接管课件与 AI 随堂题', 'ok');
+        pull();
+      } else {
+        toast((d && d.detail) || '服务端尚未同步，请稍后再试', 'warn');
+        refreshProbeState();
+      }
+    }, function () {
+      if (btn) { btn.disabled = false; btn.textContent = oldText || '我已扫码'; }
+      toast('探测请求失败，请检查网络连接', 'warn');
+    });
+  }
+
+  /* ------------------------------------------------ 课后一键导出随堂题解 (Markdown) */
+  function exportQuestionsMarkdown() {
+    var items = Q_CACHE[qLesson] || [];
+    if (!items.length) {
+      toast('当前课堂还没有随堂题可导出', 'warn');
+      return;
+    }
+    var slides = (PRES_CACHE[qLesson] || {}).slides || [];
+    var row = rowById(qLesson);
+    var courseTitle = ($('yktQTitle') && $('yktQTitle').textContent)
+      || (row && (row.courseName || row.name)) || ('课堂 ' + qLesson);
+    var d = new Date();
+    var pad2 = function (n) { return n < 10 ? ('0' + n) : String(n); };
+    var ymd = d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+    var lines = [
+      '# ' + courseTitle + ' · 随堂题解',
+      '',
+      '> 导出时间：' + ymd + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes())
+        + ' · 共 ' + items.length + ' 题（HFUTone 本地整理）',
+      ''
+    ];
+    var confText = { high: '高', medium: '中', low: '低（建议复核）' };
+    items.forEach(function (q, idx) {
+      var slide = findSlideForQuestion(slides, q);
+      var p = (slide && slide.problem) || q;
+      var pid = String(q.problemId || '');
+      var ai = AI_CACHE[pid] || null;
+      var myRes = (p && p.myResult)
+        ? (Array.isArray(p.myResult) ? p.myResult.join(', ') : String(p.myResult))
+        : (draftGet(pid) || '');
+      lines.push('## 第 ' + (idx + 1) + ' 题（' + (q.typeName || '随堂题') + '）');
+      lines.push('');
+      if (p && p.body) {
+        lines.push('**题干**：' + String(p.body).trim());
+        lines.push('');
+      }
+      var opts = (p && Array.isArray(p.options)) ? p.options : [];
+      if (opts.length) {
+        opts.forEach(function (o) {
+          if (o && (o.key || o.value)) {
+            lines.push('- **' + (o.key || '') + '.** ' + String(o.value || '').trim());
+          }
+        });
+        lines.push('');
+      }
+      if (myRes) {
+        lines.push('- **我的作答**：' + myRes);
+      }
+      if (ai && !ai.error) {
+        if (ai.suggested) {
+          var cStr = (ai.confidence && confText[String(ai.confidence).toLowerCase()])
+            ? ('（置信度：' + confText[String(ai.confidence).toLowerCase()] + '）') : '';
+          lines.push('- **AI 推荐答案**：' + ai.suggested + cStr);
+        }
+        if (ai.explanation) {
+          lines.push('- **AI 解析**：' + String(ai.explanation).replace(/\n+/g, ' '));
+        }
+      }
+      lines.push('');
+    });
+    var md = lines.join('\n');
+    var safeName = String(courseTitle).replace(/[\\/:*?"<>|]/g, '_').slice(0, 40)
+      + '-随堂题解-' + ymd.replace(/-/g, '') + '.md';
+    var isAndroid = !!(document.body && document.body.classList.contains('is-android'));
+    if (isAndroid && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(md).then(function () {
+        toast('已复制 Markdown 题解到剪贴板（共 ' + items.length + ' 题）', 'ok');
+      }, function () { toast('复制失败，请重试', 'warn'); });
+      return;
+    }
+    try {
+      var blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = safeName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1500);
+      toast('已导出：' + safeName, 'ok');
+    } catch (e) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(md).then(function () {
+          toast('已复制 Markdown 题解到剪贴板', 'ok');
+        }, function () { toast('导出失败', 'warn'); });
+      } else {
+        toast('当前环境不支持下载，请重试', 'warn');
+      }
+    }
+  }
+
   /* ---------------------------------------------------------------- 启动 */
   function boot() {
     bind();
@@ -1943,12 +2258,9 @@
     pull();
     // 前台保持状态同步；后台息屏由后端守护线程兜底，避免 WebView 空转耗电
     TimerHub.every('ykt.pull', 15000, pull);
-    // 探测状态同频刷新：拿到 awaiting/blocked 后重绘，让「待扫码 · 每 15s 轻探」
-    // 和「已跳过 51203 截帧」能实时出现在课程行上（参考稿明确要求这两句）。
-    refreshProbeState().then(render, render);
-    TimerHub.every('ykt.probe', 15000, function () {
-      refreshProbeState().then(render, null);
-    });
+    // 首屏补拉一次探测状态；后续由 ppt-guard.js 的 12s /api/autosign/state 推送
+    // applyProbeState（零额外请求，且只在状态变化时重绘）。
+    refreshProbeState();
     document.addEventListener('visibilitychange', function () {
       if (!document.hidden) { pull(); }
     });
@@ -1964,5 +2276,6 @@
 
   window.HFUTYkt = { setSide: setSide, toggleSide: toggleSide, refresh: refresh,
                     setWidth: applySideWidth, showPanel: showPanel,
+                    applyProbeState: applyProbeState,
                     render: render, state: state };
 })();

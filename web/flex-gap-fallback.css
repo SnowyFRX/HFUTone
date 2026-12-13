@@ -147,6 +147,9 @@ body.is-android #setAndroidPermGroup .set-perm-chips > :not(.mo-pill):not([hidde
 .q-ai-hd > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
 .q-ai-ans > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 4px !important; }
 .q-ai-acts > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.ykt-liveqr-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.ykt-liveqr-titlewrap > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 3px !important; }
+.ykt-liveqr-badge > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
 .side > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: var(--s2) !important; }
 .live-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s3) !important; }
 .live-channels > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }

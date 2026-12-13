@@ -353,3 +353,161 @@ def decode_frame(buf: bytes, hosts: tuple = YKT_HOSTS,
                 'note': f'画面里有二维码，但不是{label}的码'}
     return {'ok': False, 'urls': [], 'all': [],
             'note': '这一帧里没识别到二维码'}
+
+
+def _crop_box_pil(buf: bytes, pts: list[tuple[float, float]]) -> tuple[bytes, str] | None:
+    """用 Pillow 把二维码区域裁成带白边静区的清晰正方形 PNG（适合手机正版 App 对屏直扫）。"""
+    try:
+        import PIL.Image
+        import PIL.ImageOps
+        img = PIL.Image.open(io.BytesIO(buf)).convert('RGB')
+        w, h = img.size
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        x0, x1 = max(0, int(min(xs))), min(w, int(max(xs)))
+        y0, y1 = max(0, int(min(ys))), min(h, int(max(ys)))
+        bw, bh = x1 - x0, y1 - y0
+        if bw < 20 or bh < 20:
+            return None
+        side = max(bw, bh)
+        cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+        margin = max(12, int(side * 0.10))
+        half = side // 2 + margin
+        left, top = max(0, cx - half), max(0, cy - half)
+        right, bottom = min(w, cx + half), min(h, cy + half)
+        crop = img.crop((left, top, right, bottom))
+        cw, ch = crop.size
+        if cw < 360 or ch < 360:
+            scale = max(1, int(round(360 / max(1, min(cw, ch)))))
+            crop = crop.resize((cw * scale, ch * scale), PIL.Image.NEAREST)
+        padded = PIL.ImageOps.expand(crop, border=24, fill='white')
+        out = io.BytesIO()
+        padded.save(out, format='PNG', optimize=True)
+        return out.getvalue(), 'image/png'
+    except Exception:                                  # noqa: BLE001
+        return None
+
+
+def _crop_box_cv2(buf: bytes, pts: list[tuple[float, float]]) -> tuple[bytes, str] | None:
+    """OpenCV 兜底裁剪：与 _crop_box_pil 同语义，无 Pillow 时生效。"""
+    try:
+        import cv2
+        import numpy as np
+        arr = np.frombuffer(buf, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return None
+        h, w = img.shape[:2]
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        x0, x1 = max(0, int(min(xs))), min(w, int(max(xs)))
+        y0, y1 = max(0, int(min(ys))), min(h, int(max(ys)))
+        bw, bh = x1 - x0, y1 - y0
+        if bw < 20 or bh < 20:
+            return None
+        side = max(bw, bh)
+        cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+        margin = max(12, int(side * 0.10))
+        half = side // 2 + margin
+        crop = img[max(0, cy - half):min(h, cy + half),
+                   max(0, cx - half):min(w, cx + half)]
+        if crop.size == 0:
+            return None
+        ch, cw = crop.shape[:2]
+        if min(cw, ch) < 360:
+            scale = max(1, int(round(360 / max(1, min(cw, ch)))))
+            crop = cv2.resize(crop, (cw * scale, ch * scale), interpolation=cv2.INTER_NEAREST)
+        padded = cv2.copyMakeBorder(crop, 24, 24, 24, 24,
+                                    cv2.BORDER_CONSTANT, value=(255, 255, 255))
+        ok, enc = cv2.imencode('.png', padded)
+        if ok:
+            return bytes(enc), 'image/png'
+    except Exception:                                  # noqa: BLE001
+        pass
+    return None
+
+
+def _locate_qr_points(buf: bytes, hosts: tuple) -> tuple[str, list[tuple[float, float]] | None]:
+    """定位画面里首个命中白名单的二维码，返回 (url, [(x, y), ...])。"""
+    if _zxing_available():
+        try:
+            import PIL.Image
+            import zxingcpp
+            img = PIL.Image.open(io.BytesIO(buf))
+            img.load()
+            for r in zxingcpp.read_barcodes(img):
+                txt = str(getattr(r, 'text', '') or '').strip()
+                if not txt or not _pick([txt], hosts):
+                    continue
+                pos = getattr(r, 'position', None)
+                if pos is not None:
+                    pts = []
+                    for attr in ('top_left', 'top_right', 'bottom_right', 'bottom_left'):
+                        pt = getattr(pos, attr, None)
+                        if pt is not None:
+                            pts.append((float(pt.x), float(pt.y)))
+                    if len(pts) == 4:
+                        return txt, pts
+                return txt, None
+        except Exception:                              # noqa: BLE001
+            pass
+
+    if _cv2_available():
+        try:
+            import cv2
+            import numpy as np
+            arr = np.frombuffer(buf, dtype=np.uint8)
+            img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if img is not None:
+                det = cv2.QRCodeDetector()
+                try:
+                    ok, texts, pts_list, _ = det.detectAndDecodeMulti(img)
+                    if ok and texts is not None:
+                        for i, txt in enumerate(texts):
+                            txt = str(txt or '').strip()
+                            if txt and _pick([txt], hosts):
+                                poly = None
+                                if pts_list is not None and i < len(pts_list):
+                                    poly = [(float(p[0]), float(p[1])) for p in pts_list[i]]
+                                return txt, poly
+                except Exception:                      # noqa: BLE001
+                    pass
+                txt, pts, _ = det.detectAndDecode(img)
+                txt = str(txt or '').strip()
+                if txt and _pick([txt], hosts):
+                    poly = [(float(p[0]), float(p[1])) for p in pts[0]] if pts is not None and len(pts) else None
+                    return txt, poly
+        except Exception:                              # noqa: BLE001
+            pass
+
+    # 安卓 Java / 兜底解码（无坐标）
+    urls = _pick(decode_bytes(buf), hosts)
+    return (urls[0], None) if urls else ('', None)
+
+
+def crop_qr_from_frame(buf: bytes, hosts: tuple = YKT_HOSTS,
+                       label: str = '雨课堂') -> dict:
+    """定位并裁剪 PPT 帧里的动态码区域（补白边静区放大），供手机官方 App 对屏直扫。
+
+    绝不把解出的码拿去提交任何校验接口，纯粹放大原画面里的二维码改善扫码体验。
+    返回 {ok, found, url, image, mime, cropped, note}。
+    """
+    if not buf:
+        return {'ok': False, 'found': False, 'url': '', 'image': b'',
+                'mime': 'image/jpeg', 'cropped': False, 'note': '暂无 PPT 画面'}
+    raw_mime = 'image/png' if buf.startswith(b'\x89PNG\r\n\x1a\n') else 'image/jpeg'
+    url, pts = _locate_qr_points(buf, hosts)
+    if url:
+        cropped = None
+        if pts:
+            cropped = _crop_box_pil(buf, pts) or _crop_box_cv2(buf, pts)
+        if cropped:
+            return {'ok': True, 'found': True, 'url': url,
+                    'image': cropped[0], 'mime': cropped[1],
+                    'cropped': True, 'note': f'已定位{label}动态码，请用手机官方 App 对准扫码'}
+        return {'ok': True, 'found': True, 'url': url,
+                'image': buf, 'mime': raw_mime,
+                'cropped': False, 'note': f'画面中已检测到{label}动态码，请用手机官方 App 扫码'}
+    return {'ok': True, 'found': False, 'url': '',
+            'image': buf, 'mime': raw_mime,
+            'cropped': False, 'note': f'当前 PPT 画面暂未出现{label}二维码，等待老师投出…'}

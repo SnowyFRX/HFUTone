@@ -273,8 +273,11 @@ class AutoSignEngine:
         self._q_pending: dict[str, dict] = {}
         self._next_q_fire = 0.0
         self._last_q_refresh = 0.0
-        # 预生成答案：problemId -> {answer, hash, at}
+        # 预生成答案：problemId -> {answer, hash, at, est, confidence}
         self._q_answers: dict[str, dict] = {}
+        # 题目对应的课件原图 URL 与相邻页上下文：problemId -> {imageUrl, context, at}
+        # 让 AI 自动作答不仅看文字题干，还同时看对应的 PPT 原图和前后页公式/定义。
+        self._q_media: dict[str, dict] = {}
         self._q_prepare_q: deque[tuple[str, dict]] = deque()
         self._q_prepare_set: set[str] = set()
         # pid -> {'count': 连续失败次数, 'next_at': 冷却到什么时候}
@@ -1240,12 +1243,20 @@ class AutoSignEngine:
                 continue
             name = str(row.get('name') or row.get('courseName') or f'课堂 {lid}')
             if row.get('checkedAt') or row.get('signinStatus'):
+                with self.lock:
+                    _prev_tr = self._ykt_track.get(lid)
+                    _was_pending = bool(_prev_tr and (
+                        _prev_tr.get('awaiting_scan') or not _prev_tr.get('done')
+                    ))
                 self.mark_resolved('ykt', lid, detail='已签到（状态已同步）', count_signed=False)
                 with self.lock:
                     tr = self._ykt_track.get(lid)
                     if tr is not None:
                         tr['first_seen'] = 0.0
                         tr['due_at'] = 0.0
+                if _was_pending:
+                    # 此前在等扫码/未签，现在 on-lesson 率先确认已签：立即唤醒课件与随堂题
+                    self.wake_ykt_questions()
                 continue
             # 按课程策略：manual = 只提醒；delay = 检测到活动后延迟 N 秒再签
             rule = self._course_rule(row, cfg)
@@ -1266,8 +1277,10 @@ class AutoSignEngine:
                                  trigger=trigger, notify=True, ref_id=lid)
                 continue
             if mode == 'delay':
+                with self.lock:
+                    _awaiting_now = bool((self._ykt_track.get(lid) or {}).get('awaiting_scan'))
                 delay_sec = int(rule.get('delaySec') or 0)
-                if delay_sec > 0:
+                if delay_sec > 0 and not _awaiting_now:
                     # 只读探测有没有新活动（不签），避免"老师一发就秒签"
                     try:
                         n_act, _, _ = ykt_state.ykt.rollcall(
@@ -1351,12 +1364,12 @@ class AutoSignEngine:
                             _tr['awaiting_scan'] = False
                             _tr['next_try'] = 0.0
                     continue
-                # 还没签上：前 3 分钟 15 秒一探，之后 45 秒
+                # 还没签上：三档智能退避——前 3 分钟 15s，3~15 分钟 45s，超过 15 分钟 120s
                 with self.lock:
                     _tr = self._ykt_track.get(lid)
                     if _tr is not None:
                         since = float(_tr.get('probe_since') or now)
-                        wait = 15.0 if (now - since) < 180.0 else 45.0
+                        wait = self._probe_interval_for(now - since)
                         _tr['next_try'] = now + wait
                 need += 1
                 continue
@@ -1600,6 +1613,9 @@ class AutoSignEngine:
             for pid in list(self._q_answers):
                 if (now - float(self._q_answers[pid].get('at') or 0)) > TRACK_TTL_SEC:
                     self._q_answers.pop(pid, None)
+            for pid in list(self._q_media):
+                if (now - float(self._q_media[pid].get('at') or 0)) > TRACK_TTL_SEC:
+                    self._q_media.pop(pid, None)
             # 快照过期（超过截止 60 秒）或已答的丢弃；expire_at == 0 表示不限时题，
             # 不按截止时间清理（仍受 24h 跟踪 TTL 与课堂结束清理约束）。
             for pid in list(self._q_pending):
@@ -1699,6 +1715,9 @@ class AutoSignEngine:
             tr['updated_at'] = now
             found_at = float(tr.get('found_at') or now)
         cached_answer = self._answer_from_cache(pid, q)
+        # 预生成答案若已被判定为低置信度：限时题不要白等到 85% 提交点，立刻通知人工确认！
+        if cached_answer and self._q_confidence(pid, q) == 'low':
+            return self._q_low_confidence(pid, name, tr, cached_answer, trigger)
         prep = AI_ANSWER_CACHE_PREP if cached_answer else AI_ANSWER_PREP_SEC
         submit_at = self._submit_at(dt, window, found_at, prep)
         # 超过截止 + 缓冲期才算真没戏；之前一到 due 就 return，等于放弃服务端
@@ -1788,12 +1807,19 @@ class AutoSignEngine:
             target = dt + delay_min * 60
         else:  # ai
             if cached_answer:
+                if self._q_confidence(pid, q) == 'low':
+                    return self._q_low_confidence(pid, name, tr, cached_answer, trigger)
                 est = self._est_minutes(pid, q)
             else:
+                img_bytes, img_mime, ctx_text = self._resolve_q_media(
+                    ykt_state, str(row.get('lessonId') or ''), pid)
                 res = aihelper.explain_question(
                     cfg_ai, type_name=type_name,
                     body=str(q.get('body') or ''),
                     options=q.get('options') or [],
+                    context_text=ctx_text,
+                    image_bytes=img_bytes,
+                    image_mime=img_mime,
                     problem_id=pid)
                 if not res.get('ok'):
                     return self._q_fail(pid, name, tr, f'AI 解析失败：{res.get("error")}', trigger)
@@ -1802,9 +1828,13 @@ class AutoSignEngine:
                 if not answer:
                     return self._q_fail(pid, name, tr, 'AI 没给出可用答案', trigger)
                 est = float(res.get('estMinutes') or 0)
+                conf = str(res.get('confidence') or '').strip().lower()
                 with self.lock:
                     self._q_answers[pid] = {'answer': answer, 'hash': self._body_hash(q),
-                                            'at': now, 'est': est}
+                                            'at': now, 'est': est,
+                                            'confidence': conf}
+                if conf == 'low':
+                    return self._q_low_confidence(pid, name, tr, answer, trigger)
                 cached_answer = answer
             if est <= 0:
                 est = 5.0            # AI 没给估时就按 5 分钟兜底
@@ -1838,11 +1868,17 @@ class AutoSignEngine:
         """真正提交一道题（正常题与不限时题共用）。"""
         cached_answer = self._answer_from_cache(pid, q)
         answer = cached_answer
+        conf = self._q_confidence(pid, q) if answer else ''
         if not answer:
+            img_bytes, img_mime, ctx_text = self._resolve_q_media(
+                ykt_state, str(row.get('lessonId') or ''), pid)
             res = aihelper.explain_question(
                 cfg_ai, type_name=str(q.get('typeName') or ''),
                 body=str(q.get('body') or ''),
                 options=q.get('options') or [],
+                context_text=ctx_text,
+                image_bytes=img_bytes,
+                image_mime=img_mime,
                 problem_id=pid)
             if not res.get('ok'):
                 return self._q_fail(pid, name, tr, f'AI 解析失败：{res.get("error")}', trigger)
@@ -1850,10 +1886,16 @@ class AutoSignEngine:
                                       q.get('options') or [])
             if not answer:
                 return self._q_fail(pid, name, tr, 'AI 没给出可用答案', trigger)
+            conf = str(res.get('confidence') or '').strip().lower()
             with self.lock:
                 self._q_answers[pid] = {'answer': answer, 'hash': self._body_hash(q),
                                         'at': self._clock(),
-                                        'est': float(res.get('estMinutes') or 0)}
+                                        'est': float(res.get('estMinutes') or 0),
+                                        'confidence': conf}
+        # 低置信度护栏：AI 明确判断「图看不清 / 题干残缺 / 依赖口述」时，
+        # 不冒险盲交，改发强提醒把参考答案推给用户人工确认。
+        if conf == 'low':
+            return self._q_low_confidence(pid, name, tr, answer, trigger)
         try:
             bearer = ykt_state.ykt.creds_for(str(row.get('lessonId') or '')).bearer
         except Exception:                            # noqa: BLE001
@@ -1870,6 +1912,26 @@ class AutoSignEngine:
                          f'AI 自动作答：{answer}', trigger=trigger, ref_id=pid)
             return True
         return self._q_fail(pid, name, tr, f'提交失败：{out.get("error") or out}', trigger)
+
+    def _q_low_confidence(self, pid: str, name: str, tr: dict,
+                          answer: str, trigger: str) -> bool:
+        """AI 置信度为低时降级为人工确认提醒，绝不盲交。"""
+        should_notify = False
+        with self.lock:
+            tr['attempts'] = AI_ANSWER_MAX_ATTEMPTS
+            tr['next_try'] = 0.0
+            if not tr.get('notified'):
+                tr['notified'] = True
+                should_notify = True
+            self._q_pending.pop(pid, None)
+        if should_notify:
+            self._record(
+                'ykt', 'need_action', name,
+                f'AI 把握较低（参考：{answer}），已暂停自动提交，请人工确认',
+                trigger=trigger, notify=True, ref_id=pid,
+            )
+        core.log(f'[AI 作答] {name} {pid} 置信度低（参考 {answer}），降级人工确认')
+        return False
 
     def _q_fail(self, pid: str, name: str, tr: dict, detail: str, trigger: str) -> bool:
         with self.lock:
@@ -1938,15 +2000,139 @@ class AutoSignEngine:
     def _body_hash(q: dict) -> str:
         return aicache.body_hash(q.get('body') or '', q.get('options') or [])
 
-    def _schedule_prepare(self, pid: str, prob: dict) -> None:
+    @staticmethod
+    def _build_slide_context(slides: list, pos: int, deck_title: str = '') -> str:
+        """抽取相邻 2~3 页课件文本作为推理上下文（老师常在前一两页放公式/定义）。"""
+        if not isinstance(slides, list) or not slides:
+            return f'课件标题：{deck_title}' if deck_title else ''
+        snippets: list[str] = []
+        if deck_title:
+            snippets.append(f'课件：{deck_title}')
+        lo = max(0, pos - 2)
+        hi = min(len(slides), pos + 2)
+        for i in range(lo, hi):
+            if i == pos:
+                continue
+            s = slides[i]
+            if not isinstance(s, dict):
+                continue
+            parts: list[str] = []
+            for k in ('title', 'text', 'note'):
+                v = str(s.get(k) or '').strip()
+                if v:
+                    parts.append(v)
+            pr = s.get('problem')
+            if isinstance(pr, dict):
+                pb = str(pr.get('body') or '').strip()
+                if pb:
+                    parts.append(pb)
+            if parts:
+                pno = s.get('index') or (i + 1)
+                snippets.append(f'[第{pno}页] ' + ' '.join(parts))
+        return '\n'.join(snippets)[:600]
+
+    @staticmethod
+    def _fetch_slide_image(url: str) -> tuple[bytes | None, str]:
+        """下载随堂题对应的 PPT 原图（≤4MB），供多模态思考模型读公式/电路/图表。"""
+        u = str(url or '').strip()
+        if not u.startswith(('http://', 'https://')):
+            return None, 'image/jpeg'
+        try:
+            # 必须走 core.fetch_bytes（yktcore.Resp 仅存解码后文本 body，没有 .raw）
+            raw = core.fetch_bytes(u, referer=core.SERVER + '/', timeout=12)
+            if not raw or len(raw) > 4 * 1024 * 1024:
+                return None, 'image/jpeg'
+            if raw.startswith(b'\x89PNG\r\n\x1a\n'):
+                mime = 'image/png'
+            elif raw.startswith(b'RIFF') and raw[8:12] == b'WEBP':
+                mime = 'image/webp'
+            elif raw.startswith((b'GIF87a', b'GIF89a')):
+                mime = 'image/gif'
+            else:
+                mime = 'image/jpeg'
+            return raw, mime
+        except Exception:                            # noqa: BLE001
+            return None, 'image/jpeg'
+
+    def _index_presentation_media(self, items: list | None) -> None:
+        """从 lesson_info() 结果里索引每道题的 PPT 原图 URL 与相邻课件上下文。"""
+        now = self._clock()
+        updates: dict[str, dict] = {}
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            slides = item.get('slides') or []
+            if not isinstance(slides, list):
+                continue
+            deck_title = str(item.get('title') or '').strip()
+            for pos, slide in enumerate(slides):
+                if not isinstance(slide, dict):
+                    continue
+                prob = slide.get('problem')
+                if not isinstance(prob, dict):
+                    continue
+                pid = str(prob.get('problemId') or '').strip()
+                if not pid:
+                    continue
+                img_url = str(slide.get('url') or prob.get('cover') or '').strip()
+                ctx = self._build_slide_context(slides, pos, deck_title=deck_title)
+                if img_url or ctx:
+                    updates[pid] = {'imageUrl': img_url, 'context': ctx, 'at': now}
+        if updates:
+            with self.lock:
+                self._q_media.update(updates)
+                if len(self._q_media) > AI_ANSWER_CACHE_MAX:
+                    oldest = sorted(self._q_media,
+                                    key=lambda k: float(self._q_media[k].get('at') or 0))
+                    for k in oldest[:len(self._q_media) - AI_ANSWER_CACHE_MAX]:
+                        self._q_media.pop(k, None)
+
+    def _resolve_q_media(self, ykt_state, lid: str, pid: str) -> tuple[bytes | None, str, str]:
+        """获取一道题的 (PPT原图字节, mime, 相邻课件文本上下文)。"""
+        with self.lock:
+            entry = dict(self._q_media.get(pid) or {})
+        if not entry and lid and ykt_state is not None:
+            try:
+                fn = getattr(getattr(ykt_state, 'ykt', None), 'lesson_info', None)
+                if callable(fn):
+                    self._index_presentation_media(fn(lid))
+                    with self.lock:
+                        entry = dict(self._q_media.get(pid) or {})
+            except Exception:                        # noqa: BLE001
+                pass
+        img_url = str(entry.get('imageUrl') or '')
+        ctx = str(entry.get('context') or '')
+        img_bytes, img_mime = self._fetch_slide_image(img_url) if img_url else (None, 'image/jpeg')
+        return img_bytes, img_mime, ctx
+
+    def _q_confidence(self, pid: str, q: dict) -> str:
+        h = self._body_hash(q)
+        with self.lock:
+            c = self._q_answers.get(pid)
+            if c and c.get('hash') == h and c.get('confidence'):
+                return str(c['confidence'])
+        try:
+            shared = aicache.get(pid, h)
+            if shared and shared.get('confidence'):
+                return str(shared['confidence'])
+        except Exception:                            # noqa: BLE001
+            pass
+        return ''
+
+    def _schedule_prepare(self, pid: str, prob: dict,
+                          image_url: str = '', context: str = '') -> None:
         pid = str(pid or '')
         if not pid or not isinstance(prob, dict):
             return
-        if not (prob.get('body') or prob.get('options')):
+        # 纯图片题（题干文字为空但有 PPT 原图）也要允许预生成！
+        if not (prob.get('body') or prob.get('options') or image_url):
             return
         h = self._body_hash(prob)
         now = self._clock()
         with self.lock:
+            if image_url or context:
+                self._q_media[pid] = {'imageUrl': str(image_url or ''),
+                                      'context': str(context or ''), 'at': now}
             cached = self._q_answers.get(pid)
             if cached and cached.get('hash') == h:
                 return
@@ -1956,21 +2142,40 @@ class AutoSignEngine:
             if pid in self._q_prepare_set:
                 return
             self._q_prepare_set.add(pid)
-            self._q_prepare_q.append((pid, dict(prob)))
+            item = dict(prob)
+            if image_url:
+                item['_imageUrl'] = str(image_url)
+            if context:
+                item['_context'] = str(context)
+            self._q_prepare_q.append((pid, item))
 
     def _prepare_one(self, pid: str, prob: dict) -> bool:
-        """预生成一道题的答案。返回 True=成功（含跳过），False=AI 调用失败。"""
+        """预生成一道题的答案（同时发送 PPT 原图与相邻课件上下文）。返回 True=成功（含跳过）。"""
         cfg = self._cfg()
         if not self._ykt_ai_enabled(cfg):
             return True
-        ptype = int(prob.get('problemType') or 1)
+        # presentation/fetch 返回的题型键名是 'type' 而非 'problemType'，
+        # 必须两处兼顾，否则多选题（type=2）会被当单选截断、主观/填空题（type=3/5）也会白跑预生成。
+        ptype = int(prob.get('problemType') or prob.get('type') or 1)
         if ptype not in AI_ANSWER_TYPES:
             return True
+        img_url = str(prob.get('_imageUrl') or '')
+        ctx_text = str(prob.get('_context') or '')
+        if not img_url or not ctx_text:
+            with self.lock:
+                m = self._q_media.get(pid) or {}
+            img_url = img_url or str(m.get('imageUrl') or '')
+            ctx_text = ctx_text or str(m.get('context') or '')
+        img_bytes, img_mime = self._fetch_slide_image(img_url) if img_url else (None, 'image/jpeg')
+        type_name = str(prob.get('typeName') or yktapi.TYPE_NAME.get(ptype, '') or '')
         res = aihelper.explain_question(
             dict(cfg.get('ai') or {}),
-            type_name=str(prob.get('typeName') or ''),
+            type_name=type_name,
             body=str(prob.get('body') or ''),
             options=prob.get('options') or [],
+            context_text=ctx_text,
+            image_bytes=img_bytes,
+            image_mime=img_mime,
             problem_id=pid,
         )
         if not res.get('ok'):
@@ -1983,12 +2188,14 @@ class AutoSignEngine:
             self._q_answers[pid] = {'answer': answer,
                                     'hash': self._body_hash(prob),
                                     'at': self._clock(),
-                                    'est': float(res.get('estMinutes') or 0)}
+                                    'est': float(res.get('estMinutes') or 0),
+                                    'confidence': str(res.get('confidence') or '').strip().lower()}
             if len(self._q_answers) > AI_ANSWER_CACHE_MAX:
                 oldest = sorted(self._q_answers,
                                 key=lambda k: float(self._q_answers[k].get('at') or 0))
                 for k in oldest[:len(self._q_answers) - AI_ANSWER_CACHE_MAX]:
                     self._q_answers.pop(k, None)
+        return True
 
     def _prepare_loop(self) -> None:
         while not self._stop.is_set():
@@ -2025,6 +2232,8 @@ class AutoSignEngine:
             self._pres_busy.add(lid)
         try:
             items = ykt_state.ykt.lesson_info(lid)
+            # 先把整份课件的原图 URL 与相邻页上下文索引下来，后续自动作答直接复用
+            self._index_presentation_media(items)
             for item in items or []:
                 if not isinstance(item, dict):
                     continue
@@ -2034,14 +2243,19 @@ class AutoSignEngine:
                 # 别用 `or -1`：currentIndex == 0 是合法的「第 1 页」，
                 # 会被 falsy 判成 -1。显式判 None。
                 cur = int(_ci) if isinstance(_ci, (int, float)) else -1
-                for slide in item.get('slides') or []:
+                slides = item.get('slides') or []
+                deck_title = str(item.get('title') or '').strip()
+                for pos, slide in enumerate(slides):
                     prob = slide.get('problem') if isinstance(slide, dict) else None
                     if not isinstance(prob, dict):
                         continue
                     idx = int(slide.get('index') or 0)
                     if cur >= 0 and idx < cur - 1:
                         continue
-                    self._schedule_prepare(str(prob.get('problemId') or ''), prob)
+                    img_url = str(slide.get('url') or prob.get('cover') or '').strip()
+                    ctx = self._build_slide_context(slides, pos, deck_title=deck_title)
+                    self._schedule_prepare(str(prob.get('problemId') or ''), prob,
+                                           image_url=img_url, context=ctx)
         except Exception as exc:                     # noqa: BLE001
             core.log(f'[AI 作答] 拉课件失败 {lid}: {exc}')
         finally:
@@ -2060,14 +2274,16 @@ class AutoSignEngine:
         except Exception:                            # noqa: BLE001
             shared = None
         if shared and shared.get('suggested'):
-            answer = self._answer_key(int(q.get('problemType') or 1),
+            answer = self._answer_key(int(q.get('problemType') or q.get('type') or 1),
                                       str(shared.get('suggested') or ''),
                                       q.get('options') or [])
             if answer:
                 with self.lock:
                     self._q_answers[pid] = {'answer': answer,
                                             'hash': h,
-                                            'at': self._clock()}
+                                            'at': self._clock(),
+                                            'est': float(shared.get('estMinutes') or 0),
+                                            'confidence': str(shared.get('confidence') or '').strip().lower()}
                 return answer
         return ''
 
@@ -2117,12 +2333,66 @@ class AutoSignEngine:
             tr['notified_need'] = False
             tr['updated_at'] = self._clock()
 
+    @staticmethod
+    def _probe_interval_for(elapsed: float) -> float:
+        """官方 App 扫码探测三档智能退避：前 3 分钟 15s → 3~15 分钟 45s → 超过 15 分钟 120s。"""
+        if elapsed < 180.0:
+            return 15.0
+        if elapsed < 900.0:
+            return 45.0
+        return 120.0
+
+    def mark_ykt_awaiting_scan(self, lesson_id: str,
+                               verify_blocked: bool = False) -> None:
+        """手动点击签到命中 need_scan / 51203 时，同步进入 awaiting_scan 轻探态。"""
+        lid = str(lesson_id or '').strip()
+        if not lid:
+            return
+        now = self._clock()
+        with self.lock:
+            tr = self._ykt_track.setdefault(lid, {
+                'done': False, 'attempts': 0, 'next_try': 0.0,
+                'notified_need': False, 'updated_at': now,
+            })
+            if tr.get('done'):
+                return
+            tr['awaiting_scan'] = True
+            tr['probe_since'] = tr.get('probe_since') or now
+            if verify_blocked:
+                tr['verify_blocked'] = True
+            tr['next_try'] = now + 15.0
+            tr['probed_once'] = True
+            tr['updated_at'] = now
+            self._next_ykt_poll = min(self._next_ykt_poll or (now + 15.0), now + 15.0)
+        try:
+            self._wake.set()
+        except Exception:                            # noqa: BLE001
+            pass
+
+    def reset_ykt_probe(self, lesson_id: str) -> None:
+        """用户手动点「我已扫码/重新探测」时，把该课探测节奏重置回 15s 快速档并立即唤醒。"""
+        lid = str(lesson_id or '').strip()
+        if not lid:
+            return
+        now = self._clock()
+        with self.lock:
+            tr = self._ykt_track.get(lid)
+            if tr is not None and not tr.get('done'):
+                tr['awaiting_scan'] = True
+                tr['probe_since'] = now
+                tr['next_try'] = now + 15.0
+                self._next_ykt_poll = min(self._next_ykt_poll or (now + 15.0), now + 15.0)
+        try:
+            self._wake.set()
+        except Exception:                            # noqa: BLE001
+            pass
+
     def _probe_payload(self) -> dict:
         """给前端的探测状态快照。
 
-        awaiting: 正在等官方 App 扫码的 lessonId 列表（每 15s 探一次进班态）
+        awaiting: 正在等官方 App 扫码的 lessonId 列表
         blocked:  命中 51203（服务端要求最新版客户端）而停掉截帧的 lessonId
-        interval: 当前探测节奏（秒），3 分钟内 15s，之后 45s
+        interval: 当前探测节奏（秒），3 分钟内 15s，3~15 分钟 45s，15 分钟后 120s
         """
         awaiting: list[str] = []
         blocked: list[str] = []
@@ -2146,7 +2416,8 @@ class AutoSignEngine:
                     s0 = float(tr.get('probe_since') or 0.0)
                     if s0 and (not since or s0 < since):
                         since = s0
-            interval = 15 if (not since or (now - since) < 180.0) else 45
+            elapsed = (now - since) if since else 0.0
+            interval = int(self._probe_interval_for(elapsed))
         return {'awaiting': awaiting, 'blocked': blocked,
                 'waiting': waiting, 'interval': interval}
 

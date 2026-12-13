@@ -594,10 +594,11 @@ class Ykt:
         if not text:
             return Resp(0, '{"code":-1,"msg":"empty qr text"}', ''), Cred(), \
                 {'channel': 'verify', 'qr_expired': False}
+        extra = None if core.APP_IDENTITY else self.APP_HEADERS
         r = core.request('POST', SERVER + '/api/v3/app/qr-code/verify',
                          cookie=self.cookie, referer='',
                          data={'plainText': text}, with_headers=True,
-                         timeout=20, tag='qr-verify')
+                         extra_headers=extra, timeout=20, tag='qr-verify')
         code = core.jcode(r.body)
         msg = str(core.jstr(r.body, 'msg') or '')
         # 无论成败都记一行：第一堂真课跑一次就能看清服务端真实返回结构
@@ -724,9 +725,10 @@ class Ykt:
 
     def _scan_legacy(self, url: str) -> tuple[Resp, Cred]:
         """旧流程（1.3.6 及以前）：app/scan 换 lessonId，再 checkin 进班。"""
+        extra = None if core.APP_IDENTITY else self.APP_HEADERS
         r = core.request('POST', SERVER + '/api/v3/app/scan', cookie=self.cookie,
                          referer='', data={'url': url}, with_headers=True,
-                         timeout=20, tag='scan')
+                         extra_headers=extra, timeout=20, tag='scan')
         code = core.jcode(r.body)
         msg = str(core.jstr(r.body, 'msg') or '')
         log(f'[扫码] 旧流程 code={code} msg={msg} url={url[:80]}')
