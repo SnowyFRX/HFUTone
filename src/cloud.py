@@ -345,12 +345,20 @@ def _norm_counts(counts: Optional[dict]) -> dict:
 
 
 def should_ping(config_dir: Path, today: str, login_sig: str,
-                counts: Optional[dict] = None) -> bool:
-    """今天报过、登录态没变且计数未增长 → 不重复报。"""
+                counts: Optional[dict] = None, version: str = '') -> bool:
+    """今天报过、登录态/版本都没变且计数未增长 → 不重复报。
+
+    2026-12-14 修：以前只比 day + login_sig + counts，漏了版本。
+    结果用户当天升级后不会再上报，服务端 last_version 永远停在旧版
+    （看板「版本分布」显示 3.1.2，实际已经装 3.2.1）。
+    版本一变就必须重报，这是唯一能让版本分布准确的时机。
+    """
     with _LOCK:
         c = _load_cache(config_dir)
     last = c.get('telemetry') if isinstance(c.get('telemetry'), dict) else {}
     if last.get('day') != today or last.get('login_sig') != login_sig:
+        return True
+    if str(last.get('version') or '') != str(version or ''):
         return True
     if counts is not None:
         cur = _norm_counts(counts)
@@ -373,7 +381,7 @@ def send_ping(config_dir: Path, request: Callable[..., object],
     login_sig = (ykt_h or '-') + '|' + (cx_h or '-') + '|' + ('1' if jw_logged_in else '0')
     norm_cnt = _norm_counts(counts)
 
-    if not force and not should_ping(config_dir, today, login_sig, norm_cnt):
+    if not force and not should_ping(config_dir, today, login_sig, norm_cnt, version):
         return {'ok': True, 'skipped': 'already_pinged'}
 
     body = {
@@ -399,7 +407,8 @@ def send_ping(config_dir: Path, request: Callable[..., object],
     with _LOCK:
         c = _load_cache(config_dir)
         c['telemetry'] = {'day': today, 'login_sig': login_sig,
-                          'counts': norm_cnt, 'at': time.time()}
+                          'counts': norm_cnt, 'version': str(version or ''),
+                          'at': time.time()}
         _save_cache(config_dir, c)
     return {'ok': True}
 
