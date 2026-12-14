@@ -23,6 +23,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -352,7 +353,7 @@ def _download_dir(platform: str) -> Path:
 
 
 def _is_valid_package(path: Path, min_bytes: int = _MIN_PACKAGE_BYTES) -> bool:
-    """校验已下载文件确实是完整的 ZIP/APK 包而非镜像站返回的错误 HTML 页。"""
+    """校验已下载文件确实是结构完整的 ZIP/APK 包（含中央目录与 AndroidManifest.xml），杜绝半截残包触发 packageInfo is null。"""
     try:
         if not path.is_file():
             return False
@@ -360,8 +361,16 @@ def _is_valid_package(path: Path, min_bytes: int = _MIN_PACKAGE_BYTES) -> bool:
             return False
         with path.open('rb') as f:
             head = f.read(4)
-        return head == _ZIP_MAGIC
-    except OSError:
+        if head != _ZIP_MAGIC:
+            return False
+        with zipfile.ZipFile(path, 'r') as zf:
+            names = zf.namelist()
+            if not names:
+                return False
+            if path.suffix.lower() == '.apk' and 'AndroidManifest.xml' not in names:
+                return False
+        return True
+    except (OSError, zipfile.BadZipFile, ValueError):
         return False
 
 

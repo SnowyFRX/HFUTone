@@ -9,6 +9,7 @@
 import json
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src'))
@@ -225,9 +226,20 @@ bad_pkg.parent.mkdir(parents=True, exist_ok=True)
 bad_pkg.write_bytes(b'<html>502 Bad Gateway</html>' * 30000)
 check(not updater._is_valid_package(bad_pkg), '拒绝 HTML 错误页伪装的安装包')
 
+trunc_pkg = dl_tmp / 'updates' / f'HFUTone-{NEXT}.apk'
+trunc_pkg.write_bytes(b'PK\x03\x04' + b'\x00' * (600 * 1024))
+check(not updater._is_valid_package(trunc_pkg), '拒绝中途断流的半截残损 APK（防 packageInfo is null）')
+
+no_manifest_pkg = dl_tmp / 'updates' / f'HFUTone-{NEXT}.apk'
+with zipfile.ZipFile(no_manifest_pkg, 'w', compression=zipfile.ZIP_STORED) as zf:
+    zf.writestr('dummy.bin', b'\x55' * (600 * 1024))
+check(not updater._is_valid_package(no_manifest_pkg), '拒绝缺失 AndroidManifest.xml 的非法 APK')
+
 good_pkg = dl_tmp / 'updates' / f'HFUTone-{NEXT}.apk'
-good_pkg.write_bytes(b'PK\x03\x04' + b'\x00' * (600 * 1024))
-check(updater._is_valid_package(good_pkg), '合法 ZIP/APK 魔数 + 体积通过校验')
+with zipfile.ZipFile(good_pkg, 'w', compression=zipfile.ZIP_STORED) as zf:
+    zf.writestr('AndroidManifest.xml', b'<manifest/>')
+    zf.writestr('classes.dex', b'\x64' * (600 * 1024))
+check(updater._is_valid_package(good_pkg), '合法完整 APK（中央目录 + AndroidManifest.xml + 体积）通过校验')
 
 st_ready = updater.start_download(NEXT, platform='android')
 check(st_ready.get('ok') is True and st_ready.get('state') == 'ready',

@@ -308,6 +308,48 @@ def pick_cx(codes: Iterable[str]) -> list[str]:
     return _pick(codes, CX_HOSTS)
 
 
+def release_android_h264_session() -> None:
+    """盯流会话结束时立即释放安卓端热复用的 MediaCodec 实例，确保后台 0 常驻硬件占用。"""
+    try:
+        cls = _java_decoder()
+        if cls is not None and hasattr(cls, 'releaseH264Session'):
+            cls.releaseH264Session()
+    except Exception:                                  # noqa: BLE001
+        pass
+
+
+def decode_h264_keyframe(sps: bytes, pps: bytes, idr: bytes,
+                         width: int = 0, height: int = 0,
+                         hosts: tuple = CX_HOSTS, label: str = '学习通') -> dict:
+    """安卓端专用：调用系统原生 MediaCodec 硬件解 H.264 IDR 关键帧 + Java ZXing 识码。
+
+    Java 返回 null 时置 codecError=True，上层立即无缝回退 HLS .ts 通路。
+    """
+    if not sps or not pps or not idr:
+        return {'ok': False, 'urls': [], 'all': [], 'codecError': True,
+                'note': '关键帧数据不完整'}
+    cls = _java_decoder()
+    if cls is None or not hasattr(cls, 'decodeH264Keyframe'):
+        return {'ok': False, 'urls': [], 'all': [], 'codecError': True,
+                'note': '当前环境不支持硬件关键帧解码'}
+    try:
+        raw_java = cls.decodeH264Keyframe(sps, pps, idr, int(width or 0), int(height or 0))
+    except Exception:                                  # noqa: BLE001
+        raw_java = None
+    if raw_java is None:
+        return {'ok': False, 'urls': [], 'all': [], 'codecError': True,
+                'note': '硬件关键帧解码未出帧'}
+    raw = _java_texts(raw_java)
+    urls = _pick(raw, hosts)
+    if urls:
+        return {'ok': True, 'urls': urls, 'all': raw, 'note': ''}
+    if raw:
+        return {'ok': False, 'urls': [], 'all': raw,
+                'note': f'画面里有二维码，但不是{label}的码'}
+    return {'ok': False, 'urls': [], 'all': [],
+            'note': '这一帧里没识别到二维码'}
+
+
 def decode_video_file(file_path: str, hosts: tuple = CX_HOSTS,
                       label: str = '学习通') -> dict:
     """安卓端专用：直接调用系统 MediaMetadataRetriever + Java ZXing 从本地 .ts 分片解二维码。"""

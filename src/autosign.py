@@ -235,11 +235,17 @@ class AutoSignEngine:
         get_jw: Callable[[], dict] | None = None,
         get_jw_raw: Callable[[], object] | None = None,
         campus_reachable: Callable[[], bool] | None = None,
+        live_qr_watcher: object | None = None,
+        on_event: Callable[[dict], None] | None = None,
+        live_qr_ready_fn: Callable[[], dict] | None = None,
     ):
         self._get_settings = get_settings
         self._get_cx = get_cx
         self._get_ykt = get_ykt
         self._qr_grabber = qr_grabber
+        self._live_qr_watcher = live_qr_watcher
+        self._on_event = on_event
+        self._live_qr_ready_fn = live_qr_ready_fn
         self._webhook_sender = webhook_sender
         self._clock = clock
         self._rng = rng
@@ -427,8 +433,13 @@ class AutoSignEngine:
         core.log('[自动签到] 后端引擎已启动（IM 事件秒签 + 低频轮询兜底）')
 
     def pause(self) -> None:
-        """暂停下一轮签到（不打断已在飞的请求）。"""
+        """暂停下一轮签到（不打断已在飞的请求），并停止后台直播盯流防止切号串签。"""
         self._paused.set()
+        if self._live_qr_watcher is not None:
+            try:
+                self._live_qr_watcher.cancel_all()
+            except Exception:                            # noqa: BLE001
+                pass
 
     def resume(self) -> None:
         self._paused.clear()
@@ -436,6 +447,11 @@ class AutoSignEngine:
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
+        if self._live_qr_watcher is not None:
+            try:
+                self._live_qr_watcher.cancel_all()
+            except Exception:                            # noqa: BLE001
+                pass
         try:
             self._im_queue.put_nowait(({}, False))
         except queue.Full:
@@ -571,6 +587,11 @@ class AutoSignEngine:
         ref = str(ref_id or '').strip()
         if not ref:
             return 0
+        if self._live_qr_watcher is not None and platform in ('cx', 'ykt'):
+            try:
+                self._live_qr_watcher.cancel(f'{platform}:{ref}')
+            except Exception:                            # noqa: BLE001
+                pass
         updated = 0
         resolved_name = ''
         now = self._clock()
@@ -752,6 +773,11 @@ class AutoSignEngine:
 
         self._persist_event(ev)
         core.log(f'[自动签到][{platform}][{trigger}] {name}: {status} - {detail}')
+        if self._on_event is not None:
+            try:
+                self._on_event(ev)
+            except Exception:                            # noqa: BLE001
+                pass
 
         if notify:
             url = self._webhook_url()
@@ -1028,7 +1054,23 @@ class AutoSignEngine:
             and not item.get('needFace')
             and auto_live_qr
         )
-        if is_auto_qr_candidate and self._qr_grabber is not None and campus_ok:
+        # 异步长连接盯流模式：不阻塞主轮询，默认盯到活动结束或 5 分钟，换码自动重提；
+        # 保留同步 _qr_grabber 兜底路径以兼容未注入 watcher 的场景与既有单测。
+        if is_auto_qr_candidate and self._live_qr_watcher is not None and campus_ok:
+            watch_key = f'cx:{aid}'
+            with self.lock:
+                already_done_watch = bool(self._cx_track.get(aid, {}).get('qr_watch_done'))
+            if self._live_qr_watcher.is_watching(watch_key):
+                return {'status': 'qr_watching', 'activeId': aid}
+            if not already_done_watch or trigger == '手动触发':
+                started = self._start_cx_live_qr_watch(
+                    item, aid=aid, label=label, trigger=trigger,
+                    allow_notify_need=allow_notify_need, now=now,
+                )
+                if started:
+                    return {'status': 'qr_watching', 'activeId': aid}
+
+        if is_auto_qr_candidate and self._live_qr_watcher is None and self._qr_grabber is not None and campus_ok:
             qr_grab_tried = True
             try:
                 import yktqr
@@ -1213,6 +1255,285 @@ class AutoSignEngine:
                      notify=exhausted, ref_id=aid)
         return {'status': 'failed', 'activeId': aid, 'detail': detail}
 
+    def _start_cx_live_qr_watch(
+        self,
+        item: dict,
+        *,
+        aid: str,
+        label: str,
+        trigger: str,
+        allow_notify_need: bool,
+        now: float,
+    ) -> bool:
+        """启动学习通二维码签到后台异步盯流（单连接持续出帧 + 换码自动重交 + 35s 静默宽限）。"""
+        watcher = self._live_qr_watcher
+        if watcher is None:
+            return False
+        import yktqr
+        item_copy = dict(item)
+        course_name = str(item_copy.get('courseName') or '')
+        end_ms = int(item_copy.get('endTime') or 0)
+        if end_ms > 0:
+            rem_sec = max(30.0, (end_ms / 1000.0) - now)
+            max_dur = min(300.0, rem_sec)
+        else:
+            max_dur = 300.0
+
+        def _match_url(url: str) -> bool:
+            cx_st = self._get_cx()
+            qr_data, qr_err = cx_st.signer.parse_qr(url)
+            if qr_err or not qr_data or not qr_data.get('enc'):
+                return False
+            aid_in_qr = str(qr_data.get('activeId') or '')
+            return (not aid_in_qr) or (aid_in_qr == aid)
+
+        def _sign_url(url: str) -> dict:
+            cx_st = self._get_cx()
+            qr_data, qr_err = cx_st.signer.parse_qr(url)
+            if qr_err or not qr_data or not qr_data.get('enc'):
+                return {'done': False, 'detail': qr_err or '二维码解析失败'}
+            try:
+                mem = ((self._get_settings() or {}).get('cx') or {}).get('locationMemory') or {}
+                one = mem.get(str(item_copy.get('courseId') or '')) or {}
+            except Exception:                            # noqa: BLE001
+                one = {}
+            res = cx_st.signer.sign(
+                item_copy,
+                enc=str(qr_data.get('enc') or ''),
+                code=str(qr_data.get('code') or ''),
+                address=str(one.get('address') or ''),
+                lat=one.get('lat'),
+                lng=one.get('lng'),
+                trigger='auto',
+            )
+            if res.get('ok'):
+                return {
+                    'done': True,
+                    'signed': True,
+                    'status': 'signed',
+                    'detail': res.get('detail') or '从 PPT 直播画面识别二维码签到成功',
+                    'raw': res,
+                }
+            needs = list(res.get('needs') or [])
+            if res.get('status') == 'need' or needs:
+                why = '需人工完成：' + (' / '.join(needs) if needs else (res.get('detail') or '验证'))
+                return {'done': True, 'signed': False, 'status': 'need', 'detail': why, 'raw': res}
+            # 普通失败（常见于 10 秒换码边界 enc 刚过期）：返回 done=False，等下一张新 enc 立刻重提
+            return {'done': False, 'detail': str(res.get('detail') or '签到失败'), 'raw': res}
+
+        def _on_still_watching(_info: dict) -> None:
+            if not allow_notify_need:
+                return
+            should_notify = False
+            with self.lock:
+                tr = self._cx_track.get(aid)
+                if tr is None or tr.get('done'):
+                    return
+                if not tr.get('notified_need'):
+                    tr['notified_need'] = True
+                    should_notify = True
+            if should_notify:
+                why = '需人工完成：二维码（直播暂未出现，后台仍在持续盯流，如在现场也可提前扫码）'
+                self._record('cx', 'need_action', label, why, trigger=trigger,
+                             notify=True, ref_id=aid, item=item_copy)
+
+        def _on_done(outcome: dict) -> None:
+            if outcome.get('signed'):
+                raw = outcome.get('raw') or {}
+                used_loc = raw.get('usedLocation') if isinstance(raw, dict) else None
+                if (self._on_location_used is not None
+                        and isinstance(used_loc, dict)
+                        and used_loc.get('lat') is not None
+                        and used_loc.get('lng') is not None):
+                    try:
+                        self._on_location_used(item_copy, used_loc)
+                    except Exception:                    # noqa: BLE001
+                        pass
+                detail = str(outcome.get('detail') or '从 PPT 直播画面识别二维码签到成功')
+                self.mark_resolved('cx', aid, detail=detail, count_signed=False)
+                self._record('cx', 'signed', label, detail, trigger='直播截码',
+                             notify=True, ref_id=aid)
+                return
+
+            st_out = str(outcome.get('status') or 'not_seen')
+            detail = str(outcome.get('detail') or '')
+            raw = outcome.get('raw') or {}
+            should_notify = False
+            with self.lock:
+                tr = self._cx_track.get(aid)
+                if tr is None or tr.get('done'):
+                    return
+                tr['qr_watch_done'] = True
+                if st_out == 'need':
+                    tr['attempts'] = MAX_ATTEMPTS
+                if not tr.get('notified_need') and allow_notify_need:
+                    tr['notified_need'] = True
+                    should_notify = True
+            if should_notify:
+                if st_out == 'need':
+                    why = detail or '需人工完成：验证'
+                    snap = dict(item_copy)
+                    if '验证码' in list((raw.get('needs') or []) if isinstance(raw, dict) else []):
+                        snap['needCaptcha'] = True
+                    self._record('cx', 'need_action', label, why, trigger=trigger,
+                                 notify=True, ref_id=aid, item=snap)
+                else:
+                    why = '需人工完成：二维码' + (f'（{detail}）' if detail else '')
+                    self._record('cx', 'need_action', label, why, trigger=trigger,
+                                 notify=True, ref_id=aid, item=item_copy)
+
+        ok = watcher.watch(
+            key=f'cx:{aid}',
+            course_name=course_name,
+            hosts=yktqr.CX_HOSTS,
+            label='学习通',
+            max_duration=max_dur,
+            sign_fn=_sign_url,
+            on_done=_on_done,
+            on_still_watching=_on_still_watching,
+            soft_notify_after=35.0,
+            match_url=_match_url,
+        )
+        if ok:
+            with self.lock:
+                tr = self._cx_track.get(aid)
+                if tr is not None:
+                    tr['qr_watch_done'] = False
+            core.log(f'[自动签到] {label} 已启动后台 PPT 直播盯流（最长 {int(max_dur)}s）')
+        return bool(ok)
+
+    def _start_ykt_live_qr_watch(
+        self,
+        *,
+        lid: str,
+        classroom_id: str,
+        name: str,
+        signin_status: int,
+        trigger: str,
+    ) -> bool:
+        """启动雨课堂动态码后台异步盯流（不阻塞主轮询，换码自动重交，遇 51203/ended 立即停止）。"""
+        watcher = self._live_qr_watcher
+        if watcher is None:
+            return False
+        import yktqr
+        max_dur = 150.0
+
+        def _sign_url(url: str) -> dict:
+            ykt_st = self._get_ykt()
+            res = ykt_st.ykt.signin_full(
+                lid,
+                classroom_id,
+                name,
+                allow_wait=False,
+                signin_status=signin_status,
+                sign_mode='scan',
+                qr_url=url,
+                allow_lid_fetch=False,
+            )
+            st_try = str(res.get('status') or '')
+            code_try = res.get('code')
+            if st_try in ('checked', 'already'):
+                return {
+                    'done': True,
+                    'signed': True,
+                    'status': st_try,
+                    'detail': str(res.get('detail') or '从 PPT 直播画面动态码签到成功'),
+                    'raw': res,
+                }
+            if st_try == 'ended' or res.get('needUpgrade') or code_try in (50000, 50005, 50026):
+                return {
+                    'done': True,
+                    'signed': False,
+                    'status': 'ended' if st_try == 'ended' else 'blocked',
+                    'detail': str(res.get('detail') or st_try),
+                    'raw': res,
+                }
+            return {'done': False, 'detail': str(res.get('detail') or st_try), 'raw': res}
+
+        def _on_still_watching(_info: dict) -> None:
+            should_notify = False
+            with self.lock:
+                tr = self._ykt_track.get(lid)
+                if tr is None or tr.get('done'):
+                    return
+                if not tr.get('notified_need'):
+                    tr['notified_need'] = True
+                    should_notify = True
+            if should_notify:
+                self._record(
+                    'ykt', 'need_action', name,
+                    '需要动态码签到（后台仍在盯 PPT 直播流，也可直接用官方 App 扫码）',
+                    trigger=trigger, notify=True, ref_id=lid,
+                )
+
+        def _on_done(outcome: dict) -> None:
+            now_done = self._clock()
+            ykt_st = self._get_ykt()
+            if outcome.get('signed'):
+                detail = str(outcome.get('detail') or '从 PPT 直播画面动态码签到成功')
+                self.mark_resolved('ykt', lid, detail=detail, count_signed=False)
+                try:
+                    checked_at = ykt_st.ykt.store.load_checked().get(lid, '')
+                except Exception:                        # noqa: BLE001
+                    checked_at = _now_str(now_done)
+                with ykt_st.lock:
+                    for it in ykt_st.lessons:
+                        if str(it.get('lessonId') or '') == lid:
+                            it['checkedAt'] = checked_at or _now_str(now_done)
+                            it['signinStatus'] = 1
+                with self.lock:
+                    tr = self._ykt_track.get(lid)
+                    if tr is not None:
+                        tr['first_seen'] = 0.0
+                        tr['due_at'] = 0.0
+                        tr['scan_tries'] = 0
+                self._record('ykt', 'signed', name, detail, trigger='直播截码',
+                             notify=True, ref_id=lid)
+                self.wake_ykt_questions()
+                return
+
+            raw = outcome.get('raw') if isinstance(outcome.get('raw'), dict) else {}
+            need_upgrade = bool(raw.get('needUpgrade'))
+            st_out = str(outcome.get('status') or '')
+            detail = str(outcome.get('detail') or '')
+            should_notify = False
+            with self.lock:
+                tr = self._ykt_track.get(lid)
+                if tr is None or tr.get('done'):
+                    return
+                if st_out == 'ended':
+                    tr['done'] = True
+                    return
+                tr['awaiting_scan'] = True
+                tr['probe_since'] = tr.get('probe_since') or now_done
+                if need_upgrade:
+                    tr['verify_blocked'] = True
+                tr['next_try'] = now_done + 15.0
+                if not tr.get('notified_need'):
+                    tr['notified_need'] = True
+                    should_notify = True
+            if should_notify:
+                why = '服务端要求最新版客户端扫码（51203）' if need_upgrade else (
+                    (detail or '需要手动扫码') + '（手机官方 App 扫码后会自动同步）'
+                )
+                self._record('ykt', 'need_action', name, why, trigger=trigger,
+                             notify=True, ref_id=lid)
+
+        ok = watcher.watch(
+            key=f'ykt:{lid}',
+            course_name=name,
+            hosts=yktqr.YKT_HOSTS,
+            label='雨课堂',
+            max_duration=max_dur,
+            sign_fn=_sign_url,
+            on_done=_on_done,
+            on_still_watching=_on_still_watching,
+            soft_notify_after=35.0,
+        )
+        if ok:
+            core.log(f'[雨课堂] {name} 已启动后台 PPT 动态码盯流（最长 {int(max_dur)}s）')
+        return bool(ok)
+
     # ------------------------------------------------------------ 轮询兜底
 
     def poll_cx_once(self, trigger: str = '低频轮询') -> dict:
@@ -1253,13 +1574,22 @@ class AutoSignEngine:
         if not getattr(ykt_state, 'logged_in', False):
             return {'ok': True, 'skipped': 'not_logged_in'}
         if getattr(ykt_state, 'busy', False):
-            return {'ok': True, 'skipped': 'busy'}
+            # 前台刷新或手动操作可能正占着 busy，短等最多 2.4 秒复用结果，避免直接丢弃整轮自动签到
+            for _ in range(16):
+                if not getattr(ykt_state, 'busy', False):
+                    break
+                if self._stop.wait(0.15):
+                    return {'ok': True, 'skipped': 'stopped'}
+            if getattr(ykt_state, 'busy', False):
+                return {'ok': True, 'skipped': 'busy'}
 
         self._last_ykt_poll = self._clock()
-        try:
-            ykt_state.refresh(force=True)
-        except Exception as exc:                         # noqa: BLE001
-            return {'ok': False, 'error': str(exc)[:120]}
+        fresh_age = time.time() - float(getattr(ykt_state, 'last_refresh_at', 0.0) or 0.0)
+        if fresh_age >= 5.0 or not getattr(ykt_state, 'loaded', True):
+            try:
+                ykt_state.refresh(force=True)
+            except Exception as exc:                     # noqa: BLE001
+                return {'ok': False, 'error': str(exc)[:120]}
 
         with ykt_state.lock:
             lessons = [dict(r) for r in (ykt_state.lessons or [])]
@@ -1272,6 +1602,7 @@ class AutoSignEngine:
         # _next_ykt_probe 一直返回 1.0，_poll_loop 每秒空转一次。
         # （refresh 失败会提前 return，所以走到这里 lessons 一定是可信的。）
         active_lids = {str(r.get('lessonId') or '') for r in lessons}
+        ended_lids: list[str] = []
         with self.lock:
             for _lid, _tr in list(self._ykt_track.items()):
                 if _lid in active_lids or not _tr.get('awaiting_scan'):
@@ -1281,6 +1612,13 @@ class AutoSignEngine:
                 _tr['next_try'] = 0.0
                 _tr['probe_since'] = 0.0
                 _tr['probed_once'] = False
+                ended_lids.append(_lid)
+        if self._live_qr_watcher is not None:
+            for _lid in ended_lids:
+                try:
+                    self._live_qr_watcher.cancel(f'ykt:{_lid}')
+                except Exception:                        # noqa: BLE001
+                    pass
 
         sign_mode = ((cfg.get('ykt') or {}).get('signMode') or 'app')
         signed = need = failed = 0
@@ -1440,12 +1778,42 @@ class AutoSignEngine:
             except Exception as exc:                     # noqa: BLE001
                 res = {'ok': False, 'status': 'failed', 'detail': str(exc)[:120]}
 
-            # 动态码猎取：桌面拉 PPT 流、安卓拉 HLS，都由 _qr_grabber 统一处理。
-            # 动态码约 5 秒一换，固定重抓 2 次必然错过后续的码；
-            # 改成「抓到新码就验、失败立刻抓下一帧」，直到签上或超时。
+            # 动态码猎取：有 live_qr_watcher 时直接转后台异步盯流（不阻塞 60 秒轮询）；
+            # 未注入 watcher 时保留原有同步猎取路径，兼容单测与轻量调用。
+            ykt_campus_ok = True
+            if self._campus_reachable is not None:
+                try:
+                    ykt_campus_ok = bool(self._campus_reachable())
+                except Exception:                        # noqa: BLE001
+                    ykt_campus_ok = True
             if (res.get('status') == 'need_scan'
+                    and self._live_qr_watcher is not None
+                    and self._ykt_qr_auto_sign()
+                    and ykt_campus_ok
+                    and not res.get('needUpgrade')):
+                started_ykt_watch = self._start_ykt_live_qr_watch(
+                    lid=lid,
+                    classroom_id=str(row.get('classroomId') or ''),
+                    name=name,
+                    signin_status=int(row.get('signinStatus') or 0),
+                    trigger=trigger,
+                )
+                if started_ykt_watch:
+                    with self.lock:
+                        tr = self._ykt_track[lid]
+                        if not tr.get('done'):
+                            tr['awaiting_scan'] = True
+                            tr['probe_since'] = tr.get('probe_since') or now
+                            tr['next_try'] = now + 15.0
+                            tr['probed_once'] = True
+                    continue
+
+            if (res.get('status') == 'need_scan'
+                    and self._live_qr_watcher is None
                     and self._qr_grabber is not None
-                    and self._ykt_qr_auto_sign()):
+                    and self._ykt_qr_auto_sign()
+                    and ykt_campus_ok
+                    and not res.get('needUpgrade')):
                 def _grab_once():
                     # 逐级降级，兼容老签名/测试替身：带 tries → 只带 kwargs → 无参
                     for kwargs in ({'tries': 1, 'hosts': yktqr.YKT_HOSTS,
@@ -1470,6 +1838,8 @@ class AutoSignEngine:
                         break
                     grab = _grab_once()
                     if not (grab and grab.get('ok') and grab.get('urls')):
+                        if isinstance(grab, dict) and grab.get('retryable') is False:
+                            break
                         if self._stop.wait(YKT_QR_GRAB_GAP):
                             stopped_early = True
                             break
@@ -3013,6 +3383,24 @@ class AutoSignEngine:
             events = list(reversed(self._events))
             stats = dict(self._stats)
             running = self._started and not self._stop.is_set()
+        live_qr_snap: dict = {'activeCount': 0, 'tasks': {}, 'list': []}
+        if self._live_qr_watcher is not None and hasattr(self._live_qr_watcher, 'snapshot'):
+            try:
+                live_qr_snap = self._live_qr_watcher.snapshot()
+            except Exception:                            # noqa: BLE001
+                pass
+        live_qr_ready: dict = {
+            'credsConfigured': True,
+            'cxLiveQr': bool((cfg.get('cx') or {}).get('autoLiveQr', True) is not False),
+            'yktLiveQr': self._ykt_qr_auto_sign(cfg),
+        }
+        if self._live_qr_ready_fn is not None:
+            try:
+                extra_ready = self._live_qr_ready_fn()
+                if isinstance(extra_ready, dict):
+                    live_qr_ready.update(extra_ready)
+            except Exception:                            # noqa: BLE001
+                pass
         return {
             'ok': True,
             'running': running,
@@ -3036,6 +3424,8 @@ class AutoSignEngine:
             # 官方 App 扫码探测状态：前端据此显示「每 15s 轻探进班」/
             # 「已跳过 51203 截帧」，否则界面还停在旧的「需要手动扫码」。
             'yktProbe': self._probe_payload(),
+            'liveQr': live_qr_snap,
+            'liveQrReady': live_qr_ready,
             'stats': stats,
             'events': events[:30],
         }

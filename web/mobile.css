@@ -301,6 +301,11 @@ body.is-android .android-guard-dot.is-err {
   background: var(--m-red);
   box-shadow: 0 0 0 3px var(--m-red-soft);
 }
+body.is-android .android-guard-dot.is-watching {
+  background: var(--m-green);
+  box-shadow: 0 0 0 4px var(--m-green-soft);
+  animation: liveqrDotBreath 1.5s ease-in-out infinite;
+}
 
 /* 顶栏右侧仅保留两枚 40×40 圆形工具键：战报 + 立即巡检（带总红点） */
 body.is-android .head-actions {
@@ -762,6 +767,11 @@ body.is-android .android-pill {
 body.is-android .android-pill.is-ok { background: var(--m-green-soft); color: var(--m-green); }
 body.is-android .android-pill.is-err { background: var(--m-red-soft); color: var(--m-red); }
 body.is-android .android-pill.is-idle { background: var(--m-surface-2); color: var(--m-muted); }
+body.is-android .android-pill.is-watch {
+  background: var(--m-green-soft);
+  color: var(--m-green);
+  border: 1px solid rgba(47, 133, 90, 0.26);
+}
 
 body.is-android .android-btn-carbon,
 body.is-android .android-btn-soft,

@@ -214,6 +214,7 @@ body:not(.is-android) .workspace.all-open > #liveCard .live-titles > :not(.mo-pi
 .autosign-drawer-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
 .autosign-events > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 5px !important; }
 .autosign-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.autosign-liveqr > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
 .autosign-test-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
 
 /* 保留原本显式声明的 margin-left/top: auto 右对齐/贴底元素 */

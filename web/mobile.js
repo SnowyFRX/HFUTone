@@ -206,13 +206,17 @@
     var active = !!(d.cxAutoSign || d.yktAutoSign);
     var st = d.stats || {};
     var need = Number(st.needAction || 0);
-    var dotCls = need > 0 ? 'is-err' : (active ? 'is-on' : '');
+    var lq = d.liveQr || {};
+    var lqList = Array.isArray(lq.list) ? lq.list : [];
+    var watching = lqList.length > 0;
+    var firstWatch = watching ? (lqList[0] || {}) : null;
+    var dotCls = watching ? 'is-watching' : (need > 0 ? 'is-err' : (active ? 'is-on' : ''));
 
     var gDot = $('androidGuardDot');
     var gTxt = $('androidGuardText');
     if (gDot) { gDot.className = 'android-guard-dot' + (dotCls ? ' ' + dotCls : ''); }
     if (gTxt) {
-      gTxt.textContent = d.sleeping && active ? '休眠中' : (active ? '守护中' : '待命');
+      gTxt.textContent = watching ? '截码中' : (d.sleeping && active ? '休眠中' : (active ? '守护中' : '待命'));
     }
 
     var sDot = $('androidStripDot');
@@ -220,11 +224,19 @@
     var sPill = $('androidStripPill');
     if (sDot) { sDot.className = 'android-guard-dot' + (dotCls ? ' ' + dotCls : ''); }
     if (sTitle) {
-      var label = d.scheduleLabel ? (' · ' + d.scheduleLabel) : '';
-      sTitle.textContent = active ? ('签到守护' + label) : '签到守护 · 未开启';
+      if (watching) {
+        var cName = firstWatch && firstWatch.course ? ('「' + firstWatch.course + '」') : 'PPT 直播';
+        sTitle.textContent = '签到守护 · 正在盯' + cName;
+      } else {
+        var label = d.scheduleLabel ? (' · ' + d.scheduleLabel) : '';
+        sTitle.textContent = active ? ('签到守护' + label) : '签到守护 · 未开启';
+      }
     }
     if (sPill) {
-      if (need > 0) {
+      if (watching) {
+        sPill.textContent = '已扫 ' + ((firstWatch && firstWatch.frames) || 0) + ' 帧';
+        sPill.className = 'android-pill is-watch';
+      } else if (need > 0) {
         sPill.textContent = need + ' 待办';
         sPill.className = 'android-pill is-err';
       } else if (active) {
@@ -609,7 +621,9 @@
     }
     if (LIVE.playing) {
       if (liveBody) { liveBody.hidden = true; }
-      setLiveSub('播放中 · HLS 硬解', '');
+      var liveMode = (window.HFUTLivePlayer && typeof window.HFUTLivePlayer.getMode === 'function')
+        ? window.HFUTLivePlayer.getMode() : '';
+      setLiveSub(liveMode === 'hls' ? '播放中 · HLS 兜底' : '播放中 · FLV 低延迟', '');
       return;
     }
     if (liveBody) { liveBody.hidden = false; }
@@ -646,6 +660,9 @@
       });
   }
 
+  var bgLivePauseTimer = 0;
+  var liveModeSyncTimer = 0;
+
   function startPullingLive() {
     LIVE.open = true;
     LIVE.playing = true;
@@ -659,10 +676,16 @@
     if (window.HFUTLivePlayer && window.HFUTLivePlayer.openMobile) {
       window.HFUTLivePlayer.openMobile();
     }
+    if (liveModeSyncTimer) { clearTimeout(liveModeSyncTimer); }
+    liveModeSyncTimer = setTimeout(function () {
+      liveModeSyncTimer = 0;
+      if (LIVE.playing) { renderLiveCardState(); }
+    }, 1800);
   }
 
-  function collapseLive() {
+  function collapseLive(customNote) {
     var wasPlaying = LIVE.playing;
+    if (liveModeSyncTimer) { clearTimeout(liveModeSyncTimer); liveModeSyncTimer = 0; }
     LIVE.open = false;
     LIVE.playing = false;
     LIVE.checking = false;
@@ -671,7 +694,7 @@
       if (window.HFUTLivePlayer && window.HFUTLivePlayer.stop) {
         window.HFUTLivePlayer.stop();
       }
-      setLiveSub('已收起 · 画面已停止', 'is-idle');
+      setLiveSub(typeof customNote === 'string' && customNote ? customNote : '已收起 · 画面已停止', 'is-idle');
     } else {
       setLiveSub(LIVE.campus === false ? '校外网络 · 需校园网' : '已折叠 · 零流量',
                  LIVE.campus === false ? 'is-err' : 'is-idle');
@@ -730,6 +753,23 @@
         }
       });
     }
+
+    // 锁屏/退后台满 8 秒时自动收起前台观赏视频流省电（后台自动截码由 Python 独立按需拉流，完全不受影响）
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) {
+        if (LIVE.playing && !bgLivePauseTimer) {
+          bgLivePauseTimer = setTimeout(function () {
+            bgLivePauseTimer = 0;
+            if (document.hidden && LIVE.playing) {
+              collapseLive('已后台收起省电 · 不影响后台自动截码');
+            }
+          }, 8000);
+        }
+      } else if (bgLivePauseTimer) {
+        clearTimeout(bgLivePauseTimer);
+        bgLivePauseTimer = 0;
+      }
+    });
   }
 
   /* ---------- Bottom Sheet 滚锁（仅锁真弹层，不锁 inline-subpage）+ 软键盘适配 ---------- */

@@ -3203,6 +3203,133 @@ body:not(.is-android) .workspace.all-open > #liveCard .live-foot {
   font-size: 12px;
 }
 
+.autosign-watch-pill {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: var(--r-full);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--live);
+  background: var(--live-soft);
+  border: 1px solid rgba(74, 124, 89, 0.25);
+  flex: none;
+}
+
+.autosign-liveqr {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: linear-gradient(90deg, rgba(74, 124, 89, 0.10), rgba(204, 120, 92, 0.08));
+  border: 1px solid rgba(74, 124, 89, 0.22);
+  font-size: 11.5px;
+  color: var(--ink);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.autosign-liveqr[hidden] { display: none !important; }
+
+.autosign-radar-dot {
+  position: relative;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--live);
+  flex: none;
+}
+
+.autosign-radar-dot::after {
+  content: "";
+  position: absolute;
+  top: -4px;
+  left: -4px;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 1.5px solid var(--live);
+  opacity: 0;
+  animation: liveqrPulse 1.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.dot.is-watching {
+  animation: liveqrDotBreath 1.6s ease-in-out infinite;
+}
+
+@keyframes liveqrPulse {
+  0% { transform: scale(0.55); opacity: 0.75; }
+  100% { transform: scale(1.45); opacity: 0; }
+}
+
+@keyframes liveqrDotBreath {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.52; transform: scale(1.18); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .autosign-radar-dot::after,
+  .dot.is-watching {
+    animation: none;
+  }
+}
+
+.autosign-radar-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.autosign-radar-main strong {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.autosign-radar-stat {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--live);
+  background: rgba(255, 255, 255, 0.68);
+  border: 1px solid rgba(74, 124, 89, 0.18);
+  padding: 1px 7px;
+  border-radius: var(--r-full);
+}
+
+.set-liveqr-ready {
+  margin: 6px 2px 2px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  line-height: 1.45;
+  border: 1px solid transparent;
+}
+
+.set-liveqr-ready.is-ok {
+  color: #256f49;
+  background: rgba(47, 133, 90, 0.08);
+  border-color: rgba(47, 133, 90, 0.24);
+}
+
+.set-liveqr-ready.is-warn {
+  color: #9e6b14;
+  background: rgba(217, 154, 46, 0.11);
+  border-color: rgba(217, 154, 46, 0.28);
+}
+
+.set-liveqr-ready.is-err {
+  color: #a84f32;
+  background: rgba(204, 120, 92, 0.11);
+  border-color: rgba(204, 120, 92, 0.30);
+}
+
+.set-liveqr-ready.is-info {
+  color: var(--muted);
+  background: var(--tint-4);
+  border-color: var(--hairline);
+}
+
 .autosign-need-pill {
   display: inline-flex;
   align-items: center;

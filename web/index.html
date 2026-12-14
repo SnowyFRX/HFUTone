@@ -53,12 +53,12 @@
   window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
 })();
 </script>
-<link rel="stylesheet" href="app.css?v=2026.12.14.2118">
-<link rel="stylesheet" href="ykt.css?v=2026.12.14.2118">
-<link rel="stylesheet" href="jw.css?v=2026.12.14.2118">
-<link rel="stylesheet" href="motion.css?v=2026.12.14.2118">
-<link rel="stylesheet" href="mobile.css?v=2026.12.14.2118">
-<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.14.2118" id="flexGapFallback" disabled>
+<link rel="stylesheet" href="app.css?v=2026.12.15.0058">
+<link rel="stylesheet" href="ykt.css?v=2026.12.15.0058">
+<link rel="stylesheet" href="jw.css?v=2026.12.15.0058">
+<link rel="stylesheet" href="motion.css?v=2026.12.15.0058">
+<link rel="stylesheet" href="mobile.css?v=2026.12.15.0058">
+<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.15.0058" id="flexGapFallback" disabled>
 <script>
 /* flex 布局的 gap 从 Chromium 84 才支持；桌面端 QtWebEngine 5.15.2 内核是
    Chromium 83.0.4103.122（从 Qt5WebEngineCore.dll 实测），170 处 flex+gap
@@ -344,6 +344,7 @@
             <button type="button" id="autoSignToggleBtn" aria-expanded="false">记录 ▾</button>
           </div>
         </div>
+        <div class="autosign-liveqr" id="autoSignLiveQr" role="status" aria-live="polite" hidden></div>
         <div class="autosign-drawer" id="autoSignDrawer" hidden>
           <div class="autosign-drawer-head">
             <p class="autosign-meta" id="autoSignMeta">学习通：关 · 雨课堂：关</p>
@@ -962,16 +963,17 @@
         </label>
         <label class="set-row">
           <input type="checkbox" id="setCxAutoLiveQr">
-          <span><b>学习通二维码自动截码</b><em>后台遇到二维码签到时，自动从教室 PPT 直播截帧识码</em></span>
+          <span><b>学习通二维码自动截码</b><em>后台或锁屏遇到二维码签到时，自动按需拉教室 PPT 直播流实时识码，签上即停流</em></span>
         </label>
         <label class="set-row">
           <input type="checkbox" id="setYktAutoSign">
-          <span><b>雨课堂自动签到</b><em>后台监测进班状态；动态码需配合下面的开关</em></span>
+          <span><b>雨课堂自动签到</b><em>后台按教务课表智能监测进班状态；动态码配合下方开关全自动提交</em></span>
         </label>
         <label class="set-row">
           <input type="checkbox" id="setYktQrAutoSign" checked>
-          <span><b>动态码自动签到</b><em>截到老师投的码后直接提交（约 5 秒窗口，程序按 0.4 秒连抓）；关掉则只放大二维码给你用官方 App 扫</em></span>
+          <span><b>动态码自动签到</b><em>后台单连接实时盯教室 PPT 直播关键帧，换码即签、签完立刻断流释放（关掉则只放大二维码供官方 App 扫）</em></span>
         </label>
+        <p class="set-hint set-liveqr-ready" id="setLiveQrReadyHint" hidden></p>
         <label class="set-row">
           <input type="checkbox" id="setYktAiAuto">
           <span><b>雨课堂 AI 自动作答</b><em>限时客观题在时限尾声由 AI 作答并提交（短题提前、至少留 30 秒）；填空/主观只给解析、不代交</em></span>
@@ -1709,20 +1711,20 @@
 
 <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 
-<script src="timer-hub.js?v=2026.12.14.2118"></script>
-<script src="select-enhance.js?v=2026.12.14.2118"></script>
-<script src="cloud.js?v=2026.12.14.2118"></script>
-<script src="scan.js?v=2026.12.14.2118"></script>
-<script src="ascii-sharks.bundle.js?v=2026.12.14.2118"></script>
-<script src="app.js?v=2026.12.14.2118"></script>
-<script src="ykt.js?v=2026.12.14.2118"></script>
-<script src="cxgap.js?v=2026.12.14.2118"></script>
-<script src="gesture.js?v=2026.12.14.2118"></script>
-<script src="location.js?v=2026.12.14.2118"></script>
-<script src="cx.js?v=2026.12.14.2118"></script>
-<script src="im.js?v=2026.12.14.2118"></script>
-<script src="ppt.js?v=2026.12.14.2118"></script>
-<script src="ppt-guard.js?v=2026.12.14.2118"></script>
+<script src="timer-hub.js?v=2026.12.15.0058"></script>
+<script src="select-enhance.js?v=2026.12.15.0058"></script>
+<script src="cloud.js?v=2026.12.15.0058"></script>
+<script src="scan.js?v=2026.12.15.0058"></script>
+<script src="ascii-sharks.bundle.js?v=2026.12.15.0058"></script>
+<script src="app.js?v=2026.12.15.0058"></script>
+<script src="ykt.js?v=2026.12.15.0058"></script>
+<script src="cxgap.js?v=2026.12.15.0058"></script>
+<script src="gesture.js?v=2026.12.15.0058"></script>
+<script src="location.js?v=2026.12.15.0058"></script>
+<script src="cx.js?v=2026.12.15.0058"></script>
+<script src="im.js?v=2026.12.15.0058"></script>
+<script src="ppt.js?v=2026.12.15.0058"></script>
+<script src="ppt-guard.js?v=2026.12.15.0058"></script>
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
@@ -1764,10 +1766,10 @@
   </div>
 </div>
 
-<script src="mobile.js?v=2026.12.14.2118"></script>
-<script src="update.js?v=2026.12.14.2118"></script>
-<script src="fun.js?v=2026.12.14.2118"></script>
-<script src="jw.js?v=2026.12.14.2118"></script>
-<script src="motion.js?v=2026.12.14.2118"></script>
+<script src="mobile.js?v=2026.12.15.0058"></script>
+<script src="update.js?v=2026.12.15.0058"></script>
+<script src="fun.js?v=2026.12.15.0058"></script>
+<script src="jw.js?v=2026.12.15.0058"></script>
+<script src="motion.js?v=2026.12.15.0058"></script>
 </body>
 </html>

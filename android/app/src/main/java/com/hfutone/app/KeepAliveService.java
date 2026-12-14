@@ -14,6 +14,7 @@ import android.graphics.Color;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -67,15 +68,20 @@ public class KeepAliveService extends Service {
     private static final int EVENT_ID_BASE = 100;
     /**
      * 三档自适应本地轮询间隔（只走 127.0.0.1，不碰蜂窝射频）：
-     *   - 亮屏 + 守护运行中：5 秒（保证悬浮横幅秒弹）
-     *   - 息屏 + 守护运行中：20 秒（砍掉 75% 息屏 CPU 唤醒，不影响后台秒签）
+     *   - 亮屏 + 守护运行中：5 秒（保证界面与胶囊同步）
+     *   - 息屏 + 守护运行中：45 秒（后端有新签到/盯流事件会直接事件驱动调 pollNow() 秒级推送，平时大幅压低息屏 CPU 唤醒）
      *   - 夜间休眠 / 守护未开启：60 秒（几乎零唤醒）
      */
     private static final long TICK_ACTIVE_MS = 5000;
-    private static final long TICK_SCREEN_OFF_MS = 20000;
+    private static final long TICK_SCREEN_OFF_MS = 45000;
     private static final long TICK_IDLE_MS = 60000;
+    private static final long MAX_BURST_LOCK_MS = 360000;
 
     private static volatile KeepAliveService instance;
+    private static final Object BURST_LOCK = new Object();
+    private PowerManager.WakeLock burstWakeLock;
+    private WifiManager.WifiLock burstWifiLock;
+    private Runnable burstReleaseRunnable;
     private Handler handler;
     private NotificationManager nm;
     private volatile boolean screenOn = true;
@@ -213,7 +219,94 @@ public class KeepAliveService extends Service {
         }
     }
 
-    /** 立即触发一次本地状态拉取，保证测试通知或权限恢复后秒级生效。 */
+    /**
+     * 按需作用域突发保活锁（供 Python LiveQrWatcher 通过 Chaquopy 直接调用）：
+     *   - active=true：仅在后台实时盯 PPT 直播流截码期间短暂持有 PARTIAL_WAKE_LOCK + 低延迟 WifiLock，
+     *     强制带硬超时上限（<= 360s），即使异常也不会永久锁电；
+     *   - active=false：签上或停止瞬间立即 0ms 释放，平时待机 100% 零锁持有。
+     */
+    public static void setBurstWork(final boolean active, final long maxDurationMs) {
+        final KeepAliveService svc = instance;
+        if (svc == null) { return; }
+        if (active) {
+            long safeMs = Math.max(10000L, Math.min(maxDurationMs > 0 ? maxDurationMs : 180000L, MAX_BURST_LOCK_MS));
+            svc.acquireBurstLocksInternal(safeMs);
+        } else {
+            svc.releaseBurstLocksInternal();
+        }
+        pollNow();
+    }
+
+    private void acquireBurstLocksInternal(final long timeoutMs) {
+        synchronized (BURST_LOCK) {
+            try {
+                if (burstWakeLock == null) {
+                    PowerManager pm = (PowerManager) getApplicationContext().getSystemService(POWER_SERVICE);
+                    if (pm != null) {
+                        burstWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HFUTone:LiveQrBurst");
+                        burstWakeLock.setReferenceCounted(false);
+                    }
+                }
+                if (burstWakeLock != null) {
+                    burstWakeLock.acquire(timeoutMs);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "申请突发 WakeLock 失败：" + t);
+            }
+
+            try {
+                if (burstWifiLock == null) {
+                    WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+                    if (wm != null) {
+                        int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                                ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                                : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                        burstWifiLock = wm.createWifiLock(mode, "HFUTone:LiveQrWifi");
+                        burstWifiLock.setReferenceCounted(false);
+                    }
+                }
+                if (burstWifiLock != null && !burstWifiLock.isHeld()) {
+                    burstWifiLock.acquire();
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "申请突发 WifiLock 失败：" + t);
+            }
+
+            if (handler != null) {
+                if (burstReleaseRunnable != null) {
+                    handler.removeCallbacks(burstReleaseRunnable);
+                }
+                burstReleaseRunnable = new Runnable() {
+                    @Override
+                    public void run() {
+                        releaseBurstLocksInternal();
+                    }
+                };
+                handler.postDelayed(burstReleaseRunnable, timeoutMs);
+            }
+        }
+    }
+
+    private void releaseBurstLocksInternal() {
+        synchronized (BURST_LOCK) {
+            if (handler != null && burstReleaseRunnable != null) {
+                handler.removeCallbacks(burstReleaseRunnable);
+                burstReleaseRunnable = null;
+            }
+            try {
+                if (burstWakeLock != null && burstWakeLock.isHeld()) {
+                    burstWakeLock.release();
+                }
+            } catch (Throwable ignored) {}
+            try {
+                if (burstWifiLock != null && burstWifiLock.isHeld()) {
+                    burstWifiLock.release();
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /** 立即触发一次本地状态拉取，保证测试通知、后台秒签或盯流状态切换后秒级生效。 */
     public static void pollNow() {
         final KeepAliveService svc = instance;
         if (svc == null || svc.handler == null) { return; }
@@ -410,6 +503,10 @@ public class KeepAliveService extends Service {
         JSONObject st = o.optJSONObject("stats");
         int signed = st == null ? 0 : st.optInt("signed", 0);
         int need = st == null ? 0 : st.optInt("needAction", 0);
+        JSONObject lq = o.optJSONObject("liveQr");
+        int lqActive = lq == null ? 0 : lq.optInt("activeCount", 0);
+        JSONArray lqList = lq == null ? null : lq.optJSONArray("list");
+        JSONObject lqFirst = (lqList != null && lqList.length() > 0) ? lqList.optJSONObject(0) : null;
 
         guardActive = running && (cx || ykt || remindersActive);
         sleeping = isSleep;
@@ -418,7 +515,16 @@ public class KeepAliveService extends Service {
         final String d;
         final String tl;
         final int dt;
-        if (running && isSleep && (cx || ykt || remindersActive)) {
+        if (running && lqActive > 0) {
+            String cName = lqFirst == null ? "" : lqFirst.optString("course", "").trim();
+            String pLabel = lqFirst == null ? "课堂" : lqFirst.optString("label", "课堂").trim();
+            int frames = lqFirst == null ? 0 : lqFirst.optInt("frames", 0);
+            t = "签到守护 · 直播截码中";
+            d = "正在盯" + (cName.isEmpty() ? pLabel : ("「" + cName + "」"))
+                    + " PPT 画面" + (frames > 0 ? (" · 已扫 " + frames + " 帧") : "");
+            tl = "自动识码";
+            dt = R.drawable.island_dot_ok;
+        } else if (running && isSleep && (cx || ykt || remindersActive)) {
             t = "签到守护 · 夜间休眠";
             d = "23:30–07:00 暂停心跳省电 · 早上自动恢复";
             tl = signed > 0 ? ("已签 " + signed) : "";
@@ -679,6 +785,7 @@ public class KeepAliveService extends Service {
     @Override
     public void onDestroy() {
         if (instance == this) { instance = null; }
+        releaseBurstLocksInternal();
         if (handler != null) { handler.removeCallbacks(ticker); }
         if (screenReceiver != null) {
             try { unregisterReceiver(screenReceiver); } catch (Throwable ignored) {}

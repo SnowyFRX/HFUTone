@@ -32,6 +32,7 @@
   var asLastId = 0;
   var asInit = false;
   var asQuickEvent = null;
+  var asWatchFast = false;
 
   function openNeedAction(ev) {
     if (!ev || !ev.refId) { return; }
@@ -52,11 +53,21 @@
     var meta = $('autoSignMeta');
     var box = $('autoSignEvents');
     var quickBtn = $('autoSignQuickBtn');
+    var liveQrBox = $('autoSignLiveQr');
+    var readyHint = $('setLiveQrReadyHint');
     var active = !!(d.cxAutoSign || d.yktAutoSign);
     var st = d.stats || {};
+    var lq = d.liveQr || {};
+    var lqList = Array.isArray(lq.list) ? lq.list : [];
+    var watching = lqList.length > 0;
+
+    if (watching !== asWatchFast) {
+      asWatchFast = watching;
+      TimerHub.every('ppt.autoSign', watching ? 2500 : 12000, refreshAutoSignState, { pauseOffline: false });
+    }
 
     if (dot) {
-      dot.className = 'dot' + (active ? ' ok' : '');
+      dot.className = 'dot' + (watching ? ' ok is-watching' : (active ? ' ok' : ''));
     }
     if (window.HFUTMobileSyncGuard) {
       window.HFUTMobileSyncGuard(d);
@@ -64,11 +75,62 @@
     if (title) {
       title.textContent = '';
       title.appendChild(document.createTextNode(active ? '签到守护 · 已开启' : '签到守护 · 未开启'));
+      if (watching) {
+        var wp = document.createElement('span');
+        wp.className = 'autosign-watch-pill';
+        wp.textContent = '直播截码中';
+        title.appendChild(wp);
+      }
       if (st.needAction) {
         var cnt = document.createElement('span');
         cnt.className = 'autosign-need-pill';
         cnt.textContent = st.needAction + ' 待处理';
         title.appendChild(cnt);
+      }
+    }
+    if (liveQrBox) {
+      if (!watching) {
+        liveQrBox.hidden = true;
+        liveQrBox.textContent = '';
+      } else {
+        var first = lqList[0] || {};
+        liveQrBox.hidden = false;
+        liveQrBox.textContent = '';
+        var rDot = document.createElement('span');
+        rDot.className = 'autosign-radar-dot';
+        rDot.setAttribute('aria-hidden', 'true');
+        var rMain = document.createElement('span');
+        rMain.className = 'autosign-radar-main';
+        var pTag = first.label || (first.platform === 'cx' ? '学习通' : '雨课堂');
+        rMain.appendChild(document.createTextNode('正在后台盯 PPT 直播 · '));
+        var rCourse = document.createElement('strong');
+        rCourse.textContent = first.course ? (pTag + '「' + first.course + '」') : pTag;
+        rMain.appendChild(rCourse);
+        var rStat = document.createElement('span');
+        rStat.className = 'autosign-radar-stat';
+        rStat.textContent = '已扫 ' + (first.frames || 0) + ' 帧 · ' + (first.seconds || 0) + 's · 签完即停';
+        liveQrBox.appendChild(rDot);
+        liveQrBox.appendChild(rMain);
+        liveQrBox.appendChild(rStat);
+      }
+    }
+    if (readyHint && d.liveQrReady) {
+      var rdy = d.liveQrReady;
+      var wantAny = !!(rdy.cxLiveQr || rdy.yktLiveQr);
+      if (!wantAny) {
+        readyHint.hidden = true;
+      } else {
+        readyHint.hidden = false;
+        if (rdy.credsConfigured === false) {
+          readyHint.className = 'set-hint set-liveqr-ready is-info';
+          readyHint.textContent = '教室直播截码仅支持合工大智慧教室（需在「教务」保存统一认证）；外校同学无需配置，学习通/雨课堂常规自动签到与手动扫码均正常可用。';
+        } else if (rdy.campusKnown && rdy.campusReachable === false) {
+          readyHint.className = 'set-hint set-liveqr-ready is-warn';
+          readyHint.textContent = '统一认证已就绪 · 当前为校外网络（连上校园网或 VPN 后后台直播截码自动生效）。';
+        } else {
+          readyHint.className = 'set-hint set-liveqr-ready is-ok';
+          readyHint.textContent = '✓ 后台直播截码已就绪：平时零流量待机，锁屏遇码自动按需起流、签上立即断流。';
+        }
       }
     }
     if (meta) {

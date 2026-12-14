@@ -1,6 +1,6 @@
 {
-  "version": "3.2.1",
-  "code": 58,
-  "notes": "雨课堂 5 秒动态码直通升级（安卓光学摄像头扫码、单人/多账号共有课错峰帮签、智能补扫与二维码权威课号防串签）；设置页新增雨课堂帮签账号池与微信扫码三标签登录；重构教务切学期隔离、AI 未配置快速跳过识图及公告弹窗「立即检测更新」即时状态反馈。",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v3.2.1"
+  "version": "3.2.2",
+  "code": 59,
+  "notes": "安卓端零体积纯 Python RTMP→HTTP-FLV 低延迟直连（观看延迟从 10~18s 降至 1~2s）与原生 MediaCodec 硬件关键帧识码；新增学习通/雨课堂统一后台异步 LiveQrWatcher 长连接自动截码，支持锁屏纯后台按需突发保活、换码即签与签完 0ms 停流释放；全面优化功耗调度、外校/校外 0 阻塞短路、守护实时雷达态势 UI 与应用内 APK 完整性校验。",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v3.2.2"
 }

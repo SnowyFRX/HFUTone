@@ -54,11 +54,14 @@ import jwschedule                                                   # noqa: E402
 import aihelper                                                     # noqa: E402
 import aicache                                                      # noqa: E402
 import streamhub                                                    # noqa: E402
+import liveqr                                                       # noqa: E402
 
 aicache.configure(yktcore.CONFIG_DIR / 'ai-answers.json')
 
 PPT_RELAY = hfutplay.RELAY                       # PPT 抽帧转发（旧版 QtWebEngine 兜底）
 STREAM_HUB = streamhub.HUB                       # 低延迟 HTTP-FLV 无损转封装转发器
+_LIVE_QR_GRAB_LOCK = threading.Lock()
+_LIVE_QR_GRAB_CACHE: dict = {'src': '', 'frame': b'', 'at': 0.0, 'seq': 0}
 
 
 def _serialize_live_streams(streams: list[dict] | None) -> list[dict]:
@@ -138,26 +141,58 @@ def _fetch_hls_bytes(url: str, timeout: float = 6.0) -> tuple[bytes, str, str]:
         return raw, ctype, final_url
 
 
-def _pick_best_live_course(lives: list[dict], course_name: str = '') -> dict | None:
-    """按指定课程名或当前教务课表正在上的课，优先匹配最精准的在播教室。"""
+def _course_name_prefix_score(a: str, b: str) -> int:
+    sa = str(a or '').strip()
+    sb = str(b or '').strip()
+    if not sa or not sb:
+        return 0
+    n = 0
+    for ca, cb in zip(sa, sb):
+        if ca == cb:
+            n += 1
+        else:
+            break
+    if sa == sb:
+        n += 10
+    elif sa in sb or sb in sa:
+        n += 4
+    return n
+
+
+def _rank_live_courses(lives: list[dict], course_name: str = '') -> list[dict]:
+    """按「指定课名精准匹配 > 教务当前正在上的课 > 其余在播课」排序，供候选教室依次遍历。"""
     if not lives:
-        return None
-    if course_name:
-        for c in lives:
-            if jwschedule.course_names_match(course_name, str(c.get('name') or '')):
-                return c
-    # 未传课程名（例如用户在安卓直接点「展开教室直播」）：按教务当前课表自动匹配正在上的那门课
+        return []
+    active_names: list[str] = []
     try:
         ctx = jwschedule.schedule_context(JW.cached_payload(cached=True))
-        active_names = list(ctx.get('activeNames') or [])
-        if active_names:
-            for an in active_names:
-                for c in lives:
-                    if jwschedule.course_names_match(an, str(c.get('name') or '')):
-                        return c
+        active_names = [str(x or '').strip() for x in (ctx.get('activeNames') or []) if str(x or '').strip()]
     except Exception:                                                # noqa: BLE001
-        pass
-    return lives[0]
+        active_names = []
+
+    scored: list[tuple[int, int, int, dict]] = []
+    for idx, c in enumerate(lives):
+        cname = str(c.get('name') or '')
+        tier = 0
+        sim = 0
+        if course_name and jwschedule.course_names_match(course_name, cname):
+            tier = 3
+            sim = _course_name_prefix_score(course_name, cname)
+        elif active_names and any(jwschedule.course_names_match(an, cname) for an in active_names):
+            tier = 2
+            sim = max((_course_name_prefix_score(an, cname) for an in active_names), default=0)
+        else:
+            tier = 1
+            sim = _course_name_prefix_score(course_name, cname) if course_name else 0
+        scored.append((tier, sim, -idx, c))
+    scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+    return [x[3] for x in scored]
+
+
+def _pick_best_live_course(lives: list[dict], course_name: str = '') -> dict | None:
+    """按指定课程名或当前教务课表正在上的课，优先匹配最精准的在播教室。"""
+    ranked = _rank_live_courses(lives, course_name=course_name)
+    return ranked[0] if ranked else None
 
 
 def _fresh_live_courses(api, *, course_name: str = '', max_age: float = 60.0) -> list[dict]:
@@ -201,20 +236,22 @@ def _resolve_ppt_for_course(course_name: str = '') -> tuple[str, str]:
     except Exception:                                                # noqa: BLE001
         pass
 
-    # 2) 按课名查实时直播课列表（带 60s TTL，跨节课自动刷新，纯校园网直连）
+    # 2) 按课名查实时直播课列表（带 60s TTL），按优先级遍历前 4 个候选教室，找第一个带有效 PPT 流的通道
     try:
         api = STATE.ensure_api()
         lives = _fresh_live_courses(api, course_name=course_name, max_age=60.0)
-        picked = _pick_best_live_course(lives, course_name=course_name)
-        if not picked:
-            return '', ''
-        lid = str(picked.get('id') or '')
-        if not lid:
-            return '', ''
-        streams = get_streams(api, lid)
-        ppt = ppt_stream(streams)
-        if ppt:
-            return str(ppt.get('rtmp') or ''), str(ppt.get('hls') or '')
+        candidates = _rank_live_courses(lives, course_name=course_name)[:4]
+        for picked in candidates:
+            lid = str(picked.get('id') or '')
+            if not lid:
+                continue
+            try:
+                streams = get_streams(api, lid)
+                ppt = ppt_stream(streams)
+                if ppt and (ppt.get('rtmp') or ppt.get('hls')):
+                    return str(ppt.get('rtmp') or ''), str(ppt.get('hls') or '')
+            except Exception:                                        # noqa: BLE001
+                continue
     except Exception:                                                # noqa: BLE001
         pass
     return '', ''
@@ -270,7 +307,37 @@ def grab_qr_from_ppt(course_name: str = '', tries: int = 3,
         return {'ok': False, 'urls': [], 'retryable': True,
                 'note': last or f'画面里没找到{label}二维码'}
 
-    # 3) 安卓端（无 ffmpeg）：拉取 PPT HLS 最新 .ts 分片 -> 系统原生 MediaMetadataRetriever + Java ZXing
+    # 3) 安卓端（无 ffmpeg）优先走低延迟 RTMP 实时关键帧 → 原生 MediaCodec 硬解 + Java ZXing
+    if rtmp_url and yktqr._java_decoder() is not None:
+        try:
+            import rtmp2flv
+            rtmp_last = ''
+            rtmp_worked = False
+            for i in range(max(1, tries)):
+                if i > 0:
+                    time.sleep(0.35 if hosts == yktqr.YKT_HOSTS else 0.6)
+                kf = rtmp2flv.grab_h264_keyframe(rtmp_url, timeout=3.8)
+                if not kf:
+                    break
+                got = yktqr.decode_h264_keyframe(
+                    kf['sps'], kf['pps'], kf['idr'],
+                    width=int(kf.get('width') or 0),
+                    height=int(kf.get('height') or 0),
+                    hosts=hosts, label=label,
+                )
+                if got.get('ok'):
+                    return got
+                if got.get('codecError'):
+                    break
+                rtmp_worked = True
+                rtmp_last = got.get('note') or rtmp_last
+            if rtmp_worked:
+                return {'ok': False, 'urls': [], 'retryable': True,
+                        'note': rtmp_last or f'画面里没找到{label}二维码'}
+        except Exception:                                            # noqa: BLE001
+            pass
+
+    # 4) 安卓端兜底：拉取 PPT HLS 最新 .ts 分片 -> 系统原生 MediaMetadataRetriever + Java ZXing
     if hls_url and yktqr._java_decoder() is not None:
         seen_segs: set[str] = set()
         last = ''
@@ -343,13 +410,219 @@ def qr_from_relay(tries: int = 4, gap: float = 0.6,
     """从正在播的课件画面里读二维码。
 
     2026-12-12 起统一走 grab_qr_from_ppt：雨课堂的动态码窗口只有 10~30 秒，
-    需要桌面 ffmpeg / 安卓 HLS 两条通道都能截帧，并支持按课程名找对应教室流。
-    以前雨课堂只走 PPT_RELAY（桌面且已开播才行），安卓端等于没有截码能力。
+    需要桌面 ffmpeg / 安卓 RTMP+HLS 两条通道都能截帧，并支持按课程名找对应教室流。
     """
     return grab_qr_from_ppt(course_name=course_name,
-                            tries=min(max(1, tries), 2),
+                            tries=max(1, min(int(tries or 1), 8)),
                             hosts=hosts or yktqr.YKT_HOSTS,
                             label=label)
+
+
+def _is_campus_reachable_for_watch() -> bool:
+    """后台盯流专用校园网复核：缓存为 True 直接放行；缓存为 False 时强制实时复探一次，防止锁屏 Wi-Fi 刚唤醒时被 8s 旧负缓存误杀。"""
+    if _is_campus_live_reachable(force=False):
+        return True
+    return _is_campus_live_reachable(force=True)
+
+
+def _iter_live_qr_codes(
+    course_name: str,
+    hosts: tuple,
+    label: str,
+    stop_event: threading.Event,
+    on_frame,
+):
+    """给 LiveQrWatcher 提供的统一长连接识码源（桌面单 ffmpeg 长连接 + 安卓 RTMP 持续关键帧 / HLS 兜底）。"""
+    if not _is_campus_reachable_for_watch():
+        yield {
+            'fatal': True, 'permanent': True, 'status': 'offline',
+            'note': '校外网络：截码需要校园网或 VPN',
+        }
+        return
+
+    # 1) 旧桌面 MJPEG 正在跑：零额外连接直接复用
+    if PPT_RELAY.running:
+        seq = int(PPT_RELAY.snapshot().get('seq') or 0)
+        while not stop_event.is_set() and PPT_RELAY.running:
+            seq, frame, _at = PPT_RELAY.wait_frame(seq, timeout=1.0)
+            if not frame:
+                continue
+            on_frame(frame)
+            yield yktqr.decode_frame(frame, hosts=hosts, label=label)
+        return
+
+    # 尚未配置统一认证凭据且无现成缓存流时直接快速短路，避免后台白跑 5 分钟重试
+    u_cred, p_cred = read_creds()
+    if not u_cred or not p_cred:
+        rtmp_cached, hls_cached = _resolve_ppt_for_course(course_name)
+        if not rtmp_cached and not hls_cached:
+            yield {
+                'fatal': True, 'permanent': True, 'status': 'no_creds',
+                'note': '未配置统一认证账号，请在「教务」页保存一次学号密码以启用后台直播截码',
+            }
+            return
+        rtmp_url, hls_url = rtmp_cached, hls_cached
+    else:
+        rtmp_url, hls_url = _resolve_ppt_for_course(course_name)
+
+    if not rtmp_url and not hls_url:
+        yield {'fatal': True, 'no_stream': True, 'note': '当前没有找到正在直播的教室 PPT 流'}
+        return
+
+    # 2) 桌面端有 ffmpeg：单条 ffmpeg 长连接持续吐 JPEG 帧（按平台码刷新窗口自适应帧率省 CPU）
+    if STREAM_HUB.has_ffmpeg():
+        src = rtmp_url or hls_url
+        fps = 1.2 if hosts == yktqr.YKT_HOSTS else 0.75
+        for frame in STREAM_HUB.iter_frames(src, fps=fps, stop_event=stop_event):
+            if stop_event.is_set():
+                return
+            on_frame(frame)
+            yield yktqr.decode_frame(frame, hosts=hosts, label=label)
+        return
+
+    # 3) 安卓端（无 ffmpeg）优先单条 RTMP 长连接持续取 H.264 IDR 关键帧 → 原生热复用 MediaCodec 硬解
+    if rtmp_url and yktqr._java_decoder() is not None:
+        try:
+            import rtmp2flv
+            codec_failed = False
+            got_any_kf = False
+            interval = 0.9 if hosts == yktqr.YKT_HOSTS else 2.0
+            for kf in rtmp2flv.iter_h264_keyframes(
+                rtmp_url, stop_event=stop_event, min_interval=interval,
+            ):
+                if stop_event.is_set():
+                    return
+                got_any_kf = True
+                got = yktqr.decode_h264_keyframe(
+                    kf['sps'], kf['pps'], kf['idr'],
+                    width=int(kf.get('width') or 0),
+                    height=int(kf.get('height') or 0),
+                    hosts=hosts, label=label,
+                )
+                if got.get('codecError'):
+                    codec_failed = True
+                    break
+                yield got
+            if got_any_kf and not codec_failed:
+                return
+        except Exception:                                            # noqa: BLE001
+            pass
+
+    # 4) 安卓端兜底：持续轮询 HLS 最新 .ts 分片（seen_segs 去重 + 长分片中点抽帧）
+    if hls_url and yktqr._java_decoder() is not None:
+        seen_segs: set[str] = set()
+        wait_sec = 1.2 if hosts == yktqr.YKT_HOSTS else 2.0
+        while not stop_event.is_set():
+            try:
+                raw_m3u8, _, final_m3u8 = _fetch_hls_bytes(hls_url, timeout=6.0)
+            except Exception as e:                                   # noqa: BLE001
+                yield {'ok': False, 'urls': [], 'note': f'拉取 PPT 直播流失败：{e}'}
+                if stop_event.wait(wait_sec):
+                    return
+                continue
+            segs = [
+                ln.strip() for ln in raw_m3u8.decode('utf-8', 'replace').splitlines()
+                if ln.strip() and not ln.strip().startswith('#')
+            ]
+            if not segs:
+                if stop_event.wait(wait_sec):
+                    return
+                continue
+            seg_url = urllib.parse.urljoin(final_m3u8, segs[-1])
+            if seg_url in seen_segs:
+                if stop_event.wait(wait_sec):
+                    return
+                continue
+            seen_segs.add(seg_url)
+            if len(seen_segs) > 64:
+                seen_segs.clear()
+                seen_segs.add(seg_url)
+            tmp_path = ''
+            try:
+                seg_bytes, _, _ = _fetch_hls_bytes(seg_url, timeout=6.0)
+                if not seg_bytes:
+                    continue
+                fd, tmp_path = tempfile.mkstemp(prefix='liveqr-hls-', suffix='.ts')
+                os.close(fd)
+                with open(tmp_path, 'wb') as tf:
+                    tf.write(seg_bytes)
+                yield yktqr.decode_video_file(tmp_path, hosts=hosts, label=label)
+            except Exception as e:                                   # noqa: BLE001
+                yield {'ok': False, 'urls': [], 'note': f'解析 PPT 分片失败：{e}'}
+            finally:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+            if stop_event.wait(wait_sec):
+                return
+        return
+
+    yield {'fatal': True, 'permanent': True, 'note': '当前环境缺少可用的直播截帧解码器'}
+
+
+_ANDROID_SVC_CLS = None
+_ANDROID_SVC_PROBED = False
+
+
+def _android_service_cls():
+    """安卓端懒加载 KeepAliveService Java 类；桌面端 0 开销直接返回 None。"""
+    global _ANDROID_SVC_CLS, _ANDROID_SVC_PROBED
+    if _ANDROID_SVC_PROBED:
+        return _ANDROID_SVC_CLS
+    _ANDROID_SVC_PROBED = True
+    if not yktqr._looks_android():
+        return None
+    try:
+        from java import jclass
+        _ANDROID_SVC_CLS = jclass('com.hfutone.app.KeepAliveService')
+    except Exception:                                            # noqa: BLE001
+        _ANDROID_SVC_CLS = None
+    return _ANDROID_SVC_CLS
+
+
+def _notify_android_poll() -> None:
+    """事件驱动唤醒安卓通知栏胶囊与锁屏横幅，省去平时高频轮询耗电。"""
+    cls = _android_service_cls()
+    if cls is not None:
+        try:
+            cls.pollNow()
+        except Exception:                                        # noqa: BLE001
+            pass
+
+
+def _on_live_qr_watch_state(active: bool, max_duration_sec: float) -> None:
+    """盯流状态切换回调：
+    - active=True：申请按需突发 WakeLock + 低延迟 WifiLock（带超时上限），保证息屏锁屏不掉流；
+    - active=False：签完或结束瞬间立即释放硬解 MediaCodec 与全部唤醒锁，退回 0 功耗待机。
+    """
+    if not active:
+        yktqr.release_android_h264_session()
+    cls = _android_service_cls()
+    if cls is not None:
+        try:
+            cls.setBurstWork(bool(active), int(max(10.0, float(max_duration_sec or 0.0)) * 1000))
+        except Exception:                                        # noqa: BLE001
+            pass
+
+
+def _live_qr_ready_payload() -> dict:
+    u, p = read_creds()
+    ts, campus_ok = _CAMPUS_NET_CACHE
+    has_campus_sample = (time.time() - ts) < 120.0
+    return {
+        'credsConfigured': bool(u and p),
+        'campusKnown': has_campus_sample,
+        'campusReachable': bool(campus_ok) if has_campus_sample else None,
+    }
+
+
+LIVE_QR_WATCHER = liveqr.LiveQrWatcher(
+    _iter_live_qr_codes,
+    campus_check=_is_campus_reachable_for_watch,
+    on_state_change=_on_live_qr_watch_state,
+)
 
 
 if getattr(sys, 'frozen', False):                # PyInstaller 打包后
@@ -1705,6 +1978,7 @@ class YktState:
             with self.lock:
                 self.lessons = rows
                 self.loaded = True
+                self.last_refresh_at = time.time()
                 self.status_text = f'就绪 · {len(rows)} 节在播'
         except yktapi.AuthExpired as e:
             self.ykt.clear_cookie()              # 凭据死透了，清掉，让用户重扫
@@ -1733,7 +2007,6 @@ class YktState:
         self._monitor_on = True
 
         def loop():
-            last_bg_refresh = 0.0
             while True:
                 time.sleep(interval)
                 try:
@@ -1743,15 +2016,12 @@ class YktState:
                         continue
                     if 'AUTOSIGN' in globals() and AUTOSIGN.is_sleeping():
                         continue
-                    fg = bool(_POWER_STATE.get('foreground', True))
-                    if not fg:
-                        cfg = read_settings()
-                        if not bool((cfg.get('ykt') or {}).get('autoSign')):
-                            continue
-                        # 后台且开了雨课堂自动签到：放宽到 50s 一刷，砍半 5G 射频唤醒
-                        if time.time() - last_bg_refresh < 50.0:
-                            continue
-                        last_bg_refresh = time.time()
+                    # 后台态完全交给具备教务课表感知的 AUTOSIGN._poll_loop 统一调度：
+                    # 既砍掉全天每 50s 的无差别射频唤醒，又彻底消除与 AUTOSIGN 抢 YKT.busy 导致跳过签到的隐患。
+                    if not _POWER_STATE.get('foreground', True):
+                        continue
+                    if time.time() - float(getattr(self, 'last_refresh_at', 0.0) or 0.0) < 12.0:
+                        continue
                     self.refresh()
                 except Exception:            # noqa: BLE001  后台线程不能因为一次失败就死
                     pass
@@ -2193,6 +2463,7 @@ AUTOSIGN = autosign.AutoSignEngine(
     get_cx=lambda: CX,
     get_ykt=lambda: YKT,
     qr_grabber=qr_from_relay,
+    live_qr_watcher=LIVE_QR_WATCHER,
     im_status_fn=CX_IM.status_payload,
     on_location_used=_on_autosign_location_used,
     is_foreground=lambda: bool(_POWER_STATE['foreground']),
@@ -2200,6 +2471,8 @@ AUTOSIGN = autosign.AutoSignEngine(
     get_jw=lambda: JW.cached_payload(cached=True),
     get_jw_raw=lambda: JW,
     campus_reachable=lambda: _is_campus_live_reachable(),
+    on_event=lambda _ev: _notify_android_poll(),
+    live_qr_ready_fn=_live_qr_ready_payload,
 )
 
 
@@ -3119,6 +3392,8 @@ class Handler(BaseHTTPRequestHandler):
                 since = 0
             frame = b''
             seq = 0
+            active_flv = STREAM_HUB.active_channel_url('ppt')
+            live_active = bool(PPT_RELAY.running or active_flv or LIVE_QR_WATCHER.snapshot().get('activeCount'))
             if PPT_RELAY.running:
                 cur_seq = int(PPT_RELAY.snapshot().get('seq') or 0)
                 if since > 0 and cur_seq == since and not force:
@@ -3126,18 +3401,50 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 seq, frame, _at = PPT_RELAY.wait_frame(0, timeout=1.0)
                 frame = frame or b''
-            if not frame and force and _is_campus_live_reachable():
-                rtmp_url, hls_url = _resolve_ppt_for_course(course_name)
-                src = rtmp_url or hls_url
+            if not frame:
+                w_seq, w_frame, _w_at = LIVE_QR_WATCHER.latest_frame(max_age=2.5)
+                if w_frame:
+                    if since > 0 and w_seq == since and not force:
+                        self._json({'ok': True, 'unchanged': True, 'seq': w_seq})
+                        return
+                    seq, frame = w_seq, w_frame
+            if not frame and (force or active_flv) and _is_campus_live_reachable():
+                src = active_flv
+                if not src:
+                    rtmp_url, hls_url = _resolve_ppt_for_course(course_name)
+                    src = rtmp_url or hls_url
                 if src and STREAM_HUB.has_ffmpeg():
-                    frame = STREAM_HUB.grab_frame(src, timeout=4.5) or b''
+                    now_g = time.time()
+                    with _LIVE_QR_GRAB_LOCK:
+                        cached_ok = (
+                            not force
+                            and _LIVE_QR_GRAB_CACHE['src'] == src
+                            and _LIVE_QR_GRAB_CACHE['frame']
+                            and (now_g - float(_LIVE_QR_GRAB_CACHE['at'] or 0.0)) < 1.2
+                        )
+                        if cached_ok:
+                            seq = int(_LIVE_QR_GRAB_CACHE['seq'])
+                            frame = _LIVE_QR_GRAB_CACHE['frame']
+                    if not frame:
+                        grabbed = STREAM_HUB.grab_frame(src, timeout=4.5) or b''
+                        if grabbed:
+                            with _LIVE_QR_GRAB_LOCK:
+                                _LIVE_QR_GRAB_CACHE['seq'] = int(_LIVE_QR_GRAB_CACHE['seq']) + 1
+                                _LIVE_QR_GRAB_CACHE['src'] = src
+                                _LIVE_QR_GRAB_CACHE['frame'] = grabbed
+                                _LIVE_QR_GRAB_CACHE['at'] = time.time()
+                                seq = int(_LIVE_QR_GRAB_CACHE['seq'])
+                            frame = grabbed
+                    elif since > 0 and seq == since and not force:
+                        self._json({'ok': True, 'unchanged': True, 'seq': seq})
+                        return
             if not frame:
                 self._json({
                     'ok': True, 'found': False, 'cropped': False,
-                    'relayStopped': not PPT_RELAY.running,
+                    'relayStopped': not live_active,
                     'dataUrl': '', 'seq': seq,
                     'at': time.strftime('%H:%M:%S'),
-                    'note': 'PPT 直播画面未开启，请先点击开始播放 PPT 画面',
+                    'note': 'PPT 直播画面暂未出帧，请稍后重试' if live_active else 'PPT 直播画面未开启，请先点击开始播放 PPT 画面',
                 })
                 return
             got = yktqr.crop_qr_from_frame(frame, hosts=yktqr.YKT_HOSTS, label='雨课堂')
@@ -4133,8 +4440,8 @@ class Handler(BaseHTTPRequestHandler):
         if not streamhub.is_allowed_stream_url(url, extra_hosts=_allowed_stream_hosts()):
             self._json({'ok': False, 'error': '非法的流地址'}, 403)
             return
-        if not STREAM_HUB.has_ffmpeg():
-            self._json({'ok': False, 'error': '缺少 ffmpeg，请改走 HLS 模式'}, 503)
+        if not STREAM_HUB.can_flv(url):
+            self._json({'ok': False, 'error': '当前地址不支持低延迟 FLV 转发，请改走 HLS 模式'}, 503)
             return
         if PPT_RELAY.running and not PPT_RELAY.manual:
             PPT_RELAY.stop()

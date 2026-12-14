@@ -1487,6 +1487,8 @@
     courseTitle: '',
     lastError: '',
     hlsRetryTimer: 0,
+    flvWatchdog: 0,
+    flvFailed: {},
     streamUrl: '',
     streams: [],
     stoppedByUser: false,
@@ -1584,6 +1586,10 @@
       clearTimeout(NV.hlsRetryTimer);
       NV.hlsRetryTimer = 0;
     }
+    if (NV.flvWatchdog) {
+      clearTimeout(NV.flvWatchdog);
+      NV.flvWatchdog = 0;
+    }
     if (NV.hls) {
       try { NV.hls.destroy(); } catch (_) {}
       NV.hls = null;
@@ -1603,6 +1609,10 @@
 
   function updateNativeMetrics() {
     if (!NV.active || !videoEl || !videoEl.videoWidth) { return; }
+    if (NV.flvWatchdog) {
+      clearTimeout(NV.flvWatchdog);
+      NV.flvWatchdog = 0;
+    }
     if (!S.drew) {
       S.drew = true;
       if (stage) { stage.classList.add('is-live'); }
@@ -1645,8 +1655,9 @@
         NV.channelKey = st.key;
         NV.stoppedByUser = false;
         renderChannelPills(NV.streams);
-        var hasFf = !!(S.st && S.st.hub && S.st.hub.hasFfmpeg);
-        startNativeStream(st, hasFf);
+        var hub = S.st && S.st.hub;
+        var canFlv = !!(hub && (hub.canFlv || hub.hasFfmpeg));
+        startNativeStream(st, canFlv);
       });
       channelsBar.appendChild(b);
     });
@@ -1670,8 +1681,11 @@
       if (ok && window.Hls && window.Hls.isSupported()) {
         var hls = new window.Hls({
           lowLatencyMode: true,
-          liveSyncDurationCount: 2,
-          liveMaxLatencyDurationCount: 4
+          liveSyncDurationCount: 1,
+          liveMaxLatencyDurationCount: 2.5,
+          maxLiveSyncPlaybackRate: 1.25,
+          maxBufferLength: 4,
+          backBufferLength: 0
         });
         var hlsRetries = 0;
         NV.hls = hls;
@@ -1713,15 +1727,16 @@
     });
   }
 
-  function startNativeStream(st, hasFfmpeg) {
+  function startNativeStream(st, canFlv) {
     if (!videoEl || !st || !canPlayNativeVideo) { return false; }
-    var target = (canPlayH264Mse && hasFfmpeg && st.rtmp) ? st.rtmp : (st.hls || '');
+    var allowFlv = !!(canPlayH264Mse && canFlv && st.rtmp && !NV.flvFailed[st.rtmp]);
+    var target = allowFlv ? st.rtmp : (st.hls || '');
     if (!target) { return false; }
     if (NV.active && NV.streamUrl === target) { return true; }
     teardown(true);
     if (channelsBar && NV.streams.length > 1) { channelsBar.hidden = false; }
     if (btnStop) { btnStop.hidden = false; }
-    if (canPlayH264Mse && hasFfmpeg && st.rtmp) {
+    if (allowFlv) {
       var flvUrl = '/api/live/flv?channel=' + encodeURIComponent(st.key || 'ppt')
         + '&audio=' + (st.withAudio ? '1' : '0')
         + '&url=' + encodeURIComponent(st.rtmp);
@@ -1732,9 +1747,21 @@
       NV.mode = 'flv';
       NV.streamUrl = st.rtmp;
       if (liveTitleEl) { liveTitleEl.textContent = formatLiveTitle(st.name || 'PPT'); }
+      // 首帧 6.5 秒看门狗：若校内网络屏蔽 TCP 1935 或 RTMP 建连异常，自动无感切回 HLS 兜底并记住该流，避免轮询反复切回
+      if (st.hls) {
+        NV.flvWatchdog = setTimeout(function () {
+          NV.flvWatchdog = 0;
+          if (NV.active && NV.mode === 'flv' && NV.streamUrl === st.rtmp
+              && (!videoEl || !videoEl.videoWidth)) {
+            NV.flvFailed[st.rtmp] = true;
+            startHlsFallback(st);
+          }
+        }, 6500);
+      }
       loadVendorScript('vendor/mpegts.min.js', 'mpegts', function (ok) {
         if (!NV.active || NV.streamUrl !== st.rtmp) { return; }
         if (!ok || !window.mpegts || !window.mpegts.isSupported()) {
+          NV.flvFailed[st.rtmp] = true;
           startHlsFallback(st);
           return;
         }
@@ -1764,7 +1791,11 @@
           });
         }
         p.on(window.mpegts.Events.ERROR, function () {
-          if (st.hls) { startHlsFallback(st); }
+          if (NV.flvWatchdog) { clearTimeout(NV.flvWatchdog); NV.flvWatchdog = 0; }
+          if (st.hls) {
+            NV.flvFailed[st.rtmp] = true;
+            startHlsFallback(st);
+          }
         });
       });
       return true;
@@ -2394,7 +2425,7 @@
     var ppt = d.ppt || {};
     var auto = d.auto || {};
     var streams = d.streams || [];
-    var hasFf = !!(d.hub && d.hub.hasFfmpeg);
+    var canFlv = !!(d.hub && (d.hub.canFlv || d.hub.hasFfmpeg));
     var running = !!ppt.running;
     if (auto.title) { NV.courseTitle = String(auto.title); }
     var nativeAvailable = !!(canPlayNativeVideo && streams.length && auto.phase === 'playing' && !NV.stoppedByUser);
@@ -2407,7 +2438,7 @@
       var chosen = streams.filter(function (x) { return x.key === NV.channelKey; })[0] || streams[0];
       if (chosen) {
         NV.channelKey = chosen.key;
-        startNativeStream(chosen, hasFf);
+        startNativeStream(chosen, canFlv);
       }
       if (!S.wasRunning && card && card.parentNode && card.parentNode.id === 'viewYkt'
           && !sideOpen() && window.HFUTYkt && window.HFUTYkt.setSide) {
@@ -2454,6 +2485,7 @@
     }
     NV.stoppedByUser = false;
     NV.lastError = '';
+    NV.flvFailed = {};
     var payload = canPlayNativeVideo ? { mode: 'native' } : {};
     api('/api/live/ppt/start', payload).then(function (d) {
       if (btnStart) {
@@ -2467,7 +2499,7 @@
         if (canPlayNativeVideo && d.streams && d.streams.length) {
           renderChannelPills(d.streams);
           var chosen = d.streams.filter(function (x) { return x.key === NV.channelKey; })[0] || d.streams[0];
-          startNativeStream(chosen, !!(d.hub && d.hub.hasFfmpeg));
+          startNativeStream(chosen, !!(d.hub && (d.hub.canFlv || d.hub.hasFfmpeg)));
           if (btnStop) { btnStop.hidden = false; }
           if (meta) { meta.textContent = '直播中'; }
         }
@@ -2530,6 +2562,7 @@
     },
     stop: requestStopLive,
     isPlaying: function () { return NV.active; },
+    getMode: function () { return NV.mode || ''; },
     getLastError: function () { return NV.lastError || ''; },
     enterFullscreen: function () {
       if (!stage || (!NV.active && !S.drew)) { return; }

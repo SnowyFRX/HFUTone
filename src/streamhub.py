@@ -19,6 +19,7 @@ import urllib.parse
 from typing import Iterator
 
 import hfutplay
+import rtmp2flv
 
 
 MAX_ACTIVE_STREAMS = 4
@@ -202,6 +203,72 @@ def _terminate_proc(proc: subprocess.Popen | None) -> None:
                 pass
 
 
+class JpegFrameSplitter:
+    """把 ffmpeg `image2pipe -vcodec mjpeg` 字节流按 SOI(FFD8)/EOI(FFD9) 切成完整 JPEG 帧。"""
+
+    MAX_PENDING = 16 * 1024 * 1024
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+
+    def feed(self, chunk: bytes) -> list[bytes]:
+        if not chunk:
+            return []
+        self._buf.extend(chunk)
+        frames: list[bytes] = []
+        data = self._buf
+        search_from = 0
+        consumed = 0
+        while True:
+            soi = data.find(b'\xff\xd8', search_from)
+            if soi < 0:
+                # 保留末尾 1 字节，防 FF | D8 跨 chunk 断裂
+                consumed = max(consumed, len(data) - 1)
+                break
+            eoi = data.find(b'\xff\xd9', soi + 2)
+            if eoi < 0:
+                consumed = soi
+                break
+            frames.append(bytes(data[soi:eoi + 2]))
+            consumed = eoi + 2
+            search_from = consumed
+        if consumed > 0:
+            del data[:consumed]
+        if len(data) > self.MAX_PENDING:
+            data.clear()
+        return frames
+
+
+def build_frame_stream_cmd(
+    ff: str,
+    url: str,
+    *,
+    fps: float = 1.0,
+    rw_timeout_us: int = DEFAULT_RW_TIMEOUT_US,
+) -> list[str]:
+    """构造单连接持续吐 JPEG 帧的 ffmpeg 命令，避免逐帧冷启动重握手。"""
+    safe_fps = max(0.2, min(float(fps or 1.0), 5.0))
+    cmd = [
+        ff, '-hide_banner', '-nostdin', '-loglevel', 'error',
+        '-rw_timeout', str(int(rw_timeout_us)),
+        '-fflags', '+nobuffer+discardcorrupt', '-flags', 'low_delay',
+        '-probesize', '131072', '-analyzeduration', '500000',
+    ]
+    low = url.lower()
+    if '.m3u8' in low:
+        cmd += ['-live_start_index', '-1']
+    if low.startswith(('rtmp://', 'rtmps://')):
+        cmd += ['-rtmp_live', 'live', '-rtmp_buffer', '100']
+    cmd += [
+        '-i', url, '-map', '0:v:0', '-an', '-sn', '-dn',
+        '-vf', f'fps={safe_fps:.2f}',
+        '-pix_fmt', 'yuvj420p', '-q:v', '3', '-threads', '1',
+        '-flush_packets', '1', '-max_delay', '0',
+        '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
+    ]
+    return cmd
+
+
 class FlvSession:
     """单路 HTTP-FLV 转发会话，确保退出/断开时必杀子进程。"""
 
@@ -261,29 +328,79 @@ class FlvSession:
         self._hub._detach(self.channel, self)
 
 
+class PureRtmpFlvSession:
+    """无 ffmpeg 环境（安卓端）使用的纯 Python RTMP → HTTP-FLV 无损转发会话。"""
+
+    def __init__(self, hub: 'StreamHub', channel: str, url: str,
+                 client: rtmp2flv.RtmpClient, with_audio: bool) -> None:
+        self._hub = hub
+        self.channel = channel
+        self.url = url
+        self.with_audio = bool(with_audio)
+        self.client = client
+        self.backend = 'rtmp2flv'
+        self.started_at = time.time()
+        self.bytes_sent = 0
+        self._closed = False
+        self._lock = threading.Lock()
+        self._err_tail = ''
+
+    @property
+    def alive(self) -> bool:
+        return not self._closed and not self.client.closed
+
+    def iter_chunks(self, chunk_size: int = 16384) -> Iterator[bytes]:
+        try:
+            for tag_chunk in rtmp2flv.iter_flv_from_client(self.client, with_audio=self.with_audio):
+                if self._closed:
+                    break
+                self.bytes_sent += len(tag_chunk)
+                yield tag_chunk
+        except Exception as e:                                  # noqa: BLE001
+            if not self._closed:
+                self._err_tail = str(e)[-400:]
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        self.client.close()
+        self._hub._detach(self.channel, self)
+
+
 class StreamHub:
-    """全局单通道互斥的流转发管理器。"""
+    """全局单通道互斥的流转发管理器（桌面优先 ffmpeg，安卓自动走纯 Python RTMP→FLV）。"""
 
     def __init__(self, max_streams: int = MAX_ACTIVE_STREAMS,
-                 ffmpeg_finder=None, spawner=None) -> None:
+                 ffmpeg_finder=None, spawner=None, rtmp_factory=None) -> None:
         self._max_streams = max(1, int(max_streams))
         self._find_ffmpeg = ffmpeg_finder or hfutplay.find_ffmpeg
         self._spawner = spawner
+        self._rtmp_factory = rtmp_factory or rtmp2flv.RtmpClient
         self._lock = threading.Lock()
-        self._active: dict[str, FlvSession] = {}
+        self._active: dict[str, FlvSession | PureRtmpFlvSession] = {}
 
     def has_ffmpeg(self) -> bool:
         return bool(self._find_ffmpeg())
 
-    def open_flv(self, channel: str, url: str, *, with_audio: bool = False) -> FlvSession:
-        """为指定通道打开 HTTP-FLV 转发会话；同通道旧进程会被立即清理。"""
+    def can_flv(self, url: str = '') -> bool:
+        """当前环境是否支持低延迟 HTTP-FLV 转发：有 ffmpeg 均可，无 ffmpeg 时 RTMP 源走纯 Python 转发。"""
+        if self.has_ffmpeg():
+            return True
+        if not url:
+            return True
+        return str(url).strip().lower().startswith(('rtmp://', 'rtmps://'))
+
+    def open_flv(self, channel: str, url: str, *, with_audio: bool = False) -> FlvSession | PureRtmpFlvSession:
+        """为指定通道打开 HTTP-FLV 转发会话；同通道旧进程/旧连接会被立即清理。"""
         ch = re.sub(r'[^a-zA-Z0-9_-]', '', str(channel or 'ppt'))[:24] or 'ppt'
         ff = self._find_ffmpeg()
-        if not ff:
-            raise RuntimeError('未找到 ffmpeg，无法进行 HTTP-FLV 转封装')
-        cmd = build_flv_cmd(ff, url, with_audio=with_audio)
+        use_pure_rtmp = (not ff) and str(url or '').strip().lower().startswith(('rtmp://', 'rtmps://'))
+        if not ff and not use_pure_rtmp:
+            raise RuntimeError('未找到 ffmpeg，且该流不是 RTMP 地址，无法进行 HTTP-FLV 转封装')
 
-        evict: list[FlvSession] = []
+        evict: list[FlvSession | PureRtmpFlvSession] = []
         with self._lock:
             old = self._active.pop(ch, None)
             if old is not None:
@@ -294,18 +411,30 @@ class StreamHub:
         for sess in evict:
             sess.close()
 
-        kw: dict = {
-            'stdout': subprocess.PIPE,
-            'stderr': subprocess.PIPE,
-            'stdin': subprocess.DEVNULL,
-            'bufsize': 0,
-        }
-        if sys.platform == 'win32':
-            kw['creationflags'] = 0x08000000                    # CREATE_NO_WINDOW
-        proc = self._spawner(cmd, **kw) if self._spawner else subprocess.Popen(cmd, **kw)
-        _JOB.assign(getattr(proc, 'pid', 0))
+        if use_pure_rtmp:
+            client = self._rtmp_factory(url, connect_timeout=5.0, rw_timeout=10.0)
+            try:
+                client.connect_and_play()
+            except Exception:
+                client.close()
+                raise
+            sess: FlvSession | PureRtmpFlvSession = PureRtmpFlvSession(
+                self, ch, url, client, with_audio=with_audio,
+            )
+        else:
+            cmd = build_flv_cmd(ff, url, with_audio=with_audio)
+            kw: dict = {
+                'stdout': subprocess.PIPE,
+                'stderr': subprocess.PIPE,
+                'stdin': subprocess.DEVNULL,
+                'bufsize': 0,
+            }
+            if sys.platform == 'win32':
+                kw['creationflags'] = 0x08000000                    # CREATE_NO_WINDOW
+            proc = self._spawner(cmd, **kw) if self._spawner else subprocess.Popen(cmd, **kw)
+            _JOB.assign(getattr(proc, 'pid', 0))
+            sess = FlvSession(self, ch, url, proc, with_audio=with_audio)
 
-        sess = FlvSession(self, ch, url, proc, with_audio=with_audio)
         with self._lock:
             prev = self._active.get(ch)
             self._active[ch] = sess
@@ -313,7 +442,7 @@ class StreamHub:
             prev.close()
         return sess
 
-    def _detach(self, channel: str, sess: FlvSession) -> None:
+    def _detach(self, channel: str, sess: FlvSession | PureRtmpFlvSession) -> None:
         with self._lock:
             if self._active.get(channel) is sess:
                 self._active.pop(channel, None)
@@ -342,17 +471,91 @@ class StreamHub:
                     'url': s.url,
                     'alive': s.alive,
                     'withAudio': s.with_audio,
+                    'backend': getattr(s, 'backend', 'ffmpeg'),
                     'bytes': s.bytes_sent,
                     'seconds': int(max(0.0, time.time() - s.started_at)),
                     'error': s._err_tail,
                 }
                 for ch, s in self._active.items()
             }
+        has_ff = self.has_ffmpeg()
         return {
-            'hasFfmpeg': self.has_ffmpeg(),
+            'hasFfmpeg': has_ff,
+            'canFlv': True,
+            'flvBackend': 'ffmpeg' if has_ff else 'rtmp2flv',
             'activeCount': len(channels),
             'channels': channels,
         }
+
+    def active_channel_url(self, channel: str = 'ppt') -> str:
+        """返回指定通道当前活跃的 FLV 源地址（无则返回任意活跃通道或空串）。"""
+        ch = re.sub(r'[^a-zA-Z0-9_-]', '', str(channel or 'ppt'))[:24] or 'ppt'
+        with self._lock:
+            sess = self._active.get(ch)
+            if sess is not None and sess.alive:
+                return sess.url
+            for s in self._active.values():
+                if s.alive:
+                    return s.url
+        return ''
+
+    def iter_frames(
+        self,
+        url: str,
+        *,
+        fps: float = 1.0,
+        stop_event: threading.Event | None = None,
+        rw_timeout_us: int = DEFAULT_RW_TIMEOUT_US,
+    ) -> Iterator[bytes]:
+        """单条 ffmpeg 长连接持续输出 JPEG 帧；stop_event 置位时立即终止子进程。"""
+        ff = self._find_ffmpeg()
+        if not ff or not url:
+            return
+        cmd = build_frame_stream_cmd(ff, url, fps=fps, rw_timeout_us=rw_timeout_us)
+        kw: dict = {
+            'stdout': subprocess.PIPE,
+            'stderr': subprocess.DEVNULL,
+            'stdin': subprocess.DEVNULL,
+            'bufsize': 0,
+        }
+        if sys.platform == 'win32':
+            kw['creationflags'] = 0x08000000
+        try:
+            proc = self._spawner(cmd, **kw) if self._spawner else subprocess.Popen(cmd, **kw)
+        except OSError:
+            return
+        _JOB.assign(getattr(proc, 'pid', 0))
+
+        watch_done = threading.Event()
+        if stop_event is not None:
+            def _killer() -> None:
+                while not watch_done.is_set():
+                    if stop_event.wait(0.25):
+                        _terminate_proc(proc)
+                        break
+            threading.Thread(target=_killer, name='ff-frame-stop', daemon=True).start()
+
+        splitter = JpegFrameSplitter()
+        out = proc.stdout
+        try:
+            if out is None:
+                return
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                try:
+                    chunk = out.read(16384)
+                except (OSError, ValueError):
+                    break
+                if not chunk:
+                    break
+                for frame in splitter.feed(chunk):
+                    if stop_event is not None and stop_event.is_set():
+                        return
+                    yield frame
+        finally:
+            watch_done.set()
+            _terminate_proc(proc)
 
     def grab_frame(self, url: str, timeout: float = 5.0) -> bytes | None:
         """按需抓一帧 JPEG（0 常驻 CPU），供雨课堂/学习通动态码服务端兜底扫描。"""
@@ -366,7 +569,10 @@ class StreamHub:
             '-probesize', '65536', '-analyzeduration', '0',
             '-thread_type', 'slice',
         ]
-        if url.lower().startswith(('rtmp://', 'rtmps://')):
+        low = url.lower()
+        if '.m3u8' in low:
+            cmd += ['-live_start_index', '-1']
+        if low.startswith(('rtmp://', 'rtmps://')):
             cmd += ['-rtmp_live', 'live', '-rtmp_buffer', '100']
         cmd += [
             '-i', url, '-an', '-sn', '-dn',

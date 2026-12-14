@@ -405,6 +405,31 @@ test('cloud.js 安卓公告红点、回看列表与紧急公告中心弹窗（Ch
 
   elements.cloudUrgentClose.click();
   assert.equal(elements.cloudUrgentBackdrop.classList.contains('open'), false);
+  assert.equal(elements.cloudUrgentBadge.textContent !== undefined, true);
   assert.equal(elements.androidNoticeDot.hidden, true, '确认紧急公告后红点应清除');
   assert.deepEqual(readPosts[readPosts.length - 1], { id: 'n-urg-1' });
+});
+
+test('ppt-guard.js / mobile.js / ykt.css / mobile.css 后台直播截码雷达态势、锁屏省电与 Chromium 83 兼容', () => {
+  const guardSrc = fs.readFileSync(path.join(WEB, 'ppt-guard.js'), 'utf8');
+  const mobileSrc = fs.readFileSync(path.join(WEB, 'mobile.js'), 'utf8');
+  const pptSrc = fs.readFileSync(path.join(WEB, 'ppt.js'), 'utf8');
+  const yktCss = fs.readFileSync(path.join(WEB, 'ykt.css'), 'utf8');
+  const mobCss = fs.readFileSync(path.join(WEB, 'mobile.css'), 'utf8');
+
+  for (const [name, js] of [['ppt-guard.js', guardSrc], ['mobile.js', mobileSrc], ['ppt.js', pptSrc]]) {
+    const clean = js.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+    assert.doesNotMatch(clean, /\?\?/, `${name} 不得使用 ??`);
+    assert.doesNotMatch(clean, /\?\./, `${name} 不得使用 ?. `);
+  }
+  for (const [name, css] of [['ykt.css', yktCss], ['mobile.css', mobCss]]) {
+    assert.doesNotMatch(css, /\binset\s*:/, `${name} 不得使用 inset:`);
+    assert.doesNotMatch(css, /:has\s*\(/, `${name} 不得使用 :has()`);
+  }
+
+  assert.match(guardSrc, /autoSignLiveQr/, '守护条应渲染直播截码实时雷达横幅');
+  assert.match(guardSrc, /autosign-watch-pill/, '守护标题应显示直播截码中胶囊');
+  assert.match(mobileSrc, /is-watching/, '安卓顶栏与守护条应同步截码中呼吸态');
+  assert.match(mobileSrc, /已后台收起省电/, '安卓锁屏/退后台满 8s 应自动收起前台视频流省电');
+  assert.match(pptSrc, /getMode:\s*function/, 'HFUTLivePlayer 应暴露实际播放协议模式（flv/hls）');
 });
