@@ -65,17 +65,21 @@ body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) .empty-deck > :
 .cloud-item-title-wrap > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
 .cloud-urgent-hero > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 14px !important; }
 .cloud-urgent-kicker-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
-.acc-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
-.acc-name > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
-.acc-btns > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
-.set-pool-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
-.scan-mode-card > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
-.scan-mode-multi > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 0 !important; }
-.scan-mode-multi-top > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
-.scan-mode-multi-foot > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
 .ykt-btn-ico > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 5px !important; }
 .scan-pill > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
 .scan-foot > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.set-pool-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.set-pool-primary > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.set-pool-primary-left > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 7px !important; }
+.scan-mode-card > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
+.scan-mode-multi-top > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
+.scan-mode-copy > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 2px !important; }
+.scan-mode-chips > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.scan-mode-chip > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 5px !important; }
+.scan-mode-multi-foot > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.acc-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.acc-name > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.acc-btns > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
 #aboutBackdrop.inline-subpage.open .about-list > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 10px !important; }
 .jw-home-strip > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
 .jw-home-today-hd > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
@@ -145,7 +149,6 @@ body.is-android .android-live-left > :not(.mo-pill):not([hidden]) ~ :not(.mo-pil
 body.is-android .android-live-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
 body.is-android .side > .side-shell > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 12px !important; }
 body.is-android .side-shell > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 12px !important; }
-/* body.is-android .ykt-actions 已升级为 CSS Grid 2 列，无需 flex margin 回退 */
 body.is-android .ykt-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
 body.is-android .ykt-row-btns > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
 body.is-android.mode-jw #viewJw .jw-tabs > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
@@ -212,19 +215,6 @@ body:not(.is-android) .workspace.all-open > #liveCard .live-titles > :not(.mo-pi
 .autosign-events > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 5px !important; }
 .autosign-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
 .autosign-test-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
-.scan-pill > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
-.scan-foot > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
-.set-pool-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
-.set-pool-primary > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
-.set-pool-primary-left > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 7px !important; }
-.scan-mode-card > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
-.scan-mode-card.scan-mode-multi > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 0 !important; }
-.scan-mode-multi-top > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
-.scan-mode-chips > :not(.mo-pill):not([hidden]) { margin-right: 6px !important; margin-bottom: 6px !important; }
-.scan-mode-multi-foot > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
-.acc-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
-.acc-name > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
-.acc-btns > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
 
 /* 保留原本显式声明的 margin-left/top: auto 右对齐/贴底元素 */
 .bar .count { margin-left: auto !important; }
