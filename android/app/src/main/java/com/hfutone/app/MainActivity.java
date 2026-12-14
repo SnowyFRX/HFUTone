@@ -19,6 +19,7 @@ import android.os.Environment;
 import android.os.PowerManager;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.util.Base64;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -41,6 +42,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -722,6 +724,31 @@ public class MainActivity extends Activity {
 
         NativeBridge(MainActivity act) {
             this.actRef = new WeakReference<>(act);
+        }
+
+        /**
+         * 把 WebView 抓的一帧（base64 JPEG）在本地解成二维码文本。
+         *
+         * 扫码面板每 200ms 调一次；解码全在本地（ZXing），不联网。
+         * 返回 JSON 数组字符串，解不出就是 "[]"。
+         */
+        @JavascriptInterface
+        public String decodeQrFrame(String base64Image) {
+            try {
+                if (base64Image == null || base64Image.isEmpty()) { return "[]"; }
+                byte[] bytes = Base64.decode(base64Image, Base64.DEFAULT);
+                String[] texts = QrDecode.decode(bytes);
+                JSONArray arr = new JSONArray();
+                if (texts != null) {
+                    for (String t : texts) {
+                        if (t != null && !t.isEmpty()) { arr.put(t); }
+                    }
+                }
+                return arr.toString();
+            } catch (Throwable t) {
+                Log.w("HFUTone", "decodeQrFrame failed", t);
+                return "[]";
+            }
         }
 
         @JavascriptInterface

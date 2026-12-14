@@ -755,6 +755,20 @@ def _compose_prompt(type_name: str, body: str, options, context_text: str,
     return '\n'.join(lines).strip()
 
 
+def is_configured(cfg: dict | None) -> bool:
+    """快速判断 AI 接口是否已配齐 Base URL、模型和（非本地时的）API Key。"""
+    proto = normalize_protocol((cfg or {}).get('protocol'))
+    base = str((cfg or {}).get('baseUrl') or '').strip()
+    model = str((cfg or {}).get('model') or '').strip()
+    key = str((cfg or {}).get('apiKey') or '').strip()
+    url = _endpoint(base, proto, model)
+    if not url or not model:
+        return False
+    if not key and 'localhost' not in url and '127.0.0.1' not in url:
+        return False
+    return True
+
+
 def explain_question(cfg: dict, *,
                      type_name: str = '',
                      body: str = '',

@@ -71,6 +71,10 @@ APP_HEADERS = {
     'isphysicaldevice': 'true',
     'xtbz': 'ykt',
     'x-client': 'app',
+    # 1.3.7 的 qr-code/verify 必须带这个头，否则回落 51203（请升级客户端）。
+    # hyacinthus 把它放在所有 App 请求的公共头里（连 checkin 都带），
+    # 我们原先只在 verify 上临时加，checkin(ticket) 被拒时这是可疑原因之一。
+    'X-App-Flow': 'v3',
 }
 
 # 当前登录用户的 uid，登录后由 yktapi 灌进来，随每个雨课堂请求带 x-uid。
@@ -435,7 +439,8 @@ def _request_py(method: str, url: str, *, cookie: str = '', referer: str = '',
                 data: object | None = None, with_headers: bool = False,
                 timeout: int = 20, extra_headers: dict | None = None,
                 tag: str = '', form: dict | None = None,
-                files: dict | None = None, follow: bool = False) -> Resp:
+                files: dict | None = None, follow: bool = False,
+                identity: tuple[bool, str, str] | None = None) -> Resp:
     """纯 Python 版 HTTP，等价于 curl 那条路径。
 
     存在的原因：Android 上没有 curl 可执行文件，而整套业务逻辑都靠 request()。
@@ -444,7 +449,10 @@ def _request_py(method: str, url: str, *, cookie: str = '', referer: str = '',
     """
     started = time.perf_counter()
     extra = {k: v for k, v in (extra_headers or {}).items() if k}
-    app_on, app_uid, app_uuid = get_identity_snapshot()
+    # identity 显式传入时优先：多账号场景下每个 Ykt 实例必须用自己的 uid/uuid，
+    # 不能走模块级全局（否则两个实例会互相覆盖，签到串号）。
+    app_on, app_uid, app_uuid = (identity if identity is not None
+                                 else get_identity_snapshot())
     if app_on and is_ykt_url(url):
         merged = dict(APP_HEADERS)
         merged.update(extra)
@@ -605,7 +613,8 @@ def request(method: str, url: str, *, cookie: str = '', referer: str = '',
             data: object | None = None, with_headers: bool = False,
             timeout: int = 20, extra_headers: dict | None = None,
             tag: str = '', form: dict | None = None,
-            files: dict | None = None, follow: bool = False) -> Resp:
+            files: dict | None = None, follow: bool = False,
+            identity: tuple[bool, str, str] | None = None) -> Resp:
     """发一次请求。extra_headers 覆盖自定义头。
 
     data  按 JSON 序列化（雨课堂那一套接口都用 JSON）
@@ -625,7 +634,8 @@ def request(method: str, url: str, *, cookie: str = '', referer: str = '',
         return _request_py(method, url, cookie=cookie, referer=referer,
                            data=data, with_headers=with_headers,
                            timeout=timeout, extra_headers=extra_headers,
-                           tag=tag, form=form, files=files, follow=follow)
+                           tag=tag, form=form, files=files, follow=follow,
+                           identity=identity)
 
     args = [curl_path(), '-s', '--max-time', str(int(timeout))]
     if follow:
@@ -648,7 +658,8 @@ def request(method: str, url: str, *, cookie: str = '', referer: str = '',
     #
     # 注意 APP_IDENTITY 默认是 False：长江雨课堂的 web cookie 在 App 身份下
     # 会被判 UNAUTHENTICATED（见上面常量的实测记录），硬开会把整个会话弄废。
-    app_on, app_uid, app_uuid = get_identity_snapshot()
+    app_on, app_uid, app_uuid = (identity if identity is not None
+                                 else get_identity_snapshot())
     if app_on and is_ykt_url(url):
         merged = dict(APP_HEADERS)
         merged.update(extra)
@@ -958,10 +969,18 @@ class Store:
             obj[key] = value
         return self.write_raw(obj)
 
+    def _is_default_store(self) -> bool:
+        try:
+            return self.path.resolve() == CONFIG_FILE.resolve()
+        except OSError:
+            return self.path == CONFIG_FILE
+
     def get_cookie(self) -> str:
         raw = self._get_enc('cookie')
         if raw:
             return raw
+        if not self._is_default_store():
+            return ''
         try:
             return COOKIE_FILE.read_text('utf-8').strip()
         except OSError:
@@ -975,10 +994,11 @@ class Store:
             return False
         ok = self._save_enc('cookie', cookie)
         log(f'[配置] web cookie 已保存 {len(cookie)} 字符 {cookie[:14]}…')
-        try:
-            COOKIE_FILE.write_text(cookie, 'utf-8')
-        except OSError:
-            pass
+        if self._is_default_store():
+            try:
+                COOKIE_FILE.write_text(cookie, 'utf-8')
+            except OSError:
+                pass
         return ok
 
     def get_app_cookie(self) -> str:
@@ -1001,10 +1021,11 @@ class Store:
     def clear_cookie(self) -> bool:
         obj = self.read_raw()
         obj.pop('cookie', None)
-        try:
-            COOKIE_FILE.unlink()
-        except OSError:
-            pass
+        if self._is_default_store():
+            try:
+                COOKIE_FILE.unlink()
+            except OSError:
+                pass
         return self.write_raw(obj)
 
     # -- 当前身份（App / web），必须落盘，否则重启后 App 登录白做

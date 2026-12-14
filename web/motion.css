@@ -113,7 +113,15 @@ button.primary,
 .android-btn-accent,
 .android-btn-soft,
 .live-zoom-pill-btn,
-.live-zoom-icon-btn {
+.live-zoom-icon-btn,
+.scan-mode-card,
+.scan-mode-go,
+.scan-mode-settings,
+.scan-mode-chip,
+.set-pool-add,
+.acc-btns button,
+.ykt-qrlogin-refresh,
+.scan-foot button {
   position: relative;
   overflow: hidden;
 }
@@ -134,7 +142,11 @@ button.primary .mo-ripple,
 .head-actions button.is-nav-active .mo-ripple,
 .android-btn-carbon .mo-ripple,
 .android-btn-accent .mo-ripple,
-.android-hero-subbtn .mo-ripple {
+.android-hero-subbtn .mo-ripple,
+.scan-mode-go .mo-ripple,
+.set-pool-add .mo-ripple,
+.scan-foot .scan-retry .mo-ripple,
+.ykt-row-btns button[data-act="camscan"].is-qr-primary .mo-ripple {
   background: rgba(255, 255, 255, 0.28);
 }
 
@@ -180,7 +192,11 @@ button.primary.mo-pressing,
 .android-btn-accent.mo-pressing,
 .android-hero-subbtn.mo-pressing,
 .ykt-row-btns button.cx-sign-btn.mo-pressing,
-.ykt-row-btns button[data-act="check"].mo-pressing {
+.ykt-row-btns button[data-act="check"].mo-pressing,
+.ykt-row-btns button[data-act="camscan"].is-qr-primary.mo-pressing,
+.scan-mode-go.mo-pressing,
+.set-pool-add.mo-pressing,
+.scan-foot .scan-retry.mo-pressing {
   box-shadow:
     inset 0 3px 8px rgba(0, 0, 0, 0.34),
     inset 0 1px 2px rgba(0, 0, 0, 0.24) !important;

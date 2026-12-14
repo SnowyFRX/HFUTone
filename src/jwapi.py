@@ -1825,6 +1825,26 @@ class JwClient:
         courses, w1 = parse_uniapp_courses(obj)
         if not courses:
             return None
+        is_browsing_other = (
+            bool(self.courses)
+            and target_sem != self.semester_id
+            and target_sem != guess_current_semester_id()
+        )
+        if is_browsing_other:
+            out = self.cached_payload(cached=False)
+            out.update({
+                'semesterId': target_sem,
+                'semesterName': parse_semester(target_sem),
+                'week1Monday': w1,
+                'courses': courses,
+                'browsingOtherSemester': True,
+                'homeSemesterId': self.semester_id,
+                'homeWeek1Monday': self.week1_monday,
+                'homeCourses': list(self.courses),
+                'via': 'uniapp',
+            })
+            core.log(f'[教务] UniApp 浏览非当前学期课表（sem={target_sem}, {len(courses)} 门，不覆盖当前学期缓存）')
+            return out
         if w1:
             self.week1_monday = w1
         self.semester_id = target_sem
@@ -2029,6 +2049,7 @@ class JwClient:
                     self.layout_id = lid_from_data
 
                 # 步④ datum 拿完整课表（eams5 接收 {"lessonIds": [...], "studentId": ..., "weekIndex": ""}）
+                w1 = ''
                 if lesson_ids:
                     datum_payload = {
                         'lessonIds': lesson_ids,
@@ -2059,8 +2080,6 @@ class JwClient:
                         self.layout_id = lid_from_datum
                     courses = parse_datum_json(d4)
                     w1 = extract_week1_monday(d4)
-                    if w1:
-                        self.week1_monday = w1
                 else:
                     courses = []
 
@@ -2072,6 +2091,32 @@ class JwClient:
                 if courses and (not self.layout_id or _is_legacy_default_layout(self.layout)):
                     self.layout = infer_layout_from_courses(courses, DEFAULT_LAYOUT)
 
+                # 浏览非当前学期（已有本学期课表缓存时）：不覆盖当前学期的 semester_id /
+                # courses / week1_monday，避免首页「今日课程 / 当前周次」与课表智能轮询算错。
+                is_browsing_other = (
+                    bool(self.courses)
+                    and target_sem != self.semester_id
+                    and target_sem != guess_current_semester_id()
+                )
+                if is_browsing_other:
+                    out = self.cached_payload(cached=False)
+                    out.update({
+                        'semesterId': target_sem,
+                        'semesterName': parse_semester(target_sem),
+                        'week1Monday': w1,
+                        'courses': courses,
+                        'browsingOtherSemester': True,
+                        'homeSemesterId': self.semester_id,
+                        'homeWeek1Monday': self.week1_monday,
+                        'homeCourses': list(self.courses),
+                    })
+                    return out
+
+                if w1:
+                    self.week1_monday = w1
+                elif target_sem != self.semester_id or not courses:
+                    # 切换到新学期且尚无课表时清空旧学期的 week1Monday，避免拿上学期开学日算周次
+                    self.week1_monday = ''
                 self.semester_id = target_sem
                 if not any(int(s.get('id') or 0) == target_sem for s in self.semesters):
                     self.semesters = recent_semesters(target_sem)

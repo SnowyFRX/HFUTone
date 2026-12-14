@@ -111,6 +111,7 @@
       if (el) { el.checked = (m === mode); }
     });
     if ($('setYktAutoSign')) { $('setYktAutoSign').checked = !!yktcfg.autoSign; }
+    if ($('setYktQrAutoSign')) { $('setYktQrAutoSign').checked = yktcfg.qrAutoSign !== false; }
     if ($('setYktAiAuto')) { $('setYktAiAuto').checked = !!yktcfg.aiAutoAnswer; }
     if ($('setYktUnlimitedMode')) { $('setYktUnlimitedMode').value = yktcfg.unlimitedMode || 'notice'; }
     if ($('setYktUnlimitedDelay')) { $('setYktUnlimitedDelay').value = yktcfg.unlimitedDelayMin || 5; }
@@ -1073,6 +1074,13 @@
       $('setYktAutoSign').addEventListener('change', function () {
         saveSettings({ ykt: { autoSign: this.checked } },
           this.checked ? '已开启雨课堂自动签到' : '已关闭雨课堂自动签到');
+      });
+    }
+    if ($('setYktQrAutoSign')) {
+      $('setYktQrAutoSign').addEventListener('change', function () {
+        saveSettings({ ykt: { qrAutoSign: this.checked } },
+          this.checked ? '已开启动态码自动签到（截到码直接提交）'
+                       : '已关闭动态码自动签到（只放大二维码给你扫）');
       });
     }
     if ($('setYktAiAuto')) {

@@ -183,6 +183,9 @@
         } else if ($('settingsBackdrop')) {
           $('settingsBackdrop').classList.add('open');
         }
+        if (typeof window.HFUTYktReloadAccounts === 'function') {
+          window.HFUTYktReloadAccounts();
+        }
         if (window.HFUTMotion && window.HFUTMotion.cascade) {
           requestAnimationFrame(function () {
             window.HFUTMotion.cascade($('settingsBackdrop'), '.set-group');
@@ -918,9 +921,22 @@
         liveZoom.click();
         return true;
       }
+      var scanBd = $('scanBackdrop');
+      if (scanBd && scanBd.classList.contains('open')) {
+        if (window.HFUTScan && typeof window.HFUTScan.stop === 'function') {
+          window.HFUTScan.stop();
+        } else {
+          scanBd.classList.remove('open');
+        }
+        return true;
+      }
       var modal = document.querySelector('.backdrop.open:not(.inline-subpage)');
       if (modal) {
-        modal.classList.remove('open');
+        if (modal.id === 'yktAppBackdrop' && $('yktAppCancel')) {
+          $('yktAppCancel').click();
+        } else {
+          modal.classList.remove('open');
+        }
         return true;
       }
       var about = $('aboutBackdrop');

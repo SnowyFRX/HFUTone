@@ -8,11 +8,13 @@ from __future__ import annotations
 import base64
 import json
 import os
+import secrets
 import socket
 import sys
 import subprocess
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 import traceback
 import urllib.parse
@@ -43,6 +45,7 @@ import yktqr                                                        # noqa: E402
 import autosign                                                     # noqa: E402
 import updater                                                      # noqa: E402
 import cloud                                                        # noqa: E402
+import yktpool                                                      # noqa: E402
 import diag                                                         # noqa: E402
 import webvpn                                                       # noqa: E402
 import jwapi                                                        # noqa: E402
@@ -254,8 +257,9 @@ def grab_qr_from_ppt(course_name: str = '', tries: int = 3,
         last = ''
         for i in range(max(1, tries)):
             if i > 0:
-                # 雨课堂动态码 10~30 秒刷新，桌面端压到 1.2s 抢在有效期内
-                time.sleep(1.2 if hosts == yktqr.YKT_HOSTS else 2.0)
+                # 动态码实测约 5 秒一换（2026-12-14 确认）。帧间隔必须远小于窗口，
+                # 否则一次 grab 就把整张码等过期了。
+                time.sleep(0.35 if hosts == yktqr.YKT_HOSTS else 0.6)
             frame = STREAM_HUB.grab_frame(src, timeout=4.5)
             if not frame:
                 continue
@@ -343,7 +347,7 @@ def qr_from_relay(tries: int = 4, gap: float = 0.6,
     以前雨课堂只走 PPT_RELAY（桌面且已开播才行），安卓端等于没有截码能力。
     """
     return grab_qr_from_ppt(course_name=course_name,
-                            tries=min(max(1, tries), 3),
+                            tries=min(max(1, tries), 2),
                             hosts=hosts or yktqr.YKT_HOSTS,
                             label=label)
 
@@ -390,6 +394,9 @@ DEFAULT_SETTINGS = {
     # on-lesson 直接 200，动态码考勤不再要求交码；而且同一套凭据连 web 头也能通。
     # 所以 App 身份就是主形态，"先扫码再 App 头对照"除了多一次失败请求没意义。
     'ykt': {'signMode': 'app', 'autoSign': False, 'aiAutoAnswer': False,
+            # 动态码截到就自动 verify+checkin。默认开=保持旧行为（原来截到码就会试签）；
+            # 关掉则只把二维码放大给人用官方 App 扫。
+            'qrAutoSign': True,
             # 不限时题目的提交策略：notice=仅提醒 / delay=发题后 N 分钟 / ai=AI 估时
             'unlimitedMode': 'notice', 'unlimitedDelayMin': 5},
     'cx': {'location': {'address': '', 'lat': 0.0, 'lng': 0.0},
@@ -743,6 +750,8 @@ def read_settings() -> dict:
                 blob['ykt']['signMode'] = mode
             if isinstance(ykt.get('autoSign'), bool):
                 blob['ykt']['autoSign'] = ykt['autoSign']
+            if isinstance(ykt.get('qrAutoSign'), bool):
+                blob['ykt']['qrAutoSign'] = ykt['qrAutoSign']
             if isinstance(ykt.get('aiAutoAnswer'), bool):
                 blob['ykt']['aiAutoAnswer'] = ykt['aiAutoAnswer']
             um = str(ykt.get('unlimitedMode') or '').strip().lower()
@@ -920,6 +929,8 @@ def write_settings(patch: dict, force_ai: bool = False) -> dict:
             cfg['ykt']['signMode'] = mode
         if isinstance(ykt.get('autoSign'), bool):
             cfg['ykt']['autoSign'] = ykt['autoSign']
+        if isinstance(ykt.get('qrAutoSign'), bool):
+            cfg['ykt']['qrAutoSign'] = ykt['qrAutoSign']
         if isinstance(ykt.get('aiAutoAnswer'), bool):
             cfg['ykt']['aiAutoAnswer'] = ykt['aiAutoAnswer']
         um = str(ykt.get('unlimitedMode') or '').strip().lower()
@@ -1638,13 +1649,38 @@ class YktState:
 
     def __init__(self):
         self.lock = threading.RLock()
-        self.ykt = yktapi.Ykt()
+        # 主账号始终保持为用户本人（.config/config.json），绝不因多账号操作切走；
+        # self.pool 仅作为「帮签副账号池」（室友池）独立存放。
+        self._primary = yktapi.Ykt()
+        self.pool = yktpool.YktPool()
         self.lessons: list[dict] = []
         self.loaded = False
         self.loading = False
         self.no_account = False
         self.error = ''
         self.busy = False
+
+    @property
+    def ykt(self):
+        """始终返回主账号（自己）的 Ykt 实例。"""
+        return self._primary
+
+    def primary_summary(self) -> dict:
+        logged = self.logged_in
+        u = dict(self._primary.user) if (logged and self._primary.user) else {}
+        uid = str(u.get('userId') or '').strip() if logged else ''
+        if logged and not uid:
+            try:
+                uid = str(yktapi.user_id_from_cookie(self._primary.cookie) or '').strip()
+            except Exception:                        # noqa: BLE001
+                uid = ''
+        return {
+            'name': (str(u.get('name') or '').strip() or '主账号') if logged else '未登录',
+            'userId': uid,
+            'hasApp': bool(logged and self._primary.store.get_app_cookie()),
+            'hasWeb': bool(logged and self._primary.store.get_cookie()),
+            'loggedIn': logged,
+        }
 
     @property
     def logged_in(self) -> bool:
@@ -1732,7 +1768,7 @@ class YktState:
                 'busy': self.busy,
                 'lessons': self.lessons,
                 'user': dict(self.ykt.user) if self.ykt.user else {},
-                'identity': 'app' if yktcore.APP_IDENTITY else 'web',
+                'identity': 'app' if self.ykt.app_identity else 'web',
             }
 
 
@@ -1771,10 +1807,14 @@ class AppLoginState:
         self.message = ''
         self.user = {}
         self.verify = {}             # verify_identity() 的结果
+        self.target_account_id = ''  # 非空 = 给指定帮签副账号重登
+        self.create_helper = False   # True = 登录成功后新建帮签副账号，不碰主账号
+        self.target_remark = ''      # 新增帮签副账号的备注名
         self.at = 0.0
 
     def begin(self, account: str, password: str, kind: int = 1,
-              stage: str = 'login') -> None:
+              stage: str = 'login', target_account_id: str = '',
+              create_helper: bool = False, target_remark: str = '') -> None:
         with self.lock:
             self.account = account
             self.password = password
@@ -1784,6 +1824,9 @@ class AppLoginState:
             self.message = '等待人机验证'
             self.user = {}
             self.verify = {}
+            self.target_account_id = str(target_account_id or '').strip()
+            self.create_helper = bool(create_helper)
+            self.target_remark = str(target_remark or '').strip()[:24]
             self.at = time.time()
 
     def mark_sent(self) -> None:
@@ -1794,12 +1837,6 @@ class AppLoginState:
             self.message = '验证码已发送'
 
     def mark_sending(self, message: str = '正在发送验证码…') -> None:
-        """发码请求已发出、还在等服务端回执。
-
-        没有这个中间态时 state 一直停在 waiting，前端只能显示「请在下面完成
-        人机验证」——人早滑完了，看着像什么都没发生。send_sms 的 timeout 是
-        25 秒，这段静默足够让人以为卡死。
-        """
         with self.lock:
             self.state = 'sending'
             self.message = message
@@ -1811,16 +1848,120 @@ class AppLoginState:
             self.stage = ''
             self.state = 'idle'
             self.message = ''
+            self.target_account_id = ''
+            self.create_helper = False
+            self.target_remark = ''
 
     def payload(self) -> dict:
         with self.lock:
             return {'ok': True, 'state': self.state, 'message': self.message,
                     'account': self.account, 'stage': self.stage,
                     'kind': self.kind, 'user': dict(self.user),
-                    'verify': dict(self.verify), 'at': self.at}
+                    'verify': dict(self.verify),
+                    'targetAccountId': self.target_account_id,
+                    'isHelper': bool(self.create_helper or self.target_account_id),
+                    'at': self.at}
 
 
 APPLOGIN = AppLoginState()
+
+
+class QrLoginState:
+    """雨课堂微信扫码登录会话状态（同时支持主账号与帮签副账号）。"""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.token = ''
+        self.target_account_id = ''
+        self.create_helper = False
+        self.target_remark = ''
+        self.at = 0.0
+
+    def begin(self, token: str, target_account_id: str = '',
+              create_helper: bool = False, target_remark: str = '') -> None:
+        with self.lock:
+            self.token = str(token or '').strip()
+            self.target_account_id = str(target_account_id or '').strip()
+            self.create_helper = bool(create_helper)
+            self.target_remark = str(target_remark or '').strip()[:24]
+            self.at = time.time()
+
+    def clear(self) -> None:
+        with self.lock:
+            self.token = ''
+            self.target_account_id = ''
+            self.create_helper = False
+            self.target_remark = ''
+
+
+QRLOGIN = QrLoginState()
+
+
+def _commit_helper_store(tmp_store: yktcore.Store, user: dict,
+                         target_aid: str = '', remark: str = '') -> tuple[str, str]:
+    """把临时登录凭据落盘为帮签副账号（自动去重主账号与已有室友槽位）。
+
+    返回 (account_id, note)。若登录的是主账号本人或账号池已满，返回 ('', 提示文案)。
+    若目标室友槽位已存在，合并写入新凭据而不覆盖原有另一套凭据与 device_uuid。
+    """
+    uid = str((user or {}).get('userId') or '').strip()
+    primary_uid = YKT.primary_summary().get('userId') or ''
+    if not target_aid and uid and primary_uid and uid == primary_uid:
+        try:
+            tmp_store.path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return '', '该账号已是当前主账号，无需重复加入帮签池'
+
+    aid = target_aid or (YKT.pool.find_by_user_id(uid) if uid else '')
+    if not aid:
+        try:
+            aid = YKT.pool.create_helper(
+                name=remark or str((user or {}).get('name') or ''),
+                user_id=uid,
+            )
+        except ValueError as exc:
+            try:
+                tmp_store.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return '', str(exc)
+    dst = YKT.pool.store_path(aid)
+    try:
+        same_file = (tmp_store.path.resolve() == dst.resolve())
+    except OSError:
+        same_file = False
+    if not same_file:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists():
+            # 目标室友已有独立配置文件：合并新凭据，保留原 device_uuid / checked 与另一套凭据
+            dst_store = yktcore.Store(dst)
+            raw_new = tmp_store.read_raw()
+            if raw_new.get('app_cookie'):
+                dst_store.save_app_cookie(str(raw_new['app_cookie']))
+            if raw_new.get('cookie'):
+                dst_store.save_cookie(str(raw_new['cookie']))
+            if 'app_identity' in raw_new:
+                dst_store.save_app_identity(bool(raw_new['app_identity']))
+            if isinstance(raw_new.get('user'), dict) and raw_new['user']:
+                dst_store.save_user(raw_new['user'])
+            try:
+                tmp_store.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        else:
+            try:
+                tmp_store.path.replace(dst)
+            except OSError:
+                try:
+                    dst.write_bytes(tmp_store.path.read_bytes())
+                    tmp_store.path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    with YKT.pool._lock:
+        YKT.pool._instances.pop(aid, None)
+    YKT.pool.update_user_meta(aid, user or {}, remark=remark)
+    return aid, ''
 
 
 # ------------------------------------------------------------- 学习通签到
@@ -2931,6 +3072,14 @@ class Handler(BaseHTTPRequestHandler):
         def one(name: str, default: str = '') -> str:
             return (q.get(name) or [default])[0]
 
+        if path == '/api/ykt/accounts':
+            pri = YKT.primary_summary()
+            self._json({'ok': True,
+                        'primary': pri,
+                        'accounts': YKT.pool.list(exclude_user_id=pri.get('userId') or ''),
+                        'max': yktpool.MAX_ACCOUNTS})
+            return
+
         if path == '/api/ykt/applogin/page':
             # 人机验证页：内嵌 TCaptcha，滑完 POST 回 /applogin/callback
             html = yktapplogin.captcha_html('/api/ykt/applogin/callback')
@@ -3107,40 +3256,51 @@ class Handler(BaseHTTPRequestHandler):
     def _ykt_post(self, path: str):
         body = self._body()
 
-        # ---- 方案 A：App 登录（免扫动态码的前置条件）----
+        # ---- 方案 A：App 登录（支持主账号与帮签副账号直登，不切换主账号）----
         if path == '/api/ykt/applogin/start':
             acc = str(body.get('account') or '').strip()
             pwd = str(body.get('password') or '')
             kind = int(body.get('kind') or 1)
+            target_aid = str(body.get('accountId') or '').strip()
+            create_helper = bool(body.get('createHelper'))
+            remark = str(body.get('remark') or '').strip()
             if not acc or not pwd:
                 self._json({'ok': False,
                             'error': '手机号/账号和验证码（或密码）都要填'})
                 return
-            APPLOGIN.begin(acc, pwd, kind, stage='login')
+            APPLOGIN.begin(acc, pwd, kind, stage='login',
+                           target_account_id=target_aid,
+                           create_helper=create_helper,
+                           target_remark=remark)
             self._json({'ok': True, 'state': 'waiting',
                         'page': '/api/ykt/applogin/page'})
             return
 
         if path == '/api/ykt/applogin/sendsms':
-            # 短信登录第一步：发码。这一步也要人机验证凭据，所以先把手机号
-            # 暂存进状态，等 callback 拿到 ticket/rand 再真正发出。
             phone = str(body.get('phone') or body.get('account') or '').strip()
+            target_aid = str(body.get('accountId') or '').strip()
+            create_helper = bool(body.get('createHelper'))
+            remark = str(body.get('remark') or '').strip()
             if not phone:
                 self._json({'ok': False, 'error': '先填手机号'})
                 return
-            APPLOGIN.begin(phone, '', 3, stage='send')
+            APPLOGIN.begin(phone, '', 3, stage='send',
+                           target_account_id=target_aid,
+                           create_helper=create_helper,
+                           target_remark=remark)
             self._json({'ok': True, 'state': 'waiting',
                         'page': '/api/ykt/applogin/page'})
             return
 
         if path == '/api/ykt/applogin/callback':
-            # 验证页滑完回传 ticket/rand。按 stage 决定这次验证服务哪一步：
-            # send = 反短信登录的发码请求；login = 核码/登录。
             ticket = str(body.get('ticket') or '')
             rand = str(body.get('rand') or '')
             with APPLOGIN.lock:
                 acc, pwd, kind = APPLOGIN.account, APPLOGIN.password, APPLOGIN.kind
                 stage = APPLOGIN.stage
+                target_aid = APPLOGIN.target_account_id
+                create_helper = APPLOGIN.create_helper
+                remark = APPLOGIN.target_remark
                 if stage != 'send':
                     APPLOGIN.state = 'verifying'
                     APPLOGIN.message = '正在登录…'
@@ -3151,8 +3311,6 @@ class Handler(BaseHTTPRequestHandler):
                         APPLOGIN.message = '发码会话已失效，请重新填手机号'
                     self._json({'ok': False, 'error': APPLOGIN.message})
                     return
-                # 先落中间态：send_sms 最长 25 秒，这段时间前端要能显示「正在发送」，
-                # 否则用户看到的是「还没验证」的旧文案。
                 APPLOGIN.mark_sending()
                 try:
                     sent, why = yktapplogin.send_sms(acc, ticket, rand)
@@ -3174,50 +3332,154 @@ class Handler(BaseHTTPRequestHandler):
                     APPLOGIN.message = '登录会话已失效，请重新填写账号密码'
                 self._json({'ok': False, 'error': APPLOGIN.message})
                 return
+
+            is_helper = bool(create_helper or target_aid)
+            tmp_path: Path | None = None
+            if is_helper:
+                if target_aid:
+                    target_store = YKT.pool.get(target_aid).store
+                else:
+                    tmp_path = YKT.pool.root / f'.tmp-ykt-{secrets.token_hex(4)}.json'
+                    target_store = yktcore.Store(tmp_path)
+            else:
+                target_store = YKT.ykt.store
+
             try:
-                ok, err, user = yktapplogin.login(acc, pwd, ticket, rand, kind)
+                ok, err, user = yktapplogin.login(
+                    acc, pwd, ticket, rand, kind, store=target_store)
             except Exception as e:                   # noqa: BLE001
                 ok, err, user = False, friendly_error(e), {}
             if ok:
-                # 登录成功 ≠ App 身份可用。先自检，只有自检通过才切身份。
-                # 早先无条件切，结果一套对 on-lesson 无效的 App 凭据把整个
-                # 雨课堂会话顶成 50000，用户看到的就是「登录成功但什么也没变」。
                 try:
-                    ver = yktapplogin.verify_identity()
+                    ver = yktapplogin.verify_identity(store=target_store)
                 except Exception as e:               # noqa: BLE001
                     ver = {'ok': False, 'note': friendly_error(e)}
                 usable = bool(ver.get('ok'))
+                saved_aid = target_aid
+                dup_note = ''
+                if is_helper:
+                    target_store.save_app_identity(usable)
+                    saved_aid, dup_note = _commit_helper_store(
+                        target_store, user, target_aid=target_aid, remark=remark)
+                    if dup_note:
+                        usable = False
+                else:
+                    yktcore.set_identity(usable, YKT.ykt.store)
+                    yktcore.set_app_uid((user.get('userId') or '') if usable else '')
+                    YKT.ykt._clear_runtime_caches()
+                    if isinstance(user, dict) and user.get('name'):
+                        with YKT.ykt._lock:
+                            YKT.ykt.user = dict(user)
+                    try:
+                        YKT.refresh(force=True)
+                    except Exception:                # noqa: BLE001
+                        pass
+
                 with APPLOGIN.lock:
-                    APPLOGIN.state = 'ok' if usable else 'fail'
+                    APPLOGIN.state = 'ok' if (usable and not dup_note) else 'fail'
                     APPLOGIN.user = user
                     APPLOGIN.verify = ver
-                    APPLOGIN.message = ('App 身份可用' if usable
-                                        else ('App 登录成功，但 ' + (ver.get('note') or '身份不可用')))
-                    APPLOGIN.password = ''           # 密码不留在内存里
-                # 身份开关跟着自检结果走，并且落盘（重启后仍然生效）
-                yktcore.set_identity(usable)
-                if usable:
-                    yktcore.set_app_uid(user.get('userId') or '')
-                    try:
-                        YKT.refresh(force=True)
-                    except Exception:                # noqa: BLE001
-                        pass
-                else:
-                    # App 身份不可用：把身份钉回 web，别让整个面板一起废掉
-                    yktcore.set_app_uid('')
-                    try:
-                        YKT.refresh(force=True)
-                    except Exception:                # noqa: BLE001
-                        pass
-                self._json({'ok': True, 'name': user.get('name') or '',
+                    APPLOGIN.target_account_id = saved_aid
+                    APPLOGIN.message = (
+                        dup_note or
+                        ('帮签账号已就绪' if (is_helper and usable)
+                         else ('App 身份可用' if usable
+                               else ('App 登录成功，但 ' + (ver.get('note') or '身份不可用'))))
+                    )
+                    APPLOGIN.password = ''
+                self._json({'ok': not bool(dup_note), 'name': user.get('name') or '',
                             'school': user.get('school') or '',
+                            'accountId': saved_aid,
+                            'isHelper': is_helper,
                             'identity': 'app' if usable else 'web',
+                            'error': dup_note,
                             'verify': ver})
             else:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 with APPLOGIN.lock:
                     APPLOGIN.state = 'fail'
                     APPLOGIN.message = err or '登录失败'
                 self._json({'ok': False, 'error': err or '登录失败'})
+            return
+
+        # ---- 微信扫码登录（同时支持主账号与帮签副账号）----
+        if path == '/api/ykt/qrlogin/start':
+            target_aid = str(body.get('accountId') or '').strip()
+            create_helper = bool(body.get('createHelper'))
+            remark = str(body.get('remark') or '').strip()
+            res = yktapplogin.qr_pre_info()
+            if not res.get('ok'):
+                self._json(res)
+                return
+            QRLOGIN.begin(res['token'], target_account_id=target_aid,
+                          create_helper=create_helper, target_remark=remark)
+            self._json({'ok': True, 'token': res['token'],
+                        'qrImage': res.get('qrImage') or '',
+                        'qrContent': res.get('qrContent') or ''})
+            return
+
+        if path == '/api/ykt/qrlogin/poll':
+            with QRLOGIN.lock:
+                tok = str(body.get('token') or QRLOGIN.token or '').strip()
+                target_aid = QRLOGIN.target_account_id
+                create_helper = QRLOGIN.create_helper
+                remark = str(body.get('remark') or '').strip()[:24] or QRLOGIN.target_remark
+            if not tok:
+                self._json({'ok': False, 'status': 'expired', 'message': '二维码已失效'})
+                return
+            is_helper = bool(create_helper or target_aid)
+            tmp_path = None
+            if is_helper:
+                if target_aid:
+                    target_store = YKT.pool.get(target_aid).store
+                else:
+                    tmp_path = YKT.pool.root / f'.tmp-ykt-qr-{secrets.token_hex(4)}.json'
+                    target_store = yktcore.Store(tmp_path)
+            else:
+                target_store = YKT.ykt.store
+            res = yktapplogin.qr_poll(tok, store=target_store)
+            st = res.get('status')
+            if st == 'confirmed':
+                user = res.get('user') or {}
+                saved_aid = target_aid
+                dup_note = ''
+                if is_helper:
+                    saved_aid, dup_note = _commit_helper_store(
+                        target_store, user, target_aid=target_aid, remark=remark)
+                else:
+                    YKT.ykt._clear_runtime_caches()
+                    if isinstance(user, dict) and user.get('name'):
+                        with YKT.ykt._lock:
+                            YKT.ykt.user = dict(user)
+                    try:
+                        YKT.refresh(force=True)
+                    except Exception:                # noqa: BLE001
+                        pass
+                QRLOGIN.clear()
+                if dup_note:
+                    self._json({'ok': False, 'status': 'fail', 'message': dup_note})
+                    return
+                self._json({'ok': True, 'status': 'confirmed', 'user': user,
+                            'accountId': saved_aid, 'isHelper': is_helper,
+                            'message': '扫码登录成功'})
+                return
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if st in ('expired', 'fail'):
+                QRLOGIN.clear()
+            self._json(res)
+            return
+
+        if path == '/api/ykt/qrlogin/cancel':
+            QRLOGIN.clear()
+            self._json({'ok': True})
             return
 
         if path == '/api/ykt/applogin/state':
@@ -3233,13 +3495,19 @@ class Handler(BaseHTTPRequestHandler):
         # 两套接口，手工粘 cookie 只会带来第二套会互相踢掉的登录态。
 
         if path == '/api/ykt/logout':
+            old_uid = str((YKT.primary_summary() or {}).get('userId') or '').strip()
             YKT.ykt.clear_cookie()
-            YKT.ykt.store.save_user({})
+            # 若旧版曾把主账号本人迁移进过帮签池，退出登录时顺手清掉自身残留副本，
+            # 避免主号未登录后本人又冒回室友列表。
+            if old_uid:
+                dup_id = YKT.pool.find_by_user_id(old_uid)
+                if dup_id:
+                    YKT.pool.remove(dup_id)
             with YKT.lock:
                 YKT.lessons = []
                 YKT.loaded = False
                 YKT.status_text = '未登录'
-            self._json({'ok': True})
+            self._json({'ok': True, 'primary': YKT.primary_summary()})
             return
 
         if path == '/api/ykt/refresh':
@@ -3387,6 +3655,209 @@ class Handler(BaseHTTPRequestHandler):
                     YKT.busy = False
             YKT.refresh()
             self._json({'ok': True, 'results': results, 'lessons': YKT.lessons})
+            return
+
+        if path == '/api/ykt/accounts':
+            # 帮签副账号池：建空白槽位（不切换、不碰主账号）
+            name = str(body.get('name') or '').strip()
+            try:
+                aid = YKT.pool.create_helper(name)
+            except ValueError as exc:
+                self._json({'ok': False, 'error': str(exc)})
+                return
+            pri = YKT.primary_summary()
+            self._json({'ok': True, 'id': aid, 'primary': pri,
+                        'accounts': YKT.pool.list(exclude_user_id=pri.get('userId') or '')})
+            return
+
+        if path == '/api/ykt/accounts/rename':
+            aid = str(body.get('id') or '').strip()
+            name = str(body.get('name') or '').strip()
+            if not aid or not name:
+                self._json({'ok': False, 'error': '缺少 id 或 name'})
+                return
+            ok = YKT.pool.rename(aid, name)
+            pri = YKT.primary_summary()
+            self._json({'ok': bool(ok), 'primary': pri,
+                        'accounts': YKT.pool.list(exclude_user_id=pri.get('userId') or '')})
+            return
+
+        if path == '/api/ykt/accounts/remove':
+            aid = str(body.get('id') or '').strip()
+            if not aid:
+                self._json({'ok': False, 'error': '缺少 id'})
+                return
+            ok = YKT.pool.remove(aid)
+            pri = YKT.primary_summary()
+            self._json({'ok': bool(ok), 'primary': pri,
+                        'accounts': YKT.pool.list(exclude_user_id=pri.get('userId') or '')})
+            return
+
+        if path == '/api/ykt/fanout':
+            # 多账号共有课签到：主账号始终在第一位立即提交（0ms），帮签池里已勾选的
+            # 室友按 150ms 错峰并发提交；全部复用主账号当前 lessonId，绝不浪费额
+            # 外网络请求去逐个拉课表或换课号。
+            qr = str(body.get('qrContent') or '').strip()
+            lid = str(body.get('lessonId') or '').strip()
+            cid = str(body.get('classroomId') or '').strip()
+            cname = str(body.get('name') or '').strip()
+            include_primary = body.get('includePrimary')
+            include_primary = True if include_primary is None else bool(include_primary)
+            ids = body.get('accountIds')
+            stagger = int(body.get('staggerMs') or 150)
+            stagger = max(0, min(stagger, 1500))
+            if not qr:
+                self._json({'ok': False, 'error': '缺少二维码内容'})
+                return
+            if not lid:
+                self._json({'ok': False, 'error': '主账号当前没有进行中的共有课，请先刷新课程'})
+                return
+
+            pri = YKT.primary_summary()
+            helpers = YKT.pool.list(exclude_user_id=pri.get('userId') or '')
+            helper_map = {a['id']: a for a in helpers}
+
+            # 组装执行列表：[('__primary__', 主账号名, YKT.ykt), (aid, 室友名, pool.get(aid)), ...]
+            plan: list[tuple[str, str, yktapi.Ykt]] = []
+            if include_primary:
+                plan.append(('__primary__', pri.get('name') or '主账号', YKT.ykt))
+            if isinstance(ids, list):
+                wanted = [str(x) for x in ids if str(x) in helper_map]
+            else:
+                wanted = [a['id'] for a in helpers if a.get('hasApp') or a.get('hasWeb')]
+            for aid in wanted:
+                info = helper_map[aid]
+                plan.append((aid, info.get('name') or aid, YKT.pool.get(aid)))
+
+            if not plan:
+                self._json({'ok': False, 'error': '没有可用账号'})
+                return
+
+            results = []
+            lock = threading.Lock()
+
+            def _is_not_in_class(res_obj: dict) -> bool:
+                c = res_obj.get('code')
+                txt = f'{res_obj.get("msg") or ""} {res_obj.get("detail") or ""}'
+                return (c in (50004, 50014, 50015, 50019)
+                        or any(k in txt for k in ('不在班', '未加入', '不是该班', '无权限', 'NOT_IN_CLASS')))
+
+            def _one(idx: int, aid: str, acc_name: str, inst: yktapi.Ykt) -> None:
+                if idx:
+                    time.sleep(idx * stagger / 1000.0)
+                try:
+                    if not inst.cookie:
+                        with lock:
+                            results.append({'accountId': aid, 'name': acc_name,
+                                            'ok': False, 'stage': 'not_logged_in',
+                                            'retryable': False, 'detail': '未登录'})
+                        return
+                    # 严格使用主账号共有课 lessonId，窗口内不发额外 app/scan
+                    r = inst.signin_full(lid, cid, cname, allow_wait=False,
+                                         sign_mode='scan', qr_url=qr,
+                                         allow_lid_fetch=False)
+                    ok_one = r.get('status') in ('checked', 'already')
+                    not_shared = (not ok_one) and _is_not_in_class(r)
+                    if ok_one:
+                        real_lid = str(r.get('lessonId') or lid).strip() or lid
+                        try:
+                            inst.store.mark_checked(real_lid)
+                        except Exception:            # noqa: BLE001
+                            pass
+                        if aid == '__primary__':
+                            with YKT.lock:
+                                for row in YKT.lessons:
+                                    if str(row.get('lessonId') or '') == real_lid:
+                                        try:
+                                            row['checkedAt'] = inst.store.load_checked().get(real_lid, '')
+                                        except Exception:  # noqa: BLE001
+                                            pass
+                                        row['signinStatus'] = 1
+                            try:
+                                if 'AUTOSIGN' in globals() and AUTOSIGN is not None:
+                                    AUTOSIGN.mark_resolved('ykt', real_lid, detail='扫码批量签到',
+                                                           count_signed=False)
+                                    AUTOSIGN.wake_ykt_questions()
+                            except Exception:        # noqa: BLE001
+                                pass
+                    with lock:
+                        results.append({
+                            'accountId': aid, 'name': acc_name,
+                            'ok': ok_one,
+                            'stage': 'not_in_class' if not_shared else r.get('status'),
+                            'code': r.get('code'),
+                            'retryable': (not ok_one) and (not not_shared) and not bool(r.get('needUpgrade')),
+                            'detail': ('非共有课，已跳过' if not_shared
+                                       else str(r.get('detail') or '')[:80]),
+                        })
+                except Exception as exc:             # noqa: BLE001
+                    with lock:
+                        results.append({'accountId': aid, 'name': acc_name,
+                                        'ok': False, 'stage': 'error',
+                                        'retryable': True, 'detail': str(exc)[:80]})
+
+            started = time.time()
+            with ThreadPoolExecutor(max_workers=min(8, len(plan))) as ex:
+                futs = [ex.submit(_one, i, aid, nm, inst)
+                        for i, (aid, nm, inst) in enumerate(plan)]
+                for f in futs:
+                    f.result()
+            order = {aid: i for i, (aid, _, _) in enumerate(plan)}
+            results.sort(key=lambda x: order.get(x.get('accountId'), 99))
+            ok_cnt = sum(1 for x in results if x['ok'])
+            skip_cnt = sum(1 for x in results if x.get('stage') == 'not_in_class')
+            self._json({'ok': ok_cnt == len(plan) - skip_cnt and ok_cnt > 0,
+                        'signed': ok_cnt, 'skipped': skip_cnt,
+                        'total': len(plan), 'results': results,
+                        'durationMs': int((time.time() - started) * 1000)})
+            return
+
+        if path == '/api/ykt/scan_signin':
+            # 摄像头扫到老师的码后，直接对当前账号 verify + checkin。
+            # 安卓帮签的单账号版本；批量版见 /api/ykt/fanout。
+            qr = str(body.get('qrContent') or '').strip()
+            lid = str(body.get('lessonId') or '').strip()
+            cid = str(body.get('classroomId') or '').strip()
+            cname = str(body.get('name') or '').strip()
+            if not qr:
+                self._json({'ok': False, 'error': '缺少二维码内容'})
+                return
+            if not YKT.logged_in:
+                self._json({'ok': False, 'error': '雨课堂未登录'})
+                return
+            try:
+                res = YKT.ykt.signin_full(lid, cid, cname, allow_wait=False,
+                                          sign_mode='scan', qr_url=qr,
+                                          # 有 lessonId 就别在 5 秒窗口里再换一次
+                                          allow_lid_fetch=not bool(lid))
+            except Exception as exc:                 # noqa: BLE001
+                self._json({'ok': False, 'error': str(exc)[:120]})
+                return
+            ok = res.get('status') in ('checked', 'already')
+            real_lid = str(res.get('lessonId') or lid).strip() or lid
+            if ok:
+                try:
+                    YKT.ykt.store.mark_checked(real_lid)
+                except Exception:                    # noqa: BLE001
+                    pass
+                with YKT.lock:
+                    for row in YKT.lessons:
+                        if str(row.get('lessonId') or '') == real_lid:
+                            try:
+                                row['checkedAt'] = YKT.ykt.store.load_checked().get(real_lid, '')
+                            except Exception:        # noqa: BLE001
+                                pass
+                            row['signinStatus'] = 1
+                try:
+                    if 'AUTOSIGN' in globals() and AUTOSIGN is not None:
+                        AUTOSIGN.mark_resolved('ykt', real_lid, detail='扫码签到',
+                                               count_signed=False)
+                        AUTOSIGN.wake_ykt_questions()
+                except Exception as exc:             # noqa: BLE001
+                    yktcore.log(f'[扫码签到] 同步自动签到引擎失败：{exc}')
+            self._json({'ok': ok, 'status': res.get('status'),
+                        'detail': res.get('detail'), 'code': res.get('code'),
+                        'msg': res.get('msg')})
             return
 
         if path == '/api/ykt/mark':

@@ -53,12 +53,12 @@
   window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
 })();
 </script>
-<link rel="stylesheet" href="app.css?v=2026.12.14.1555">
-<link rel="stylesheet" href="ykt.css?v=2026.12.14.1555">
-<link rel="stylesheet" href="jw.css?v=2026.12.14.1555">
-<link rel="stylesheet" href="motion.css?v=2026.12.14.1555">
-<link rel="stylesheet" href="mobile.css?v=2026.12.14.1555">
-<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.14.1555" id="flexGapFallback" disabled>
+<link rel="stylesheet" href="app.css?v=2026.12.14.2118">
+<link rel="stylesheet" href="ykt.css?v=2026.12.14.2118">
+<link rel="stylesheet" href="jw.css?v=2026.12.14.2118">
+<link rel="stylesheet" href="motion.css?v=2026.12.14.2118">
+<link rel="stylesheet" href="mobile.css?v=2026.12.14.2118">
+<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.14.2118" id="flexGapFallback" disabled>
 <script>
 /* flex 布局的 gap 从 Chromium 84 才支持；桌面端 QtWebEngine 5.15.2 内核是
    Chromium 83.0.4103.122（从 Qt5WebEngineCore.dll 实测），170 处 flex+gap
@@ -578,14 +578,19 @@
 <div class="backdrop" id="yktAppBackdrop" role="dialog" aria-modal="true" aria-labelledby="yktAppTitle">
   <div class="sheet sheet-app-login">
     <h2 id="yktAppTitle">雨课堂 App 登录</h2>
-    <p class="lead">App 身份登录一次，14 天内免重登。</p>
+    <p class="lead" id="yktAppLead">App 身份登录一次，14 天内免重登；也支持微信扫码快捷登录。</p>
 
     <div id="yktAppForm">
       <div class="seg" id="yktAppMode" role="tablist" aria-label="登录方式">
         <button type="button" data-kind="1" class="on" role="tab" aria-selected="true">密码登录</button>
         <button type="button" data-kind="3" role="tab" aria-selected="false">验证码登录</button>
+        <button type="button" data-kind="qr" role="tab" aria-selected="false">微信扫码</button>
       </div>
-      <div class="cx-form">
+      <label class="cx-field ykt-remark-field" id="yktAppRemarkField" hidden>
+        <span>室友备注名（可选，留空自动用真实姓名）</span>
+        <input type="text" id="yktAppRemark" maxlength="24" placeholder="如：室友A">
+      </label>
+      <div class="cx-form" id="yktAppCredFields">
         <label class="cx-field">
           <span id="yktAppAccountLabel">手机号 / 邮箱</span>
           <input type="text" id="yktAppAccount" autocomplete="username" spellcheck="false" placeholder="13800138000">
@@ -601,6 +606,15 @@
             <button type="button" id="yktAppSendCode">发送验证码</button>
           </div>
         </label>
+      </div>
+      <div class="ykt-qrlogin-box" id="yktAppQrBox" hidden>
+        <div class="ykt-qrlogin-stage">
+          <img id="yktAppQrImg" alt="雨课堂微信扫码登录二维码" hidden>
+          <span class="ykt-qrlogin-loading" id="yktAppQrLoading">正在获取二维码…</span>
+        </div>
+        <p class="ykt-qrlogin-status" id="yktAppQrStatus" role="status">请使用微信扫一扫登录长江雨课堂</p>
+        <button type="button" class="ykt-qrlogin-refresh" id="yktAppQrRefresh">刷新二维码</button>
+        <p class="set-hint ykt-qrlogin-tip">提示：微信扫码获取的是网页凭据（普通点名/看课可用）；若需参加 5 秒动态码签到，优先用「密码/验证码」拿 App 凭据。</p>
       </div>
       <p class="err-line" id="yktAppMsg" role="status"></p>
       <div class="sheet-actions">
@@ -952,7 +966,11 @@
         </label>
         <label class="set-row">
           <input type="checkbox" id="setYktAutoSign">
-          <span><b>雨课堂自动签到</b><em>App 身份后台监测，动态码免扫</em></span>
+          <span><b>雨课堂自动签到</b><em>后台监测进班状态；动态码需配合下面的开关</em></span>
+        </label>
+        <label class="set-row">
+          <input type="checkbox" id="setYktQrAutoSign" checked>
+          <span><b>动态码自动签到</b><em>截到老师投的码后直接提交（约 5 秒窗口，程序按 0.4 秒连抓）；关掉则只放大二维码给你用官方 App 扫</em></span>
         </label>
         <label class="set-row">
           <input type="checkbox" id="setYktAiAuto">
@@ -996,6 +1014,18 @@
             </div>
           </div>
         </div>
+      </div>
+
+      <div class="set-group" id="setYktPoolGroup">
+        <div class="set-pool-head">
+          <div>
+            <p class="set-title" style="margin:0">雨课堂帮签账号池</p>
+            <p class="set-hint" id="yktAccHint" style="margin:3px 0 0">主账号始终保持为你自己；这里添加同班室友，扫码签到时仅对共有课一键帮签。</p>
+          </div>
+          <button type="button" class="set-pool-add" id="yktPoolAddBtn">+ 添加室友</button>
+        </div>
+        <div class="set-pool-primary" id="setYktPoolPrimary">主账号：加载中…</div>
+        <div id="yktAccList" class="acc-list"></div>
       </div>
 
       <details class="set-group set-fold" id="setCourseRuleFold">
@@ -1352,6 +1382,92 @@
   </div>
 </div>
 
+<!-- 扫码签到模式选择（自己单签 vs 多账号共有课批量签） -->
+<div class="backdrop" id="scanModeBackdrop" role="dialog" aria-modal="true" aria-labelledby="scanModeTitle">
+  <div class="sheet scan-mode-sheet">
+    <div class="acc-head">
+      <div>
+        <span class="acc-kicker">SCAN CHECK-IN</span>
+        <h2 id="scanModeTitle">选择扫码签到方式</h2>
+      </div>
+      <button type="button" class="cx-face-x" id="scanModeClose" aria-label="关闭">×</button>
+    </div>
+    <p class="lead" id="scanModeLead">仅对主账号当前进行中的共有课生效，避免无效请求浪费窗口。</p>
+
+    <button type="button" class="scan-mode-card" id="scanModeSoloBtn">
+      <span class="scan-mode-ico" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/></svg></span>
+      <span class="scan-mode-copy">
+        <b>自己一个人签到</b>
+        <em id="scanModeSoloSub">仅提交主账号，约 0.5 秒极速完成</em>
+      </span>
+      <span class="scan-mode-arrow" aria-hidden="true">→</span>
+    </button>
+
+    <div class="scan-mode-card scan-mode-multi" id="scanModeMultiCard">
+      <div class="scan-mode-multi-top">
+        <span class="scan-mode-ico is-accent" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
+        <span class="scan-mode-copy">
+          <b>多账号一起签到</b>
+          <em id="scanModeMultiSub">主账号 + 勾选的同班室友（仅对共有课生效）</em>
+        </span>
+      </div>
+      <div class="scan-mode-chips" id="scanModeChips"></div>
+      <div class="scan-mode-multi-foot">
+        <button type="button" class="primary scan-mode-go" id="scanModeMultiBtn">开始多账号扫码</button>
+        <button type="button" class="scan-mode-settings" id="scanModeGoSettings">管理帮签账号池</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 摄像头扫码层（暖纸质感 × 精密光学取景框，对齐学习通刷脸视觉体系） -->
+<div class="backdrop scan-backdrop" id="scanBackdrop" role="dialog" aria-modal="true" aria-labelledby="scanTitle">
+  <div class="sheet scan-shell">
+    <div class="scan-head">
+      <div class="scan-head-text">
+        <span class="scan-kicker">QR CHECK-IN</span>
+        <h2 id="scanTitle">动态码扫描</h2>
+      </div>
+      <button type="button" class="cx-face-x" id="scanCloseX" aria-label="关闭">×</button>
+    </div>
+
+    <div class="scan-pill" id="scanPill" role="status" aria-live="polite">
+      <span class="scan-dot" aria-hidden="true"></span>
+      <span id="scanStatus">正在打开摄像头…</span>
+    </div>
+
+    <div class="scan-stage-wrap" id="scanStageWrap">
+      <svg class="scan-ticks" viewBox="0 0 280 280" aria-hidden="true">
+        <rect x="6" y="6" width="268" height="268" rx="34" ry="34" stroke-dasharray="2 10"></rect>
+      </svg>
+      <div class="scan-stage">
+        <video id="scanVideo" playsinline muted autoplay></video>
+        <div class="scan-vignette" aria-hidden="true"></div>
+        <div class="scan-frame" aria-hidden="true">
+          <svg class="scan-corners" viewBox="0 0 180 180">
+            <path d="M10 42 V18 Q10 10 18 10 H42"></path>
+            <path d="M138 10 H162 Q170 10 170 18 V42"></path>
+            <path d="M170 138 V162 Q170 170 162 170 H138"></path>
+            <path d="M42 170 H18 Q10 170 10 162 V138"></path>
+          </svg>
+          <div class="scan-beam"></div>
+        </div>
+        <div class="scan-flash" id="scanFlash" aria-hidden="true"></div>
+        <div class="scan-ok" id="scanOk" aria-hidden="true">
+          <svg viewBox="0 0 48 48"><path d="M13 25.5 L20.5 33 L35 16.5"></path></svg>
+        </div>
+      </div>
+    </div>
+
+    <p class="scan-meta" id="scanMeta">对准老师投屏二维码，自动识别并在 5 秒窗口内提交</p>
+
+    <div class="scan-foot">
+      <button type="button" class="scan-retry" id="scanRetry" hidden>重试开启摄像头</button>
+      <button type="button" class="scan-cancel" id="scanClose">取消</button>
+    </div>
+  </div>
+</div>
+
 <!-- 公告详情弹层 -->
 <div class="backdrop" id="cloudBackdrop" role="dialog" aria-modal="true" aria-labelledby="cloudTitle">
   <div class="sheet sheet-wide cloud-list-sheet">
@@ -1593,19 +1709,20 @@
 
 <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 
-<script src="timer-hub.js?v=2026.12.14.1555"></script>
-<script src="select-enhance.js?v=2026.12.14.1555"></script>
-<script src="cloud.js?v=2026.12.14.1555"></script>
-<script src="ascii-sharks.bundle.js?v=2026.12.14.1555"></script>
-<script src="app.js?v=2026.12.14.1555"></script>
-<script src="ykt.js?v=2026.12.14.1555"></script>
-<script src="cxgap.js?v=2026.12.14.1555"></script>
-<script src="gesture.js?v=2026.12.14.1555"></script>
-<script src="location.js?v=2026.12.14.1555"></script>
-<script src="cx.js?v=2026.12.14.1555"></script>
-<script src="im.js?v=2026.12.14.1555"></script>
-<script src="ppt.js?v=2026.12.14.1555"></script>
-<script src="ppt-guard.js?v=2026.12.14.1555"></script>
+<script src="timer-hub.js?v=2026.12.14.2118"></script>
+<script src="select-enhance.js?v=2026.12.14.2118"></script>
+<script src="cloud.js?v=2026.12.14.2118"></script>
+<script src="scan.js?v=2026.12.14.2118"></script>
+<script src="ascii-sharks.bundle.js?v=2026.12.14.2118"></script>
+<script src="app.js?v=2026.12.14.2118"></script>
+<script src="ykt.js?v=2026.12.14.2118"></script>
+<script src="cxgap.js?v=2026.12.14.2118"></script>
+<script src="gesture.js?v=2026.12.14.2118"></script>
+<script src="location.js?v=2026.12.14.2118"></script>
+<script src="cx.js?v=2026.12.14.2118"></script>
+<script src="im.js?v=2026.12.14.2118"></script>
+<script src="ppt.js?v=2026.12.14.2118"></script>
+<script src="ppt-guard.js?v=2026.12.14.2118"></script>
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
@@ -1647,10 +1764,10 @@
   </div>
 </div>
 
-<script src="mobile.js?v=2026.12.14.1555"></script>
-<script src="update.js?v=2026.12.14.1555"></script>
-<script src="fun.js?v=2026.12.14.1555"></script>
-<script src="jw.js?v=2026.12.14.1555"></script>
-<script src="motion.js?v=2026.12.14.1555"></script>
+<script src="mobile.js?v=2026.12.14.2118"></script>
+<script src="update.js?v=2026.12.14.2118"></script>
+<script src="fun.js?v=2026.12.14.2118"></script>
+<script src="jw.js?v=2026.12.14.2118"></script>
+<script src="motion.js?v=2026.12.14.2118"></script>
 </body>
 </html>

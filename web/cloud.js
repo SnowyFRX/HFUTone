@@ -26,8 +26,24 @@
   var lastError = '';
   var lastCheckAt = 0;
   var bootRetried = false;
+  var checkingUpdate = false;
 
   function $(id) { return document.getElementById(id); }
+
+  function showToast(msg, kind) {
+    var wrap = $('toasts');
+    if (!wrap || !msg) { return; }
+    var el = document.createElement('div');
+    el.className = 'toast' + (kind === 'ok' ? ' ok' : (kind === 'warn' ? ' warn' : ''));
+    el.textContent = String(msg);
+    wrap.appendChild(el);
+    setTimeout(function () {
+      if (el) { el.classList.add('out'); }
+    }, 3000);
+    setTimeout(function () {
+      if (el && el.parentNode) { el.parentNode.removeChild(el); }
+    }, 3220);
+  }
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -200,15 +216,65 @@
     }
   }
 
-  function runAction(actType, actUrl, fromUrgent) {
+  function runAction(actType, actUrl, fromUrgent, btnEl) {
     var t = String(actType || '');
     var u = String(actUrl || '');
     if (t === 'check_update') {
-      if (fromUrgent) { dismissUrgent(); }
-      else { closeSheet(true); }
-      if (window.HFUTUpdate && window.HFUTUpdate.check) {
-        window.HFUTUpdate.check(true, true);
+      if (checkingUpdate) { return; }
+      if (!window.HFUTUpdate || typeof window.HFUTUpdate.check !== 'function') {
+        showToast('更新模块未就绪，请稍后重试', 'warn');
+        return;
       }
+      checkingUpdate = true;
+      var origLabel = btnEl ? btnEl.textContent : '';
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.textContent = '正在检测更新…';
+      }
+      showToast('正在检测最新版本…');
+      var restoreBtn = function (tempText) {
+        checkingUpdate = false;
+        if (!btnEl) { return; }
+        btnEl.disabled = false;
+        if (tempText) {
+          btnEl.textContent = tempText;
+          setTimeout(function () {
+            if (btnEl && btnEl.textContent === tempText) {
+              btnEl.textContent = origLabel;
+            }
+          }, 2200);
+        } else {
+          btnEl.textContent = origLabel;
+        }
+      };
+      window.HFUTUpdate.check(true, false).then(function (d) {
+        if (d && d.ok && d.hasNew) {
+          restoreBtn('');
+          if (fromUrgent) {
+            var cur = activeUrgent;
+            activeUrgent = null;
+            if (cur && cur.id) { markIdsRead([String(cur.id)]); }
+            var ubd = $('cloudUrgentBackdrop');
+            if (ubd) { ubd.classList.remove('open'); }
+          } else {
+            closeSheet(true);
+          }
+          showToast('发现新版本 v' + d.latest, 'ok');
+          if (window.HFUTUpdate && typeof window.HFUTUpdate.openModal === 'function') {
+            window.HFUTUpdate.openModal();
+          }
+        } else if (d && d.ok) {
+          restoreBtn('✓ 已是最新');
+          showToast('当前已是最新版本（v' + (d.current || '') + '）', 'ok');
+        } else {
+          restoreBtn('');
+          var reason = (d && (d.detail || d.error)) || '请检查网络后重试';
+          showToast('检测更新失败：' + reason, 'warn');
+        }
+      }).catch(function () {
+        restoreBtn('');
+        showToast('检测更新失败：网络异常，请稍后重试', 'warn');
+      });
     } else if (t === 'open_url' && /^https:\/\//i.test(u)) {
       window.open(u, '_blank', 'noopener');
     }
@@ -470,7 +536,7 @@
       list.addEventListener('click', function (e) {
         var btn = e.target.closest ? e.target.closest('.cloud-act') : null;
         if (!btn) { return; }
-        runAction(btn.getAttribute('data-act'), btn.getAttribute('data-url'), false);
+        runAction(btn.getAttribute('data-act'), btn.getAttribute('data-url'), false, btn);
       });
     }
 
@@ -481,7 +547,7 @@
     var urgentAct = $('cloudUrgentActBtn');
     if (urgentAct) {
       urgentAct.addEventListener('click', function () {
-        runAction(urgentAct.getAttribute('data-act'), urgentAct.getAttribute('data-url'), true);
+        runAction(urgentAct.getAttribute('data-act'), urgentAct.getAttribute('data-url'), true, urgentAct);
       });
     }
 

@@ -498,14 +498,19 @@
     var box = $('homeTodaySchedule');
     if (!box) { return; }
     var data = d || state || {};
-    var courses = data.courses || [];
+    // 课表页正在浏览历史/未来学期时，首页「今日课程」仍只使用当前学期的课表与 week1Monday
+    var courses = (data.browsingOtherSemester && Array.isArray(data.homeCourses))
+      ? data.homeCourses
+      : (data.courses || []);
+    var effW1Iso = data.browsingOtherSemester ? (data.homeWeek1Monday || '') : data.week1Monday;
+    var effSemId = data.browsingOtherSemester ? (data.homeSemesterId || data.semesterId) : data.semesterId;
     while (box.firstChild) { box.removeChild(box.firstChild); }
     box.classList.remove('is-live');
     if (!courses.length) { box.hidden = true; syncHomeStrip(); return; }
 
     var now = new Date();
     var todayDow = (now.getDay() === 0) ? 7 : now.getDay();
-    var curWeek = computeCurrentWeek(data.week1Monday, data.semesterId);
+    var curWeek = computeCurrentWeek(effW1Iso, effSemId);
     var layout = (data.layout && data.layout.length) ? data.layout : [];
     var curMin = now.getHours() * 60 + now.getMinutes();
 

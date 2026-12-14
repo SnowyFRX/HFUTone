@@ -313,7 +313,15 @@
       '.rule-pick-row',
       '.rule-picker-close',
       '.ykt-liveqr-btn',
-      '.ykt-q-export-btn'
+      '.ykt-q-export-btn',
+      '.scan-mode-card',
+      '.scan-mode-go',
+      '.scan-mode-settings',
+      '.scan-mode-chip',
+      '.set-pool-add',
+      '.acc-btns button',
+      '.ykt-qrlogin-refresh',
+      '.scan-foot button'
     ].join(', ');
     document.addEventListener('pointerdown', function (e) {
       if (reducedMotion()) { return; }
@@ -514,7 +522,7 @@
     // 监听所有弹窗与内联详情子页的 open 变化
     var backs = document.querySelectorAll('.backdrop');
     Array.prototype.forEach.call(backs, function (bd) {
-      if (bd.id === 'cxFaceBackdrop' || bd.id === 'cloudUrgentBackdrop') { return; } // 全屏刷脸与紧急中心弹窗各有独立入场动效
+      if (bd.id === 'cxFaceBackdrop' || bd.id === 'scanBackdrop' || bd.id === 'cloudUrgentBackdrop') { return; } // 全屏刷脸、光学扫码与紧急中心弹窗各有独立入场动效
       var wasOpen = bd.classList.contains('open');
       new MutationObserver(function () {
         var nowOpen = bd.classList.contains('open');
@@ -643,7 +651,8 @@
       { id: 'yktLessons', card: '.ykt-row' },
       { id: 'cxSigns', card: '.ykt-row' },
       { id: 'rows', card: '.row' },
-      { id: 'ruleCourseList', card: '.rule-pick-row' }
+      { id: 'ruleCourseList', card: '.rule-pick-row' },
+      { id: 'yktAccList', card: '.acc-row' }
     ];
 
     BOX_SEL.forEach(function (item) {

@@ -325,6 +325,46 @@ check(_r.get('ok') is False and len(_r.get('exams') or []) == 1,
       '登录页返回时保留旧考试缓存，不覆盖成 0 条')
 check(cli5.session_at == 0.0, '登录页判定为会话失效')
 
+print('--- 6. 浏览非当前学期不污染本学期 week1Monday 与首页课表 ---')
+cur_sem = jwapi.guess_current_semester_id()
+other_sem = cur_sem - 20
+cli6 = jwapi.JwClient(cache_path=tmp / 'jw-sem-iso.json')
+cli6.semester_id = cur_sem
+cli6.week1_monday = '2026-09-07'
+cli6.courses = [{'name': '本学期高数', 'weekday': 1, 'startUnit': 1, 'endUnit': 2, 'weeks': [1, 2]}]
+cli6.session_cookie = 'SESSION=ok'
+cli6.session_at = cli6._clock()
+cli6._ensure_student_meta = lambda: ('123', '2')
+
+
+def _fake_jw_req_other(method, path, **kw):
+    if '/get-data' in path:
+        return 200, {}, json.dumps({'lessonIds': [901]}).encode('utf-8'), ''
+    if '/datum' in path:
+        return 200, {}, json.dumps({
+            'result': {
+                'lessonList': [{'id': 901, 'courseName': '上学期线代'}],
+                'scheduleList': [{'lessonId': 901, 'date': '2026-03-02', 'weekIndex': 1,
+                                  'weekday': 1, 'startTime': '08:00', 'endTime': '09:40'}],
+            }
+        }).encode('utf-8'), ''
+    return 404, {}, b'', ''
+
+
+cli6._jw_request = _fake_jw_req_other
+res_other = cli6.fetch_timetable(semester_id=other_sem, force=True)
+check(res_other.get('ok') is True and res_other.get('browsingOtherSemester') is True,
+      '浏览非当前学期返回 browsingOtherSemester=True')
+check(res_other.get('semesterId') == other_sem and res_other.get('week1Monday') == '2026-03-02'
+      and res_other['courses'][0]['name'] == '上学期线代',
+      '课表页返回值正确展示所选历史学期课表与周次锚点')
+check(cli6.semester_id == cur_sem and cli6.week1_monday == '2026-09-07'
+      and cli6.courses[0]['name'] == '本学期高数',
+      '浏览历史学期绝不覆盖当前学期的 semester_id / week1_monday / courses')
+check(res_other.get('homeSemesterId') == cur_sem and res_other.get('homeWeek1Monday') == '2026-09-07'
+      and res_other['homeCourses'][0]['name'] == '本学期高数',
+      '返回值同时携带 home* 字段供首页今日课程使用')
+
 print()
 if fails:
     print(f'{len(fails)} 条不通过：')

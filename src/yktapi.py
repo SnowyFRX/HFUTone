@@ -162,8 +162,11 @@ class Cred:
 class Ykt:
     """一个雨课堂账号会话。cookie 存 Store，签到凭据只活在内存里。"""
 
-    def __init__(self, store: core.Store | None = None):
+    def __init__(self, store: core.Store | None = None, account_id: str = ''):
         self.store = store or core.Store()
+        # 多账号：每个实例有独立 store 与 identity，不再往 core 的模块级
+        # 全局变量里写 uid/uuid（那样两个实例会互相覆盖，签到串号）。
+        self.account_id = str(account_id or '')
         self._names_path = core.CONFIG_DIR / 'ykt-lessons.json'
         self._courses_path = core.CONFIG_DIR / 'ykt-courses.json'
         self._names_saved_at = 0.0
@@ -183,12 +186,12 @@ class Ykt:
         self._q_cache_lock = threading.RLock()
         self._lock = threading.RLock()
         self.user = self.store.get_user()          # 上次登录的人，先拿出来显示
-        # 把 uid 交给传输层，之后每个雨课堂请求都会带 x-uid。
-        # 真 App 每个请求都带它，缺了容易被判成"非官方客户端"。
-        try:
-            core.set_app_uid(user_id_from_cookie(self.cookie))
-        except Exception:                          # noqa: BLE001
-            core.set_app_uid('')
+        # 仅默认单账号模式同步全局 x-uid；多账号实例绝不改写模块级全局
+        if not self.account_id:
+            try:
+                core.set_app_uid(user_id_from_cookie(self.cookie))
+            except Exception:                      # noqa: BLE001
+                core.set_app_uid('')
 
     # -- cookie -----------------------------------------------------------
     @property
@@ -198,13 +201,49 @@ class Ykt:
         两套永远不互相覆盖。App 身份下如果没有 app_cookie（被清掉/老配置），
         退回 web cookie 并告警——总比拿个空 cookie 把所有接口都打成 50000 好。
         """
-        if core.APP_IDENTITY:
+        if self.app_identity:
             ck = self.store.get_app_cookie()
             if ck:
                 return ck
             core.log('[身份] App 身份下缺 app_cookie，临时退回 web 凭据')
             return self.store.get_cookie()
         return self.store.get_cookie()
+
+    @property
+    def app_identity(self) -> bool:
+        """这个账号是不是 App 身份。
+
+        优先读自己 store 里显式落盘的 app_identity；未落盘时：
+        - 多账号子实例：有 app_cookie 即视为 App 身份，绝不受全局污染；
+        - 默认单账号：退回全局 core.APP_IDENTITY 保持旧配置兼容。
+        """
+        try:
+            raw = self.store.read_raw()
+            if 'app_identity' in raw:
+                return bool(raw.get('app_identity'))
+            if self.account_id:
+                return bool(self.store.get_app_cookie())
+        except Exception:                            # noqa: BLE001
+            pass
+        return bool(core.APP_IDENTITY)
+
+    @property
+    def identity(self) -> tuple[bool, str, str]:
+        """(app_identity, uid, device_uuid)，供 request(identity=...) 显式传入。"""
+        try:
+            uid = int(self._resolve_uid() or 0)
+        except Exception:                            # noqa: BLE001
+            uid = 0
+        try:
+            uuid = str(self.store.get_device_uuid() or '')
+        except Exception:                            # noqa: BLE001
+            uuid = ''
+        return (self.app_identity, str(uid) if uid > 0 else '', uuid)
+
+    def _req(self, method: str, url: str, **kw):
+        """本账号的请求入口：自动带上自己的 identity，绝不读全局。"""
+        kw.setdefault('identity', self.identity)
+        return core.request(method, url, **kw)
 
     def _clear_runtime_caches(self) -> None:
         with self._q_cache_lock:
@@ -221,11 +260,20 @@ class Ykt:
         return self.store.save_app_cookie(cookie)
 
     def clear_cookie(self) -> bool:
-        """退出登录：清掉当前身份那套。App 身份退出连 app_cookie 一起清。"""
+        """退出登录：彻底清掉本账号两套凭据（App + Web）与内存用户信息。"""
         self._clear_runtime_caches()
-        if core.APP_IDENTITY:
-            self.store.clear_app_cookie()
+        with self._lock:
+            self.user = {}
+        self.store.clear_app_cookie()
+        if self.account_id:
+            self.store.save_app_identity(False)
+        else:
             core.set_identity(False, self.store)
+            try:
+                core.set_app_uid('')
+            except Exception:                        # noqa: BLE001
+                pass
+        self.store.save_user({})
         return self.store.clear_cookie()
 
     # -- 用户信息 ---------------------------------------------------------
@@ -247,7 +295,7 @@ class Ykt:
             'xtbz': 'ykt',
             'x-client': 'app',
         }
-        r = core.request('GET', SERVER + '/v/course_meta/user_info', cookie=cookie,
+        r = self._req('GET', SERVER + '/v/course_meta/user_info', cookie=cookie,
                          referer=SERVER + '/', timeout=15, extra_headers=hdr,
                          tag='user-info')
         if r.status != 200 or r.looks_like_html:
@@ -272,12 +320,13 @@ class Ykt:
             with self._lock:
                 self.user = user
             self.store.save_user(user)
-            # 登录态刚建立，cookie 里这时才有 uid；同步给传输层带 x-uid
-            try:
-                uid = user['userId'] or str(user_id_from_cookie(self.cookie) or '')
-                core.set_app_uid(uid)
-            except Exception:                      # noqa: BLE001
-                pass
+            # 仅默认单账号同步全局 x-uid；多账号实例通过 self.identity 显式透传
+            if not self.account_id:
+                try:
+                    uid = user['userId'] or str(user_id_from_cookie(self.cookie) or '')
+                    core.set_app_uid(uid)
+                except Exception:                  # noqa: BLE001
+                    pass
             log(f'[用户] {user["name"]}'
                 + (f' · {user["school"]}' if user['school'] else '')
                 + (f' (id={user["userId"]})' if user['userId'] else ''))
@@ -350,7 +399,7 @@ class Ykt:
         c = self.cookie
         if not c:
             raise RuntimeError('未登录')
-        r = core.request('GET', SERVER + '/api/v3/classroom/on-lesson', cookie=c,
+        r = self._req('GET', SERVER + '/api/v3/classroom/on-lesson', cookie=c,
                          referer=SERVER + '/lesson/fullscreen/v3/', timeout=20, tag='on-lesson')
         if r.looks_like_html:
             raise RuntimeError('网关返回网页（TLS 指纹被拦），检查 curl 是否内置版')
@@ -413,7 +462,7 @@ class Ykt:
         t = str(ticket or '').strip()
         if t:
             data['ticket'] = t
-        r = core.request('POST', SERVER + '/api/v3/lesson/checkin', cookie=self.cookie,
+        r = self._req('POST', SERVER + '/api/v3/lesson/checkin', cookie=self.cookie,
                          referer=SERVER + '/lesson/fullscreen/v3/' + lesson_id,
                          data=data, with_headers=True, timeout=25,
                          extra_headers=extra_headers, tag=f'checkin src={source}')
@@ -455,7 +504,7 @@ class Ykt:
         if t:
             data['ticket'] = t
         # referer 必须留空：App 不会带桌面 Referer，带了就自相矛盾
-        r = core.request('POST', SERVER + '/api/v3/lesson/checkin',
+        r = self._req('POST', SERVER + '/api/v3/lesson/checkin',
                          cookie=self.cookie, referer='',
                          data=data, with_headers=True, timeout=25,
                          extra_headers=hdr, tag='checkin-app')
@@ -482,7 +531,7 @@ class Ykt:
         q = (f'{SERVER}/v2/api/web/lesson/rollcall?lesson_id='
              f'{core.urllib.parse.quote(lesson_id)}&classroom_id='
              f'{core.urllib.parse.quote(classroom_id)}')
-        r = core.request('GET', q, cookie=self.cookie,
+        r = self._req('GET', q, cookie=self.cookie,
                          referer=SERVER + '/lesson/fullscreen/v3/' + lesson_id,
                          timeout=15, tag='rollcall')
         if r.status != 200:
@@ -525,7 +574,7 @@ class Ykt:
         hdr = {'Accept': 'application/json'}
         if bearer:
             hdr['Authorization'] = 'Bearer ' + bearer
-        r = core.request('GET', SERVER + self.LOCATION_ELIG, cookie=self.cookie,
+        r = self._req('GET', SERVER + self.LOCATION_ELIG, cookie=self.cookie,
                          referer=SERVER + '/lesson/fullscreen/v3/', timeout=20,
                          extra_headers=hdr, tag='location-elig')
         code = core.jcode(r.body)
@@ -575,7 +624,7 @@ class Ykt:
             hdr['Authorization'] = 'Bearer ' + bearer
         body = {'lat': str(lat), 'lng': str(lng), 'lessonId': str(lesson_id),
                 'source': 27, 'address': st.get('name') or ''}
-        r = core.request('POST', SERVER + self.LOCATION_SUBMIT, cookie=self.cookie,
+        r = self._req('POST', SERVER + self.LOCATION_SUBMIT, cookie=self.cookie,
                          referer=SERVER + '/lesson/fullscreen/v3/', timeout=20,
                          data=body, with_headers=True, extra_headers=hdr,
                          tag='location-submit')
@@ -588,7 +637,8 @@ class Ykt:
         return {'status': 'failed', 'lat': lat, 'lng': lng, 'source': source,
                 'code': code, 'detail': msg or f'位置签到失败 code={code}'}
 
-    def verify_qr(self, qr_text: str, lesson_id: str = '') -> tuple[Resp, Cred, dict]:
+    def verify_qr(self, qr_text: str, lesson_id: str = '',
+                  allow_lid_fetch: bool = True) -> tuple[Resp, Cred, dict]:
         """官方 1.3.7 动态码校验与进班链路：
 
         2026-12-13 实测更正：
@@ -611,10 +661,10 @@ class Ykt:
         if not text:
             return Resp(0, '{"code":-1,"msg":"empty qr text"}', ''), Cred(), \
                 {'channel': 'verify', 'qr_expired': False, 'need_upgrade': False,
-                 'qr_invalid': False, 'ticket_checked': False}
-        extra = ({'X-App-Flow': 'v3'} if core.APP_IDENTITY
+                 'qr_invalid': False, 'ticket_checked': False, 'skipped_role': False}
+        extra = ({'X-App-Flow': 'v3'} if self.app_identity
                  else {**self.APP_HEADERS, 'X-App-Flow': 'v3'})
-        r = core.request('POST', SERVER + '/api/v3/app/qr-code/verify',
+        r = self._req('POST', SERVER + '/api/v3/app/qr-code/verify',
                          cookie=self.cookie, referer='',
                          data={'qrContent': text, 'qrTime': int(time.time() * 1000)},
                          with_headers=True, extra_headers=extra,
@@ -625,7 +675,7 @@ class Ykt:
         log(f'[动态码校验] status={r.status} code={code} msg={msg} '
             f'raw={core.head(r.body, 400)}')
         meta = {'channel': 'verify', 'qr_expired': False, 'need_upgrade': False,
-                'qr_invalid': False, 'ticket_checked': False}
+                'qr_invalid': False, 'ticket_checked': False, 'skipped_role': False}
         blob = f'{msg} {r.body or ""}'.upper()
         if code == 51201:
             # 51201「动态二维码不合规范」：已进动态码业务逻辑，既不是客户端过期(51203)，
@@ -638,13 +688,39 @@ class Ykt:
             meta['need_upgrade'] = True
         cred = Cred()
         if code == 0:
+            # role==5 是学生。教师/助教等非学生角色调 checkin 会把自己写进
+            # 学生名单，也可能在教师端留下异常记录。拿到 ticket 也直接跳过。
+            role_raw = None
+            try:
+                _obj = json.loads(r.body or '')
+                if isinstance(_obj, dict):
+                    _data = _obj.get('data')
+                    if isinstance(_data, dict):
+                        role_raw = _data.get('role')
+            except (ValueError, TypeError):
+                role_raw = None
+            if role_raw is not None and str(role_raw).strip() != '':
+                try:
+                    if int(role_raw) != 5:
+                        log(f'[动态码] 非学生角色 role={role_raw}，跳过签到')
+                        meta['skipped_role'] = True
+                        return (Resp(r.status, '{"code":0,"msg":"skipped non-student"}', ''),
+                                Cred(), meta)
+                except (TypeError, ValueError):
+                    pass
             ticket = self._ticket_from_body(r.body)
-            # lid 优先取入参，其次响应里的 lessonId/value —— 绝不留空键，
-            # 否则课件和自动答题拿不到凭据（_creds[''] 谁都查不到）。
-            lid = str(lesson_id or self._lid_from_body(r.body) or '').strip()
+            # 以二维码 verify 回包里服务端解析出的真实 lessonId 为第一权威，入参仅作兜底：
+            # 防止多节在播课时误点另一节课导致拿 B 课 ticket 去打 A 课 checkin；
+            # 同时绝不留空键，否则课件和自动答题拿不到凭据（_creds[''] 谁都查不到）。
+            qr_lid = self._lid_from_body(r.body)
+            lid = str(qr_lid or lesson_id or '').strip()
             if ticket:
                 meta['ticket_checked'] = True
-                if not lid:
+                if not lid and allow_lid_fetch:
+                    # 兜底：手动扫码等场景可能没带 lessonId，补一次 app/scan 换。
+                    # 但自动签到链路（autosign 已从 on-lesson 拿到 lid）必须传
+                    # allow_lid_fetch=False —— 动态码只有约 5 秒，这一次网络往返
+                    # 会把整个窗口吃光（2026-12-14 对照 hyacinthus 后确认）。
                     lid = self._resolve_lid_via_scan(text)
                 if not lid:
                     log('[动态码进班] 拿到 ticket 但解析不到 lessonId，不误报已签')
@@ -652,7 +728,7 @@ class Ykt:
                                  '{"code":-1,"msg":"missing lessonId for ticket checkin"}', ''),
                             Cred(), meta)
                 try:
-                    if core.APP_IDENTITY:
+                    if self.app_identity:
                         cr, ccred = self.app_checkin(lid, self._resolve_uid(), ticket=ticket)
                     else:
                         cr, ccred = self.checkin(lid, source=21, ticket=ticket)
@@ -690,12 +766,23 @@ class Ykt:
                     self._creds[lid] = cred
             elif lid:
                 # 签到已成功但响应没返凭据：静默补调一次换 Bearer/lessonToken，
-                # 供后续看课件/自动答题。**补调失败绝不覆盖签到结论**。
+                # 供后续看课件/自动答题。
+                # 若服务端明确回 50070/51203/鉴权失效，说明 verify 实际并未完成进班，
+                # 不能误报已签；仅网络异常等不推翻 verify 结论。
                 try:
-                    if core.APP_IDENTITY:
-                        _, extra_cred = self.app_checkin(lid)
+                    if self.app_identity:
+                        er, extra_cred = self.app_checkin(lid)
                     else:
-                        _, extra_cred = self.checkin(lid, source=21)
+                        er, extra_cred = self.checkin(lid, source=21)
+                    ecode = core.jcode(er.body)
+                    emsg = str(core.jstr(er.body, 'msg') or '')
+                    eblob = f'{emsg} {er.body or ""}'.upper()
+                    if ecode == 51203 or '请升级' in emsg or 'UPGRADE' in eblob:
+                        meta['need_upgrade'] = True
+                        return er, Cred(), meta
+                    if ecode == 50070 or 'DYNAMIC_QR' in eblob or ecode in AUTH_FAIL_CODES:
+                        log(f'[动态码校验] 补调进班被服务端明确拒绝 code={ecode} msg={emsg}，不误报已签')
+                        return er, Cred(), meta
                     if extra_cred.ready:
                         cred = extra_cred
                         if extra_cred.lesson_id:
@@ -744,9 +831,9 @@ class Ykt:
 
     def _resolve_lid_via_scan(self, url: str) -> str:
         """拿到 ticket 但缺 lessonId 时，按官方链路步骤①调一次 app/scan 换 lessonId。"""
-        extra = None if core.APP_IDENTITY else self.APP_HEADERS
+        extra = None if self.app_identity else self.APP_HEADERS
         try:
-            r = core.request('POST', SERVER + '/api/v3/app/scan', cookie=self.cookie,
+            r = self._req('POST', SERVER + '/api/v3/app/scan', cookie=self.cookie,
                              referer='', data={'url': url}, with_headers=True,
                              extra_headers=extra, timeout=20, tag='scan-lid')
         except Exception as exc:                         # noqa: BLE001
@@ -758,7 +845,8 @@ class Ykt:
             f'raw={core.head(r.body, 200)}')
         return lid
 
-    def scan(self, qr_url: str, lesson_id: str = '') -> tuple[Resp, Cred]:
+    def scan(self, qr_url: str, lesson_id: str = '',
+             allow_lid_fetch: bool = True) -> tuple[Resp, Cred]:
         """二维码签到入口：优先走 1.3.7 的 qr-code/verify（含 ticket 进班），接口不在才回退旧流程。
 
         顺序很重要：verify + ticket 是官方 1.3.7 链路，旧两步（app/scan 拿 lessonId →
@@ -768,7 +856,8 @@ class Ykt:
         if not url:
             return Resp(0, '{"code":-1,"msg":"empty url"}', ''), Cred()
 
-        r, cred, meta = self.verify_qr(url, lesson_id=lesson_id)
+        r, cred, meta = self.verify_qr(url, lesson_id=lesson_id,
+                                       allow_lid_fetch=allow_lid_fetch)
         code = core.jcode(r.body)
         if code == 0:
             self._set_scan_meta(meta)
@@ -836,8 +925,8 @@ class Ykt:
 
     def _scan_legacy(self, url: str) -> tuple[Resp, Cred]:
         """旧流程（1.3.6 及以前）：app/scan 换 lessonId，再 checkin 进班。"""
-        extra = None if core.APP_IDENTITY else self.APP_HEADERS
-        r = core.request('POST', SERVER + '/api/v3/app/scan', cookie=self.cookie,
+        extra = None if self.app_identity else self.APP_HEADERS
+        r = self._req('POST', SERVER + '/api/v3/app/scan', cookie=self.cookie,
                          referer='', data={'url': url}, with_headers=True,
                          extra_headers=extra, timeout=20, tag='scan')
         code = core.jcode(r.body)
@@ -853,7 +942,8 @@ class Ykt:
     def signin_full(self, lesson_id: str, classroom_id: str = '',
                     name: str = '', allow_wait: bool = False,
                     signin_status: int | bool = 0,
-                    sign_mode: str = 'both', qr_url: str = '') -> dict:
+                    sign_mode: str = 'both', qr_url: str = '',
+                    allow_lid_fetch: bool = True) -> dict:
         """完整签到判定：进班 -> 签到结论 -> 动态码等窗口 -> 结论。
 
         返回 {ok, status, detail, code, msg, cred}，status 取
@@ -885,7 +975,8 @@ class Ykt:
         # 有二维码 URL 且模式允许：走扫码通道（1.3.7 verify 优先，旧流程兜底）
         self._last_scan_meta = {}
         if qr and mode in ('scan', 'both'):
-            r, cred = self.scan(qr, lesson_id=lesson_id)
+            r, cred = self.scan(qr, lesson_id=lesson_id,
+                                allow_lid_fetch=allow_lid_fetch)
             code = core.jcode(r.body)
             msg = str(core.jstr(r.body, 'msg') or '')
             scan_meta = self._get_scan_meta()
@@ -904,8 +995,10 @@ class Ykt:
                               detail=detail)
                 if cred.ready:
                     result['cred'] = cred.as_dict()
-                if lesson_id:                     # 空 lid 不写 checked，免得污染
-                    self.store.mark_checked(lesson_id)
+                real_lid = str(cred.lesson_id or lesson_id or '').strip()
+                if real_lid:                      # 空 lid 不写 checked，免得污染
+                    result['lessonId'] = real_lid
+                    self.store.mark_checked(real_lid)
                 return result
             if scan_meta.get('qr_expired'):
                 # 码过期必须立刻返回给上层重抓：继续往下走会进 app 通道，
@@ -1133,7 +1226,7 @@ class Ykt:
         if cred and cred.ready:
             return cred
         log('[课件] 没有凭据，静默签到一次')
-        if core.APP_IDENTITY:
+        if self.app_identity:
             # App 身份下普通 checkin（带桌面 Referer）会被判自相矛盾，
             # 走 app_checkin：空 Referer + App 头才是同一种身份
             _, cred = self.app_checkin(lesson_id, self._resolve_uid())
@@ -1264,7 +1357,7 @@ class Ykt:
         hdr = {'Accept': 'application/json'}
         if bearer:
             hdr['Authorization'] = 'Bearer ' + bearer
-        r = core.request('GET',
+        r = self._req('GET',
                          f'{SERVER}/api/v3/lesson/presentation/fetch?presentation_id='
                          f'{core.urllib.parse.quote(pres_id)}',
                          cookie=self.cookie, referer=SERVER + '/lesson/fullscreen/v3/',
@@ -1480,7 +1573,7 @@ class Ykt:
         #     'x-client': 'app'。Python dict 大小写敏感，若这里再塞 'X-Client'，
         #     curl 会同时发出 `x-client: app` 和 `X-Client: h5` 两个头，
         #     服务端取哪个不确定——所以 App 身份下交给 APP_HEADERS，这里不塞。
-        if not core.APP_IDENTITY:
+        if not self.app_identity:
             hdr['X-Client'] = 'h5'
         if bearer:
             hdr['Authorization'] = 'Bearer ' + bearer
@@ -1491,7 +1584,7 @@ class Ykt:
         # 少了这一段。这里固定带上 /exercise。
         referer = (f'{SERVER}/lesson/fullscreen/v3/{lesson_id}/exercise' if lesson_id
                    else SERVER + '/')
-        r = core.request('POST', SERVER + path, cookie=self.cookie,
+        r = self._req('POST', SERVER + path, cookie=self.cookie,
                          referer=referer, data=payload, timeout=25,
                          extra_headers=hdr, tag='answer')
         if r.status != 200:

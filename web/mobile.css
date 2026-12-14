@@ -1004,12 +1004,13 @@ body.is-android .ykt-titlerow .bar .status { font-size: 12.5px; color: var(--m-i
 body.is-android .ykt-titlerow .bar .count { font-size: 12px; color: var(--m-muted); }
 body.is-android .ykt-actions {
   width: 100%;
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
   margin-top: 10px;
 }
 body.is-android .ykt-actions button {
-  flex: 1 1 0;
+  min-width: 0;
   min-height: 44px !important;
   border-radius: 12px !important;
   font-size: 13.5px !important;
@@ -1017,6 +1018,7 @@ body.is-android .ykt-actions button {
   border: 0 !important;
   background: var(--m-surface-2) !important;
   color: var(--m-ink-2) !important;
+  white-space: nowrap;
 }
 body.is-android .ykt-actions button.primary {
   background: var(--m-carbon) !important;
@@ -1077,12 +1079,13 @@ body.is-android .ykt-row-btns button.cx-sign-btn:not(:disabled) {
   font-weight: 700 !important;
 }
 body.is-android .ykt-row-btns button.cx-sign-btn.is-need:not(:disabled),
-body.is-android .ykt-row-btns button[data-act="probenow"]:not(:disabled) {
+body.is-android .ykt-row-btns button[data-act="camscan"].is-qr-primary:not(:disabled) {
   flex: 2 1 100% !important;
   background: var(--m-accent) !important;
   color: #fff !important;
   font-weight: 700 !important;
 }
+body.is-android .ykt-row-btns button[data-act="probenow"]:not(:disabled),
 body.is-android .ykt-row-btns button.is-qr-cta:not(:disabled) {
   background: var(--m-accent-soft) !important;
   color: var(--m-accent) !important;
@@ -1445,6 +1448,102 @@ body.is-android #cxFaceBackdrop .cx-face-circle { width: 86%; height: 86%; }
 body.is-android #cxFaceBackdrop .cx-face-chip { height: 44px; padding: 0 18px; font-size: 13.5px; }
 body.is-android #cxFaceBackdrop .cx-face-foot { margin-top: auto; padding-top: 16px; }
 
+/* ---------- 沉浸式全屏动态码扫描页（完全对齐 #cxFaceBackdrop 光学质感） ---------- */
+body.is-android #scanBackdrop {
+  padding: 0 !important;
+  align-items: stretch !important;
+  justify-content: stretch !important;
+  z-index: 90 !important;
+  background: rgba(17, 17, 16, 0.56) !important;
+}
+body.is-android #scanBackdrop .scan-shell {
+  width: 100% !important;
+  max-width: none !important;
+  height: 100% !important;
+  max-height: none !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  background:
+    radial-gradient(circle at 50% 0%, rgba(204, 120, 92, 0.085), transparent 56%),
+    var(--m-bg, #f7f4ed) !important;
+  display: flex;
+  flex-direction: column;
+  padding:
+    calc(20px + env(safe-area-inset-top, 0px))
+    22px
+    calc(22px + env(safe-area-inset-bottom, 0px)) !important;
+  transform: translate3d(0, 18px, 0);
+}
+body.is-android #scanBackdrop .scan-shell::before { display: none !important; }
+body.is-android #scanBackdrop.open .scan-shell { transform: none; }
+body.is-android #scanBackdrop .cx-face-x { width: 44px; height: 44px; font-size: 20px; }
+body.is-android #scanBackdrop .scan-stage-wrap {
+  width: min(76vw, 292px);
+  height: min(76vw, 292px);
+  margin: auto auto 16px;
+}
+body.is-android #scanBackdrop .scan-stage {
+  width: 86%;
+  height: 86%;
+  border-radius: 26px;
+}
+body.is-android #scanBackdrop .scan-frame {
+  width: 72%;
+  height: 72%;
+  left: 14%;
+  top: 14%;
+  margin: 0;
+}
+body.is-android #scanBackdrop .scan-meta {
+  font-size: 12.5px;
+  margin-bottom: 12px;
+}
+body.is-android #scanBackdrop .scan-foot {
+  margin-top: auto;
+  padding-top: 12px;
+}
+body.is-android #scanBackdrop .scan-foot button {
+  min-height: 44px;
+  padding: 0 24px;
+  font-size: 14px;
+}
+
+/* ---------- 扫码模式选择底抽屉（高阻尼弹性上滑） ---------- */
+body.is-android #scanModeBackdrop {
+  transition: opacity 240ms ease;
+}
+body.is-android #scanModeBackdrop .scan-mode-sheet {
+  transform: translate3d(0, 100%, 0);
+  opacity: 0.94;
+  transition: transform 340ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease;
+}
+body.is-android #scanModeBackdrop.open .scan-mode-sheet {
+  transform: translate3d(0, 0, 0);
+  opacity: 1;
+}
+body.is-android #scanModeBackdrop .scan-mode-go,
+body.is-android #scanModeBackdrop .scan-mode-settings {
+  min-height: 44px;
+  border-radius: 12px;
+  font-size: 13.5px;
+}
+body.is-android #setYktPoolGroup {
+  padding: 14px !important;
+}
+body.is-android #setYktPoolGroup .set-pool-add {
+  min-height: 36px;
+  padding: 0 14px;
+  background: var(--m-carbon) !important;
+  border-color: var(--m-carbon) !important;
+  color: var(--m-carbon-ink) !important;
+}
+body.is-android #setYktPoolGroup .acc-btns button {
+  min-height: 34px;
+  padding: 0 11px;
+  border-radius: 10px;
+}
+
 /* 顶部 Toast + 考试提醒卡 */
 body.is-android .jw-home-exams {
   border-radius: 20px !important;
@@ -1511,9 +1610,47 @@ body.is-android .side-panels > .ykt-panel {
   body.is-android .android-live-body:not([hidden]),
   body.is-android .android-notice-dot.is-urgent,
   #cloudUrgentBackdrop.open .cloud-urgent-orb,
-  #cloudUrgentBackdrop.open .cloud-urgent-body {
+  #cloudUrgentBackdrop.open .cloud-urgent-body,
+  .scan-dot,
+  .scan-stage-wrap.is-scanning::before,
+  .scan-stage-wrap.is-scanning .scan-frame,
+  .scan-stage-wrap.is-scanning .scan-beam,
+  .ykt-qrlogin-loading,
+  .ykt-qrlogin-stage img,
+  .scan-mode-chip.is-on {
     animation: none !important;
   }
+}
+
+/* ---------- 安卓端：扫码模式抽屉 & 设置帮签池触控与质感增强 ---------- */
+body.is-android #scanModeBackdrop .scan-mode-sheet {
+  width: 100% !important;
+  max-width: 100% !important;
+  padding-bottom: calc(18px + env(safe-area-inset-bottom, 0px)) !important;
+}
+body.is-android .scan-mode-go,
+body.is-android .scan-mode-settings {
+  min-height: 44px !important;
+  border-radius: 13px !important;
+}
+body.is-android .scan-mode-chip {
+  min-height: 34px;
+  padding: 6px 13px;
+  font-size: 12.5px;
+}
+body.is-android #setYktPoolGroup .set-pool-add {
+  min-height: 36px;
+  padding: 0 14px;
+}
+body.is-android #setYktPoolGroup .acc-row {
+  flex-wrap: wrap;
+  row-gap: 8px;
+  padding: 11px 2px;
+}
+body.is-android #setYktPoolGroup .acc-btns button {
+  min-height: 34px;
+  padding: 0 11px;
+  border-radius: 10px;
 }
 
 /* ---------- 极窄屏（360px 老机型）微调 ---------- */

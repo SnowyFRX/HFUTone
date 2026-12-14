@@ -42,7 +42,7 @@ class FakeYkt(yktapi.Ykt):
         self.calls.append('app')
         return resp(0, '签到成功'), yktapi.Cred(lesson_id, 'bearer', 'tok')
 
-    def scan(self, qr_url, lesson_id=''):
+    def scan(self, qr_url, lesson_id='', allow_lid_fetch=True):
         # 2026-12-12 起 scan() 多一个 lesson_id 参数（verify 用）
         self.calls.append('scan:' + qr_url)
         if 'bad' in qr_url:

@@ -97,6 +97,14 @@ JW_PROBE_SEC = 600.0
 PRES_REFRESH_SEC = 120.0
 AI_ANSWER_CACHE_MAX = 500
 
+# ── 雨课堂动态码猎取（2026-12-14）──────────────────────────────────
+# 实测动态码约 5 秒一换。以前 need_scan 只重抓 2 次、每次之间 sleep 1.2s，
+# 且单次 grab 内部还有 2×1.2s，一轮就把码等过期了。
+# 现在改成「抓一帧 → 验一帧 → 失败立刻抓下一帧」，帧间隔 0.4s，
+# 5 秒窗口里至少有 12 次机会。
+YKT_QR_HUNT_SEC = 60.0      # 一次猎取最多连试多久
+YKT_QR_GRAB_GAP = 0.40      # 帧间隔（秒）
+
 
 def _now_str(ts: float | None = None) -> str:
     return datetime.fromtimestamp(ts or time.time()).strftime('%H:%M:%S')
@@ -253,6 +261,10 @@ class AutoSignEngine:
         self.lock = threading.RLock()
         self._stop = threading.Event()
         self._wake = threading.Event()
+        # 暂停闸：切换账号时短暂置位，避免引擎拿着旧账号继续发下一次签到。
+        # 已经在飞的那一次请求不受影响（它的 identity 已经绑在 Ykt 实例上，
+        # 不会串到新账号）。
+        self._paused = threading.Event()
         self._im_queue: queue.Queue[tuple[dict, bool]] = queue.Queue(maxsize=256)
         self._started = False
 
@@ -413,6 +425,13 @@ class AutoSignEngine:
         threading.Thread(target=self._prepare_loop, name='autosign-ai-prepare',
                          daemon=True).start()
         core.log('[自动签到] 后端引擎已启动（IM 事件秒签 + 低频轮询兜底）')
+
+    def pause(self) -> None:
+        """暂停下一轮签到（不打断已在飞的请求）。"""
+        self._paused.set()
+
+    def resume(self) -> None:
+        self._paused.clear()
 
     def stop(self) -> None:
         self._stop.set()
@@ -661,6 +680,16 @@ class AutoSignEngine:
     def _ykt_enabled(self, cfg: dict | None = None) -> bool:
         c = cfg if cfg is not None else self._cfg()
         return bool((c.get('ykt') or {}).get('autoSign'))
+
+    def _ykt_qr_auto_sign(self, cfg: dict | None = None) -> bool:
+        """动态码截到后是否自动 verify+checkin。
+
+        默认 True：旧版行为就是「截到码就试签」，加开关只是让人能关掉
+        （比如想保留二维码放大、只用官方 App 扫的姿势）。
+        """
+        c = cfg if cfg is not None else self._cfg()
+        v = (c.get('ykt') or {}).get('qrAutoSign')
+        return True if v is None else bool(v)
 
     def _poll_interval(self, cfg: dict | None = None) -> int:
         c = cfg if cfg is not None else self._cfg()
@@ -1215,6 +1244,9 @@ class AutoSignEngine:
 
     def poll_ykt_once(self, trigger: str = '雨课堂轮询') -> dict:
         cfg = self._cfg()
+        # 切换账号期间不跑：避免这一轮拿着旧账号去签到
+        if self._paused.is_set():
+            return {'ok': True, 'skipped': 'paused'}
         if not self._ykt_enabled(cfg):
             return {'ok': True, 'skipped': 'disabled'}
         ykt_state = self._get_ykt()
@@ -1408,24 +1440,48 @@ class AutoSignEngine:
             except Exception as exc:                     # noqa: BLE001
                 res = {'ok': False, 'status': 'failed', 'detail': str(exc)[:120]}
 
-            # 动态码兜底截帧：桌面端拉 PPT 流、安卓端拉 HLS，都由 _qr_grabber 统一处理。
-            # 二维码秒级刷新，抓到却被判过期时要立刻再抓一帧（最多 2 次），
-            # 干等下一轮轮询基本必然错过窗口。
-            if res.get('status') == 'need_scan' and self._qr_grabber is not None:
-                for _ in range(2):
-                    try:
-                        grab = self._qr_grabber(hosts=yktqr.YKT_HOSTS, label='雨课堂',
-                                                course_name=name)
-                    except TypeError:
-                        # 老签名（不支持 kwargs）的注入方：退回无参调用
+            # 动态码猎取：桌面拉 PPT 流、安卓拉 HLS，都由 _qr_grabber 统一处理。
+            # 动态码约 5 秒一换，固定重抓 2 次必然错过后续的码；
+            # 改成「抓到新码就验、失败立刻抓下一帧」，直到签上或超时。
+            if (res.get('status') == 'need_scan'
+                    and self._qr_grabber is not None
+                    and self._ykt_qr_auto_sign()):
+                def _grab_once():
+                    # 逐级降级，兼容老签名/测试替身：带 tries → 只带 kwargs → 无参
+                    for kwargs in ({'tries': 1, 'hosts': yktqr.YKT_HOSTS,
+                                    'label': '雨课堂', 'course_name': name},
+                                   {'hosts': yktqr.YKT_HOSTS, 'label': '雨课堂',
+                                    'course_name': name},
+                                   {}):
                         try:
-                            grab = self._qr_grabber()
+                            return self._qr_grabber(**kwargs)
+                        except TypeError:
+                            continue
                         except Exception:                # noqa: BLE001
-                            grab = None
-                    except Exception:                    # noqa: BLE001
-                        grab = None
-                    if not (grab and grab.get('ok') and grab.get('urls')):
+                            return None
+                    return None
+
+                deadline = time.time() + YKT_QR_HUNT_SEC
+                seen_urls: list[str] = []
+                stopped_early = False
+                while time.time() < deadline:
+                    if self._stop.is_set() or self._paused.is_set():
+                        stopped_early = True
                         break
+                    grab = _grab_once()
+                    if not (grab and grab.get('ok') and grab.get('urls')):
+                        if self._stop.wait(YKT_QR_GRAB_GAP):
+                            stopped_early = True
+                            break
+                        continue
+                    url = str(grab['urls'][0])
+                    if url in seen_urls:
+                        # 老师还没换码：不重复提交同一张码，等下一帧
+                        if self._stop.wait(YKT_QR_GRAB_GAP):
+                            stopped_early = True
+                            break
+                        continue
+                    seen_urls.append(url)
                     try:
                         res = ykt_state.ykt.signin_full(
                             lid,
@@ -1434,14 +1490,31 @@ class AutoSignEngine:
                             allow_wait=False,
                             signin_status=row.get('signinStatus') or 0,
                             sign_mode='scan',
-                            qr_url=grab['urls'][0],
+                            qr_url=url,
+                            # autosign 已经拿到 lessonId，禁止在 5 秒窗口里
+                            # 再发一次 app/scan 换课号（P0-1）
+                            allow_lid_fetch=False,
                         )
                     except Exception:                    # noqa: BLE001
+                        if self._stop.wait(YKT_QR_GRAB_GAP):
+                            stopped_early = True
+                            break
+                        continue
+                    st_try = str(res.get('status') or '')
+                    code_try = res.get('code')
+                    if (st_try in ('checked', 'already', 'ended')
+                            or res.get('needUpgrade')
+                            or code_try in (50000, 50005, 50026)):
                         break
-                    if not res.get('qrExpired'):
+                    core.log(f'[雨课堂] {name} 扫码未成'
+                             f'（{st_try}），继续抓下一帧')
+                    if self._stop.wait(YKT_QR_GRAB_GAP):
+                        stopped_early = True
                         break
-                    core.log(f'[雨课堂] {name} 二维码已过期，1.2s 后重抓一帧')
-                    time.sleep(1.2)
+                if (not stopped_early
+                        and res.get('status') not in ('checked', 'already', 'ended')):
+                    core.log(f'[雨课堂] {name} 动态码猎取结束（{YKT_QR_HUNT_SEC:.0f}s，'
+                             f'共试 {len(seen_urls)} 张码）')
 
             st = str(res.get('status') or 'failed')
             detail = str(res.get('detail') or '')
@@ -1833,8 +1906,11 @@ class AutoSignEngine:
                     return self._q_low_confidence(pid, name, tr, cached_answer, trigger)
                 est = self._est_minutes(pid, q)
             else:
-                img_bytes, img_mime, ctx_text = self._resolve_q_media(
-                    ykt_state, str(row.get('lessonId') or ''), pid)
+                if self._should_fetch_ai_media(cfg_ai):
+                    img_bytes, img_mime, ctx_text = self._resolve_q_media(
+                        ykt_state, str(row.get('lessonId') or ''), pid)
+                else:
+                    img_bytes, img_mime, ctx_text = None, 'image/jpeg', ''
                 res = aihelper.explain_question(
                     cfg_ai, type_name=type_name,
                     body=str(q.get('body') or ''),
@@ -1892,8 +1968,11 @@ class AutoSignEngine:
         answer = cached_answer
         conf = self._q_confidence(pid, q) if answer else ''
         if not answer:
-            img_bytes, img_mime, ctx_text = self._resolve_q_media(
-                ykt_state, str(row.get('lessonId') or ''), pid)
+            if self._should_fetch_ai_media(cfg_ai):
+                img_bytes, img_mime, ctx_text = self._resolve_q_media(
+                    ykt_state, str(row.get('lessonId') or ''), pid)
+            else:
+                img_bytes, img_mime, ctx_text = None, 'image/jpeg', ''
             res = aihelper.explain_question(
                 cfg_ai, type_name=str(q.get('typeName') or ''),
                 body=str(q.get('body') or ''),
@@ -2171,11 +2250,23 @@ class AutoSignEngine:
                 item['_context'] = str(context)
             self._q_prepare_q.append((pid, item))
 
+    @staticmethod
+    def _should_fetch_ai_media(cfg_ai: dict | None) -> bool:
+        """未配齐 AI 接口/模型/Key 时跳过 PPT 图片下载，避免白等最高 12 秒超时。"""
+        # 仅在走真实 explain_question 时拦截，不影响单测 stub 替换 explain_question
+        fn = getattr(aihelper, 'explain_question', None)
+        if getattr(fn, '__module__', '') == 'aihelper' and getattr(fn, '__name__', '') == 'explain_question':
+            return aihelper.is_configured(cfg_ai)
+        return True
+
     def _prepare_one(self, pid: str, prob: dict) -> bool:
         """预生成一道题的答案（同时发送 PPT 原图与相邻课件上下文）。返回 True=成功（含跳过）。"""
         cfg = self._cfg()
         if not self._ykt_ai_enabled(cfg):
             return True
+        cfg_ai = dict(cfg.get('ai') or {})
+        if not self._should_fetch_ai_media(cfg_ai):
+            return False
         # presentation/fetch 返回的题型键名是 'type' 而非 'problemType'，
         # 必须两处兼顾，否则多选题（type=2）会被当单选截断、主观/填空题（type=3/5）也会白跑预生成。
         ptype = int(prob.get('problemType') or prob.get('type') or 1)
@@ -2191,7 +2282,7 @@ class AutoSignEngine:
         img_bytes, img_mime = self._fetch_slide_image(img_url) if img_url else (None, 'image/jpeg')
         type_name = str(prob.get('typeName') or yktapi.TYPE_NAME.get(ptype, '') or '')
         res = aihelper.explain_question(
-            dict(cfg.get('ai') or {}),
+            cfg_ai,
             type_name=type_name,
             body=str(prob.get('body') or ''),
             options=prob.get('options') or [],

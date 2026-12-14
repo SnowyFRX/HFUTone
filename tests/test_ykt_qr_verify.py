@@ -947,6 +947,81 @@ class AwaitingScanStateTest(unittest.TestCase):
         finally:
             ev_file.unlink(missing_ok=True)
 
+    def test_verify_qr_no_ticket_rejects_explicit_50070_checkin(self):
+        """verify 返回 code=0 但无 ticket/无凭据时，补调 checkin 若被服务端明确拒签(50070)，绝不误报已签。"""
+        orig = yktcore.request
+        orig_id = yktcore.APP_IDENTITY
+        try:
+            yktcore.APP_IDENTITY = True
+
+            def fake(method, url, **kwargs):
+                if 'qr-code/verify' in url:
+                    return _resp(0, 'OK', body_extra={'lessonId': 666})
+                return _resp(50070, 'NEED_DYNAMIC_QR')
+
+            yktcore.request = fake
+            y = yktapi.Ykt()
+            r, cred, meta = y.verify_qr('qr-raw', lesson_id='666')
+            self.assertEqual(yktcore.jcode(r.body), 50070)
+            self.assertFalse(cred.ready)
+        finally:
+            yktcore.request = orig
+            yktcore.APP_IDENTITY = orig_id
+
+    def test_unconfigured_ai_skips_slide_image_download(self):
+        """开启 AI 自动作答但未配 API Key 时，不白下课件 PPT 图片（避免无意义超时）。"""
+        import autosign
+        import aihelper
+        fetched = []
+        orig_fetch = yktcore.fetch_bytes
+        try:
+            def _fake_fetch(*a, **kw):
+                fetched.append(a)
+                return b'\x89PNG\r\n\x1a\n'
+
+            yktcore.fetch_bytes = _fake_fetch
+            eng = autosign.AutoSignEngine(
+                get_settings=lambda: {'ykt': {'aiAutoAnswer': True}, 'ai': {}},
+                get_cx=lambda: None, get_ykt=lambda: None,
+            )
+            eng._q_media['P_NOKEY'] = {'imageUrl': 'https://cdn.example.com/s1.jpg', 'context': '', 'at': 0}
+            ok = eng._prepare_one('P_NOKEY', {'problemId': 'P_NOKEY', 'problemType': 1, 'body': '1+1=?'})
+            self.assertFalse(ok)
+            self.assertEqual(fetched, [], '未配置 AI 时绝不应下载课件图片')
+            self.assertFalse(aihelper.is_configured({}))
+            self.assertTrue(aihelper.is_configured({
+                'protocol': 'openai', 'baseUrl': 'http://127.0.0.1:11434/v1', 'model': 'qwen3', 'apiKey': ''
+            }))
+        finally:
+            yktcore.fetch_bytes = orig_fetch
+
+    def test_verify_qr_prefers_qr_response_lesson_id_over_guessed_param(self):
+        """二维码 verify 回包里的 lessonId 优先级高于前端误传课号，防多节在播课串签。"""
+        seen = []
+        orig = yktcore.request
+        orig_id = yktcore.APP_IDENTITY
+        try:
+            yktcore.APP_IDENTITY = True
+
+            def fake(method, url, **kwargs):
+                seen.append((url, kwargs.get('data')))
+                if 'qr-code/verify' in url:
+                    return _resp(0, 'OK', body_extra={'ticket': 'TK-REAL', 'lessonId': 22222})
+                return _resp(0, 'OK', body_extra={'lessonToken': 'ltok-22222'})
+
+            yktcore.request = fake
+            y = yktapi.Ykt()
+            r, cred, meta = y.verify_qr('https://www.yuketang.cn/qr', lesson_id='11111')
+            self.assertEqual(yktcore.jcode(r.body), 0)
+            self.assertEqual(len(seen), 2)
+            self.assertEqual((seen[1][1] or {}).get('lessonId'), '22222',
+                             '应以二维码自身解出的 lessonId=22222 进班，而非误传的 11111')
+            self.assertEqual(cred.lesson_id, '22222')
+            self.assertIn('22222', y._creds)
+        finally:
+            yktcore.request = orig
+            yktcore.APP_IDENTITY = orig_id
+
 if __name__ == '__main__':
     try:
         sys.stdout.reconfigure(encoding='utf-8')
