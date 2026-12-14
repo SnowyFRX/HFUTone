@@ -6,12 +6,14 @@
 body.mode-jw .bar,
 body.mode-jw .notice,
 body.mode-jw .split,
+body.mode-jw .jw-home-strip,
 body.mode-jw .jw-home-today,
 body.mode-jw .jw-home-exams,
 body.mode-jw .foot,
 body.mode-subpage .bar,
 body.mode-subpage .notice,
 body.mode-subpage .split,
+body.mode-subpage .jw-home-strip,
 body.mode-subpage .jw-home-today,
 body.mode-subpage .jw-home-exams,
 body.mode-subpage .foot {
@@ -184,14 +186,28 @@ body.mode-subpage .foot {
   }
 }
 
-/* 主界面下端：今日课表节奏卡片 */
-.jw-home-today {
+/* 主界面下端：今日课表 + 考试提醒横排容器（桌面端并排释放主区高度，单卡自动满宽） */
+.jw-home-strip {
   flex: 0 0 auto;
-  margin-top: 2px;
-  padding: 12px 15px;
+  display: flex;
+  align-items: stretch;
+  gap: 12px;
+  min-width: 0;
+}
+.jw-home-strip[hidden],
+.jw-home-strip > [hidden] {
+  display: none !important;
+}
+
+/* 主界面下端：今日课表节奏卡片（不透明底面，避免底层海洋字符穿透干扰阅读） */
+.jw-home-today {
+  flex: 1.55 1 0;
+  min-width: 0;
+  margin-top: 0;
+  padding: 10px 14px;
   border-radius: 15px;
   border: 1px solid rgba(74, 106, 138, 0.22);
-  background: linear-gradient(135deg, rgba(74, 106, 138, 0.075), rgba(255, 255, 255, 0.88));
+  background: linear-gradient(135deg, #eef3f7, #fcfbf8);
   cursor: pointer;
   transition: border-color 160ms ease, transform 160ms ease;
 }
@@ -200,7 +216,7 @@ body.mode-subpage .foot {
 }
 .jw-home-today.is-live {
   border-color: rgba(74, 124, 89, 0.28);
-  background: linear-gradient(135deg, rgba(74, 124, 89, 0.085), rgba(255, 255, 255, 0.88));
+  background: linear-gradient(135deg, #edf5ef, #fcfbf8);
 }
 .jw-home-today-hd {
   display: flex;
@@ -269,14 +285,15 @@ body.mode-subpage .foot {
   font-weight: 600;
 }
 
-/* 主界面下端：即将到来的考试提醒卡片 */
+/* 主界面下端：即将到来的考试提醒卡片（不透明底面） */
 .jw-home-exams {
-  flex: 0 0 auto;
-  margin-top: 2px;
-  padding: 13px 15px;
+  flex: 1 1 0;
+  min-width: 0;
+  margin-top: 0;
+  padding: 10px 14px;
   border-radius: 15px;
   border: 1px solid rgba(204, 120, 92, 0.24);
-  background: linear-gradient(135deg, rgba(204, 120, 92, 0.08), rgba(255, 255, 255, 0.86));
+  background: linear-gradient(135deg, #faf1ec, #fcfbf8);
   cursor: pointer;
   transition: border-color 160ms ease, transform 160ms ease;
 }
@@ -303,14 +320,16 @@ body.mode-subpage .foot {
 .jw-home-exams-list {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 6px;
+  max-height: 76px;
+  overflow-y: auto;
 }
 .jw-home-exam-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 8px 11px;
+  padding: 6px 10px;
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.85);
   border: 1px solid rgba(28, 28, 28, 0.06);

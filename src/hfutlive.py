@@ -78,6 +78,7 @@ MPV_ARGS_COMMON = (
     '--stream-lavf-o-add=reconnect=1 '
     '--stream-lavf-o-add=timeout=10000000 '
     '--stream-lavf-o-add=rtmp_live=live '
+    '--stream-lavf-o-add=rtmp_buffer=100 '
     '--network-timeout=10'
 )
 # rtmp_live=live：只保留实时数据、丢弃过期 GOP。
@@ -98,23 +99,30 @@ MPV_ARGS_COMMON = (
 # 也不用 --profile=low-latency：它内含 stream-buffer-size=4k 等设置，
 # 对学校的 FLV 流会把首帧卡死（实测无画面）。这里逐项显式给。
 MPV_ARGS_BALANCED_LIVE = (
-    '--demuxer-lavf-analyzeduration=2.5 '
-    '--demuxer-lavf-probesize=2000000 '
+    '--demuxer-lavf-analyzeduration=1.5 '
+    '--demuxer-lavf-probesize=1500000 '
+    '--demuxer-lavf-o=fflags=+nobuffer+discardcorrupt '
+    '--vd-lavc-o=flags=low_delay '
+    '--video-latency-hacks=yes '
+    '--audio-buffer=0.05 '
+    '--cache=no '
     '--cache-pause=no '
-    '--stream-buffer-size=512k '
+    '--stream-buffer-size=256k '
     '--stream-lavf-o=tcp_nodelay=1'
 )
 # PPT 是静态低码率流，探测需求比摄像头小得多，单独给一套更紧的窗口。
-# 实测（三路并发下）：1.0/1MB → 首帧 1.45s；0.5/500KB → 0.98s；
-# 0.4/400KB 就识别不出视频轨了（黑屏）。取 0.5/500KB，留一档余量。
-# PPT 是静态低码率流，单独用 1.0s/1MB 探测（三路并发实测：视频轨识别正常、
-# 首帧约 1.45s）。再往下压（0.4/400KB）就会识别不出视频轨、窗口一直黑着。
+# 实测（三路并发下）：0.5/500KB → 首帧 0.98s；0.4/400KB 才识别不出视频轨。
+# 取 0.6/600KB 留安全余量，同时关掉 cache 与 libavformat 缓冲压到接近理论极限。
 MPV_ARGS_BALANCED_PPT = (
     '--no-audio '
-    '--demuxer-lavf-analyzeduration=1.0 '
-    '--demuxer-lavf-probesize=1000000 '
+    '--demuxer-lavf-analyzeduration=0.6 '
+    '--demuxer-lavf-probesize=600000 '
+    '--demuxer-lavf-o=fflags=+nobuffer+discardcorrupt '
+    '--vd-lavc-o=flags=low_delay '
+    '--video-latency-hacks=yes '
+    '--cache=no '
     '--cache-pause=no '
-    '--stream-buffer-size=512k '
+    '--stream-buffer-size=256k '
     '--stream-lavf-o=tcp_nodelay=1'
 )
 
@@ -133,10 +141,14 @@ MPV_ARGS_FAST = (
     '--stream-lavf-o=tcp_nodelay=1'
 )
 
-# 极速档：彻底关缓冲，端到端可压到 1.5–2s，代价是抖动时容易卡
+# 极速档：彻底关缓冲，端到端贴近学校 RTMP 服务器实时下限，代价是弱网抖动时易卡
 MPV_ARGS_ULTRA = (
     '--demuxer-lavf-analyzeduration=0.3 '
     '--demuxer-lavf-probesize=300000 '
+    '--demuxer-lavf-o=fflags=+nobuffer+discardcorrupt '
+    '--vd-lavc-o=flags=low_delay '
+    '--video-latency-hacks=yes '
+    '--audio-buffer=0.03 '
     '--cache=no --demuxer-readahead-secs=0 '
     '--stream-lavf-o=tcp_nodelay=1'
 )

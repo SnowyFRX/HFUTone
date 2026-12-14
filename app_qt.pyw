@@ -36,8 +36,12 @@ sys.path.insert(0, str(WEB))
 FROZEN = bool(getattr(sys, 'frozen', False))
 BASE = Path(sys.executable).resolve().parent if FROZEN else ROOT
 
-# QtWebEngine 在部分虚拟/远程环境里 GPU 初始化失败会白屏，先禁用 GPU 合成
-os.environ.setdefault('QTWEBENGINE_CHROMIUM_FLAGS', '--ignore-gpu-blocklist --enable-gpu-rasterization')
+# QtWebEngine 5.15（Chromium 83）在 Windows 11 新显卡驱动上开启 GPU 光栅化与 2D Canvas 加速
+# 会出现竖纹花屏、字体图集错位和背景 Canvas 灰块残影；改为 CPU 光栅化可彻底消除花屏且更稳定。
+os.environ.setdefault(
+    'QTWEBENGINE_CHROMIUM_FLAGS',
+    '--disable-gpu-rasterization --disable-accelerated-2d-canvas',
+)
 os.environ.setdefault('QTWEBENGINE_DISABLE_SANDBOX', '1')
 # 用户目录写不进去（安全软件锁了 LocalLow），缓存改放到可写目录，避免每次启动迁移失败
 os.environ.setdefault('QTWEBENGINE_DISK_CACHE', str(BASE / '.qtcache'))

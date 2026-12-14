@@ -143,37 +143,65 @@ class PptRelay:
             return {'ok': False, 'error': '流地址为空'}
 
         cmd = [ff, '-hide_banner', '-nostdin', '-loglevel', 'error']
+        url_l = url.lower()
+        is_live_net = url_l.startswith(('rtmp', 'http'))
         # 低延迟参数只给直播源：对本地文件反而读不出帧（mp4 的 moov 在末尾，
         # probesize 65536 / analyzeduration 0 会让 ffmpeg 直接放弃）。
-        if url.startswith('rtmp'):
-            cmd += ['-fflags', 'nobuffer', '-flags', 'low_delay',
-                    '-probesize', '65536', '-analyzeduration', '0']
-        elif url.startswith('http'):
-            cmd += ['-fflags', 'nobuffer', '-flags', 'low_delay',
-                    '-probesize', '500000']
-        if url.startswith('lavfi:'):
+        # rtmp_live=live + rtmp_buffer=100：关掉 RTMP 默认 3000ms 服务端预缓冲；
+        # thread_type=slice：关闭多帧并行解码流水线，消除 4~8 帧软解重排延迟。
+        if url_l.startswith('rtmp'):
+            cmd += [
+                '-fflags', '+nobuffer+discardcorrupt',
+                '-flags', 'low_delay',
+                '-flags2', '+fast',
+                '-rtmp_live', 'live',
+                '-rtmp_buffer', '100',
+                '-probesize', '65536',
+                '-analyzeduration', '0',
+                '-thread_type', 'slice',
+            ]
+        elif url_l.startswith('http'):
+            cmd += [
+                '-fflags', '+nobuffer+discardcorrupt',
+                '-flags', 'low_delay',
+                '-flags2', '+fast',
+                '-probesize', '65536',
+                '-analyzeduration', '300000',
+                '-thread_type', 'slice',
+            ]
+        if url_l.startswith('lavfi:'):
             cmd += ['-re', '-f', 'lavfi', '-i', url[6:]]
-        elif url.startswith(('rtmp', 'http')):
+        elif is_live_net:
             cmd += ['-i', url]
         else:
             # 本地文件按实时读（-re），否则几十秒的片子会在一瞬间全吐出来，
             # 页面上就是一闪而过。回归测试也用这条路。
             cmd += ['-re', '-i', url]
+        cmd += ['-an', '-sn', '-dn']
+        if is_live_net:
+            # 直播流禁止挂 -vf fps=N 重采样滤镜（会内部攒 1~2 帧等下一 PTS）；
+            # 直接 passthrough 零滤镜延迟吐帧，如用户主动调低帧率则在读循环尾端丢弃旧帧限速。
+            cmd += ['-fps_mode', 'passthrough']
+        else:
+            cmd += ['-vf', f'fps={fps:g}']
         cmd += [
-            '-an', '-sn', '-dn',
-            '-vf', f'fps={fps:g}',
             # mjpeg 只吃 full-range，不加这行 ffmpeg 会以 -22 直接退出
             '-pix_fmt', 'yuvj420p',
             '-q:v', str(int(quality)),
+            '-flush_packets', '1',
+            '-max_delay', '0',
             '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
         ]
         kwargs = {}
         if sys.platform == 'win32':
             kwargs['creationflags'] = 0x08000000        # CREATE_NO_WINDOW
         try:
+            # bufsize=0 至关重要：默认 BufferedReader.read(65536) 会死等凑满 64KB 才返回，
+            # 白底 PPT 单帧常仅 20~40KB，等于白白卡死 2~3 帧（100~150ms）。
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE,
-                                    stdin=subprocess.DEVNULL, **kwargs)
+                                    stdin=subprocess.DEVNULL,
+                                    bufsize=0, **kwargs)
         except OSError as e:
             return {'ok': False, 'error': f'ffmpeg 启动失败：{e}'}
         with self._cond:
@@ -244,6 +272,12 @@ class PptRelay:
         out = proc.stdout
         if out is None:
             return
+        with self._cond:
+            is_live_net = self._src.lower().startswith(('rtmp', 'http'))
+            fps_cap = float(self._fps or 20.0)
+        # 默认 >=20fps 全速透传；仅当用户主动调低帧率（如 5/10fps 省电）时做无缓冲限频
+        min_interval = (1.0 / fps_cap - 0.002) if (is_live_net and 0 < fps_cap < 20.0) else 0.0
+        last_emit = 0.0
         while True:
             with self._cond:
                 if self._stopping or self._proc is not proc:
@@ -255,7 +289,9 @@ class PptRelay:
             if not chunk:
                 break
             buf.extend(chunk)
-            # 一帧 = FFD8 ... FFD9，缺口时就留着等下一块
+            # 一帧 = FFD8 ... FFD9，一次 read 里如果恰巧并出多帧，只发最新一帧，绝不积压旧帧
+            latest = None
+            parsed = 0
             while True:
                 s = buf.find(b'\xff\xd8')
                 if s < 0:
@@ -267,18 +303,25 @@ class PptRelay:
                     if s:
                         del buf[:s]
                     break
-                frame = bytes(buf[s:e + 2])
+                latest = bytes(buf[s:e + 2])
+                parsed += 1
                 del buf[:e + 2]
-                with self._cond:
-                    self._seq += 1
-                    self._frame = frame
-                    self._frame_at = time.time()
-                    self._frames_total += 1
-                    if self._size == (0, 0):
-                        w, h = jpeg_size(frame)
-                        if w and h:
-                            self._size = (w, h)
-                    self._cond.notify_all()
+            if latest is None:
+                continue
+            now = time.time()
+            if min_interval > 0.0 and last_emit > 0.0 and (now - last_emit) < min_interval:
+                continue
+            last_emit = now
+            with self._cond:
+                self._seq += 1
+                self._frame = latest
+                self._frame_at = now
+                self._frames_total += parsed
+                if self._size == (0, 0):
+                    w, h = jpeg_size(latest)
+                    if w and h:
+                        self._size = (w, h)
+                self._cond.notify_all()
         with self._cond:
             if not self._stopping and self._proc is proc:
                 rc = proc.poll()

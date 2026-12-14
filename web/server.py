@@ -3680,6 +3680,10 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
         try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        try:
             for chunk in sess.iter_chunks(16384):
                 self.wfile.write(chunk)
                 self.wfile.flush()
@@ -3746,6 +3750,7 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         sock = self.connection
         try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.settimeout(8)        # 只防写死锁；读用 select，不吃超时
         except OSError:
             return

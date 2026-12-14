@@ -1485,6 +1485,55 @@
     scripts: {}
   };
 
+  function syncDesktopLiveState(isLive) {
+    var on = !!isLive;
+    if (card) { card.classList.toggle('is-live-card', on); }
+    if (!document.body.classList.contains('is-android')) {
+      document.body.classList.toggle('desktop-ppt-live', on);
+      // 保持 DOM 顺序与视觉顺序完全一致（避免 Chromium 83 flex-gap-fallback 与 order:-1 冲突及 Tab 焦序错乱）
+      var ws = $('viewLive');
+      var allBox = $('allCourses');
+      if (card && ws && card.parentNode === ws) {
+        if (on) {
+          if (ws.firstElementChild !== card) {
+            ws.insertBefore(card, ws.firstElementChild);
+            if (NV.active && videoEl && videoEl.paused) {
+              try { videoEl.play().catch(function () {}); } catch (_) {}
+            }
+          }
+        } else if (allBox && allBox.parentNode === ws && card.nextElementSibling !== allBox) {
+          ws.insertBefore(card, allBox);
+        }
+      }
+    }
+  }
+
+  function mountDesktopLiveStage() {
+    if (!card || document.body.classList.contains('is-android')
+        || /Android/i.test(navigator.userAgent || '')) {
+      return;
+    }
+    var ws = $('viewLive');
+    var allBox = $('allCourses');
+    if (!ws || card.parentNode === ws) { return; }
+    if (allBox && allBox.parentNode === ws) {
+      ws.insertBefore(card, allBox);
+    } else {
+      ws.appendChild(card);
+    }
+    // 展开「全部课程」时直播卡会折叠为顶条；点顶条直接收起课程列表回到宽屏画面
+    var head = card.querySelector('.live-head');
+    if (head && !head.__desktopFoldBound) {
+      head.__desktopFoldBound = true;
+      head.addEventListener('click', function () {
+        if (allBox && allBox.open && card.classList.contains('is-live-card')) {
+          allBox.open = false;
+        }
+      });
+    }
+  }
+  mountDesktopLiveStage();
+
   function formatLiveTitle(channelName) {
     var ch = channelName || 'PPT';
     var raw = String(NV.courseTitle || '').trim();
@@ -1549,6 +1598,7 @@
     if (!S.drew) {
       S.drew = true;
       if (stage) { stage.classList.add('is-live'); }
+      syncDesktopLiveState(true);
       setEmpty('', false);
     }
     if (stat) {
@@ -1644,6 +1694,7 @@
           NV.lastError = '直播流暂时中断，请点「手动拉取」重试';
           teardownNativeVideo(true);
           if (stage) { stage.classList.remove('is-live'); }
+          syncDesktopLiveState(false);
           S.drew = false;
           setEmpty(NV.lastError, true);
         });
@@ -1690,8 +1741,9 @@
           enableStashBuffer: false,
           stashInitialSize: 128,
           liveBufferLatencyChasing: true,
-          liveBufferLatencyMaxLatency: 1.8,
-          liveBufferLatencyMinRemain: 0.4
+          liveBufferLatencyChasingOnPaused: true,
+          liveBufferLatencyMaxLatency: 0.9,
+          liveBufferLatencyMinRemain: 0.25
         });
         NV.player = p;
         p.attachMediaElement(videoEl);
@@ -1805,8 +1857,8 @@
   }
 
   function updateZoomControls() {
-    if (zoomTitle && title) {
-      zoomTitle.textContent = title.textContent || '直播画面 · PPT';
+    if (zoomTitle && liveTitleEl) {
+      zoomTitle.textContent = liveTitleEl.textContent || '直播画面 · PPT';
     }
     if (zoomAngleEl) {
       zoomAngleEl.textContent = zoomAngle + '°';
@@ -2129,8 +2181,29 @@
     }
   }, true);
 
-  function paintFrame(buf) {
+  function queueFrame(buf) {
     if (!buf || !buf.byteLength) { return; }
+    // 单槽最新帧合并：若上一帧还在解码，直接丢弃中间过期帧，只保留最新一帧，杜绝排队和旧帧覆盖新帧
+    if (S.decoding) {
+      S.pendingBuf = buf;
+      return;
+    }
+    paintFrame(buf);
+  }
+
+  function finishDecode() {
+    S.decoding = false;
+    var next = S.pendingBuf;
+    S.pendingBuf = null;
+    if (next && S.ws) {
+      paintFrame(next);
+    }
+  }
+
+  function paintFrame(buf) {
+    if (!buf || !buf.byteLength || !canvas || !ctx) { return; }
+    var gen = S.gen || 0;
+    S.decoding = true;
 
     // 服务端在每帧前面塞了 8 字节小端 double：这帧从 ffmpeg 管道出来的时刻。
     // 拿它减当前时间，就是"ffmpeg 出图 → 画到 canvas 上"的真实延迟。
@@ -2141,14 +2214,22 @@
         var stamp = new DataView(buf, 0, 8).getFloat64(0, true);
         if (stamp > 1e9) {
           lagMs = (Date.now() / 1000 - stamp) * 1000;
-          img = buf.slice(8);
+          // 零拷贝视图，避免每帧复制整张 1080p JPEG
+          img = new Uint8Array(buf, 8);
         }
       } catch (err) { lagMs = -1; }
     }
     var blob = new Blob([img], { type: 'image/jpeg' });
 
     function put(bmp, w, h, close) {
-      if (!w || !h) { return; }
+      if (gen !== (S.gen || 0)) {
+        if (close && bmp && bmp.close) { bmp.close(); }
+        return;
+      }
+      if (!w || !h) {
+        if (close && bmp && bmp.close) { bmp.close(); }
+        return;
+      }
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;                   // 内部分辨率 = 源分辨率，缩放到 344px 显示
         canvas.height = h;
@@ -2162,11 +2243,15 @@
           }
           zoomCtx.drawImage(bmp, 0, 0, w, h);
         }
-      } catch (err) { return; }
+      } catch (err) {
+        if (close && bmp && bmp.close) { bmp.close(); }
+        return;
+      }
       if (close && bmp.close) { bmp.close(); }
       if (!S.drew) {
         S.drew = true;
         stage.classList.add('is-live');
+        syncDesktopLiveState(true);
         setEmpty('', false);
       }
       S.got += 1;
@@ -2187,21 +2272,35 @@
 
     if (window.createImageBitmap) {
       window.createImageBitmap(blob).then(function (bmp) {
+        if (gen !== (S.gen || 0)) {
+          if (bmp && bmp.close) { bmp.close(); }
+          return;
+        }
         put(bmp, bmp.width, bmp.height, true);
-      }).catch(function () { viaImage(blob, put); });
+        finishDecode();
+      }).catch(function () {
+        if (gen !== (S.gen || 0)) { return; }
+        viaImage(blob, put, gen);
+      });
     } else {
-      viaImage(blob, put);
+      viaImage(blob, put, gen);
     }
   }
 
-  function viaImage(blob, put) {
+  function viaImage(blob, put, gen) {
     var url = URL.createObjectURL(blob);
     var img = new Image();
     img.onload = function () {
-      put(img, img.naturalWidth, img.naturalHeight, false);
       URL.revokeObjectURL(url);
+      if (gen !== (S.gen || 0)) { return; }
+      put(img, img.naturalWidth, img.naturalHeight, false);
+      finishDecode();
     };
-    img.onerror = function () { URL.revokeObjectURL(url); };
+    img.onerror = function () {
+      URL.revokeObjectURL(url);
+      if (gen !== (S.gen || 0)) { return; }
+      finishDecode();
+    };
     img.src = url;
   }
 
@@ -2233,10 +2332,14 @@
     S.t0 = 0;
     S.fps = 0;
     if (stage) { stage.classList.remove('is-live'); }
+    syncDesktopLiveState(false);
     if (stat) { stat.textContent = '—'; }
     if (lagEl) { lagEl.hidden = true; lagEl.textContent = '—'; }
     S.lag = 0;
     S.lagN = 0;
+    S.gen = (S.gen || 0) + 1;
+    S.decoding = false;
+    S.pendingBuf = null;
     if (!keepChannels && btnStop) { btnStop.hidden = true; }
   }
 
@@ -2254,7 +2357,10 @@
     S.drew = false;
     S.got = 0;
     S.t0 = 0;
-    ws.onmessage = function (ev) { paintFrame(ev.data); };
+    S.gen = (S.gen || 0) + 1;
+    S.decoding = false;
+    S.pendingBuf = null;
+    ws.onmessage = function (ev) { queueFrame(ev.data); };
     ws.onerror = function () { /* onclose 会兜住 */ };
     ws.onclose = function () {
       if (S.ws === ws) { S.ws = null; }
@@ -2295,7 +2401,8 @@
         NV.channelKey = chosen.key;
         startNativeStream(chosen, hasFf);
       }
-      if (!S.wasRunning && !sideOpen() && window.HFUTYkt && window.HFUTYkt.setSide) {
+      if (!S.wasRunning && card && card.parentNode && card.parentNode.id === 'viewYkt'
+          && !sideOpen() && window.HFUTYkt && window.HFUTYkt.setSide) {
         window.HFUTYkt.setSide(true);
       }
       S.wasRunning = true;
@@ -2308,8 +2415,9 @@
       if (meta) { meta.textContent = '直播中'; }
       if (!S.drew) { setEmpty('正在接画面…', false); }
       connect();
-      // 第一次真的接上画面时，把侧栏打开——卡片在里面
-      if (!S.wasRunning && !sideOpen() && window.HFUTYkt && window.HFUTYkt.setSide) {
+      // 仅当直播卡仍在右侧栏内时自动展开侧栏；桌面端已独立到左侧主区，无需强开侧栏
+      if (!S.wasRunning && card && card.parentNode && card.parentNode.id === 'viewYkt'
+          && !sideOpen() && window.HFUTYkt && window.HFUTYkt.setSide) {
         window.HFUTYkt.setSide(true);
       }
     } else {

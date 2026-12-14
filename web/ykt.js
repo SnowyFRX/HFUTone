@@ -122,9 +122,9 @@
   }
 
   /* ------------------------------------------------------------ 侧栏宽度
-     PPT 卡片的画面宽度 = 侧栏宽度 - 内边距，所以给一条能拖的分隔条：
-     画面想多大就把侧栏拉多宽，双击回到默认。 */
-  var SIDE_DEFAULT = 640, SIDE_MIN = 340;
+     桌面端 PPT 已迁至左侧宽屏主舞台，右侧栏专属「雨课堂 / 学习通 + 签到守护」，
+     默认 460px，左右比例舒展，拖动分隔条可随时微调，双击复位。 */
+  var SIDE_DEFAULT = 460, SIDE_MIN = 340;
 
   function sideWidth() {
     var v = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--side-w'));
@@ -149,7 +149,7 @@
 
     grip.addEventListener('pointermove', function (e) {
       if (!drag) { return; }
-      var max = Math.min(900, window.innerWidth * 0.62);   // 再宽直播区就没地方了
+      var max = Math.min(680, window.innerWidth * 0.48);   // 保留足够空间给左侧宽屏直播/PPT
       var want = drag.w - (e.clientX - drag.x);
       applySideWidth(Math.max(SIDE_MIN, Math.min(max, want)));
     });
@@ -159,7 +159,7 @@
       drag = null;
       document.body.classList.remove('is-side-drag');
       try {
-        localStorage.setItem('hfutone.side-w', String(Math.round(sideWidth())));
+        localStorage.setItem('hfutone.side-w.v2', String(Math.round(sideWidth())));
       } catch (err) { /* 无痕模式存不了，不算错 */ }
     }
     grip.addEventListener('pointerup', stop);
@@ -167,11 +167,11 @@
 
     grip.addEventListener('dblclick', function () {
       applySideWidth(SIDE_DEFAULT);
-      try { localStorage.removeItem('hfutone.side-w'); } catch (err) { /* 忽略 */ }
+      try { localStorage.removeItem('hfutone.side-w.v2'); } catch (err) { /* 忽略 */ }
     });
 
     var saved = 0;
-    try { saved = parseFloat(localStorage.getItem('hfutone.side-w') || '0'); } catch (err) { saved = 0; }
+    try { saved = parseFloat(localStorage.getItem('hfutone.side-w.v2') || '0'); } catch (err) { saved = 0; }
     if (saved >= SIDE_MIN) { applySideWidth(saved); }
   }
 

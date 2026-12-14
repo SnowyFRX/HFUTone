@@ -468,6 +468,24 @@ body.is-android .split {
   min-height: 0 !important;
   width: 100% !important;
 }
+body.is-android .jw-home-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+body.is-android .jw-home-strip[hidden],
+body.is-android.mode-jw .jw-home-strip,
+body.is-android.mode-subpage .jw-home-strip,
+body.is-android.android-tab-guard .jw-home-strip {
+  display: none !important;
+}
+body.is-android .jw-home-exams {
+  flex: 0 0 auto;
+}
+body.is-android .jw-home-exams-list {
+  max-height: none;
+  overflow: visible;
+}
 body.is-android.mode-jw .split,
 body.is-android.mode-subpage .split,
 body.is-android.mode-jw #homeTodaySchedule,

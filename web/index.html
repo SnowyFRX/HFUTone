@@ -53,12 +53,12 @@
   window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
 })();
 </script>
-<link rel="stylesheet" href="app.css?v=2026.12.13.1601">
-<link rel="stylesheet" href="ykt.css?v=2026.12.13.1601">
-<link rel="stylesheet" href="jw.css?v=2026.12.13.1601">
-<link rel="stylesheet" href="motion.css?v=2026.12.13.1601">
-<link rel="stylesheet" href="mobile.css?v=2026.12.13.1601">
-<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.13.1601" id="flexGapFallback" disabled>
+<link rel="stylesheet" href="app.css?v=2026.12.14.1555">
+<link rel="stylesheet" href="ykt.css?v=2026.12.14.1555">
+<link rel="stylesheet" href="jw.css?v=2026.12.14.1555">
+<link rel="stylesheet" href="motion.css?v=2026.12.14.1555">
+<link rel="stylesheet" href="mobile.css?v=2026.12.14.1555">
+<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.14.1555" id="flexGapFallback" disabled>
 <script>
 /* flex 布局的 gap 从 Chromium 84 才支持；桌面端 QtWebEngine 5.15.2 内核是
    Chromium 83.0.4103.122（从 Qt5WebEngineCore.dll 实测），170 处 flex+gap
@@ -422,9 +422,11 @@
   </aside>
   </div>
 
-  <!-- 主界面下端：今日教务课程节奏 + 即将到来的考试提醒（仅当本地有教务缓存时展示） -->
-  <section class="jw-home-today" id="homeTodaySchedule" aria-label="今日课表" hidden></section>
-  <section class="jw-home-exams" id="homeUpcomingExams" aria-label="即将到来的考试" hidden></section>
+  <!-- 主界面下端：今日教务课程节奏 + 即将到来的考试提醒（桌面端并排一行释放主区高度，安卓端纵向） -->
+  <div class="jw-home-strip" id="jwHomeStrip" hidden>
+    <section class="jw-home-today" id="homeTodaySchedule" aria-label="今日课表" hidden></section>
+    <section class="jw-home-exams" id="homeUpcomingExams" aria-label="即将到来的考试" hidden></section>
+  </div>
 
   <!-- HFUT 教务全局大板块（与课堂工作区同级切换，非弹窗） -->
   <section class="jw-workspace" id="viewJw" aria-label="工大教务" hidden>
@@ -1591,19 +1593,19 @@
 
 <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 
-<script src="timer-hub.js?v=2026.12.13.1601"></script>
-<script src="select-enhance.js?v=2026.12.13.1601"></script>
-<script src="cloud.js?v=2026.12.13.1601"></script>
-<script src="ascii-sharks.bundle.js?v=2026.12.13.1601"></script>
-<script src="app.js?v=2026.12.13.1601"></script>
-<script src="ykt.js?v=2026.12.13.1601"></script>
-<script src="cxgap.js?v=2026.12.13.1601"></script>
-<script src="gesture.js?v=2026.12.13.1601"></script>
-<script src="location.js?v=2026.12.13.1601"></script>
-<script src="cx.js?v=2026.12.13.1601"></script>
-<script src="im.js?v=2026.12.13.1601"></script>
-<script src="ppt.js?v=2026.12.13.1601"></script>
-<script src="ppt-guard.js?v=2026.12.13.1601"></script>
+<script src="timer-hub.js?v=2026.12.14.1555"></script>
+<script src="select-enhance.js?v=2026.12.14.1555"></script>
+<script src="cloud.js?v=2026.12.14.1555"></script>
+<script src="ascii-sharks.bundle.js?v=2026.12.14.1555"></script>
+<script src="app.js?v=2026.12.14.1555"></script>
+<script src="ykt.js?v=2026.12.14.1555"></script>
+<script src="cxgap.js?v=2026.12.14.1555"></script>
+<script src="gesture.js?v=2026.12.14.1555"></script>
+<script src="location.js?v=2026.12.14.1555"></script>
+<script src="cx.js?v=2026.12.14.1555"></script>
+<script src="im.js?v=2026.12.14.1555"></script>
+<script src="ppt.js?v=2026.12.14.1555"></script>
+<script src="ppt-guard.js?v=2026.12.14.1555"></script>
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
@@ -1645,10 +1647,10 @@
   </div>
 </div>
 
-<script src="mobile.js?v=2026.12.13.1601"></script>
-<script src="update.js?v=2026.12.13.1601"></script>
-<script src="fun.js?v=2026.12.13.1601"></script>
-<script src="jw.js?v=2026.12.13.1601"></script>
-<script src="motion.js?v=2026.12.13.1601"></script>
+<script src="mobile.js?v=2026.12.14.1555"></script>
+<script src="update.js?v=2026.12.14.1555"></script>
+<script src="fun.js?v=2026.12.14.1555"></script>
+<script src="jw.js?v=2026.12.14.1555"></script>
+<script src="motion.js?v=2026.12.14.1555"></script>
 </body>
 </html>

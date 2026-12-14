@@ -2,7 +2,7 @@
    只给 Chromium < 84 加载（桌面 QtWebEngine 5.15.2 = Chromium 83）。
    flex 的 gap 从 Chromium 84 才支持，这里用子元素 margin 兜底。 */
 
-.app > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: var(--s5) !important; }
+.app > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 14px !important; }
 .head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s5) !important; }
 .head-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s2) !important; }
 button > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 7px !important; }
@@ -19,6 +19,11 @@ button > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-le
 .empty-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
 .all-courses summary > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s3) !important; }
 .all-tools > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s3) !important; }
+body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) .deck-panel > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 6px !important; }
+body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) .course-card.is-active .card-inner > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 14px !important; }
+body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) .course-card.is-active .card-title-wrap > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 9px !important; }
+body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) .course-card.is-active .card-info > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
+body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) .empty-deck > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
 .foot > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s3) !important; }
 .sheet-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s2) !important; }
 .toast-wrap > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: var(--s2) !important; }
@@ -61,11 +66,12 @@ button > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-le
 .cloud-urgent-hero > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 14px !important; }
 .cloud-urgent-kicker-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
 #aboutBackdrop.inline-subpage.open .about-list > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 10px !important; }
+.jw-home-strip > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
 .jw-home-today-hd > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
 .jw-home-today-now > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
 .jw-home-today-chips > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
 .jw-home-exams-hd > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
-.jw-home-exams-list > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 7px !important; }
+.jw-home-exams-list > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 6px !important; }
 .jw-home-exam-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
 .jw-home-exam-left > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 2px !important; }
 .jw-hero > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 10px !important; }
@@ -109,6 +115,7 @@ body.is-android .brand-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([
 body.is-android .android-guard-pill > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 5px !important; }
 body.is-android .head-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 7px !important; }
 body.is-android .android-nav-btn > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 3px !important; }
+body.is-android .jw-home-strip > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 10px !important; }
 body.is-android .side > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 12px !important; }
 body.is-android .side:not(.is-open) > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 12px !important; }
 body.is-android .side.is-open > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 12px !important; }
@@ -157,6 +164,12 @@ body.is-android #setAndroidPermGroup .set-perm-chips > :not(.mo-pill):not([hidde
 .ykt-liveqr-titlewrap > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 3px !important; }
 .ykt-liveqr-badge > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
 .side > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: var(--s2) !important; }
+body:not(.is-android) .workspace:not(.all-open) > #liveCard:not(.is-live-card) > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 14px !important; }
+body:not(.is-android) .workspace:not(.all-open) > #liveCard:not(.is-live-card) .live-titles > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+body:not(.is-android) .workspace:not(.all-open) > #liveCard:not(.is-live-card) .live-empty > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 8px !important; }
+body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) > #liveCard.is-live-card .live-titles > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+body:not(.is-android) .workspace.all-open > #liveCard .live-titles > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
 .live-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s3) !important; }
 .live-channels > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
 .live-empty > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: var(--s3) !important; }

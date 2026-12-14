@@ -134,16 +134,21 @@ def build_flv_cmd(ff: str, url: str, *, with_audio: bool = False,
     cmd = [
         ff, '-hide_banner', '-nostdin', '-loglevel', 'error',
         '-rw_timeout', str(int(rw_timeout_us)),
-        '-fflags', 'nobuffer', '-flags', 'low_delay',
+        '-fflags', '+nobuffer+discardcorrupt', '-flags', 'low_delay',
+        '-probesize', '65536', '-analyzeduration', '300000',
     ]
     if url.lower().startswith(('rtmp://', 'rtmps://')):
-        cmd += ['-rtmp_live', 'live']
+        cmd += ['-rtmp_live', 'live', '-rtmp_buffer', '100']
     cmd += ['-i', url, '-c:v', 'copy']
     if with_audio:
         cmd += ['-c:a', 'copy']
     else:
         cmd += ['-an']
-    cmd += ['-sn', '-dn', '-f', 'flv', '-flvflags', 'no_duration_filesize', 'pipe:1']
+    cmd += [
+        '-sn', '-dn',
+        '-flush_packets', '1', '-max_delay', '0',
+        '-f', 'flv', '-flvflags', 'no_duration_filesize', 'pipe:1',
+    ]
     return cmd
 
 
@@ -289,7 +294,12 @@ class StreamHub:
         for sess in evict:
             sess.close()
 
-        kw: dict = {'stdout': subprocess.PIPE, 'stderr': subprocess.PIPE, 'stdin': subprocess.DEVNULL}
+        kw: dict = {
+            'stdout': subprocess.PIPE,
+            'stderr': subprocess.PIPE,
+            'stdin': subprocess.DEVNULL,
+            'bufsize': 0,
+        }
         if sys.platform == 'win32':
             kw['creationflags'] = 0x08000000                    # CREATE_NO_WINDOW
         proc = self._spawner(cmd, **kw) if self._spawner else subprocess.Popen(cmd, **kw)
@@ -352,13 +362,16 @@ class StreamHub:
         cmd = [
             ff, '-hide_banner', '-nostdin', '-loglevel', 'error',
             '-rw_timeout', str(int(max(2.0, timeout) * 1_000_000)),
-            '-fflags', 'nobuffer', '-flags', 'low_delay',
+            '-fflags', '+nobuffer+discardcorrupt', '-flags', 'low_delay',
+            '-probesize', '65536', '-analyzeduration', '0',
+            '-thread_type', 'slice',
         ]
         if url.lower().startswith(('rtmp://', 'rtmps://')):
-            cmd += ['-rtmp_live', 'live']
+            cmd += ['-rtmp_live', 'live', '-rtmp_buffer', '100']
         cmd += [
             '-i', url, '-an', '-sn', '-dn',
             '-vframes', '1', '-pix_fmt', 'yuvj420p', '-q:v', '4',
+            '-flush_packets', '1', '-max_delay', '0',
             '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
         ]
         kw: dict = {'stdout': subprocess.PIPE, 'stderr': subprocess.DEVNULL, 'stdin': subprocess.DEVNULL}

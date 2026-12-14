@@ -38,9 +38,7 @@ textarea:focus {
 }
 
 :root {
-  --side-w: 640px;              /* 侧栏默认宽度，卡片里的 PPT 画面跟着它变 */
-  /* 雨课堂/学习通 面板区的固定高度。写死是为了切换时下方的直播画面不变形；
-     窗口矮的时候按视口缩，别把画面顶出屏幕。 */
+  --side-w: 460px;              /* 右栏默认宽度：专供雨课堂/学习通与守护，PPT 已迁至左侧主区 */
   --side-panel-h: clamp(220px, 38vh, 380px);
 }
 
@@ -89,8 +87,7 @@ textarea:focus {
   flex-basis: var(--side-w);
   width: var(--side-w);
   padding-left: var(--s4);
-  overflow-x: hidden;
-  overflow-y: auto;
+  overflow: hidden;
   opacity: 1;
   transform: none;
   visibility: visible;
@@ -152,19 +149,16 @@ body.is-side-drag .side > .side-shell { transition: none; }
 }
 
 /* ------------------------------------------- 雨课堂 / 学习通 合成一张卡
-   切换条放在卡片内部顶部，整张卡高度固定（--side-panel-h）。
-   之前把切换条单独摆一条，它自己占几十像素，下面的直播画面就被压小了；
-   收进卡片以后，卡的总高不变，画面拿到的空间反而多了一点。 */
+   桌面端 PPT 直播卡片已独立迁至左侧主区（.workspace），右侧栏 100% 高度专供在线课堂
+   与自动签到守护，彻底解除两张卡的纵向挤压冲突。 */
 .side-shell {
   display: flex;
   flex-direction: column;
-  flex: 0 0 auto;
+  flex: 1 1 auto;
   width: calc(var(--side-w) - var(--s4));
-  height: auto;
-  /* --side-panel-h 以前只定义没使用，面板实际是 auto：学习通签到一多，
-     整张卡就长高，把下面的直播卡片挤到看不见（用户反馈「互相遮住下方」）。
-     这里给它一个上限，超出部分交给面板内部的列表滚动。 */
-  max-height: var(--side-panel-h);
+  height: 100%;
+  min-height: 0;
+  max-height: none;
   border: 1px solid var(--hairline);
   border-radius: var(--r-xl);
   background: var(--canvas);
@@ -419,7 +413,7 @@ body.is-side-drag .side > .side-shell { transition: none; }
 .side.is-open .ykt-row:nth-child(4) { animation-delay: .18s; }
 
 /* 窄窗口时侧栏改成浮层：横向推入 + 轻微缩放，别把直播区挤扁 */
-@media (max-width: 1180px) {
+@media (max-width: 960px) {
   .side {
     position: absolute;
     right: var(--s5);
@@ -1493,8 +1487,8 @@ body.is-side-drag .side > .side-shell { transition: none; }
 }
 
 .side > .side-shell {
-  /* 空间不够时先压这一块：面板内部自己滚，PPT 卡片保持完整 */
-  flex: 0 1 auto;
+  /* 桌面端右侧栏独享全部高度，内部面板与守护记录独立滚动 */
+  flex: 1 1 auto;
   min-height: 0;
 }
 
@@ -1522,6 +1516,179 @@ body.is-side-drag .side > .side-shell { transition: none; }
   transform: none;
   opacity: 1;
   transition-delay: .12s;
+}
+
+/* ---------- 桌面端解耦：#liveCard 迁入左侧 .workspace 后的三态布局 ---------- */
+body:not(.is-android) .workspace > #liveCard {
+  width: 100%;
+  opacity: 1;
+  transform: none;
+  transition: border-color 180ms ease, box-shadow 220ms ease;
+}
+
+/* 态 1 · 未开播待命：单行精巧停靠条，不留空黑框，不侵占 3D 课程卡舞台 */
+body:not(.is-android) .workspace:not(.all-open) > #liveCard:not(.is-live-card) {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 16px;
+  border-radius: var(--r-lg);
+  background: rgba(252, 250, 245, 0.92);
+  border: 1px solid rgba(28, 28, 28, 0.08);
+}
+body:not(.is-android) .workspace:not(.all-open) > #liveCard:not(.is-live-card) .live-head {
+  padding: 0;
+  align-items: center;
+  gap: 10px;
+  flex: 0 0 auto;
+}
+body:not(.is-android) .workspace:not(.all-open) > #liveCard:not(.is-live-card) .live-titles {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+body:not(.is-android) .workspace:not(.all-open) > #liveCard:not(.is-live-card) .live-head .eyebrow {
+  margin: 0;
+}
+body:not(.is-android) .workspace:not(.all-open) > #liveCard:not(.is-live-card) .live-head h2 {
+  font-size: 13.5px;
+}
+body:not(.is-android) .workspace:not(.all-open) > #liveCard:not(.is-live-card) .live-meta {
+  padding: 2px 8px;
+  border-radius: var(--r-full);
+  background: var(--tint-4);
+  font-size: 11px;
+}
+body:not(.is-android) .workspace:not(.all-open) > #liveCard:not(.is-live-card) .live-channels {
+  display: none;
+}
+body:not(.is-android) .workspace:not(.all-open) > #liveCard:not(.is-live-card) .live-stage {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  background: transparent;
+  border-radius: 0;
+  justify-content: flex-end;
+  overflow: visible;
+}
+body:not(.is-android) .workspace:not(.all-open) > #liveCard:not(.is-live-card) #liveCanvas,
+body:not(.is-android) .workspace:not(.all-open) > #liveCard:not(.is-live-card) #liveVideo {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+body:not(.is-android) .workspace:not(.all-open) > #liveCard:not(.is-live-card) .live-empty {
+  position: static;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 0;
+  background: transparent;
+  text-align: right;
+  min-width: 0;
+  max-width: 100%;
+}
+/* 覆盖 Chromium 83 flex-gap-fallback.css 中 .live-empty 默认纵向的 margin-top 兜底 */
+body:not(.is-android) .workspace:not(.all-open) > #liveCard:not(.is-live-card) .live-empty > * {
+  margin-top: 0 !important;
+}
+body:not(.is-android) .workspace:not(.all-open) > #liveCard:not(.is-live-card) .live-empty p {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+body:not(.is-android) .workspace:not(.all-open) > #liveCard:not(.is-live-card) #liveStart {
+  flex: 0 0 auto;
+  min-height: 30px;
+  padding: 0 12px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* 态 2 · 正在播放 PPT：跃升至左侧主区顶部，宽屏 16:9 影院画幅 */
+body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) > #liveCard.is-live-card {
+  flex: 1 1 auto;
+  min-height: 160px;
+  border-radius: var(--r-xl);
+  background: #fcfbf8;
+  box-shadow: 0 10px 30px -18px rgba(43, 35, 28, 0.22);
+}
+body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) > #liveCard.is-live-card .live-head {
+  padding: 10px 16px 8px;
+  align-items: center;
+}
+body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) > #liveCard.is-live-card .live-titles {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) > #liveCard.is-live-card .live-head .eyebrow {
+  margin: 0;
+}
+body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) > #liveCard.is-live-card .live-head h2 {
+  font-size: 14.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) > #liveCard.is-live-card .live-channels {
+  padding: 0 14px 6px;
+}
+body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) > #liveCard.is-live-card .live-stage {
+  margin: 0 14px;
+  border-radius: 12px;
+}
+body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) > #liveCard.is-live-card .live-foot {
+  padding: 8px 16px 10px;
+}
+
+/* 态 3 · 展开「全部课程」时：PPT 卡片折叠为顶部精简状态条，点击可快速回到直播画面 */
+body:not(.is-android) .workspace.all-open > #liveCard {
+  flex: 0 0 auto;
+  margin-top: 0 !important;
+  border-radius: var(--r-lg);
+  background: rgba(252, 250, 245, 0.94);
+}
+body:not(.is-android) .workspace.all-open > #liveCard .live-head {
+  padding: 9px 15px;
+  align-items: center;
+}
+body:not(.is-android) .workspace.all-open > #liveCard.is-live-card .live-head {
+  cursor: pointer;
+}
+body:not(.is-android) .workspace.all-open > #liveCard.is-live-card .live-head:hover {
+  background: rgba(204, 120, 92, 0.06);
+}
+body:not(.is-android) .workspace.all-open > #liveCard .live-titles {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+body:not(.is-android) .workspace.all-open > #liveCard .live-head .eyebrow {
+  margin: 0;
+}
+body:not(.is-android) .workspace.all-open > #liveCard .live-head h2 {
+  font-size: 13.5px;
+}
+body:not(.is-android) .workspace.all-open > #liveCard .live-stage,
+body:not(.is-android) .workspace.all-open > #liveCard .live-channels,
+body:not(.is-android) .workspace.all-open > #liveCard .live-foot {
+  display: none !important;
 }
 
 .live-head {
@@ -2895,7 +3062,7 @@ body.is-side-drag .side > .side-shell { transition: none; }
   border-color: var(--accent);
 }
 
-@media (max-width: 1180px) {
+@media (max-width: 960px) {
   .side { overflow-y: auto; }
   .live-card { width: auto; }
 }
@@ -3011,7 +3178,7 @@ body.is-side-drag .side > .side-shell { transition: none; }
 }
 
 .autosign-events {
-  max-height: 120px;
+  max-height: 220px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;

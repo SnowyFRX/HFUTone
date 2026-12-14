@@ -483,6 +483,17 @@
     return m ? (Number(m[1]) * 60 + Number(m[2])) : -1;
   }
 
+  function syncHomeStrip() {
+    var strip = $('jwHomeStrip');
+    if (!strip) { return; }
+    var isAndroid = document.body.classList.contains('is-android');
+    var todayBox = $('homeTodaySchedule');
+    var examBox = $('homeUpcomingExams');
+    var hasToday = !!(todayBox && !todayBox.hidden && !isAndroid);
+    var hasExams = !!(examBox && !examBox.hidden);
+    strip.hidden = !(hasToday || hasExams);
+  }
+
   function renderHomeTodaySchedule(d) {
     var box = $('homeTodaySchedule');
     if (!box) { return; }
@@ -490,7 +501,7 @@
     var courses = data.courses || [];
     while (box.firstChild) { box.removeChild(box.firstChild); }
     box.classList.remove('is-live');
-    if (!courses.length) { box.hidden = true; return; }
+    if (!courses.length) { box.hidden = true; syncHomeStrip(); return; }
 
     var now = new Date();
     var todayDow = (now.getDay() === 0) ? 7 : now.getDay();
@@ -520,7 +531,7 @@
       return a.sMin - b.sMin;
     });
 
-    if (!todays.length) { box.hidden = true; return; }
+    if (!todays.length) { box.hidden = true; syncHomeStrip(); return; }
 
     var ongoing = null, nextC = null;
     for (var i = 0; i < todays.length; i++) {
@@ -590,6 +601,7 @@
     });
     box.appendChild(chips);
     box.hidden = false;
+    syncHomeStrip();
   }
 
   function renderHomeUpcomingExams(list) {
@@ -601,6 +613,7 @@
     });
     if (!upcoming.length) {
       box.hidden = true;
+      syncHomeStrip();
       return;
     }
     var hd = document.createElement('div');
@@ -639,6 +652,7 @@
     });
     box.appendChild(wrap);
     box.hidden = false;
+    syncHomeStrip();
   }
 
   function renderExams(list) {
