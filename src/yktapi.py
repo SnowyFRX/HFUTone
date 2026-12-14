@@ -677,15 +677,23 @@ class Ykt:
         meta = {'channel': 'verify', 'qr_expired': False, 'need_upgrade': False,
                 'qr_invalid': False, 'ticket_checked': False, 'skipped_role': False}
         blob = f'{msg} {r.body or ""}'.upper()
-        if code == 51201:
-            # 51201「动态二维码不合规范」：已进动态码业务逻辑，既不是客户端过期(51203)，
-            # 也不是码超时过期(qr_expired)，不要误置 verify_blocked。
+        if code == 51203:
+            # 51203 = 动态码无效/过期。
+            #
+            # 依据：zt-campus / rain-course / ykt_assistant / course_helper /
+            # hyacinthus 五家独立实现一致把它当"动态二维码过期"处理。
+            # 服务端文案「请升级到最新版本后或前往微信扫码签到」是给直接拿官方
+            # App 扫码的真人看的提示，**不是**"你的客户端版本不够"。
+            #
+            # 绝不能据此熔断：动态码约 5 秒一换，第一张过期就永久停掉截帧的话，
+            # 后面几十张新码全被放弃，自动签到等于废掉（2026-12-15 修）。
+            meta['qr_expired'] = True
+        elif code == 51201:
+            # 51201「动态二维码不合规范」：已进动态码业务逻辑，既不是客户端过期，
+            # 也不是码超时过期，不要误置 verify_blocked。
             meta['qr_invalid'] = True
         elif any(k in blob for k in ('EXPIRED', '过期', '失效', 'INVALID')):
             meta['qr_expired'] = True
-        # 51203「请升级到最新版本后或前往微信扫码签到」：保留快速失败防白等。
-        if code == 51203 or '请升级' in msg or 'UPGRADE' in blob:
-            meta['need_upgrade'] = True
         cred = Cred()
         if code == 0:
             # role==5 是学生。教师/助教等非学生角色调 checkin 会把自己写进
@@ -741,8 +749,10 @@ class Ykt:
                 log(f'[动态码进班] lid={lid} ticket=有 status={cr.status} code={ccode} '
                     f'msg={cmsg} raw={core.head(cr.body, 400)}')
                 cblob = f'{cmsg} {cr.body or ""}'.upper()
-                if ccode == 51203 or '请升级' in cmsg or 'UPGRADE' in cblob:
-                    meta['need_upgrade'] = True
+                # checkin 回 51203 同样表示"ticket 对应的码已过期"，不是版本问题。
+                # 抓下一张码即可，别熔断。
+                if ccode == 51203:
+                    meta['qr_expired'] = True
                 elif ccode != 0 and any(k in cblob for k in ('EXPIRED', '过期', '失效')):
                     meta['qr_expired'] = True
                 if ccode == 0:
@@ -777,8 +787,9 @@ class Ykt:
                     ecode = core.jcode(er.body)
                     emsg = str(core.jstr(er.body, 'msg') or '')
                     eblob = f'{emsg} {er.body or ""}'.upper()
-                    if ecode == 51203 or '请升级' in emsg or 'UPGRADE' in eblob:
-                        meta['need_upgrade'] = True
+                    # 同上：51203 是码过期，不是客户端版本要求
+                    if ecode == 51203:
+                        meta['qr_expired'] = True
                         return er, Cred(), meta
                     if ecode == 50070 or 'DYNAMIC_QR' in eblob or ecode in AUTH_FAIL_CODES:
                         log(f'[动态码校验] 补调进班被服务端明确拒绝 code={ecode} msg={emsg}，不误报已签')

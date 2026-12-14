@@ -246,17 +246,22 @@ class VerifyQRTest(unittest.TestCase):
         _, _, meta = y.verify_qr('qr-raw')
         self.assertTrue(meta.get('qr_expired'))
 
-    def test_upgrade_required_detected(self):
-        """51203「请升级到最新版本」是 2026-12-12 实测的真实返回。
+    def test_51203_is_qr_expired_not_upgrade(self):
+        """51203 = 动态码无效/过期，不是「要求升级客户端」。
 
-        接口存在、body 格式也对（否则会是 400/50033），
-        但服务端认为客户端版本不够，需要单独识别而不是当「码过期」。
+        依据：zt-campus / rain-course / ykt_assistant / course_helper /
+        hyacinthus 五家独立实现一致把它当「动态二维码过期」。
+        服务端文案「请升级到最新版本后或前往微信扫码签到」是给直接拿官方 App
+        扫码的真人看的提示，不是客户端版本校验。
+
+        绝不能据此熔断：动态码约 5 秒一换，第一张过期就停掉截帧的话，
+        后面几十张新码全被放弃（2026-12-15 修）。
         """
         self._fake(code=51203, msg='请升级到最新版本后或前往微信扫码签到')
         y = yktapi.Ykt()
         _, _, meta = y.verify_qr('qr-raw')
-        self.assertTrue(meta.get('need_upgrade'))
-        self.assertFalse(meta.get('qr_expired'), '升级要求不是码过期')
+        self.assertTrue(meta.get('qr_expired'), '51203 必须当码过期')
+        self.assertFalse(meta.get('need_upgrade'), '51203 绝不能触发熔断')
 
     def test_no_cred_falls_back_to_app_checkin(self):
         """verify 成功但没返 lessonToken 时补调 app_checkin。"""

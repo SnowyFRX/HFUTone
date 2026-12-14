@@ -2,7 +2,7 @@
   1. JpegFrameSplitter 跨包切帧与 StreamHub.iter_frames / HLS -live_start_index -1；
   2. rtmp2flv.iter_h264_keyframes 单连接持续关键帧与 stop_event 立即退出；
   3. LiveQrWatcher 异步盯流、同码去重 + 换码重提、静默宽限提示、断流重连、取消回收；
-  4. AutoSignEngine 学习通 + 雨课堂非阻塞异步盯流集成（含 51203 熔断与 mark_resolved 取消）；
+  4. AutoSignEngine 学习通 + 雨课堂非阻塞异步盯流集成（码过期不熔断、mark_resolved 取消）；
   5. server.py 候选教室遍历选流与 qr_from_relay tries 不再被截断为 2。
 """
 from __future__ import annotations
@@ -324,7 +324,7 @@ class AutoSignAsyncLiveQrTest(unittest.TestCase):
         self.assertTrue(eng._cx_track['555'].get('done'))
         self.assertEqual(signed_encs, ['e1', 'e2'])
 
-    def test_ykt_async_watch_non_blocking_and_stops_on_51203(self):
+    def test_ykt_async_watch_non_blocking_and_continues_on_qr_expired(self):
         qr_url = 'https://changjiang.yuketang.cn/api/v3/lesson/check-in/dynamic-qr-code?k=1'
         qr_seen = threading.Event()
 
@@ -351,7 +351,10 @@ class AutoSignAsyncLiveQrTest(unittest.TestCase):
             @staticmethod
             def signin_full(lid, cid, name, **kw):
                 if kw.get('qr_url'):
-                    return {'ok': False, 'status': 'need_scan', 'needUpgrade': True, 'code': 51203, 'detail': '需升级客户端'}
+                    # 模拟「这张码过期了」：yktapi 现在只置 qr_expired，
+                    # 不再返回 needUpgrade（2026-12-15 修）
+                    return {'ok': False, 'status': 'need_scan', 'qrExpired': True,
+                            'code': 51203, 'detail': '码过期'}
                 return {'ok': False, 'status': 'need_scan', 'detail': '需要扫码'}
 
         class _FakeYktState:
@@ -380,11 +383,13 @@ class AutoSignAsyncLiveQrTest(unittest.TestCase):
         # 必须瞬间返回（非阻塞，不再卡死 60 秒）
         self.assertLess(time.monotonic() - t0, 1.5)
 
-        deadline = time.time() + 3.0
-        while watcher.is_watching('ykt:L900') and time.time() < deadline:
-            time.sleep(0.02)
-        self.assertFalse(watcher.is_watching('ykt:L900'))
-        self.assertTrue(eng._ykt_track['L900'].get('verify_blocked'))
+        # 码过期不该熔断：等一小会儿，盯流必须还在跑
+        time.sleep(0.5)
+        self.assertTrue(watcher.is_watching('ykt:L900'),
+                        '码过期不该停掉盯流，应该继续追下一张')
+        self.assertFalse(eng._ykt_track['L900'].get('verify_blocked'),
+                         '不该设置 verify_blocked')
+        watcher.cancel_all()
 
     def test_off_campus_or_other_school_skips_live_qr_immediately_without_60s_hang(self):
         grab_calls = [0]
