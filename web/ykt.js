@@ -29,16 +29,29 @@
     });
   }
 
-  function toast(msg, kind) {
+  function toast(msg, kind, id) {
     var wrap = $('toasts');
     if (!wrap) { console.log('[ykt]', msg); return; }
-    var el = document.createElement('div');
-    el.className = 'toast' + (kind ? ' ' + kind : '');
-    el.textContent = msg;
-    wrap.appendChild(el);
-    setTimeout(function () {
+    var el = id ? wrap.querySelector('[data-toast-id="' + id + '"]') : null;
+    if (el) {
+      el.className = 'toast' + (kind ? ' ' + kind : '');
+      el.textContent = msg;
+      if (el._hideTimer) { clearTimeout(el._hideTimer); el._hideTimer = 0; }
+      if (el._rmTimer) { clearTimeout(el._rmTimer); el._rmTimer = 0; }
+    } else {
+      el = document.createElement('div');
+      el.className = 'toast' + (kind ? ' ' + kind : '');
+      el.textContent = msg;
+      if (id) { el.setAttribute('data-toast-id', id); }
+      wrap.appendChild(el);
+    }
+    el._hideTimer = setTimeout(function () {
+      el._hideTimer = 0;
       el.classList.add('out');
-      setTimeout(function () { el.remove(); }, 400);
+      el._rmTimer = setTimeout(function () {
+        el._rmTimer = 0;
+        el.remove();
+      }, 400);
     }, 2600);
   }
 
@@ -2433,9 +2446,9 @@
       }
       if (goBtn) { goBtn.disabled = true; goBtn.textContent = '暂无帮签账号'; }
       var multiCard = $('scanModeMultiCard');
-    if (multiCard) {
-      multiCard.classList.toggle('is-active', pickedCount > 0);
-    }
+      if (multiCard) {
+        multiCard.classList.toggle('is-active', false);
+      }
     if (sub) { sub.textContent = '主账号 + 帮签账号池中已登录室友（仅对共有课生效）'; }
       return;
     }
@@ -2960,15 +2973,69 @@
 
   wireSideGrip();
 
-  // 列表重绘后按钮可能被替换，每次 render 后补一次绑定
+  function firstPendingYktLesson() {
+    if (!Array.isArray(state.lessons)) { return null; }
+    for (var i = 0; i < state.lessons.length; i++) {
+      var L = state.lessons[i];
+      if (L && L.lessonId && !L.checkedAt) { return L; }
+    }
+    return null;
+  }
+
+  function hasPendingLesson() {
+    return !!(state.loggedIn && firstPendingYktLesson());
+  }
+
+  function signLiveQr(qrUrl) {
+    if (!state.loggedIn) {
+      toast('识别到雨课堂签到码，请先登录雨课堂', 'warn', 'live-grab-qr');
+      return Promise.resolve({ ok: false, error: 'not_logged_in' });
+    }
+    // 只携带「未签到」的课堂 id；若列表里的课均已签或为空，则留空让后端
+    // allow_lid_fetch=True 从二维码本身解析真实课号，避免错把新课 ticket 交到旧课。
+    var active = firstPendingYktLesson();
+    toast('已识别雨课堂动态码，正在提交…', 'ok', 'live-grab-qr');
+    return api('/api/ykt/scan_signin', {
+      qrContent: String(qrUrl || ''),
+      lessonId: active ? String(active.lessonId || '') : '',
+      classroomId: active ? String(active.classroomId || '') : '',
+      name: active ? String(active.name || '') : ''
+    }).then(function (r) {
+      if (r && r.ok) {
+        var extra = (r.detail && r.detail !== '签到成功') ? ('（' + r.detail + '）') : '';
+        toast('雨课堂签到成功！' + extra, 'ok', 'live-grab-qr');
+        if (window.HFUTFun && window.HFUTFun.playSignSound) { window.HFUTFun.playSignSound(); }
+        if (window.refreshAutoSignState) { window.refreshAutoSignState(); }
+        pull();
+        return r;
+      }
+      if (r && r.qrExpired) {
+        toast('这张雨课堂动态码刚过期，请再点一次「截帧识码」', 'warn', 'live-grab-qr');
+        return r;
+      }
+      var reason = (r && (r.detail || r.error)) || '未知原因';
+      toast('雨课堂签到未成功：' + reason, 'warn', 'live-grab-qr');
+      return r || { ok: false };
+    }, function () {
+      toast('雨课堂签到提交失败，请重试', 'warn', 'live-grab-qr');
+      return { ok: false };
+    });
+  }
+
+  // 列表重绘后按钮可能被替换，每次 render 后补一次绑定并同步底部截帧按钮热态
   var _origRender = render;
   render = function () {
     _origRender.apply(null, arguments);
     try { wireScanButton(); } catch (e) { /* 忽略 */ }
+    if (window.HFUTLivePlayer && typeof window.HFUTLivePlayer.syncGrabButtons === 'function') {
+      try { window.HFUTLivePlayer.syncGrabButtons(); } catch (e) { /* 忽略 */ }
+    }
   };
 
   window.HFUTYkt = { setSide: setSide, toggleSide: toggleSide, refresh: refresh,
                     setWidth: applySideWidth, showPanel: showPanel,
                     applyProbeState: applyProbeState,
+                    hasPendingLesson: hasPendingLesson,
+                    signLiveQr: signLiveQr,
                     render: render, state: state };
 })();

@@ -836,7 +836,8 @@ def iter_h264_keyframes(
     """单条 RTMP 长连接持续产出 H.264 IDR 关键帧，供安卓后台 LiveQrWatcher 零重连持续盯流。
 
     每个产出字典为 {'sps': bytes, 'pps': bytes, 'idr': bytes, 'width': int, 'height': int}。
-    skip_identical=True 时自动跳过 15 秒内完全相同的静态 PPT 压缩关键帧，省去无意义的硬解与识码功耗。
+    skip_identical=True 时自动跳过 8 秒内完全相同的静态 PPT 压缩关键帧（留足余量避免触发 20s 断流看门狗），
+    省去无意义的硬解与识码功耗。
     stop_event 置位时立即关闭底层 socket 退出阻塞 recv。
     """
     client = RtmpClient(url, connect_timeout=connect_timeout, rw_timeout=rw_timeout)
@@ -888,7 +889,7 @@ def iter_h264_keyframes(
                 if last_emit > 0.0 and (now_m - last_emit) < gap:
                     continue
                 sig = (len(body), zlib.crc32(body))
-                if skip_identical and last_sig == sig and (now_m - last_sig_at) < 15.0:
+                if skip_identical and last_sig == sig and (now_m - last_sig_at) < 8.0:
                     continue
                 annex_b, has_idr = avcc_to_annex_b(body, nalu_len_size)
                 if annex_b and has_idr:

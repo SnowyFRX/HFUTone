@@ -212,6 +212,10 @@ def _fresh_live_courses(api, *, course_name: str = '', max_age: float = 60.0) ->
             STATE.courses = rows
             STATE.courses_at = time.time()
             STATE.loaded = True
+            STATE.no_account = False
+            STATE.offline = False
+            STATE.error = ''
+            STATE.status = f'就绪 · {len(rows)} 场直播'
         lives = live_courses(rows)
     return lives
 
@@ -1559,6 +1563,10 @@ def autopilot_tick(now: float | None = None) -> None:
                     STATE.courses = rows
                     STATE.courses_at = time.time()
                     STATE.loaded = True
+                    STATE.no_account = False
+                    STATE.offline = False
+                    STATE.error = ''
+                    STATE.status = f'就绪 · {len(rows)} 场直播'
         lives = live_courses(rows)
         if not lives:
             # 手动拉的画面不归自动推流管，别把用户刚接上的画面关掉
@@ -1783,78 +1791,96 @@ class State:
             pending.wait(timeout=30)          # 已经有一轮在跑，等它结束再返回
             return
 
-        # 未登录合工大账号（外校同学或暂不用工大直播）时，若有本地缓存可离线读，
-        # 否则直接进入「免工大账号模式」，不花 4 秒探校内网、不报错也不轮询 30 次。
-        u, p = read_creds()
-        cached_early = _read_courses_cache() if (not u or not p) else None
-        if (not u or not p) and not cached_early:
-            with self.lock:
-                self.username = u or ''
-                self.courses = []
-                self.no_account = True
-                self.loaded = True
-                self.offline = False
-                self.error = ''
-                self.status = '免工大账号模式 · 可直接使用雨课堂 / 学习通'
-                self.loading = False
-                self._done.set()
-            return
-
-        # 先花 ~4 秒探测校内可达性。校外宽带下 CAS 能过、内网必超时，
-        # 直接走离线缓存，省掉 30 秒的登录等待。
-        net = check_intranet()
-        with self.lock:
-            self.net = net
-        if not net.get('api'):
-            cached = _read_courses_cache()
-            if cached:
+        # 统一用外层 try/finally 兜底：无论哪个分支提前返回或抛异常，
+        # self.loading / self._done 都绝不能泄漏，否则后续 load() 永久卡死。
+        try:
+            # 未登录合工大账号（外校同学或暂不用工大直播）时，若有本地缓存可离线读，
+            # 否则直接进入「免工大账号模式」，不花 4 秒探校内网、不报错也不轮询 30 次。
+            u, p = read_creds()
+            cached_early = _read_courses_cache() if (not u or not p) else None
+            if (not u or not p) and not cached_early:
                 with self.lock:
-                    self.courses = cached['courses']
-                    self.cached_at = cached['ts']
-                    self.no_account = not bool(u and p)
-                    self.offline = True
+                    self.username = u or ''
+                    self.courses = []
+                    self.no_account = True
                     self.loaded = True
+                    self.offline = False
                     self.error = ''
-                    self.status = f'离线数据 · {cached["ts"]} 缓存'
-                    self.loading = False
-                    self._done.set()
+                    self.status = '免工大账号模式 · 可直接使用雨课堂 / 学习通'
                 return
 
-        try:
-            api = self.ensure_api(fresh=force)
-            if force:
-                api.login(force=True)
-            else:
-                api.login()
-            courses = api.list_lives()
-            with self.lock:
-                self.courses = courses
-                self.courses_at = time.time()
-                self.loaded = True
-                self.no_account = False
-                self.offline = False
-                self.status = f'就绪 · {len(courses)} 场直播'
-            try:
-                COURSES_CACHE.write_text(json.dumps({
-                    'ts': time.strftime('%m-%d %H:%M'), 'courses': courses,
-                }, ensure_ascii=False), 'utf-8')
-            except OSError:
-                pass
-        except Exception as e:                       # noqa: BLE001
+            # 先花 ~4 秒探测校内可达性。校外宽带下 CAS 能过、内网必超时，
+            # 直接走离线缓存，省掉 30 秒的登录等待。
             net = check_intranet()
-            cached = _read_courses_cache()
             with self.lock:
                 self.net = net
-                self.no_account = False
-                self.loaded = True
-                self.error = friendly_error(e)
-                if cached and not self.courses:
-                    self.courses = cached['courses']
-                    self.cached_at = cached['ts']
-                    self.offline = True
-                    self.status = f'离线数据 · {cached["ts"]} 缓存'
+            if not net.get('api'):
+                cached = _read_courses_cache()
+                if cached:
+                    try:
+                        with self.lock:
+                            self.courses = cached['courses']
+                            _ts = str(cached.get('ts') or '未知时间')
+                            self.cached_at = _ts
+                            self.no_account = not bool(u and p)
+                            self.offline = True
+                            self.loaded = True
+                            self.error = ''
+                            self.status = f'离线数据 · {_ts} 缓存'
+                        return
+                    except Exception as exc:                 # noqa: BLE001
+                        yktcore.log(f'[直播] 离线缓存不可用，改走在线加载：{exc}')
+                        try:
+                            COURSES_CACHE.unlink()           # 删掉坏缓存，别下次再踩
+                        except OSError:
+                            pass
+                if not u or not p:
+                    with self.lock:
+                        self.username = u or ''
+                        self.courses = []
+                        self.no_account = True
+                        self.loaded = True
+                        self.offline = False
+                        self.error = ''
+                        self.status = '免工大账号模式 · 可直接使用雨课堂 / 学习通'
+                    return
+
+            try:
+                api = self.ensure_api(fresh=force)
+                if force:
+                    api.login(force=True)
                 else:
-                    self.status = '加载失败'
+                    api.login()
+                courses = api.list_lives()
+                with self.lock:
+                    self.courses = courses
+                    self.courses_at = time.time()
+                    self.loaded = True
+                    self.no_account = False
+                    self.offline = False
+                    self.status = f'就绪 · {len(courses)} 场直播'
+                try:
+                    COURSES_CACHE.write_text(json.dumps({
+                        'ts': time.strftime('%m-%d %H:%M'), 'courses': courses,
+                    }, ensure_ascii=False), 'utf-8')
+                except OSError:
+                    pass
+            except Exception as e:                       # noqa: BLE001
+                net = check_intranet()
+                cached = _read_courses_cache()
+                with self.lock:
+                    self.net = net
+                    self.no_account = not bool(u and p)
+                    self.loaded = True
+                    self.error = friendly_error(e)
+                    if cached and not self.courses:
+                        self.courses = cached['courses']
+                        _ts2 = str(cached.get('ts') or '未知时间')
+                        self.cached_at = _ts2
+                        self.offline = True
+                        self.status = f'离线数据 · {_ts2} 缓存'
+                    else:
+                        self.status = '加载失败'
         finally:
             with self.lock:
                 self.loading = False
@@ -1880,9 +1906,9 @@ def get_streams(api, live_id: str) -> list:
 def _read_courses_cache() -> dict | None:
     try:
         blob = json.loads(COURSES_CACHE.read_text('utf-8'))
-        if blob.get('courses'):
+        if isinstance(blob, dict) and isinstance(blob.get('courses'), list) and blob['courses']:
             return blob
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError):
         pass
     return None
 
@@ -4164,7 +4190,8 @@ class Handler(BaseHTTPRequestHandler):
                     yktcore.log(f'[扫码签到] 同步自动签到引擎失败：{exc}')
             self._json({'ok': ok, 'status': res.get('status'),
                         'detail': res.get('detail'), 'code': res.get('code'),
-                        'msg': res.get('msg')})
+                        'msg': res.get('msg'),
+                        'qrExpired': bool(res.get('qrExpired'))})
             return
 
         if path == '/api/ykt/mark':
@@ -4438,9 +4465,18 @@ class Handler(BaseHTTPRequestHandler):
         channel = (qs.get('channel') or ['ppt'])[0].strip() or 'ppt'
         want_audio = (qs.get('audio') or ['0'])[0].strip() in ('1', 'true', 'yes')
         if not streamhub.is_allowed_stream_url(url, extra_hosts=_allowed_stream_hosts()):
+            yktcore.log(f'[直播FLV] 拒绝：非法流地址 {url[:70]}')
             self._json({'ok': False, 'error': '非法的流地址'}, 403)
             return
-        if not STREAM_HUB.can_flv(url):
+        # 这三行是 2026-12-15 加的：之前 /api/live/flv 一句话都不记，
+        # 前端降级到 HLS 时完全查不出是"没 RTMP"还是"FFmpeg 起不来"。
+        _ff = STREAM_HUB.has_ffmpeg()
+        _can = STREAM_HUB.can_flv(url)
+        yktcore.log(f'[直播FLV] 请求 ch={channel} audio={want_audio} '
+                    f'ffmpeg={_ff} canFlv={_can} url={url[:70]}')
+        if not _can:
+            yktcore.log(f'[直播FLV] 拒绝：本机无 ffmpeg 且该地址不是 rtmp:// '
+                        f'（安卓只能转发 RTMP 源）url={url[:70]}')
             self._json({'ok': False, 'error': '当前地址不支持低延迟 FLV 转发，请改走 HLS 模式'}, 503)
             return
         if PPT_RELAY.running and not PPT_RELAY.manual:
@@ -4448,8 +4484,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             sess = STREAM_HUB.open_flv(channel, url, with_audio=want_audio)
         except Exception as e:                                       # noqa: BLE001
+            yktcore.log(f'[直播FLV] open_flv 失败：{e}  url={url[:70]}')
             self._json({'ok': False, 'error': f'启动流转发失败：{e}'}, 500)
             return
+        yktcore.log(f'[直播FLV] 已开流 ch={channel} backend={getattr(sess, "backend", "ffmpeg")}')
+        _sent = 0
+        _t0 = time.time()
         self.send_response(200)
         self.send_header('Content-Type', 'video/x-flv')
         self.send_header('Cache-Control', 'no-store')
@@ -4465,10 +4505,17 @@ class Handler(BaseHTTPRequestHandler):
             for chunk in sess.iter_chunks(16384):
                 self.wfile.write(chunk)
                 self.wfile.flush()
+                _sent += len(chunk)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             pass
         finally:
             sess.close()
+            # 关键指标：0 字节说明"开流成功但拿不到数据"，
+            # 前端 10 秒看门狗就会判 FLV 不可用并回落 HLS。
+            # 有了这行才能区分"RTMP 连不上"和"拿到数据但前端解不了"。
+            _el = max(0.001, time.time() - _t0)
+            yktcore.log(f'[直播FLV] 结束 ch={channel} 推送 {_sent} B / {_el:.1f}s '
+                        f'({_sent / _el / 1024:.0f} KB/s)')
 
     def _serve_live_hls(self):
         """同源代理校内 HLS（.m3u8 重写相对分片路径 + .ts 透传），供 hls.js / 安卓播放。"""
@@ -4919,7 +4966,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == '/api/live/qr_frame':
             img_b64 = str(body.get('image') or '').strip()
-            plat = str(body.get('platform') or 'ykt').strip().lower()
+            plat = str(body.get('platform') or 'auto').strip().lower()
             if ',' in img_b64 and img_b64.startswith('data:'):
                 img_b64 = img_b64.split(',', 1)[1]
             if not img_b64 or len(img_b64) > 6 * 1024 * 1024:
@@ -4930,9 +4977,40 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:                                        # noqa: BLE001
                 self._json({'ok': False, 'urls': [], 'note': '截帧 base64 格式无效'}, 400)
                 return
-            hosts = yktqr.CX_HOSTS if plat == 'cx' else yktqr.YKT_HOSTS
-            label = '学习通' if plat == 'cx' else '雨课堂'
-            self._json(yktqr.decode_frame(raw, hosts=hosts, label=label))
+            if plat in ('cx', 'ykt'):
+                hosts = yktqr.CX_HOSTS if plat == 'cx' else yktqr.YKT_HOSTS
+                label = '学习通' if plat == 'cx' else '雨课堂'
+                self._json(yktqr.decode_frame(raw, hosts=hosts, label=label))
+                return
+            if not yktqr.decoder_available():
+                self._json({'ok': False, 'platform': '', 'urls': [],
+                            'note': '当前设备没有可用的二维码解码器'})
+                return
+            codes = yktqr.decode_bytes(raw)
+            ykt_urls = yktqr.pick_ykt(codes)
+            if ykt_urls:
+                self._json({'ok': True, 'platform': 'ykt', 'url': ykt_urls[0],
+                            'urls': ykt_urls, 'note': ''})
+                return
+            cx_urls = yktqr.pick_cx(codes)
+            if cx_urls:
+                try:
+                    data, err = CX.signer.parse_qr(cx_urls[0])
+                except Exception as exc:                             # noqa: BLE001
+                    self._json({'ok': False, 'platform': 'cx', 'url': cx_urls[0],
+                                'urls': cx_urls, 'error': friendly_error(exc),
+                                'note': friendly_error(exc)})
+                    return
+                self._json({'ok': not err, 'platform': 'cx', 'url': cx_urls[0],
+                            'urls': cx_urls, 'data': data, 'error': err,
+                            'note': err or ''})
+                return
+            if codes:
+                self._json({'ok': False, 'platform': '', 'urls': [], 'codes': codes[:3],
+                            'note': '画面里识别到二维码，但不是学习通或雨课堂签到码'})
+                return
+            self._json({'ok': False, 'platform': '', 'urls': [],
+                        'note': '当前画面暂未检测到学习通或雨课堂签到二维码'})
             return
 
         if path == '/api/live/ppt/start':

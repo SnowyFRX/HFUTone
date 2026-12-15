@@ -623,7 +623,18 @@
       if (liveBody) { liveBody.hidden = true; }
       var liveMode = (window.HFUTLivePlayer && typeof window.HFUTLivePlayer.getMode === 'function')
         ? window.HFUTLivePlayer.getMode() : '';
-      setLiveSub(liveMode === 'hls' ? '播放中 · HLS 兜底' : '播放中 · FLV 低延迟', '');
+      var liveErr = (window.HFUTLivePlayer && typeof window.HFUTLivePlayer.getLastError === 'function')
+        ? window.HFUTLivePlayer.getLastError() : '';
+      // 四态：精确同步 FLV / HLS / 失败报错 / 建连中，避免无课或断流时顶条仍写「播放中」。
+      if (liveMode === 'flv') {
+        setLiveSub('播放中 · FLV 低延迟', '');
+      } else if (liveMode === 'hls') {
+        setLiveSub('播放中 · HLS 兜底', '');
+      } else if (liveErr) {
+        setLiveSub('画面未就绪 · 点开重拉', 'is-err');
+      } else {
+        setLiveSub('正在连接画面…', '');
+      }
       return;
     }
     if (liveBody) { liveBody.hidden = false; }
@@ -712,7 +723,12 @@
         startPullingLive();
       });
     },
-    collapse: collapseLive
+    collapse: collapseLive,
+    syncMode: function () {
+      if (LIVE.playing) {
+        renderLiveCardState();
+      }
+    }
   };
 
   function wireAndroidLive() {
@@ -741,7 +757,9 @@
     }
     if (grabBtn) {
       grabBtn.addEventListener('click', function () {
-        if (window.HFUTCx && typeof window.HFUTCx.grabLiveNow === 'function') {
+        if (window.HFUTLivePlayer && typeof window.HFUTLivePlayer.grabQrNow === 'function') {
+          window.HFUTLivePlayer.grabQrNow();
+        } else if (window.HFUTCx && typeof window.HFUTCx.grabLiveNow === 'function') {
           window.HFUTCx.grabLiveNow();
         }
       });

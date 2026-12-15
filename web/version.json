@@ -1,6 +1,6 @@
 {
-  "version": "3.2.2",
-  "code": 59,
-  "notes": "安卓端零体积纯 Python RTMP→HTTP-FLV 低延迟直连（观看延迟从 10~18s 降至 1~2s）与原生 MediaCodec 硬件关键帧识码；新增学习通/雨课堂统一后台异步 LiveQrWatcher 长连接自动截码，支持锁屏纯后台按需突发保活、换码即签与签完 0ms 停流释放；全面优化功耗调度、外校/校外 0 阻塞短路、守护实时雷达态势 UI 与应用内 APK 完整性校验。",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v3.2.2"
+  "version": "3.2.3",
+  "code": 60,
+  "notes": "修复安卓端切换教室直播通道误降级为 HLS、顶条与底栏状态不同步及桌面端 HLS 90 秒冷却打断问题；升级「截帧识码」为雨课堂/学习通双平台一次解码自动分流与热态联动；修正雨课堂动态码 51203 语义为码过期不误熔断，修复静态 PPT 长 GOP 误判断流、State.load 缓存死锁与多处并发竞态。",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v3.2.3"
 }

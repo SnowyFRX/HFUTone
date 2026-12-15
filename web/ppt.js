@@ -16,15 +16,30 @@
       .catch(function () { return { ok: false }; });
   }
 
-  function toast(msg, kind) {
+  function toast(msg, kind, id) {
     var wrap = $('toasts');
     if (!wrap) { return; }
-    var el = document.createElement('div');
-    el.className = 'toast' + (kind ? ' ' + kind : '');
-    el.textContent = msg;
-    wrap.appendChild(el);
-    setTimeout(function () { el.classList.add('out'); }, 2600);
-    setTimeout(function () { el.remove(); }, 3000);
+    var el = id ? wrap.querySelector('[data-toast-id="' + id + '"]') : null;
+    if (el) {
+      el.className = 'toast' + (kind ? ' ' + kind : '');
+      el.textContent = msg;
+      if (el._hideTimer) { clearTimeout(el._hideTimer); el._hideTimer = 0; }
+      if (el._rmTimer) { clearTimeout(el._rmTimer); el._rmTimer = 0; }
+    } else {
+      el = document.createElement('div');
+      el.className = 'toast' + (kind ? ' ' + kind : '');
+      el.textContent = msg;
+      if (id) { el.setAttribute('data-toast-id', id); }
+      wrap.appendChild(el);
+    }
+    el._hideTimer = setTimeout(function () {
+      el._hideTimer = 0;
+      el.classList.add('out');
+      el._rmTimer = setTimeout(function () {
+        el._rmTimer = 0;
+        el.remove();
+      }, 400);
+    }, 2600);
   }
 
   var S = {
@@ -1488,7 +1503,16 @@
     lastError: '',
     hlsRetryTimer: 0,
     flvWatchdog: 0,
-    flvFailed: {},
+    // 从「永久黑名单」改成「冷却到期时间戳」：
+    // 一次 6.5 秒看门狗误判就把流永久拉黑，切回来只能走 HLS（延迟 7 秒）；
+    // 冷却到期会自动重试 FLV，兼顾"真不可用"与"只是一时慢"。
+    flvCool: {},
+    // 降级到 HLS 时上报过的流（同一条流同一会话只报一次，避免刷爆日志）
+    hlsReport: {},
+    flvHardFailed: false,
+    canFlv: false,
+    lastSyncedMode: '',
+    grabBusy: false,
     streamUrl: '',
     streams: [],
     stoppedByUser: false,
@@ -1575,12 +1599,13 @@
   }
 
   function teardownNativeVideo(keepChannels) {
-    if (NV.player) {
-      try { NV.player.pause(); } catch (_) {}
-      try { NV.player.unload(); } catch (_) {}
-      try { NV.player.detachMediaElement(); } catch (_) {}
-      try { NV.player.destroy(); } catch (_) {}
-      NV.player = null;
+    var oldPlayer = NV.player;
+    NV.player = null;
+    if (oldPlayer) {
+      try { oldPlayer.pause(); } catch (_) {}
+      try { oldPlayer.unload(); } catch (_) {}
+      try { oldPlayer.detachMediaElement(); } catch (_) {}
+      try { oldPlayer.destroy(); } catch (_) {}
     }
     if (NV.hlsRetryTimer) {
       clearTimeout(NV.hlsRetryTimer);
@@ -1590,9 +1615,10 @@
       clearTimeout(NV.flvWatchdog);
       NV.flvWatchdog = 0;
     }
-    if (NV.hls) {
-      try { NV.hls.destroy(); } catch (_) {}
-      NV.hls = null;
+    var oldHls = NV.hls;
+    NV.hls = null;
+    if (oldHls) {
+      try { oldHls.destroy(); } catch (_) {}
     }
     if (videoEl) {
       try { videoEl.pause(); } catch (_) {}
@@ -1605,6 +1631,16 @@
     NV.active = false;
     NV.mode = '';
     NV.streamUrl = '';
+    notifyMobileLiveMode(true);
+  }
+
+  function notifyMobileLiveMode(force) {
+    var cur = NV.mode || '';
+    if (!force && cur === NV.lastSyncedMode) { return; }
+    NV.lastSyncedMode = cur;
+    if (window.HFUTMobileLive && typeof window.HFUTMobileLive.syncMode === 'function') {
+      window.HFUTMobileLive.syncMode(cur);
+    }
   }
 
   function updateNativeMetrics() {
@@ -1623,6 +1659,7 @@
       var tag = NV.mode === 'flv' ? 'FLV 低延迟' : 'HLS 兜底';
       stat.textContent = tag + ' · ' + videoEl.videoWidth + '×' + videoEl.videoHeight;
     }
+    notifyMobileLiveMode();
     if (lagEl && videoEl.buffered && videoEl.buffered.length) {
       var end = videoEl.buffered.end(videoEl.buffered.length - 1);
       var lagMs = Math.max(0, Math.round((end - videoEl.currentTime) * 1000));
@@ -1656,7 +1693,7 @@
         NV.stoppedByUser = false;
         renderChannelPills(NV.streams);
         var hub = S.st && S.st.hub;
-        var canFlv = !!(hub && (hub.canFlv || hub.hasFfmpeg));
+        var canFlv = hub ? !!(hub.canFlv || hub.hasFfmpeg) : !!NV.canFlv;
         startNativeStream(st, canFlv);
       });
       channelsBar.appendChild(b);
@@ -1673,6 +1710,7 @@
     NV.active = true;
     NV.mode = 'hls';
     NV.streamUrl = st.hls;
+    notifyMobileLiveMode();
     if (channelsBar && NV.streams.length > 1) { channelsBar.hidden = false; }
     if (btnStop) { btnStop.hidden = false; }
     if (liveTitleEl) { liveTitleEl.textContent = formatLiveTitle(st.name || 'PPT'); }
@@ -1727,11 +1765,62 @@
     });
   }
 
+  // 首帧看门狗：10 秒（原来 6.5 秒）。
+  // 切流时后端要先关旧 FFmpeg、再起新的、再和 RTMP 源重新握手，
+  // 6.5 秒在"刚切完流"的场景下不够，会误判 FLV 不可用。
+  var FLV_WATCHDOG_MS = 10000;
+  // 判失败后的冷却期：90 秒。过期后切回来还能再试 FLV。
+  var FLV_COOL_MS = 90000;
+
+  function reportHlsFallback(st, reason, extra) {
+    var rk = String((st && (st.rtmp || st.key)) || 'x') + ':' + String(reason || 'auto');
+    if (NV.hlsReport[rk]) { return; }
+    NV.hlsReport[rk] = 1;
+    try {
+      api('/api/client_log', {
+        kind: 'live',
+        source: 'ppt.js/' + String(reason || 'fallback'),
+        message: 'HLS fallback reason=' + String(reason || 'auto')
+          + ' ch=' + ((st && st.key) || '?')
+          + (extra ? (' ' + extra) : '')
+          + ' url=' + String((st && st.rtmp) || '').slice(0, 70)
+      });
+    } catch (e) { /* 上报失败不影响播放 */ }
+  }
+
   function startNativeStream(st, canFlv) {
     if (!videoEl || !st || !canPlayNativeVideo) { return false; }
-    var allowFlv = !!(canPlayH264Mse && canFlv && st.rtmp && !NV.flvFailed[st.rtmp]);
+
+    // 切到「另一个流」时，清掉这个流的 FLV 冷却，给它一次重新尝试的机会。
+    // 否则用户切走再切回来，永远是 HLS 兜底（这就是"首次 FLV、切回变 HLS"的根因）。
+    //
+    // 但要排除「当前就是这个流的 HLS 兜底、用户又点了一下同一个流」：
+    // 那种情况清冷却会让每次点击都白等 10 秒看门狗，体验更差。
+    var prevUrl = NV.streamUrl || '';
+    var sameStreamHls = !!(NV.mode === 'hls' && st.hls && prevUrl === st.hls);
+    // 已在顺畅播放当前流的 HLS 兜底时，不要因为冷却到期就在后台轮询中强行打断重连 FLV；
+    // 只有切去别的通道再切回、或手动停止重拉时才重新尝试 FLV。
+    if (NV.active && sameStreamHls) { return true; }
+    if (st.rtmp && prevUrl && prevUrl !== st.rtmp && !sameStreamHls) {
+      delete NV.flvCool[st.rtmp];
+    }
+
+    var coolUntil = Number(NV.flvCool[st.rtmp] || 0) || 0;
+    var allowFlv = !!(canPlayH264Mse && !NV.flvHardFailed && canFlv && st.rtmp && Date.now() >= coolUntil);
     var target = allowFlv ? st.rtmp : (st.hls || '');
     if (!target) { return false; }
+
+    // 降级到 HLS 时把原因写进诊断日志（同一条流同一原因同一会话只报一次）。
+    if (!allowFlv) {
+      reportHlsFallback(st, 'precheck',
+        'canPlay=' + !!canPlayH264Mse
+        + ' hardFail=' + !!NV.flvHardFailed
+        + ' canFlv=' + !!canFlv
+        + ' hasRtmp=' + !!st.rtmp
+        + ' rtmpProto=' + String(st.rtmp || '').split('://')[0]
+        + ' coolMs=' + Math.max(0, coolUntil - Date.now()));
+    }
+
     if (NV.active && NV.streamUrl === target) { return true; }
     teardown(true);
     if (channelsBar && NV.streams.length > 1) { channelsBar.hidden = false; }
@@ -1746,22 +1835,26 @@
       NV.active = true;
       NV.mode = 'flv';
       NV.streamUrl = st.rtmp;
+      notifyMobileLiveMode();
       if (liveTitleEl) { liveTitleEl.textContent = formatLiveTitle(st.name || 'PPT'); }
-      // 首帧 6.5 秒看门狗：若校内网络屏蔽 TCP 1935 或 RTMP 建连异常，自动无感切回 HLS 兜底并记住该流，避免轮询反复切回
+      // 首帧看门狗：超时仍没画面就降级 HLS，并给这个流记一段冷却（不是永久拉黑）
       if (st.hls) {
         NV.flvWatchdog = setTimeout(function () {
           NV.flvWatchdog = 0;
           if (NV.active && NV.mode === 'flv' && NV.streamUrl === st.rtmp
               && (!videoEl || !videoEl.videoWidth)) {
-            NV.flvFailed[st.rtmp] = true;
+            NV.flvCool[st.rtmp] = Date.now() + FLV_COOL_MS;
+            reportHlsFallback(st, 'watchdog', 'timeoutMs=' + FLV_WATCHDOG_MS);
             startHlsFallback(st);
           }
-        }, 6500);
+        }, FLV_WATCHDOG_MS);
       }
       loadVendorScript('vendor/mpegts.min.js', 'mpegts', function (ok) {
         if (!NV.active || NV.streamUrl !== st.rtmp) { return; }
         if (!ok || !window.mpegts || !window.mpegts.isSupported()) {
-          NV.flvFailed[st.rtmp] = true;
+          // 内核无 MSE / 脚本加载失败：整个会话标记硬失败，切流不再白等
+          NV.flvHardFailed = true;
+          reportHlsFallback(st, 'mpegts-unsupported', 'loaded=' + !!ok);
           startHlsFallback(st);
           return;
         }
@@ -1790,11 +1883,23 @@
             videoEl.play().catch(function () {});
           });
         }
-        p.on(window.mpegts.Events.ERROR, function () {
+        p.on(window.mpegts.Events.ERROR, function (errType, errDetail) {
+          // 必须校验是否为当前活跃播放器：切通道或停止时旧播放器 unload 也会吐 ERROR，
+          // 不校验就会把新通道劫持回旧通道的 HLS 或在停止后复活播放。
+          if (NV.player !== p || !NV.active || NV.streamUrl !== st.rtmp) { return; }
           if (NV.flvWatchdog) { clearTimeout(NV.flvWatchdog); NV.flvWatchdog = 0; }
+          var errInfo = String(errType || '') + '/' + String(errDetail || '');
           if (st.hls) {
-            NV.flvFailed[st.rtmp] = true;
+            NV.flvCool[st.rtmp] = Date.now() + FLV_COOL_MS;
+            reportHlsFallback(st, 'mpegts-error', 'err=' + errInfo);
             startHlsFallback(st);
+          } else {
+            NV.lastError = '直播流暂时中断，请点「手动拉取」重试';
+            teardownNativeVideo(true);
+            if (stage) { stage.classList.remove('is-live'); }
+            syncDesktopLiveState(false);
+            S.drew = false;
+            setEmpty(NV.lastError, true);
           }
         });
       });
@@ -1811,12 +1916,98 @@
     var w = src.videoWidth || src.width || 0;
     var h = src.videoHeight || src.height || 0;
     if (!w || !h) { return ''; }
-    var cv = document.createElement('canvas');
-    cv.width = w;
-    cv.height = h;
-    cv.getContext('2d').drawImage(src, 0, 0, w, h);
-    try { return cv.toDataURL('image/jpeg', 0.9); } catch (_) { return ''; }
+    // 长边限制 1600px：兼顾二维码清晰度与编码上传速度（安卓 QrDecode 上限也是 1600）
+    var maxSide = 1600;
+    var dstW = w;
+    var dstH = h;
+    if (w > maxSide || h > maxSide) {
+      var ratio = maxSide / Math.max(w, h);
+      dstW = Math.max(1, Math.round(w * ratio));
+      dstH = Math.max(1, Math.round(h * ratio));
+    }
+    try {
+      var cv = document.createElement('canvas');
+      cv.width = dstW;
+      cv.height = dstH;
+      var ctx2 = cv.getContext('2d');
+      if (!ctx2) { return ''; }
+      ctx2.drawImage(src, 0, 0, dstW, dstH);
+      return cv.toDataURL('image/jpeg', 0.9);
+    } catch (_) {
+      return '';
+    }
   };
+
+  function syncGrabButtons(extraBusy) {
+    var busy = !!(NV.grabBusy || extraBusy);
+    var cxHot = !!(window.HFUTCx && typeof window.HFUTCx.hasPendingQrSign === 'function'
+      && window.HFUTCx.hasPendingQrSign());
+    var yktHot = !!(window.HFUTYkt && typeof window.HFUTYkt.hasPendingLesson === 'function'
+      && window.HFUTYkt.hasPendingLesson());
+    var isHot = cxHot || yktHot;
+    var label = busy ? '识别中…' : (isHot ? '截帧签到' : '截帧识码');
+    var tip = isHot
+      ? '检测到进行中的待签课堂（学习通 / 雨课堂），点击立即截帧识码提交'
+      : '点击识别当前画面里的学习通或雨课堂签到二维码';
+    ['androidLiveGrabBtn', 'liveZoomGrab'].forEach(function (id) {
+      var btn = $(id);
+      if (!btn) { return; }
+      btn.classList.toggle('is-idle', !isHot && !busy);
+      btn.classList.toggle('is-hot', isHot && !busy);
+      btn.classList.toggle('is-busy', busy);
+      btn.setAttribute('title', tip);
+      btn.setAttribute('aria-label', label);
+      var sp = btn.querySelector('span');
+      if (sp) { sp.textContent = label; }
+    });
+  }
+
+  function grabQrNow() {
+    if (NV.grabBusy) { return; }
+    var cxLogged = !!(window.HFUTCx && typeof window.HFUTCx.isLoggedIn === 'function'
+      && window.HFUTCx.isLoggedIn());
+    var yktLogged = !!(window.HFUTYkt && window.HFUTYkt.state && window.HFUTYkt.state.loggedIn);
+    if (!cxLogged && !yktLogged) {
+      toast('请先登录雨课堂或学习通，再使用截帧识码', 'warn', 'live-grab-qr');
+      return;
+    }
+    var frame = typeof window.HFUTLiveGrabFrame === 'function' ? window.HFUTLiveGrabFrame() : '';
+    if (!frame) {
+      toast('直播画面尚未出帧，请稍候再试', 'warn', 'live-grab-qr');
+      return;
+    }
+    NV.grabBusy = true;
+    syncGrabButtons();
+    toast('正在识别画面中的签到二维码…', 'ok', 'live-grab-qr');
+    var done = function () {
+      NV.grabBusy = false;
+      syncGrabButtons();
+    };
+    api('/api/live/qr_frame', { image: frame, platform: 'auto' }).then(function (d) {
+      if (d && d.ok && d.platform === 'ykt' && d.url) {
+        if (window.HFUTYkt && typeof window.HFUTYkt.signLiveQr === 'function') {
+          return window.HFUTYkt.signLiveQr(d.url).then(done, done);
+        }
+        done();
+        toast('识别到雨课堂签到码，但雨课堂模块尚未就绪', 'warn', 'live-grab-qr');
+        return;
+      }
+      if (d && d.ok && d.platform === 'cx' && d.data && d.data.enc) {
+        if (window.HFUTCx && typeof window.HFUTCx.handleLiveQrDecoded === 'function') {
+          return window.HFUTCx.handleLiveQrDecoded(d.data).then(done, done);
+        }
+        done();
+        toast('识别到学习通签到码，但学习通模块尚未就绪', 'warn', 'live-grab-qr');
+        return;
+      }
+      done();
+      var msg = (d && (d.note || d.error)) || '当前画面暂未检测到学习通或雨课堂签到二维码';
+      toast(msg, 'warn', 'live-grab-qr');
+    }).catch(function () {
+      done();
+      toast('截帧识码请求失败，请稍后重试', 'warn', 'live-grab-qr');
+    });
+  }
 
   function sideOpen() {
     var el = $('viewYkt');
@@ -2131,9 +2322,7 @@
     zoomGrabBtn.addEventListener('click', function (e) {
       e.stopPropagation();
       showZoomHud();
-      if (window.HFUTCx && typeof window.HFUTCx.grabLiveNow === 'function') {
-        window.HFUTCx.grabLiveNow();
-      }
+      grabQrNow();
     });
   }
 
@@ -2426,6 +2615,7 @@
     var auto = d.auto || {};
     var streams = d.streams || [];
     var canFlv = !!(d.hub && (d.hub.canFlv || d.hub.hasFfmpeg));
+    if (d.hub) { NV.canFlv = canFlv; }
     var running = !!ppt.running;
     if (auto.title) { NV.courseTitle = String(auto.title); }
     var nativeAvailable = !!(canPlayNativeVideo && streams.length && auto.phase === 'playing' && !NV.stoppedByUser);
@@ -2485,7 +2675,9 @@
     }
     NV.stoppedByUser = false;
     NV.lastError = '';
-    NV.flvFailed = {};
+    NV.flvCool = {};
+    NV.hlsReport = {};
+    notifyMobileLiveMode(true);
     var payload = canPlayNativeVideo ? { mode: 'native' } : {};
     api('/api/live/ppt/start', payload).then(function (d) {
       if (btnStart) {
@@ -2496,10 +2688,15 @@
       if (d && d.ok) {
         NV.lastError = '';
         if (d.title) { NV.courseTitle = String(d.title); }
+        if (d.hub) {
+          S.st = S.st || {};
+          S.st.hub = d.hub;
+          NV.canFlv = !!(d.hub.canFlv || d.hub.hasFfmpeg);
+        }
         if (canPlayNativeVideo && d.streams && d.streams.length) {
           renderChannelPills(d.streams);
           var chosen = d.streams.filter(function (x) { return x.key === NV.channelKey; })[0] || d.streams[0];
-          startNativeStream(chosen, !!(d.hub && (d.hub.canFlv || d.hub.hasFfmpeg)));
+          startNativeStream(chosen, NV.canFlv);
           if (btnStop) { btnStop.hidden = false; }
           if (meta) { meta.textContent = '直播中'; }
         }
@@ -2507,6 +2704,7 @@
       } else {
         var errMsg = (d && d.error) || '没有可拉取的画面';
         NV.lastError = errMsg;
+        notifyMobileLiveMode(true);
         setEmpty(errMsg, true);
         toast(errMsg);
       }
@@ -2561,6 +2759,8 @@
       if (meta) { meta.textContent = '未开始'; }
     },
     stop: requestStopLive,
+    grabQrNow: grabQrNow,
+    syncGrabButtons: syncGrabButtons,
     isPlaying: function () { return NV.active; },
     getMode: function () { return NV.mode || ''; },
     getLastError: function () { return NV.lastError || ''; },
@@ -2579,6 +2779,7 @@
     }
   };
 
+  syncGrabButtons();
   var isAndroidUa = document.body.classList.contains('is-android')
     || /Android/i.test(navigator.userAgent || '');
   if (card && !isAndroidUa) {

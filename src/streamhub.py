@@ -410,6 +410,12 @@ class StreamHub:
                 evict.append(self._active.pop(oldest_key))
         for sess in evict:
             sess.close()
+        if evict:
+            # 关掉旧 RTMP 会话后给源端一点时间释放连接。
+            # 切换流时如果立刻起新 ffmpeg，源端可能还认为旧会话在，
+            # 新连接被拒或首帧很慢 —— 前端 10 秒看门狗就会误判 FLV 不可用，
+            # 进而降级 HLS（延迟 7 秒）。150ms 换切流成功率，值得。
+            time.sleep(0.15)
 
         if use_pure_rtmp:
             client = self._rtmp_factory(url, connect_timeout=5.0, rw_timeout=10.0)
@@ -435,11 +441,23 @@ class StreamHub:
             _JOB.assign(getattr(proc, 'pid', 0))
             sess = FlvSession(self, ch, url, proc, with_audio=with_audio)
 
+        extra_evict: list[FlvSession | PureRtmpFlvSession] = []
         with self._lock:
             prev = self._active.get(ch)
             self._active[ch] = sess
+            while len(self._active) > self._max_streams:
+                oldest_key = min(
+                    (k for k in self._active if k != ch),
+                    key=lambda k: self._active[k].started_at,
+                    default=None,
+                )
+                if oldest_key is None:
+                    break
+                extra_evict.append(self._active.pop(oldest_key))
         if prev is not None and prev is not sess:
             prev.close()
+        for old_sess in extra_evict:
+            old_sess.close()
         return sess
 
     def _detach(self, channel: str, sess: FlvSession | PureRtmpFlvSession) -> None:

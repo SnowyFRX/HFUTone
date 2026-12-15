@@ -342,7 +342,7 @@ def _ago(ts) -> str:
     return '%ds 前' % delta
 
 
-def _read_tail(path: Path, k: int) -> list[str]:
+def _read_tail(path: Path, k: int, *, line_max: int = LINE_MAX) -> list[str]:
     """读文件末尾 k 行：从后往前按块读，日志再大也不吃内存。"""
     if k <= 0:
         return []
@@ -365,7 +365,7 @@ def _read_tail(path: Path, k: int) -> list[str]:
     # signDetail / configJson 的字段名是判断「能否自动换新码」的唯一线索，
     # 这两行不截断（它们本身也不含值）
     keep = ('signDetail 字段', 'configJson 字段')
-    return [ln if any(t in ln for t in keep) else ln[:LINE_MAX]
+    return [ln if any(t in ln for t in keep) else ln[:line_max]
             for ln in lines[-k:]]
 
 
@@ -674,7 +674,7 @@ def _client_errors() -> str:
     if not exists:
         out.append('(没有这个文件)')
         return '\n'.join(out)
-    body = _read_tail(path, CLIENT_TAIL)
+    body = _read_tail(path, CLIENT_TAIL, line_max=300)
     out.extend(body if body else ['(空文件)'])
     return '\n'.join(out)
 

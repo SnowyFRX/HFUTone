@@ -172,14 +172,18 @@
   var grabBusy = false;
 
   function syncLiveGrabButtons() {
+    if (window.HFUTLivePlayer && typeof window.HFUTLivePlayer.syncGrabButtons === 'function') {
+      window.HFUTLivePlayer.syncGrabButtons(grabBusy);
+      return;
+    }
     var qrCount = S.loggedIn
       ? liveSigns().filter(function (x) { return x.signType === 'qrcode'; }).length
       : 0;
     var isHot = qrCount > 0;
     var label = grabBusy ? '识别中…' : (isHot ? '截帧签到' : '截帧识码');
     var tip = isHot
-      ? '检测到进行中的学习通二维码签到，点击立即截帧提交'
-      : '当前暂无已知二维码签到，点击可预扫当前画面并自动刷新列表';
+      ? '检测到进行中的签到，点击立即截帧提交'
+      : '点击识别当前画面里的学习通或雨课堂签到二维码';
     ['androidLiveGrabBtn', 'liveZoomGrab'].forEach(function (id) {
       var btn = $(id);
       if (!btn) { return; }
@@ -191,6 +195,10 @@
       var sp = btn.querySelector('span');
       if (sp) { sp.textContent = label; }
     });
+  }
+
+  function hasPendingQrSign() {
+    return !!(S.loggedIn && liveSigns().some(function (x) { return x.signType === 'qrcode'; }));
   }
 
   function liveSigns() {
@@ -459,15 +467,25 @@
   // 手动刷新的最短间隔（毫秒）：连点也只有一轮真正发请求
   var SCAN_THROTTLE_MS = 10000;
   // 登录成功后多久内不自动扫（毫秒）：等 IM 连上，别让新设备立刻发请求
+  function activeGrabToastId() {
+    if (document.querySelector('#toasts [data-toast-id="live-grab-qr"]')) { return 'live-grab-qr'; }
+    if (document.querySelector('#toasts [data-toast-id="cx-grab-qr"]')) { return 'cx-grab-qr'; }
+    if (document.querySelector('#toasts [data-toast-id="cx-live-qr"]')) { return 'cx-live-qr'; }
+    return '';
+  }
+
   var LOGIN_QUIET_MS = 60000;
   var lastForceScanAt = 0;
+  var scanSeq = 0;
 
-  function doScan(useCache) {
+  function doScan(useCache, opts) {
+    var o = opts || {};
+    var tid = o.toastId || '';
     if (!S.loggedIn) { return Promise.resolve(); }
     if (S.blockedUntil && Date.now() < S.blockedUntil) {
       // 只有手动刷新才提示；启动/切面板的自动扫描静默，信息已在横幅里
-      if (useCache === false) { toast(S.blockedText || '学习通账号受限中', 'warn'); }
-      return Promise.resolve();
+      if (useCache === false) { toast(S.blockedText || '学习通账号受限中', 'warn', tid); }
+      return Promise.resolve({ skipped: 'blocked' });
     }
     var nowMs = Date.now();
     // 刚登录 60 秒内不自动扫：让 IM 先连上，避免「新设备 + 登录后立刻暴走」
@@ -475,16 +493,17 @@
     // 用户手动点刷新（useCache === false）允许绕过。
     if (useCache !== false && S.loggedAt
         && (nowMs - S.loggedAt) < LOGIN_QUIET_MS) {
-      return Promise.resolve();
+      return Promise.resolve({ skipped: 'quiet' });
     }
     // useCache=false 表示用户手动点了刷新：10 秒内重复点直接复用上一轮结果
     if (!useCache && (nowMs - lastForceScanAt) < SCAN_THROTTLE_MS) {
       // 静默返回会让用户以为按钮坏了，明确告诉他还要等几秒
       var waitSec = Math.ceil((SCAN_THROTTLE_MS - (nowMs - lastForceScanAt)) / 1000);
-      toast('刚刷新过，' + waitSec + ' 秒后可再刷', 'warn');
-      return Promise.resolve();
+      if (!o.silentSkip) { toast('刚刷新过，' + waitSec + ' 秒后可再刷', 'warn', tid); }
+      return Promise.resolve({ skipped: 'throttle', waitSec: waitSec });
     }
     if (!useCache) { lastForceScanAt = nowMs; }
+    var seq = ++scanSeq;
     S.busy = true;
     S.error = '';
     paintState();
@@ -494,6 +513,8 @@
     var body = { force: !useCache };
     if (!S.loaded) { body.fast = 1; }
     return api('/api/cx/scan', body).then(function (d) {
+      // 并发保护：若期间已有更新一轮 doScan 发出，忽略旧快照，避免提前清 S.busy 或回写旧列表
+      if (seq !== scanSeq) { return; }
       S.busy = false;
       if (d && typeof d.blockedUntil === 'number') {
         S.blockedUntil = d.blockedUntil;
@@ -1723,9 +1744,7 @@
         });
         paintState();
         paintList();
-        var doneToastId = document.querySelector('#toasts [data-toast-id="cx-grab-qr"]') ? 'cx-grab-qr'
-          : (document.querySelector('#toasts [data-toast-id="cx-live-qr"]') ? 'cx-live-qr' : '');
-        toast((item.courseName || '') + ' ' + (item.name || '') + ' 签到成功', 'ok', doneToastId);
+        toast((item.courseName || '') + ' ' + (item.name || '') + ' 签到成功', 'ok', activeGrabToastId());
         if (window.HFUTFun && window.HFUTFun.playSignSound) { window.HFUTFun.playSignSound(); }
         // 这次用的坐标记到这门课名下：下次同一门课直接命中，不再问人
         if (d.usedLocation) {
@@ -1816,7 +1835,7 @@
         });
         paintState();
         paintList();
-        toast((d && d.detail) || '该签到已结束', 'warn');
+        toast((d && d.detail) || '该签到已结束', 'warn', activeGrabToastId());
         return d;
       }
       // 位置类失败：与其只弹一条 toast，不如把「改坐标 / 换地点 / 自动定位」
@@ -1837,7 +1856,7 @@
       if (/重新扫描|二维码过期/.test(why)) {
         why += '（这张图的 enc 已失效，拍现场屏幕上的码再试）';
       }
-      toast(why, 'warn');
+      toast(why, 'warn', activeGrabToastId());
     });
   }
 
@@ -2124,7 +2143,7 @@
       }
       var aid = p.data.activeId || '';
       var enc = p.data.enc;
-      var rawCode = p.data.code || p.code || '';
+      var rawCode = p.data.code || '';
       var target = resolveQrTarget(null, aid, true);
       if (target) {
         grabBusy = false;
@@ -2185,12 +2204,66 @@
     return changed;
   }
 
+  function handleLiveQrDecoded(qrData) {
+    if (!S.loggedIn) {
+      toast('识别到学习通签到码，请先登录学习通', 'warn', 'live-grab-qr');
+      return Promise.resolve({ ok: false });
+    }
+    var aid = (qrData && qrData.activeId) || '';
+    var enc = (qrData && qrData.enc) || '';
+    // 只取二维码里的 c= 参数，绝不把整条 URL 塞进 code（会污染 sign_detail 的 msg= 参数）
+    var rawCode = (qrData && qrData.code) || '';
+    if (!enc) {
+      toast('学习通二维码缺少有效 enc 参数', 'warn', 'live-grab-qr');
+      return Promise.resolve({ ok: false });
+    }
+    function submitIfActive(t) {
+      if (!t) { return null; }
+      if (t.signed) {
+        toast('该学习通签到已完成，无需重复提交', 'ok', 'live-grab-qr');
+        return Promise.resolve({ ok: true, already: true });
+      }
+      if (t.ended || (t.endTime && Date.now() > t.endTime)) {
+        toast('该学习通签到已截止', 'warn', 'live-grab-qr');
+        return Promise.resolve({ ok: false, ended: true });
+      }
+      toast('已识别学习通签到码，正在提交…', 'ok', 'live-grab-qr');
+      return signOne(t, { enc: enc, code: rawCode });
+    }
+    var target = resolveQrTarget(null, aid, true);
+    var direct = submitIfActive(target);
+    if (direct) { return direct; }
+    if (S.blockedUntil && Date.now() < S.blockedUntil) {
+      toast(S.blockedText || '学习通账号受限中，暂无法刷新签到列表', 'warn', 'live-grab-qr');
+      return Promise.resolve({ ok: false, blocked: true });
+    }
+    toast('已识别学习通签到码，正在自动刷新列表…', 'ok', 'live-grab-qr');
+    return doScan(false, { toastId: 'live-grab-qr', silentSkip: true }).then(function (scanRes) {
+      var target2 = resolveQrTarget(null, aid, true);
+      var after = submitIfActive(target2);
+      if (after) { return after; }
+      if (scanRes && scanRes.skipped === 'throttle') {
+        toast('已识别学习通签到码，请 ' + (scanRes.waitSec || 5) + ' 秒后再点一次刷新匹配', 'warn', 'live-grab-qr');
+        return { ok: false, skipped: 'throttle' };
+      }
+      if (scanRes && scanRes.skipped === 'blocked') {
+        toast(S.blockedText || '学习通账号受限中，暂无法刷新签到列表', 'warn', 'live-grab-qr');
+        return { ok: false, skipped: 'blocked' };
+      }
+      toast('已识别学习通二维码' + (aid ? ('（活动 ' + aid + '）') : '') + '，当前账号暂无匹配的进行中签到', 'warn', 'live-grab-qr');
+      return { ok: false };
+    });
+  }
+
   window.HFUTCx = {
     refresh: refresh,
     activate: activate,
     scan: doScan,
     signById: signById,
     grabLiveNow: grabLiveNow,
+    handleLiveQrDecoded: handleLiveQrDecoded,
+    hasPendingQrSign: hasPendingQrSign,
+    isLoggedIn: function () { return !!S.loggedIn; },
     applySignedEvents: applySignedEvents,
     setLocalFace: function (v) { S.hasLocalFace = !!v; },
     state: function () { return S; }

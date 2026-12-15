@@ -53,12 +53,12 @@
   window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
 })();
 </script>
-<link rel="stylesheet" href="app.css?v=2026.12.15.0141">
-<link rel="stylesheet" href="ykt.css?v=2026.12.15.0141">
-<link rel="stylesheet" href="jw.css?v=2026.12.15.0141">
-<link rel="stylesheet" href="motion.css?v=2026.12.15.0141">
-<link rel="stylesheet" href="mobile.css?v=2026.12.15.0141">
-<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.15.0141" id="flexGapFallback" disabled>
+<link rel="stylesheet" href="app.css?v=2026.12.15.1159">
+<link rel="stylesheet" href="ykt.css?v=2026.12.15.1159">
+<link rel="stylesheet" href="jw.css?v=2026.12.15.1159">
+<link rel="stylesheet" href="motion.css?v=2026.12.15.1159">
+<link rel="stylesheet" href="mobile.css?v=2026.12.15.1159">
+<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.15.1159" id="flexGapFallback" disabled>
 <script>
 /* flex 布局的 gap 从 Chromium 84 才支持；桌面端 QtWebEngine 5.15.2 内核是
    Chromium 83.0.4103.122（从 Qt5WebEngineCore.dll 实测），170 处 flex+gap
@@ -381,7 +381,7 @@
         </div>
         <div class="android-live-confirm" id="androidLiveConfirmBox" hidden>
           <span class="android-pill is-ok">已连校园网 · 确认态</span>
-          <p>已就绪（HLS 硬解），点击下方按钮才开始拉流，收起折叠条自动停流。</p>
+          <p>已就绪，点击下方按钮才开始拉流，收起折叠条自动停流。</p>
           <button type="button" class="android-btn-carbon" id="androidLivePullBtn">手动拉取画面</button>
         </div>
       </div>
@@ -405,7 +405,7 @@
         </div>
       </div>
       <div class="android-live-actions" id="androidLiveActions">
-        <button type="button" class="android-btn-accent" id="androidLiveGrabBtn">
+        <button type="button" class="android-btn-accent is-idle" id="androidLiveGrabBtn">
           <svg class="head-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><line x1="7" y1="12" x2="17" y2="12"/></svg>
           <span>截帧识码</span>
         </button>
@@ -1315,6 +1315,7 @@
             <label><input type="checkbox" data-sec="status" checked>守护状态</label>
             <label><input type="checkbox" data-sec="logs" checked>最近日志</label>
             <label><input type="checkbox" data-sec="config" checked>配置摘要</label>
+            <label><input type="checkbox" data-sec="client" checked>前端错误</label>
             <label><input type="checkbox" data-sec="crash" checked>崩溃日志</label>
           </div>
           <div style="padding:0 var(--s3) var(--s3)">
@@ -1527,16 +1528,13 @@
       <p class="set-title">四大核心板块</p>
       <ul class="about-list">
         <li><b>课堂</b>：聚合长江雨课堂与学习通，下方收纳校园网教室 PPT 直播。
-          <br>· <b>雨课堂</b>：动态码课堂不再自行签到（服务端对非官方客户端返回 <code>50070</code> / <code>51203</code>，实测为纯客户端身份校验）。
-          <br>　 做法：课程行点「<b>看码</b>」→ 从正在播的 PPT 画面截一帧并<b>自动定位、裁剪、放大二维码</b>，手机官方 App 对屏扫；
-          <br>　 扫完点「<b>立即探测</b>」秒级同步，不点也会 <b>15 秒内自动同步</b>，随即接管课件预加载与 AI 随堂题。
-          <br>　 也可点课程行「标记已签」直接接管。
-          <br>· <b>学习通</b>：五类签到（普通/位置/手势/签到码/二维码），班级群环信 IM 实时秒签。</li>
+          <br>· <b>雨课堂</b>：支持普通签到与 5 秒动态二维码签到——校园网下后台可自动从教室 PPT 直播流持续截码并提交，也支持点「<b>扫码签到</b>」用手机摄像头单人或帮签池室友错峰提交；若暂未截到码，也可点「<b>看码</b>」放大供官方 App 扫，扫完 15 秒内自动同步并接管课件预加载与 AI 随堂题。
+          <br>· <b>学习通</b>：五类签到（普通/位置/手势/签到码/二维码），班级群环信 IM 实时秒签，二维码签到同样支持后台直播流自动截码。</li>
         <li><b>教务</b>：一站同步周课表、分校区真实作息时间表、考试倒计时、成绩、培养方案、教务通知与学籍档案；支持 CAS <code>TGC</code> 免验证码无感续签与 <code>UniApp</code> 移动端兜底，断网也可离线查阅缓存。</li>
         <li><b>守护</b>：后台常驻自动签到与随堂题提醒状态总览，近 30 天签到事件持久化落盘，支持活动级精准去重战报与复古车票 PNG 导出。
           <br>· 学习通已取消全量轮询（改纯 IM 推送），并对服务端封禁做<b>熔断</b>：识别到「限制访问」后到解除时间前不发任何请求。
-          <br>· 雨课堂动态码的「等待扫码」「已跳过 51203 截帧」状态会实时显示在课程行上。</li>
-        <li><b>设置</b>：统一管理自动守护开关、位置记忆、AI 随堂题辅助（支持四协议与流式解析）、安卓后台保活权限、应用内更新与脱敏诊断日志。</li>
+          <br>· 后台直播截码雷达与雨课堂「等待扫码」状态会实时显示在守护页与课程行上。</li>
+        <li><b>设置</b>：统一管理自动守护开关、位置记忆、雨课堂帮签账号池、AI 随堂题辅助（支持四协议与流式解析）、安卓后台保活权限、应用内更新与脱敏诊断日志。</li>
       </ul>
     </div>
 
@@ -1545,8 +1543,7 @@
       <ul class="about-list">
         <li><b>校园网门控与零流量折叠</b>：教室直播仅在校园网 WiFi 或 EasyConnect VPN 下可用；折叠态与校外网络均零拉流请求，收起即自动停流。</li>
         <li><b>全屏预览与 90° 旋转</b>：点击直播画面或「横屏全屏」平滑展开，支持 90° 旋转铺满、适应/铺满切换、双击 1.65× 缩放拖拽查看小字，以及全屏内一键截帧。</li>
-        <li><b>截帧识码机制（仅学习通）</b>：遇到学习通二维码签到时可自动或手动从当前播放帧本地解码；若列表尚未刷新出该活动，会自动补刷一次列表并尝试直接提交。无签到活动时点击仅做单帧本地识图，不会发签到请求，也不会影响教师端 <code>enc</code> 轮换。</li>
-        <li><b>雨课堂动态码不再截帧</b>：<code>qr-code/verify</code> 命中 <code>51203</code> 后会自动停掉截帧与转发（该通道已确认无法通过），课程行显示「已跳过 51203 截帧」。手机官方 App 扫码是唯一出路。</li>
+        <li><b>双平台后台直播截码</b>：遇到学习通或雨课堂动态二维码签到时，校内环境下自动通过单条长连接持续截帧识码（桌面端复用 <code>ffmpeg</code>，安卓端纯 Python RTMP + 原生硬解 <code>MediaCodec</code>，锁屏后台亦可用）；无签到活动时零拉流、零唤醒锁。</li>
       </ul>
     </div>
 
@@ -1554,7 +1551,7 @@
       <p class="set-title">自动守护、随堂题与人工边界</p>
       <ul class="about-list">
         <li><b>自动化默认关闭</b>：学习通/雨课堂自动签到、雨课堂 AI 自动作答均需在「设置 → 签到」里按需手动开启；AI 仅辅助限时客观题，主观题与填空题只发提醒不代答。</li>
-        <li><b>雨课堂动态码的人工边界</b>：服务端要求「官方客户端扫」这一环节无法自动完成，本应用只负责<b>扫完之后</b>的同步与接管。这不是配置问题，是上游校验。</li>
+        <li><b>动态码兜底边界</b>：若教室未开启直播、网络在校外或暂未出现二维码，后台会在静默宽限后提醒；此时用「扫码签到」或官方 App 扫码均可，签上后自动同步并接管随堂题。</li>
         <li><b>随堂题防丢失</b>：草稿实时本地保存、输入框聚焦时暂缓轮询重绘防打断、翻页后已出现的题目只增不删，并保留截止后的服务端缓冲期提交通道。</li>
         <li><b>安卓后台保活</b>：自动化跑在本机前台服务中，国产系统省电策略可能将其回收——请前往「设置 → 其他」关闭电池优化并允许后台活动与悬浮/通知权限。</li>
         <li><b>不绕过人工环节</b>：手势、签到码、需手动确认的人机验证或未截到码的动态二维码会记为「需人工」并第一时间提醒，绝不盲目重试。</li>
@@ -1572,7 +1569,7 @@
     <div class="set-group">
       <p class="set-title">两端差异与数据隐私</p>
       <ul class="about-list">
-        <li><b>Android vs Windows</b>：两端共用同一套核心代码。Windows 桌面端额外内置 <code>mpv</code> 支持多路独立播放窗口与下课进度条；Android 端采用 HLS 硬解、底部四栏导航与分层物理返回键。</li>
+        <li><b>Android vs Windows</b>：两端共用同一套核心代码。Windows 桌面端额外内置 <code>mpv</code> 支持多路独立播放窗口与下课进度条；Android 端底部四栏导航与分层物理返回键，拉流优先低延迟 FLV（无 ffmpeg 时走纯 Python RTMP 转发），失败才回落 HLS。</li>
         <li><b>纯本机运行，零自建服务器</b>：账号密码、Cookie、课表缓存、人脸底图与日志全部仅存于本机私有目录，绝不上传至任何第三方或开发者服务器（仅按需直连学校/雨课堂/学习通官方接口与你自填的 AI/Webhook 地址）。</li>
       </ul>
     </div>
@@ -1655,7 +1652,7 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
         <span id="liveZoomScaleLabel">放大</span>
       </button>
-      <button type="button" class="live-zoom-pill-btn is-accent" id="liveZoomGrab">
+      <button type="button" class="live-zoom-pill-btn is-accent is-idle" id="liveZoomGrab">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><line x1="7" y1="12" x2="17" y2="12"/></svg>
         <span>截帧识码</span>
       </button>
@@ -1711,20 +1708,20 @@
 
 <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 
-<script src="timer-hub.js?v=2026.12.15.0141"></script>
-<script src="select-enhance.js?v=2026.12.15.0141"></script>
-<script src="cloud.js?v=2026.12.15.0141"></script>
-<script src="scan.js?v=2026.12.15.0141"></script>
-<script src="ascii-sharks.bundle.js?v=2026.12.15.0141"></script>
-<script src="app.js?v=2026.12.15.0141"></script>
-<script src="ykt.js?v=2026.12.15.0141"></script>
-<script src="cxgap.js?v=2026.12.15.0141"></script>
-<script src="gesture.js?v=2026.12.15.0141"></script>
-<script src="location.js?v=2026.12.15.0141"></script>
-<script src="cx.js?v=2026.12.15.0141"></script>
-<script src="im.js?v=2026.12.15.0141"></script>
-<script src="ppt.js?v=2026.12.15.0141"></script>
-<script src="ppt-guard.js?v=2026.12.15.0141"></script>
+<script src="timer-hub.js?v=2026.12.15.1159"></script>
+<script src="select-enhance.js?v=2026.12.15.1159"></script>
+<script src="cloud.js?v=2026.12.15.1159"></script>
+<script src="scan.js?v=2026.12.15.1159"></script>
+<script src="ascii-sharks.bundle.js?v=2026.12.15.1159"></script>
+<script src="app.js?v=2026.12.15.1159"></script>
+<script src="ykt.js?v=2026.12.15.1159"></script>
+<script src="cxgap.js?v=2026.12.15.1159"></script>
+<script src="gesture.js?v=2026.12.15.1159"></script>
+<script src="location.js?v=2026.12.15.1159"></script>
+<script src="cx.js?v=2026.12.15.1159"></script>
+<script src="im.js?v=2026.12.15.1159"></script>
+<script src="ppt.js?v=2026.12.15.1159"></script>
+<script src="ppt-guard.js?v=2026.12.15.1159"></script>
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
@@ -1766,10 +1763,10 @@
   </div>
 </div>
 
-<script src="mobile.js?v=2026.12.15.0141"></script>
-<script src="update.js?v=2026.12.15.0141"></script>
-<script src="fun.js?v=2026.12.15.0141"></script>
-<script src="jw.js?v=2026.12.15.0141"></script>
-<script src="motion.js?v=2026.12.15.0141"></script>
+<script src="mobile.js?v=2026.12.15.1159"></script>
+<script src="update.js?v=2026.12.15.1159"></script>
+<script src="fun.js?v=2026.12.15.1159"></script>
+<script src="jw.js?v=2026.12.15.1159"></script>
+<script src="motion.js?v=2026.12.15.1159"></script>
 </body>
 </html>
