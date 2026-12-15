@@ -17,6 +17,7 @@
 - **修正 `51203` 语义**：确认雨课堂 `51203` 为动态码过期（`qr_expired=True`），不再误置 `verify_blocked` 熔断后台截帧，确保 5 秒动态码持续追帧提交。
 - **修复静态 PPT 长 GOP 误判断流**：`rtmp2flv.iter_h264_keyframes` 同帧跳过上限从 15 秒调整为 8 秒，避免 6~8 秒长 GOP 触发 `LiveQrWatcher` 20 秒断流看门狗。
 - **修复离线缓存与状态死锁**：`State.load()` 外围统一 `try/finally` 防 `loading` 泄漏，`_read_courses_cache()` 严格校验字典结构，`_fresh_live_courses()` 与 `autopilot_tick()` 同步刷新就绪状态；诊断面板默认勾选前端错误区段（`client`），且 `diag.export()` 不再重复输出。
+- **国内多源并发检查更新**：`updater.py` 检查更新与拉取更新日志新增 `fastly.jsdelivr.net` 及 `gh-proxy.com` / `ghfast.top` 反代 `raw.githubusercontent.com` 国内加速源并发竞速，并细化失败原因提示（超时/网络不可达/HTTP 状态码），解决校园网/国内直连 `cdn.jsdelivr.net` 失败导致无法检出新版的问题。
 
 ## 产物清单
 - **Android APK**：`HFUTone-3.2.3.apk`（支持 arm64-v8a / x86_64，V2 签名）

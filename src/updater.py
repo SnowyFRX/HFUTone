@@ -30,17 +30,20 @@ from pathlib import Path
 import yktcore as core
 
 SOURCES = (
-    # @main 放第一路：分支内容每次提交都会变，发版后 purge 两条 jsDelivr 路径即可刷新。
-    # @latest 解析到最新 tag，但 jsDelivr 对 tag 名的内容按「不可变」强缓存——同一版本号
-    # 重新构建后再推 tag（移动 tag），@latest 会长期指向旧 commit，purge 文件路径也刷不掉。
-    # 所以 @latest 退为次路，atom 最终兜底。
+    # 国内校园网 / 运营商线路下 cdn.jsdelivr.net 与 github.com 经常丢包或 DNS 污染，
+    # 因此优先走 Fastly 节点与国内 GitHub raw 加速镜像，再并行竞速 cdn.jsdelivr.net / @latest / atom。
+    # @main 反映最新分支版本（发版后 purge 即刷新），@latest 与 atom 反映已发 tag/release。
+    ('fastly-main', 'https://fastly.jsdelivr.net/gh/SnowyFRX/HFUTone@main/web/version.json'),
+    ('gh-proxy-main', 'https://gh-proxy.com/https://raw.githubusercontent.com/SnowyFRX/HFUTone/main/web/version.json'),
+    ('ghfast-main', 'https://ghfast.top/https://raw.githubusercontent.com/SnowyFRX/HFUTone/main/web/version.json'),
     ('jsdelivr-main', 'https://cdn.jsdelivr.net/gh/SnowyFRX/HFUTone@main/web/version.json'),
+    ('fastly-latest', 'https://fastly.jsdelivr.net/gh/SnowyFRX/HFUTone@latest/web/version.json'),
     ('jsdelivr', 'https://cdn.jsdelivr.net/gh/SnowyFRX/HFUTone@latest/web/version.json'),
     ('atom', 'https://github.com/SnowyFRX/HFUTone/releases.atom'),
 )
-TIMEOUT = 8
-ATOM_TIMEOUT = 4               # atom 仅作兜底，国内直连不通时别让手动检查干等 8 秒
-CHANGELOG_TIMEOUT = 6
+TIMEOUT = 5
+ATOM_TIMEOUT = 3               # atom 仅作兜底，国内直连不通时别让手动检查干等
+CHANGELOG_TIMEOUT = 5
 TTL = 30 * 60
 REPO = 'https://github.com/SnowyFRX/HFUTone'
 REPO_SLUG = 'SnowyFRX/HFUTone'
@@ -142,51 +145,66 @@ def local_version(web_dir: Path) -> dict:
         return {'version': '', 'code': 0}
 
 
-def _fetch(name: str, url: str) -> dict | None:
+def _fetch_with_reason(name: str, url: str) -> tuple[dict | None, str]:
     accept = 'application/atom+xml' if name == 'atom' else 'application/json'
     to = ATOM_TIMEOUT if name == 'atom' else TIMEOUT
-    r = core.request('GET', url, timeout=to, tag='update',
+    r = core.request('GET', url, timeout=to, tag='update', follow=True,
                      extra_headers={'Accept': accept})
-    if r.status != 200 or not r.body:
-        return None
+    if r.status == 28:
+        return None, '超时'
+    if r.status == 0:
+        return None, '网络不可达'
+    if r.status != 200:
+        return None, f'HTTP {r.status}'
+    if not r.body:
+        return None, '空响应'
 
     if name == 'atom':
         # atom 里第一个 entry 就是最新 release，直接抠 tag，不解析 XML
         m = re.search(r'/releases/tag/(v?\d+(?:\.\d+)*)', r.body)
         if not m:
-            return None
+            return None, '未解析到版本'
         tag = m.group(1)
         return {'version': tag.lstrip('vV'),
                 'release': f'{REPO}/releases/tag/{tag}',
-                'notes': ''}
+                'notes': ''}, ''
 
     try:
         d = json.loads(r.body)
     except ValueError:
-        return None
+        return None, '格式异常'
     if not isinstance(d, dict):
-        return None
+        return None, '格式异常'
 
     ver = str(d.get('version') or '')
     if not ver:
-        return None
+        return None, '缺少版本号'
     return {'version': ver.lstrip('vV'),
             'release': str(d.get('release') or ''),
-            'notes': str(d.get('notes') or '')[:300]}
+            'notes': str(d.get('notes') or '')[:300]}, ''
+
+
+def _fetch(name: str, url: str) -> dict | None:
+    got, _ = _fetch_with_reason(name, url)
+    return got
 
 
 def fetch_changelog(ver: str) -> str:
-    """从 jsDelivr 拉取 docs/release-<ver>.md 作为完整更新日志；失败返回空串。"""
+    """从国内加速源 / jsDelivr 拉取 docs/release-<ver>.md 作为完整更新日志；失败返回空串。"""
     v = str(ver or '').strip().lstrip('vV')
     if not v or not _VER_RE.match(v):
         return ''
+    raw_main = f'https://raw.githubusercontent.com/{REPO_SLUG}/main/docs/release-{v}.md'
     urls = (
+        f'https://fastly.jsdelivr.net/gh/{REPO_SLUG}@v{v}/docs/release-{v}.md',
+        f'https://gh-proxy.com/{raw_main}',
+        f'https://ghfast.top/{raw_main}',
         f'https://cdn.jsdelivr.net/gh/{REPO_SLUG}@v{v}/docs/release-{v}.md',
         f'https://cdn.jsdelivr.net/gh/{REPO_SLUG}@main/docs/release-{v}.md',
     )
     for url in urls:
         try:
-            r = core.request('GET', url, timeout=CHANGELOG_TIMEOUT, tag='update',
+            r = core.request('GET', url, timeout=CHANGELOG_TIMEOUT, tag='update', follow=True,
                              extra_headers={'Accept': 'text/plain, text/markdown'})
         except Exception:                                  # noqa: BLE001
             continue
@@ -238,8 +256,8 @@ def check(web_dir: Path, force: bool = False) -> dict:
     def _probe(item: tuple[str, str]):
         nm, u = item
         try:
-            g = _fetch(nm, u)
-            return nm, g, '' if g else f'{nm}:无数据'
+            g, why = _fetch_with_reason(nm, u)
+            return nm, g, '' if g else f'{nm}:{why or "无数据"}'
         except Exception as exc:                           # noqa: BLE001
             return nm, None, f'{nm}:{str(exc)[:40]}'
 
@@ -280,7 +298,7 @@ def check(web_dir: Path, force: bool = False) -> dict:
             name, got = cand_name, cand_got
             break
         # @latest 或 atom 已收录，直接采纳；仅来自 @main 时先轻量探测该版本附件是否已发布
-        if 'jsdelivr' in srcs or 'atom' in srcs:
+        if any(k in srcs for k in ('jsdelivr', 'fastly-latest', 'atom')):
             name, got = cand_name, cand_got
             break
         avail = _probe_release_asset(cand_got['version'], plat)

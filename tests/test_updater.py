@@ -277,6 +277,38 @@ try:
 finally:
     updater._probe_release_asset = _orig_probe_asset
 
+print('--- 8. 国内加速镜像兜底与具体失败原因透出 ---')
+
+
+def _domestic_only(method, url, **kw):
+    if 'gh-proxy.com' in url and 'version.json' in url:
+        return Resp(200, json.dumps({
+            'version': NEXT, 'notes': '国内镜像返回',
+            'release': f'https://github.com/SnowyFRX/HFUTone/releases/tag/v{NEXT}',
+        }))
+    if 'gh-proxy.com' in url and f'release-{NEXT}.md' in url:
+        return Resp(200, f'# HFUTone {NEXT}\n- 国内镜像更新日志\n')
+    return Resp(0, '')
+
+
+updater.core.request = _domestic_only
+updater._probe_release_asset = lambda ver, plat: True
+try:
+    dom = updater.check(WEB, force=True)
+    check(dom.get('ok') is True and dom.get('latest') == NEXT,
+          'jsdelivr 与 atom 全挂时可通过国内 gh-proxy 镜像拿到新版')
+    check(dom.get('source') == 'gh-proxy-main',
+          f'命中来源为 gh-proxy-main（实际 {dom.get("source")}）')
+    check('国内镜像更新日志' in (dom.get('changelog') or ''),
+          '更新日志也能通过国内镜像拉取')
+finally:
+    updater._probe_release_asset = _orig_probe_asset
+
+updater.core.request = lambda *a, **k: Resp(0, '')
+bad_net = updater.check(WEB, force=True)
+check(bad_net.get('ok') is False and '网络不可达' in (bad_net.get('detail') or ''),
+      f'网络全断时返回具体原因而非笼统无数据（实际 {bad_net.get("detail")}）')
+
 print()
 if fails:
     print(f'{len(fails)} 条不通过')
