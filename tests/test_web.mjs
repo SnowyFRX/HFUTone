@@ -446,4 +446,8 @@ test('ppt-guard.js / mobile.js / ykt.css / mobile.css 后台直播截码雷达�
   assert.match(mobileSrc, /HFUTLivePlayer\.grabQrNow/, '安卓底部截帧按钮应走双平台统一入口');
   assert.match(yktSrc, /signLiveQr:\s*signLiveQr/, 'HFUTYkt 应暴露 signLiveQr 承接雨课堂动态码提交');
   assert.match(cxSrc, /handleLiveQrDecoded:\s*handleLiveQrDecoded/, 'HFUTCx 应暴露 handleLiveQrDecoded 承接学习通码提交');
+  assert.match(htmlSrc, /id="setCxAutoGroup"/, '设置页应独立分组学习通自动化卡片');
+  assert.match(htmlSrc, /id="setYktAutoGroup"/, '设置页应独立分组雨课堂自动化卡片');
+  assert.match(htmlSrc, /class="set-switch"/, '设置页开关应采用现代右置胶囊拨动开关');
+  assert.match(pptSrc, /syncSubSwitches\(\)/, '父开关切换时应联动更新子开关弱化态');
 });

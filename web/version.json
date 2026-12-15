@@ -1,6 +1,6 @@
 {
-  "version": "3.2.3",
-  "code": 60,
-  "notes": "修复安卓端切换教室直播通道误降级为 HLS、顶条与底栏状态不同步及桌面端 HLS 90 秒冷却打断问题；升级「截帧识码」为雨课堂/学习通双平台一次解码自动分流与热态联动；修正雨课堂动态码 51203 语义为码过期不误熔断，修复静态 PPT 长 GOP 误判断流、State.load 缓存死锁与多处并发竞态。",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v3.2.3"
+  "version": "3.2.4",
+  "code": 61,
+  "notes": "重塑设置页交互与视觉质感：桌面/安卓统一升级右置胶囊拨动开关（Toggle Switch），按「学习通自动化 / 雨课堂自动化」拆卡归类并引入子开关缩进引线与父开关联动弱化，优化顶部分段导航栏去双层套娃感、精简说明文案消除孤字换行；同步内置国内多源并发更新检查。",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v3.2.4"
 }

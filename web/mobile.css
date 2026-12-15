@@ -1259,37 +1259,69 @@ body.is-android #settingsBackdrop .sheet-actions {
 }
 body.is-android #settingsBackdrop .set-nav {
   display: flex;
-  gap: 6px;
-  overflow-x: auto;
-  padding-bottom: 10px;
-  margin-bottom: 4px;
+  gap: 2px;
+  padding: 4px;
+  margin: 0 0 12px;
+  border-radius: 999px;
+  background: rgba(28, 27, 25, 0.065);
+  overflow: hidden;
 }
 body.is-android #settingsBackdrop .set-tab {
-  min-height: 38px !important;
-  padding: 0 15px !important;
+  min-height: 36px !important;
+  padding: 0 12px !important;
   border-radius: 999px !important;
-  background: var(--m-surface) !important;
+  background: transparent !important;
   color: var(--m-muted) !important;
-  font-size: 13px !important;
+  font-size: 13.5px !important;
   font-weight: 600 !important;
-  box-shadow: var(--m-shadow-card) !important;
+  box-shadow: none !important;
   border: 0 !important;
 }
 body.is-android #settingsBackdrop .set-tab.is-on {
   background: var(--m-carbon) !important;
   color: var(--m-carbon-ink) !important;
+  box-shadow: 0 3px 10px rgba(28, 27, 25, 0.16) !important;
 }
 body.is-android #settingsBackdrop .set-group {
   background: var(--m-surface) !important;
   border: 0 !important;
   border-radius: 20px !important;
   box-shadow: var(--m-shadow-card) !important;
-  padding: 6px 4px !important;
+  padding: 8px 4px 6px !important;
   margin-bottom: 12px;
 }
+body.is-android #settingsBackdrop .set-group .set-title {
+  margin: 6px 14px 4px;
+  font-size: 11.5px;
+  letter-spacing: 0.06em;
+}
 body.is-android #settingsBackdrop .set-group .set-row {
-  min-height: 54px;
+  min-height: 52px;
   padding: 10px 14px;
+  align-items: center;
+}
+body.is-android #settingsBackdrop .set-group .set-row.is-sub {
+  padding-left: 26px;
+}
+body.is-android #settingsBackdrop .set-group .set-row.is-sub::before {
+  left: 15px;
+}
+body.is-android #settingsBackdrop .set-row input[type="checkbox"].set-switch {
+  width: 44px;
+  height: 26px;
+}
+body.is-android #settingsBackdrop .set-row input[type="checkbox"].set-switch::after {
+  width: 22px;
+  height: 22px;
+}
+body.is-android #settingsBackdrop .set-row input[type="checkbox"].set-switch:checked::after {
+  transform: translateX(18px);
+}
+body.is-android #settingsBackdrop .set-liveqr-ready {
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border-radius: 15px;
+  font-size: 12px;
 }
 body.is-android .set-hint,
 body.is-android .set-group .set-row em {

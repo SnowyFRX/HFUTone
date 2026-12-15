@@ -109,6 +109,16 @@
     if (delayRow) { delayRow.hidden = !aiOn || (mode !== 'delay'); }
   }
 
+  /* 子开关视觉弱化：父开关关闭时，子开关保持可预配置但视觉弱化表达从属关系 */
+  function syncSubSwitches() {
+    var cxOn = !!($('setCxAutoSign') && $('setCxAutoSign').checked);
+    var yktOn = !!($('setYktAutoSign') && $('setYktAutoSign').checked);
+    var cxRow = $('setCxAutoLiveQrRow');
+    var yktRow = $('setYktQrAutoSignRow');
+    if (cxRow) { cxRow.classList.toggle('is-dim', !cxOn); }
+    if (yktRow) { yktRow.classList.toggle('is-dim', !yktOn); }
+  }
+
   function fillSettings(cfg) {
     S.cfg = cfg || {};
     var s = S.cfg;
@@ -144,6 +154,7 @@
     if ($('setCxAutoSign')) { $('setCxAutoSign').checked = !!cxcfg.autoSign; }
     if ($('setCxAutoLiveQr')) { $('setCxAutoLiveQr').checked = cxcfg.autoLiveQr !== false; }
     if ($('setCxScanInactive')) { $('setCxScanInactive').checked = cxcfg.scanInactive !== false; }
+    syncSubSwitches();
 
     // 自动签到调度与 Webhook 推送
     var acfg = (s.autoSign || {});
@@ -1087,6 +1098,7 @@
 
     if ($('setYktAutoSign')) {
       $('setYktAutoSign').addEventListener('change', function () {
+        syncSubSwitches();
         saveSettings({ ykt: { autoSign: this.checked } },
           this.checked ? '已开启雨课堂自动签到' : '已关闭雨课堂自动签到');
       });
@@ -1127,6 +1139,7 @@
     if ($('setCxAutoSign')) {
       $('setCxAutoSign').addEventListener('change', function () {
         var on = this.checked;
+        syncSubSwitches();
         saveSettings({ cx: { autoSign: on } },
           on ? '已开启学习通自动签到（IM 秒签 + 低频兜底）' : '已关闭学习通自动签到');
         if (on && window.HFUToneIM) {

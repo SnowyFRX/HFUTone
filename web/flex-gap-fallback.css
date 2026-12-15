@@ -153,7 +153,7 @@ body.is-android .ykt-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hi
 body.is-android .ykt-row-btns > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
 body.is-android.mode-jw #viewJw .jw-tabs > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
 body.is-android .backdrop.inline-subpage .sheet-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
-body.is-android #settingsBackdrop .set-nav > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+body.is-android #settingsBackdrop .set-nav > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 2px !important; }
 body.is-android #setAndroidPermGroup .set-perm-chips > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 8px !important; }
 .side-tabs > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 2px !important; }
 .ykt-titlerow > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s3) !important; }

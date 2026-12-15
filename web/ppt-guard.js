@@ -122,14 +122,14 @@
       } else {
         readyHint.hidden = false;
         if (rdy.credsConfigured === false) {
-          readyHint.className = 'set-hint set-liveqr-ready is-info';
-          readyHint.textContent = '教室直播截码仅支持合工大智慧教室（需在「教务」保存统一认证）；外校同学无需配置，学习通/雨课堂常规自动签到与手动扫码均正常可用。';
+          readyHint.className = 'set-liveqr-ready is-info';
+          readyHint.textContent = '教室直播截码需合工大教务登录；外校常规自动签到与手动扫码均不受影响。';
         } else if (rdy.campusKnown && rdy.campusReachable === false) {
-          readyHint.className = 'set-hint set-liveqr-ready is-warn';
-          readyHint.textContent = '统一认证已就绪 · 当前为校外网络（连上校园网或 VPN 后后台直播截码自动生效）。';
+          readyHint.className = 'set-liveqr-ready is-warn';
+          readyHint.textContent = '统一认证已就绪 · 当前校外网络，连回校园网/VPN 自动生效。';
         } else {
-          readyHint.className = 'set-hint set-liveqr-ready is-ok';
-          readyHint.textContent = '✓ 后台直播截码已就绪：平时零流量待机，锁屏遇码自动按需起流、签上立即断流。';
+          readyHint.className = 'set-liveqr-ready is-ok';
+          readyHint.textContent = '✓ 后台直播截码已就绪 · 平时零流量待机，锁屏遇码按需起流、签上即停。';
         }
       }
     }
