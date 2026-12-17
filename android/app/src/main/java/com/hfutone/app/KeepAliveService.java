@@ -607,7 +607,8 @@ public class KeepAliveService extends Service {
             if ("signed".equals(status)) {
                 alertEvent("已自动签到", e, OverlayAlert.LEVEL_OK);
             } else if ("answered".equals(status)) {
-                alertEvent("AI 已自动作答", e, OverlayAlert.LEVEL_OK);
+                String ansTitle = "cx".equals(e.optString("platform")) ? "学习通已自动交题" : "AI 已自动作答";
+                alertEvent(ansTitle, e, OverlayAlert.LEVEL_OK);
             } else if ("need_action".equals(status)) {
                 // 验证码/手势/签到码/二维码/位置/人脸：明确用醒目标题提醒用户手动处理
                 alertEvent("需要手动处理", e, OverlayAlert.LEVEL_URGENT);

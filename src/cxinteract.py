@@ -19,6 +19,7 @@ INTERACTION_TYPES = {
     43: "投票",
     14: "问卷",
     11: "点名",
+    5: "主题讨论",
 }
 
 MOBILELEARN = "https://mobilelearn.chaoxing.com"
@@ -105,6 +106,10 @@ def _activity_expired(item: dict, now_s: float) -> bool:
     msg_ms = _norm_ms(item.get("msgTime"))
     if msg_ms:
         return msg_ms + _ACTIVITY_CACHE_TTL * 1000 < now_ms
+    # 扫描路（taskactivelist/activelist）无任何服务端时间戳的活动多为老师未手动结束的历史选人，
+    # 绝不能拿 _first_seen 伪造成「今天刚刚」复活展示。
+    if item.get("source") == "scan":
+        return True
     first_s = float(item.get("_first_seen") or item.get("_ts") or 0)
     if not first_s:
         return True
@@ -341,8 +346,11 @@ class CxInteractService:
     def __init__(self):
         self._lock = threading.Lock()
         self._quiz_cache: dict[tuple[str, str], dict] = {}
+        self._topic_cache: dict[tuple[str, str], dict] = {}
         self._activity_cache: dict[tuple[str, str], dict] = {}
         self._submitted: dict[tuple[str, str], float] = {}
+        self._auto_attempted: dict[tuple[str, str], float] = {}
+        self._auto_schedule: dict[tuple[str, str], float] = {}
 
     def record_activity(self, uid: str, item: dict, source: str = "im"):
         aid = str(item.get("activeId") or "")
@@ -390,19 +398,25 @@ class CxInteractService:
                     normalized["endTime"] = _norm_ms(prev.get("endTime"))
                 if not normalized["msgTime"]:
                     normalized["msgTime"] = _norm_ms(prev.get("msgTime"))
+                incoming_url = normalized["url"]
                 prev_url = str(prev.get("url") or "")
                 prev_alt = str(prev.get("_urlAlt") or "")
-                if not normalized["url"]:
+                if not incoming_url:
                     normalized["url"] = prev_url
                     normalized["_urlSource"] = prev.get("_urlSource") or prev.get("source") or ""
                 elif source != "scan" and prev.get("_urlSource") == "scan" and prev_url:
                     normalized["url"] = prev_url
                     normalized["_urlSource"] = "scan"
                 # 保留另一个来源的地址作兜底：万一主地址解析失败还能试备用地址
-                for u in (prev_url, prev_alt):
+                for u in (incoming_url, prev_url, prev_alt):
                     if u and u != normalized["url"]:
                         normalized["_urlAlt"] = u
                         break
+                # 若该活动最初由 IM 实时推来，但后续扫描路记录未携带服务端时间戳，
+                # 不能把 source 覆写成 scan 导致被「无时间戳扫描残留」规则误删。
+                if (not normalized["startTime"] and not normalized["endTime"]
+                        and not normalized["msgTime"] and prev.get("source") == "im"):
+                    normalized["source"] = "im"
                 normalized["_first_seen"] = prev.get("_first_seen") or prev.get("_ts") or now
                 same = all(prev.get(k) == normalized.get(k)
                            for k in ("name", "startTime", "endTime", "status", "url"))
@@ -410,24 +424,31 @@ class CxInteractService:
             else:
                 normalized["_first_seen"] = now
             # 已过期活动（上午的互动被漫游重放 / 扫描缓存重新灌入）不再入库，
-            # 同时把缓存里的旧记录清掉，防止反复复活。
-            if _activity_expired(normalized, now):
+            # 同时把缓存里的旧记录清掉，防止反复复活；但近三天内「已提交」的互动保留作回看凭证。
+            is_sub = key in self._submitted
+            if _activity_expired(normalized, now) and not (is_sub and _activity_in_display_range(normalized, now)):
                 self._activity_cache.pop(key, None)
                 return
             self._activity_cache[key] = normalized
 
     def clear_cache(self, uid: str | None = None):
-        """登出/切号时连同 _submitted 一起清理，防止旧状态残留隐藏卡片。"""
+        """登出/切号时连同 _submitted / _auto_attempted 一起清理，防止旧状态残留。"""
         with self._lock:
             if uid is None:
                 self._activity_cache.clear()
                 self._quiz_cache.clear()
+                self._topic_cache.clear()
                 self._submitted.clear()
+                self._auto_attempted.clear()
+                self._auto_schedule.clear()
             else:
                 u = str(uid)
                 self._activity_cache = {k: v for k, v in self._activity_cache.items() if k[0] != u}
                 self._quiz_cache = {k: v for k, v in self._quiz_cache.items() if k[0] != u}
+                self._topic_cache = {k: v for k, v in self._topic_cache.items() if k[0] != u}
                 self._submitted = {k: v for k, v in self._submitted.items() if k[0] != u}
+                self._auto_attempted = {k: v for k, v in self._auto_attempted.items() if k[0] != u}
+                self._auto_schedule = {k: v for k, v in self._auto_schedule.items() if k[0] != u}
 
     def list_interactions(
         self,
@@ -460,7 +481,8 @@ class CxInteractService:
                 # IM 推送的互动通常只有 activeId / 课程名，没有 endTime，
                 # 现在统一交给 _activity_expired：结束时间 → 开始时间+窗口
                 # → 消息时间+TTL → 首次见到时间+TTL。
-                if _activity_expired(item, now_s):
+                is_sub = (k_uid, aid) in self._submitted
+                if _activity_expired(item, now_s) and not (is_sub and _activity_in_display_range(item, now_s)):
                     del self._activity_cache[(k_uid, aid)]
                     continue
                 if k_uid != uid or item.get("type") not in allowed_types:
@@ -474,6 +496,10 @@ class CxInteractService:
                        if k not in ("_ts", "_first_seen", "_urlSource", "_urlAlt")}
                 row["displayTime"] = _activity_ref_ms(item)
                 row["answered"] = (uid, aid) in self._submitted
+                end_ms = _norm_ms(item.get("endTime"))
+                row["expired"] = bool(end_ms and end_ms <= int(now_s * 1000))
+                sched_s = self._auto_schedule.get((uid, aid), 0.0)
+                row["autoSubmitAt"] = int(sched_s * 1000) if (sched_s > now_s and not row["answered"] and not row["expired"]) else 0
                 cid = str(item.get("courseId") or "").strip()
                 cname = str(item.get("courseName") or "").strip()
                 if not cid and cname:
@@ -587,6 +613,8 @@ class CxInteractService:
                 f'hasQuiz={"quizList" in html_text}')
             return {"ok": False, "degraded": True, "error": "题目解析失败（页面结构变更），请前往学习通 App 作答"}
 
+        active_status = _safe_int(raw_active.get("status"), 1)
+        active_end_ms = _norm_ms(raw_active.get("endTime"))
         with self._lock:
             self._prune_quiz_cache()
             self._quiz_cache[(uid, str(active_id))] = {
@@ -594,6 +622,14 @@ class CxInteractService:
                 "quiz_list": copy.deepcopy(raw_list),
                 "active": raw_active,
             }
+            cached_act = self._activity_cache.get((uid, str(active_id)))
+            if isinstance(cached_act, dict):
+                if active_end_ms and not _norm_ms(cached_act.get("endTime")):
+                    cached_act["endTime"] = active_end_ms
+                elif not active_end_ms:
+                    active_end_ms = _norm_ms(cached_act.get("endTime"))
+                if active_status != 1:
+                    cached_act["status"] = active_status
 
         questions = []
         has_correct = False
@@ -603,8 +639,10 @@ class CxInteractService:
             qtype = _safe_int(q.get("type"), -1)
             qid = str(q["id"]) if q.get("id") is not None else str(idx)
             opts = []
+            blanks = []
             suggested = []
             suggested_text = ""
+            suggested_blanks = []
 
             if qtype == 4:
                 ans_arr = q.get("answer") or []
@@ -613,6 +651,25 @@ class CxInteractService:
                     suggested_text = plain.split(";")[0].strip() if plain else ""
                     if suggested_text:
                         has_correct = True
+            elif qtype == 2:
+                ans_arr = q.get("answer") or []
+                if isinstance(ans_arr, list) and ans_arr:
+                    for bidx, b in enumerate(ans_arr):
+                        if not isinstance(b, dict):
+                            continue
+                        bname = str(b.get("name") or (bidx + 1))
+                        raw_ans = b.get("content") if b.get("content") is not None else b.get("answer")
+                        plain = extract_plain_text(raw_ans)
+                        sug = plain.split(";")[0].strip() if plain else ""
+                        blanks.append({"name": bname, "suggested": sug})
+                        suggested_blanks.append(sug)
+                if not blanks:
+                    blanks.append({"name": "1", "suggested": ""})
+                    suggested_blanks.append("")
+                if any(suggested_blanks):
+                    has_correct = True
+                if len(suggested_blanks) == 1:
+                    suggested_text = suggested_blanks[0]
             else:
                 for opt in q.get("answer") or []:
                     if not isinstance(opt, dict):
@@ -637,12 +694,14 @@ class CxInteractService:
                 "id": qid,
                 "index": idx,
                 "type": qtype,
-                "supported": qtype in (0, 1, 3, 16, 4),
+                "supported": qtype in (0, 1, 2, 3, 16, 4),
                 "required": _safe_int(q.get("ismust"), 0) == 1,
                 "contentHtml": sanitize_html(q.get("content")),
                 "options": opts,
+                "blanks": blanks,
                 "suggested": suggested,
                 "suggestedText": suggested_text,
+                "suggestedBlanks": suggested_blanks,
                 "answered": is_answered,
             })
 
@@ -651,8 +710,8 @@ class CxInteractService:
             "active": {
                 "id": str(active_id),
                 "type": 42,
-                "status": _safe_int(raw_active.get("status"), 1),
-                "endTime": _norm_ms(raw_active.get("endTime")),
+                "status": active_status,
+                "endTime": active_end_ms,
                 "isAnony": False,
                 "answered": answered_all,
             },
@@ -661,13 +720,17 @@ class CxInteractService:
         }
 
     def quiz_submit(self, api, course_id: str, class_id: str, active_id: str, answers: dict[str, Any]) -> dict:
+        uid = str(getattr(api, "uid", "") or "")
         st = self.quiz_status(api, class_id, active_id)
         if st.get("error"):
             return {"ok": False, "msg": st["error"]}
         if not st["active"]:
+            with self._lock:
+                cached_act = self._activity_cache.get((uid, str(active_id)))
+                if isinstance(cached_act, dict):
+                    cached_act["status"] = 2
             return {"ok": False, "msg": "随堂练习已结束"}
 
-        uid = str(getattr(api, "uid", "") or "")
         with self._lock:
             cached = self._quiz_cache.get((uid, str(active_id)))
         if not cached:
@@ -696,6 +759,12 @@ class CxInteractService:
                     pa["recs"] = []
                 if not isinstance(pa.get("imgs"), list):
                     pa["imgs"] = []
+            elif qtype == 2:
+                pa.setdefault("content", "")
+                if not isinstance(pa.get("recs"), list):
+                    pa["recs"] = []
+                if not isinstance(pa.get("imgs"), list):
+                    pa["imgs"] = []
 
             if qid not in answers:
                 continue
@@ -711,6 +780,17 @@ class CxInteractService:
                     pa["myoption"] = str(val).strip()
             elif qtype == 4:
                 pa["content"] = str(val)
+            elif qtype == 2:
+                vals = [str(x or "").strip() for x in val] if isinstance(val, list) else [str(val or "").strip()]
+                ans_defs = q.get("answer") if isinstance(q.get("answer"), list) else []
+                blank_list = []
+                for bidx, v in enumerate(vals):
+                    bname = str(bidx + 1)
+                    if bidx < len(ans_defs) and isinstance(ans_defs[bidx], dict):
+                        bname = str(ans_defs[bidx].get("name") or bname)
+                    blank_list.append({"name": bname, "content": v})
+                pa["blankAnswer"] = blank_list
+                pa["content"] = vals[0] if len(vals) == 1 else "\n".join(vals)
 
         resp = api._post_json(
             f"{MOBILELEARN}/v2/apis/studentQuestion/doQuestionAnswering",
@@ -730,6 +810,7 @@ class CxInteractService:
         if ok:
             with self._lock:
                 self._submitted[(uid, str(active_id))] = time.time()
+                self._auto_schedule.pop((uid, str(active_id)), None)
         return {
             "ok": ok,
             "msg": str(data.get("msg") or data.get("errorMsg") or ("提交成功" if ok else "提交失败")),
@@ -966,6 +1047,304 @@ class CxInteractService:
             "state": state,
             "picked": picked,
             "chosen": chosen,
+        }
+
+    # ---------- 主题讨论 (type=5) ----------
+    def topic_detail(self, api, active_id: str) -> dict:
+        uid = str(getattr(api, "uid", "") or "")
+        with self._lock:
+            cached_act = dict(self._activity_cache.get((uid, str(active_id))) or {})
+
+        title = str(cached_act.get("name") or "主题讨论")
+        content_html = ""
+        topic_id = ""
+        bbsid = ""
+        status = _safe_int(cached_act.get("status"), 1)
+        end_ms = _norm_ms(cached_act.get("endTime"))
+        answered = (uid, str(active_id)) in self._submitted
+
+        # 1) 优先尝试移动端讨论详情接口
+        try:
+            qs = urlencode({"activeId": str(active_id)})
+            resp = api._get(f"{MOBILELEARN}/v2/apis/discuss/getTopicDiscussInfo?{qs}")
+            data, err = _json_or_err(api, resp)
+            if not err and isinstance(data, dict):
+                payload = data.get("data") if isinstance(data.get("data"), dict) else data
+                if payload:
+                    title = str(payload.get("title") or payload.get("name") or title)
+                    raw_c = payload.get("content") or payload.get("desc") or payload.get("topicContent") or ""
+                    if raw_c:
+                        content_html = sanitize_html(raw_c)
+                    topic_id = str(payload.get("topicId") or payload.get("uuid") or payload.get("id") or "")
+                    bbsid = str(payload.get("bbsid") or payload.get("bbsId") or "")
+                    if payload.get("status") is not None:
+                        status = _safe_int(payload.get("status"), status)
+                    if payload.get("endTime"):
+                        end_ms = _norm_ms(payload.get("endTime")) or end_ms
+                    if payload.get("isReply") or payload.get("answered"):
+                        answered = True
+        except Exception:                                  # noqa: BLE001
+            pass
+
+        # 2) 若接口未返回内容，尝试抓可信页面抽取标题与正文
+        if not content_html:
+            for url in self._resolve_trusted_urls(uid, active_id):
+                try:
+                    resp, _ = self._fetch_quiz_page(api, url)
+                    body = getattr(resp, "body", "") or ""
+                    if not body:
+                        continue
+                    if not bbsid:
+                        m_bbs = re.search(r'bbsid["\']?\s*[:=]\s*["\']?([A-Za-z0-9_-]+)', body)
+                        if m_bbs:
+                            bbsid = m_bbs.group(1)
+                    if not topic_id:
+                        m_tid = re.search(r'(?:topicId|uuid)["\']?\s*[:=]\s*["\']?([A-Za-z0-9_-]+)', body)
+                        if m_tid:
+                            topic_id = m_tid.group(1)
+                    m_cnt = re.search(r'<div[^>]+class=["\'][^"\']*(?:topicContent|discuss-content|content)[^"\']*["\'][^>]*>(.*?)</div>', body, flags=re.I | re.S)
+                    if m_cnt:
+                        content_html = sanitize_html(m_cnt.group(1))
+                        break
+                except Exception:                          # noqa: BLE001
+                    continue
+
+        with self._lock:
+            self._topic_cache[(uid, str(active_id))] = {
+                "ts": time.time(),
+                "topicId": topic_id,
+                "bbsid": bbsid,
+                "courseId": str(cached_act.get("courseId") or ""),
+                "classId": str(cached_act.get("classId") or ""),
+            }
+
+        return {
+            "ok": True,
+            "active": {
+                "id": str(active_id),
+                "type": 5,
+                "status": status,
+                "endTime": end_ms,
+                "answered": answered,
+            },
+            "topic": {
+                "title": title,
+                "contentHtml": content_html,
+                "topicId": topic_id,
+                "bbsid": bbsid,
+                "canReply": bool(topic_id and bbsid),
+            },
+        }
+
+    def topic_reply(self, api, course_id: str, class_id: str, active_id: str, content: str) -> dict:
+        text = str(content or "").strip()
+        if not text:
+            return {"ok": False, "msg": "请输入讨论回复内容"}
+        uid = str(getattr(api, "uid", "") or "")
+        with self._lock:
+            meta = dict(self._topic_cache.get((uid, str(active_id))) or {})
+        if not meta.get("topicId") or not meta.get("bbsid"):
+            det = self.topic_detail(api, active_id)
+            tinfo = det.get("topic") or {}
+            meta["topicId"] = str(tinfo.get("topicId") or "")
+            meta["bbsid"] = str(tinfo.get("bbsid") or "")
+        if not meta.get("topicId") or not meta.get("bbsid"):
+            return {"ok": False, "msg": "该讨论暂不支持应用内回复，请前往学习通 App 参与"}
+        resp = api._post(
+            f"{MOBILELEARN}/v2/apis/discuss/addTopicReply",
+            {
+                "activeId": str(active_id),
+                "courseId": str(course_id or meta.get("courseId") or ""),
+                "classId": str(class_id or meta.get("classId") or ""),
+                "bbsid": meta["bbsid"],
+                "topicId": meta["topicId"],
+                "content": text,
+            },
+        )
+        data, err = _json_or_err(api, resp)
+        if err:
+            return {"ok": False, "msg": err}
+        ok = _safe_int(data.get("result"), 0) == 1
+        if ok:
+            with self._lock:
+                self._submitted[(uid, str(active_id))] = time.time()
+        return {
+            "ok": ok,
+            "msg": str(data.get("msg") or data.get("errorMsg") or ("回复成功" if ok else "回复失败")),
+        }
+
+    # ---------- 随堂练习自动填入参考答案并按限时策略提交（零 AI 依赖） ----------
+    @staticmethod
+    def compute_auto_submit_at(
+        start_ms: int,
+        end_ms: int,
+        found_at: float,
+        questions: list[dict] | None = None,
+        jitter: float = 0.0,
+    ) -> tuple[float, str]:
+        """计算拟人化提交时刻（对齐雨课堂限时尾声策略，零 AI 依赖）：
+
+        - 有限时（end_ms > 0）：按时限线性递增比例（60s 50% → 300s+ 85%），
+          扣减发现延迟（下限 40%），叠加轻微抖动，并在截止前留出安全余量。
+        - 缺 endTime 兜底：按题型与含图情况本地估时（20~300s）。
+        """
+        prep = 2.0
+        if end_ms > 0:
+            end_s = end_ms / 1000.0
+            start_s = (start_ms / 1000.0) if (start_ms > 0 and start_ms < end_ms) else found_at
+            window = max(0.0, end_s - start_s)
+            if window <= 4.0 or (end_s - found_at) <= 4.0:
+                return found_at, "临近截止"
+            ramp = min(1.0, max(0.0, (window - 60.0) / 240.0))
+            base_ratio = 0.50 + (0.85 - 0.50) * ramp
+            delay = max(0.0, found_at - start_s)
+            ratio = base_ratio - (delay / window) + jitter
+            ratio = max(0.40, min(0.85, ratio))
+            target = start_s + ratio * window
+            min_remain = min(30.0, max(8.0, window * 0.15))
+            target = min(target, end_s - min_remain)
+            target = max(target, found_at + prep)
+            submit_at = min(target, end_s - 2.0)
+            return submit_at, f"限时尾声策略（约 {int(round(ratio * 100))}% 处）"
+
+        # 极少数缺 endTime 兜底：纯本地题型估时
+        est_sec = 0.0
+        for q in (questions or []):
+            qt = _safe_int(q.get("type"), 0)
+            if qt == 4:
+                est_sec += 80.0
+            elif qt == 2:
+                est_sec += 60.0
+            elif qt == 1:
+                est_sec += 45.0
+            else:
+                est_sec += 30.0
+            if "<img" in str(q.get("contentHtml") or "").lower():
+                est_sec += 20.0
+        if est_sec <= 0:
+            est_sec = 35.0
+        est_sec = max(20.0, min(300.0, est_sec * (1.0 + jitter)))
+        start_s = (start_ms / 1000.0) if start_ms > 0 else found_at
+        return max(found_at + prep, start_s + est_sec), f"本地题量估时（约 {int(round(est_sec))} 秒）"
+
+    def is_submitted(self, uid: str, active_id: str) -> bool:
+        with self._lock:
+            return (str(uid), str(active_id)) in self._submitted
+
+    def clear_auto_schedule(self, uid: str, active_id: str) -> None:
+        with self._lock:
+            self._auto_schedule.pop((str(uid), str(active_id)), None)
+
+    def reset_auto_attempt(self, uid: str, active_id: str) -> None:
+        """用户关闭开关或临时网络失败时释放占坑，允许后续重新调度。"""
+        key = (str(uid), str(active_id))
+        with self._lock:
+            self._auto_schedule.pop(key, None)
+            self._auto_attempted.pop(key, None)
+
+    def should_auto_attempt(self, uid: str, active_id: str) -> bool:
+        key = (str(uid), str(active_id))
+        with self._lock:
+            if key in self._submitted or key in self._auto_attempted:
+                return False
+            self._auto_attempted[key] = time.time()
+            return True
+
+    def prepare_auto_quiz(self, api, item: dict, found_at: float | None = None, jitter: float = 0.0) -> dict:
+        """拉题并校验全部必答题均有参考答案，计算定时提交时刻（不立即提交）。"""
+        uid = str(getattr(api, "uid", "") or "")
+        aid = str(item.get("activeId") or "").strip()
+        cid = str(item.get("courseId") or "").strip()
+        clid = str(item.get("classId") or "").strip()
+        if not aid:
+            return {"ok": False, "ready": False, "msg": "缺少 activeId"}
+        detail = self.quiz_detail(api, aid)
+        if not detail.get("ok"):
+            return {
+                "ok": False,
+                "ready": False,
+                "retryable": not bool(detail.get("degraded")),
+                "msg": detail.get("error") or "拉题失败",
+            }
+        active = detail.get("active") or {}
+        if active.get("answered"):
+            return {"ok": True, "ready": False, "msg": "已作答"}
+        now_s = time.time()
+        end_ms = _norm_ms(active.get("endTime")) or _norm_ms(item.get("endTime"))
+        start_ms = _norm_ms(item.get("startTime")) or _norm_ms(item.get("msgTime"))
+        if end_ms and end_ms <= int(now_s * 1000):
+            return {"ok": False, "ready": False, "msg": "已截止"}
+        if _safe_int(active.get("status"), 1) != 1:
+            return {"ok": False, "ready": False, "msg": "活动未在进行中"}
+
+        qs = detail.get("questions") or []
+        answers: dict[str, Any] = {}
+        for q in qs:
+            qid = str(q.get("id") or "")
+            qtype = _safe_int(q.get("type"), -1)
+            req = bool(q.get("required"))
+            if not q.get("supported"):
+                if req:
+                    return {"ok": False, "ready": False, "msg": "含不支持的必答题型，已跳过自动提交"}
+                continue
+            if qtype == 4:
+                val = str(q.get("suggestedText") or "").strip()
+                if val:
+                    answers[qid] = val
+                elif req:
+                    return {"ok": False, "ready": False, "msg": "必答简答题无参考答案，已跳过自动提交"}
+            elif qtype == 2:
+                sblanks = [str(x or "").strip() for x in (q.get("suggestedBlanks") or [])]
+                if sblanks and all(sblanks):
+                    answers[qid] = sblanks
+                elif req:
+                    return {"ok": False, "ready": False, "msg": "必答填空题无完整参考答案，已跳过自动提交"}
+            elif qtype == 1:
+                sug = [str(x).strip() for x in (q.get("suggested") or []) if str(x).strip()]
+                if sug:
+                    answers[qid] = sug
+                elif req:
+                    return {"ok": False, "ready": False, "msg": "必答多选题无参考答案，已跳过自动提交"}
+            else:
+                sug = [str(x).strip() for x in (q.get("suggested") or []) if str(x).strip()]
+                if sug:
+                    answers[qid] = sug[0]
+                elif req:
+                    return {"ok": False, "ready": False, "msg": "必答题无参考答案，已跳过自动提交"}
+
+        if not answers:
+            return {"ok": False, "ready": False, "msg": "未检测到参考答案，已跳过自动提交"}
+
+        submit_at, reason = self.compute_auto_submit_at(
+            start_ms, end_ms, found_at if found_at is not None else now_s, qs, jitter=jitter
+        )
+        with self._lock:
+            self._auto_schedule[(uid, aid)] = submit_at
+        return {
+            "ok": True,
+            "ready": True,
+            "activeId": aid,
+            "courseId": cid,
+            "classId": clid,
+            "answers": answers,
+            "filled": len(answers),
+            "submitAt": submit_at,
+            "reason": reason,
+        }
+
+    def auto_submit_quiz(self, api, item: dict) -> dict:
+        """立即校验并自动提交（供测试或无等待场景复用）。"""
+        prep = self.prepare_auto_quiz(api, item)
+        if not prep.get("ready"):
+            return {"ok": bool(prep.get("ok")), "submitted": False, "msg": prep.get("msg") or ""}
+        uid = str(getattr(api, "uid", "") or "")
+        res = self.quiz_submit(api, prep["courseId"], prep["classId"], prep["activeId"], prep["answers"])
+        self.clear_auto_schedule(uid, prep["activeId"])
+        return {
+            "ok": bool(res.get("ok")),
+            "submitted": bool(res.get("ok")),
+            "filled": prep["filled"],
+            "msg": res.get("msg") or "",
         }
 
     def _prune_quiz_cache(self):

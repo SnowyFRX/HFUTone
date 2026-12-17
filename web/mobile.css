@@ -209,7 +209,6 @@ body.is-android #btnAccount,
 body.is-android #btnRefresh,
 body.is-android #brandSub,
 body.is-android #funAlmanac,
-body.is-android .set-tab[data-pane="live"],
 body.is-android .set-live-only,
 body.is-android .set-desktop-only,
 body.is-android .side-grip {
@@ -1257,6 +1256,24 @@ body.is-android #settingsBackdrop .sheet > p.lead,
 body.is-android #settingsBackdrop .sheet-actions {
   display: none !important;
 }
+body.is-android #settingsBackdrop .set-overview {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin: 0 0 12px;
+}
+body.is-android #settingsBackdrop .set-stat-pill,
+body.is-android #settingsBackdrop .set-stat-pill.set-android-only {
+  display: inline-flex;
+  min-width: 0;
+  min-height: 38px;
+  padding: 7px 10px;
+  border-radius: 14px;
+  background: var(--m-surface);
+  border: 1px solid rgba(28, 27, 25, 0.06);
+  box-shadow: 0 1px 3px rgba(28, 27, 25, 0.04);
+  font-size: 12px;
+}
 body.is-android #settingsBackdrop .set-nav {
   display: flex;
   gap: 2px;
@@ -1268,12 +1285,13 @@ body.is-android #settingsBackdrop .set-nav {
 }
 body.is-android #settingsBackdrop .set-tab {
   min-height: 36px !important;
-  padding: 0 12px !important;
+  padding: 0 6px !important;
   border-radius: 999px !important;
   background: transparent !important;
   color: var(--m-muted) !important;
-  font-size: 13.5px !important;
+  font-size: 12.5px !important;
   font-weight: 600 !important;
+  white-space: nowrap;
   box-shadow: none !important;
   border: 0 !important;
 }
@@ -1289,6 +1307,51 @@ body.is-android #settingsBackdrop .set-group {
   box-shadow: var(--m-shadow-card) !important;
   padding: 8px 4px 6px !important;
   margin-bottom: 12px;
+}
+body.is-android #settingsBackdrop .set-fold {
+  padding: 0 !important;
+}
+body.is-android #settingsBackdrop .set-fold-head {
+  min-height: 50px;
+  padding: 12px 16px;
+  font-size: 13.5px;
+}
+body.is-android #settingsBackdrop .set-fold-body {
+  padding: 6px 0 10px;
+}
+body.is-android #settingsBackdrop .set-fold-body > .set-card-list .set-row,
+body.is-android #settingsBackdrop .set-fold-body > .set-row,
+body.is-android #settingsBackdrop .set-fold-body > .set-pool-bar,
+body.is-android #settingsBackdrop .set-fold-body > .set-btn-row,
+body.is-android #settingsBackdrop .set-fold-body > .cx-field,
+body.is-android #settingsBackdrop .set-fold-body > .cx-loc-manage,
+body.is-android #settingsBackdrop .set-fold-body > .rule-editor {
+  padding-left: 16px;
+  padding-right: 16px;
+}
+body.is-android #settingsBackdrop .set-fold-body > .set-hint,
+body.is-android #settingsBackdrop .set-fold-body > .set-face-card,
+body.is-android #settingsBackdrop .set-fold-body > .set-pool-primary,
+body.is-android #settingsBackdrop .set-fold-body > .acc-list,
+body.is-android #settingsBackdrop .set-fold-body > .loc-mem-head,
+body.is-android #settingsBackdrop .set-fold-body > .loc-mem-list {
+  margin-left: 16px;
+  margin-right: 16px;
+}
+body.is-android #settingsBackdrop .set-stat-v {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+body.is-android #settingsBackdrop .set-cross-links {
+  gap: 8px;
+  margin: 0 0 12px;
+}
+body.is-android #settingsBackdrop .set-cross-btn {
+  min-height: 34px;
+  padding: 6px 13px;
+  background: var(--m-surface);
+  border-color: rgba(28, 27, 25, 0.07);
+  box-shadow: 0 1px 2px rgba(28, 27, 25, 0.04);
 }
 body.is-android #settingsBackdrop .set-group .set-title {
   margin: 6px 14px 4px;
@@ -1511,6 +1574,8 @@ body.is-android #scanBackdrop .scan-shell {
     var(--m-bg, #f7f4ed) !important;
   display: flex;
   flex-direction: column;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   padding:
     calc(20px + env(safe-area-inset-top, 0px))
     22px
@@ -1521,13 +1586,13 @@ body.is-android #scanBackdrop .scan-shell::before { display: none !important; }
 body.is-android #scanBackdrop.open .scan-shell { transform: none; }
 body.is-android #scanBackdrop .cx-face-x { width: 44px; height: 44px; font-size: 20px; }
 body.is-android #scanBackdrop .scan-stage-wrap {
-  width: min(76vw, 292px);
-  height: min(76vw, 292px);
-  margin: auto auto 16px;
+  width: min(82vw, 316px);
+  height: min(82vw, 316px);
+  margin: auto auto 14px;
 }
 body.is-android #scanBackdrop .scan-stage {
-  width: 86%;
-  height: 86%;
+  width: 87%;
+  height: 87%;
   border-radius: 26px;
 }
 body.is-android #scanBackdrop .scan-frame {
@@ -1537,9 +1602,19 @@ body.is-android #scanBackdrop .scan-frame {
   top: 14%;
   margin: 0;
 }
+body.is-android #scanBackdrop .scan-controls {
+  max-width: min(86vw, 336px);
+  margin: 0 auto 12px;
+  padding: 11px 14px 10px;
+}
+body.is-android #scanBackdrop .scan-zoom-pill {
+  min-width: 44px;
+  height: 32px;
+  font-size: 12.5px;
+}
 body.is-android #scanBackdrop .scan-meta {
   font-size: 12.5px;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
 body.is-android #scanBackdrop .scan-foot {
   margin-top: auto;
@@ -1549,6 +1624,17 @@ body.is-android #scanBackdrop .scan-foot button {
   min-height: 44px;
   padding: 0 24px;
   font-size: 14px;
+}
+@media (max-height: 700px) {
+  body.is-android #scanBackdrop .scan-stage-wrap {
+    width: min(68vw, 248px);
+    height: min(68vw, 248px);
+    margin: 8px auto 10px;
+  }
+  body.is-android #scanBackdrop .scan-controls {
+    margin-bottom: 8px;
+    padding: 8px 12px;
+  }
 }
 
 /* ---------- 扫码模式选择底抽屉（高阻尼弹性上滑） ---------- */
@@ -1570,9 +1656,11 @@ body.is-android #scanModeBackdrop .scan-mode-settings {
   border-radius: 12px;
   font-size: 13.5px;
 }
+body.is-android #setCxPoolGroup,
 body.is-android #setYktPoolGroup {
   padding: 14px !important;
 }
+body.is-android #setCxPoolGroup .set-pool-add,
 body.is-android #setYktPoolGroup .set-pool-add {
   min-height: 36px;
   padding: 0 14px;
@@ -1717,10 +1805,20 @@ body.is-android #setYktPoolGroup .acc-btns button {
     padding: 18px 16px calc(14px + env(safe-area-inset-bottom, 0px));
   }
   .cx-inter-card {
-    padding: 10px 11px;
+    padding: 10px 12px;
+  }
+  .cx-inter-badge {
+    min-width: 56px;
+  }
+  .cx-inter-open {
+    min-width: 72px;
   }
   .cx-q-opt {
     min-height: 46px;
-    padding: 10px 12px;
+    padding: 10px 13px;
+  }
+  .cx-inter-ft button {
+    min-height: 40px;
+    padding: 0 16px;
   }
 }

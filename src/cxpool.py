@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import shutil
 import threading
 import time
@@ -23,6 +24,9 @@ def _atomic_write(path: Path, data: dict):
     os.replace(tmp, path)
 
 
+FANOUT_DELAY_QR: tuple[float, float] = (0.8, 1.4)
+
+
 @dataclass
 class CxSlot:
     uid: str
@@ -41,6 +45,7 @@ class CxPool:
         self._slots: dict[str, CxSlot] = {}
         self._epoch: int = 1
         self._global_cool_until: float = 0.0
+        self._fanout_inflight: set[str] = set()
 
         self.unique_id = self._ensure_shared_unique_id()
         self._migrate_legacy_if_needed()
@@ -186,7 +191,12 @@ class CxPool:
             if not acc_path.exists():
                 return None
             bpath = self.config_dir / f"cx-block-{uid}.json"
-            store = cx.CxStore(acc_path, unique_id=self.unique_id)
+            primary = self.primary_uid()
+            if not primary or uid == primary:
+                store = cx.CxStore(acc_path, unique_id=self.unique_id)
+            else:
+                self._ensure_independent_unique_id(acc_path)
+                store = cx.CxStore(acc_path, unique_id="")
             api = cx.Cx(store=store, block_path=bpath)
             signer = CxSigner(
                 api=api,
@@ -298,10 +308,235 @@ class CxPool:
                     return True
             return False
 
+    def _ensure_independent_unique_id(self, acc_path: Path) -> None:
+        """为副账号固化独立设备指纹 uniqueId（避免与主账号共享同一设备号被关联风控）。"""
+        try:
+            raw = json.loads(acc_path.read_text("utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        cur = str(raw.get("uniqueId") or "").strip()
+        if not cur or cur == self.unique_id:
+            raw["uniqueId"] = uuid.uuid4().hex
+            _atomic_write(acc_path, raw)
+
+    @staticmethod
+    def _is_blocked_text(text: Any) -> bool:
+        s = str(text or "")
+        return any(k in s for k in ("API_ACCESS_BLOCKED", "限制访问", "风控冷却", "已封禁"))
+
     def note_global_block(self, seconds: float = 45.0):
         with self._lock:
             self._global_cool_until = max(self._global_cool_until, time.time() + seconds)
 
     def global_cool_remaining(self) -> float:
         return max(0.0, self._global_cool_until - time.time())
+
+    def fanout_sign(
+        self,
+        source_uid: str,
+        item: dict,
+        *,
+        pattern: str = "",
+        code: str = "",
+        enc: str = "",
+        enc2: str = "",
+        address: str = "",
+        lat: float | None = None,
+        lng: float | None = None,
+        target_uids: list[str] | None = None,
+        delay_range: tuple[float, float] | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        rng_fn: Callable[[float, float], float] = random.uniform,
+    ) -> dict:
+        """主号/当前号动态二维码签完后，串行错峰帮签账号池中其他共有课副账号。
+
+        规则：
+        - 仅对动态二维码签到（signType == 'qrcode' 或携带 enc）生效，其余类型直接跳过；
+        - 仅保持单条 IM 监听，不在副账号上起额外长连接；
+        - 每个副账号签前随机错峰 0.8~1.4 秒，兼顾动态码时效与防同秒连发；
+        - 先查 attend_info：非共有课/无权访问跳过，已签记 already；
+        - 绝不透传主号的人脸/拍照文件；若活动要求拍照或人脸且副号无独立底图则跳过；
+        - probe=False（沿用主号已校准坐标，避免副号重复三点探测）；
+        - 任一副号触发 API_ACCESS_BLOCKED / 封控，立刻调用 note_global_block(60) 并熔断其余副号。
+        """
+        src_uid = str(source_uid or "").strip()
+        aid = str((item or {}).get("activeId") or "").strip()
+        is_qr = (str((item or {}).get("signType") or "").lower() == "qrcode" or bool(str(enc or "").strip()))
+        if not aid or not is_qr:
+            return {
+                "ok": True, "total": 0, "signed": [], "already": [],
+                "skipped": [], "failed": [], "aborted": False, "abortReason": "",
+            }
+
+        inflight_key = f"{src_uid}:{aid}"
+        with self._lock:
+            if inflight_key in self._fanout_inflight:
+                return {
+                    "ok": True, "total": 0, "signed": [], "already": [],
+                    "skipped": [], "failed": [], "aborted": False,
+                    "abortReason": "", "dedup": True,
+                }
+            self._fanout_inflight.add(inflight_key)
+            wanted_set = (
+                {str(u).strip() for u in target_uids if str(u).strip()}
+                if isinstance(target_uids, list) else None
+            )
+            candidates = [
+                dict(a) for a in (self._meta.get("accounts") or [])
+                if str(a.get("uid") or "") != src_uid
+                and str(a.get("status") or "ok") != "expired"
+                and (wanted_set is None or str(a.get("uid") or "") in wanted_set)
+            ]
+
+        signed: list[dict] = []
+        already: list[dict] = []
+        skipped: list[dict] = []
+        failed: list[dict] = []
+        aborted = False
+        abort_reason = ""
+
+        try:
+            if not candidates:
+                return {
+                    "ok": True, "total": 0, "signed": signed, "already": already,
+                    "skipped": skipped, "failed": failed, "aborted": False, "abortReason": "",
+                }
+            if self.global_cool_remaining() > 0:
+                return {
+                    "ok": True, "total": len(candidates), "signed": signed, "already": already,
+                    "skipped": skipped, "failed": failed, "aborted": True,
+                    "abortReason": "全局风控冷却中，已跳过多账号帮签",
+                }
+
+            if delay_range is None:
+                delay_range = FANOUT_DELAY_QR
+            lo, hi = delay_range
+            lo = max(0.0, float(lo))
+            hi = max(lo, float(hi))
+            need_face = bool(item.get("needFace"))
+            need_photo = bool(item.get("needPhoto"))
+
+            for acc in candidates:
+                uid = str(acc.get("uid") or "").strip()
+                label = str(acc.get("label") or acc.get("name") or uid)
+                if self.global_cool_remaining() > 0:
+                    aborted = True
+                    abort_reason = "触发全局风控冷却，已熔断其余副账号"
+                    break
+
+                if hi > 0:
+                    delay = max(0.0, float(rng_fn(lo, hi)))
+                    if delay > 0:
+                        sleep_fn(delay)
+
+                if self.global_cool_remaining() > 0:
+                    aborted = True
+                    abort_reason = "触发全局风控冷却，已熔断其余副账号"
+                    break
+
+                slot = self.get(uid)
+                if slot is None:
+                    skipped.append({"uid": uid, "name": label, "reason": "账号未就绪"})
+                    continue
+
+                bpath = getattr(slot.api, "block_path", None)
+                if cx.blocked_until(bpath) > 0:
+                    skipped.append({"uid": uid, "name": label, "reason": "账号风控冷却中"})
+                    continue
+
+                # 1) 先查 attend_info：非共有课或无权访问时直接跳过，不白打签到提交
+                try:
+                    info = slot.api.attend_info(aid)
+                except Exception as exc:
+                    if cx.blocked_until(bpath) > 0 or self._is_blocked_text(exc):
+                        self.note_global_block(60.0)
+                        failed.append({"uid": uid, "name": label, "reason": str(exc)[:80] or "触发风控"})
+                        aborted = True
+                        abort_reason = "副账号触发风控限制，已立即熔断"
+                        break
+                    failed.append({"uid": uid, "name": label, "reason": f"查询状态失败：{str(exc)[:60]}"})
+                    continue
+
+                if cx.blocked_until(bpath) > 0:
+                    self.note_global_block(60.0)
+                    failed.append({"uid": uid, "name": label, "reason": "触发风控限制"})
+                    aborted = True
+                    abort_reason = "副账号触发风控限制，已立即熔断"
+                    break
+                if not info:
+                    skipped.append({"uid": uid, "name": label, "reason": "非共有课或无权访问"})
+                    continue
+                if str(info.get("status") or "") == "1":
+                    already.append({"uid": uid, "name": label})
+                    continue
+
+                # 2) 人脸/拍照隔离：绝不复用主号底图，仅当副号有自己的独立人脸底图时才允许带人脸
+                own_face = self.face_path_for(uid).exists()
+                if need_photo or (need_face and not own_face):
+                    skipped.append({"uid": uid, "name": label, "reason": "需本人拍照或人脸"})
+                    continue
+
+                # 3) 发起帮签（沿用主号已验证参数/坐标，probe=False 不做二次探测）
+                item_copy = {k: v for k, v in item.items() if k != "_calibrated"}
+                try:
+                    res = slot.signer.sign(
+                        item_copy,
+                        pattern=pattern,
+                        code=code,
+                        enc=enc,
+                        enc2=enc2,
+                        address=address,
+                        lat=lat,
+                        lng=lng,
+                        photo_path="",
+                        face_path="",
+                        with_face=bool(need_face and own_face),
+                        probe=False,
+                        trigger="fanout",
+                    )
+                except Exception as exc:
+                    if cx.blocked_until(bpath) > 0 or self._is_blocked_text(exc):
+                        self.note_global_block(60.0)
+                        failed.append({"uid": uid, "name": label, "reason": str(exc)[:80] or "触发风控"})
+                        aborted = True
+                        abort_reason = "副账号触发风控限制，已立即熔断"
+                        break
+                    failed.append({"uid": uid, "name": label, "reason": str(exc)[:80]})
+                    continue
+
+                detail = str((res or {}).get("detail") or "")
+                if cx.blocked_until(bpath) > 0 or self._is_blocked_text(detail):
+                    self.note_global_block(60.0)
+                    failed.append({"uid": uid, "name": label, "reason": detail or "触发风控限制"})
+                    aborted = True
+                    abort_reason = "副账号触发风控限制，已立即熔断"
+                    break
+
+                if (res or {}).get("ok"):
+                    if "已签" in detail:
+                        already.append({"uid": uid, "name": label})
+                    else:
+                        signed.append({"uid": uid, "name": label, "detail": detail or "签到成功"})
+                elif (res or {}).get("status") == "need" or (res or {}).get("needs"):
+                    needs = list((res or {}).get("needs") or [])
+                    why = "需" + "/".join(needs) if needs else (detail or "需人工验证")
+                    skipped.append({"uid": uid, "name": label, "reason": why})
+                else:
+                    failed.append({"uid": uid, "name": label, "reason": detail or "签到失败"})
+
+            return {
+                "ok": True,
+                "total": len(candidates),
+                "signed": signed,
+                "already": already,
+                "skipped": skipped,
+                "failed": failed,
+                "aborted": aborted,
+                "abortReason": abort_reason,
+            }
+        finally:
+            with self._lock:
+                self._fanout_inflight.discard(inflight_key)
 

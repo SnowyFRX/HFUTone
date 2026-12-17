@@ -39,8 +39,8 @@
         CORE.groups = d.groups || 0;
         CORE.error = d.error || '';
 
-        var text = d.detail || (d.connected ? '后端实时在线' : '未连接');
-        if (d.received) { text += ' · 已收 ' + d.received + ' 条'; }
+        var text = d.detail || (d.connected ? '实时在线' : '未连接');
+        if (d.received) { text += ' · 收 ' + d.received + ' 条'; }
         var isBad = (d.state === 'backoff' && !!d.error);
         paint(text, isBad);
 

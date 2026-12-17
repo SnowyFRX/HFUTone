@@ -329,6 +329,8 @@ def platform_name() -> str:
     if is_android():
         return 'android'
     if platform.system() == 'Windows':
+        if 'PyQt5' in sys.modules or os.environ.get('HFUTONE_SHELL') == 'qt':
+            return 'windows_qt'
         return 'windows_webview'
     return 'windows_webview'
 

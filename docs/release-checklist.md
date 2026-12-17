@@ -51,8 +51,8 @@ python tools/release_check.py --zip HFUTone-*-win64.zip
 
 ## 5. 发布
 
-- [ ] `1.x` 升级 → **新建** Release；`1.x.y` → **替换**上一次那个页面
-- [ ] 附件名与版本号一致（`HFUTone-1.5.2-win64.zip` / `-release.apk`）
+- [ ] 新版本号新建独立 Release（同版本号补传则覆盖更新该页）；发版后跑 `python tools/prune_releases.py` 保留最近 5 个 Release 和 Tag
+- [ ] 附件名与版本号一致（`HFUTone-<版本>-win64.zip` / `HFUTone-<版本>.apk`）
 - [ ] purge 两条 jsDelivr 路径：
 
 ```bash

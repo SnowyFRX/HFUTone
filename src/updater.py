@@ -14,6 +14,8 @@
 """
 from __future__ import annotations
 
+from collections import deque
+import hashlib
 import json
 import os
 import re
@@ -48,7 +50,7 @@ TTL = 30 * 60
 REPO = 'https://github.com/SnowyFRX/HFUTone'
 REPO_SLUG = 'SnowyFRX/HFUTone'
 
-# 多镜像下载候选（国内加速镜像优先，直连 GitHub 兜底；首个返回有效 ZIP/APK 流的胜出）
+# 多镜像下载候选（国内加速镜像优先，直连 GitHub 兜底；支持远端 web/mirrors.json 热更新）
 DOWNLOAD_MIRRORS = (
     ('gh-proxy', 'https://gh-proxy.com/{url}'),
     ('ghfast', 'https://ghfast.top/{url}'),
@@ -59,16 +61,41 @@ DOWNLOAD_MIRRORS = (
     ('github', '{url}'),
 )
 
-# 慢速切源：连续 12 秒平均低于 30KB/s，且还没下到一半，就换下一个镜像
-SLOW_WINDOW = 12.0
-MIN_AVG_SPEED = 30 * 1024
+_MIRROR_CONFIG_URLS = (
+    f'https://fastly.jsdelivr.net/gh/{REPO_SLUG}@main/web/mirrors.json',
+    f'https://cdn.jsdelivr.net/gh/{REPO_SLUG}@main/web/mirrors.json',
+)
+_MIRROR_TTL = 1800.0
+_MIRROR_FAIL_TTL = 180.0
+_mirror_cache: tuple[float, list[tuple[str, str]]] | None = None
+_mirror_fail_until = 0.0
+_mirror_lock = threading.Lock()
+_MIRROR_NAME_RE = re.compile(r'^[A-Za-z0-9._-]{1,32}$')
+_SHA256_RE = re.compile(r'^[0-9a-fA-F]{64}$')
 
-# 下载前测速：每个镜像并发拉前 128KB，按实测速度排序；结果缓存 10 分钟
-_PROBE_BYTES = 128 * 1024
+# 单流慢速切源：连续 8 秒平均低于 120KB/s 就换下一个镜像（已超 95% 时不再折腾换源）
+SLOW_WINDOW = 8.0
+MIN_AVG_SPEED = 120 * 1024
+
+# 下载前测速：每个镜像并发拉前 384KB，跳过前 64KB 握手/突发缓存，测稳态吞吐；结果缓存 10 分钟
+_PROBE_BYTES = 384 * 1024
+_PROBE_WARMUP = 64 * 1024
 _PROBE_TIMEOUT = 6.0
 _SPEED_TTL = 600.0
-_speed_cache: dict[str, tuple[float, list[tuple[str, str]]]] = {}
+_speed_cache: dict[str, tuple[float, list[dict]]] = {}
 _speed_lock = threading.Lock()
+
+# 多源并发分片下载参数（跨镜像分片调度 + 慢片熔断 + 尾片竞速）
+_CHUNK_MIN_TOTAL = 4 * 1024 * 1024     # >=4MB 启用分片并发
+_CHUNK_LARGE_THRESHOLD = 80 * 1024 * 1024
+_CHUNK_SIZE_SMALL = 2 * 1024 * 1024    # <80MB（如 APK）：2MB/片
+_CHUNK_SIZE_LARGE = 4 * 1024 * 1024    # >=80MB（如 Win64）：4MB/片
+_MAX_WORKERS = 6                       # 全局最大并发连接数
+_CHUNK_SLOW_WINDOW = 6.0               # 单片慢速检测窗口（秒）
+_CHUNK_MIN_SPEED = 80 * 1024           # 单片低于 80KB/s 触发换源熔断
+_CHUNK_STALL_SPEED = 15 * 1024         # 即使无备用源，低于 15KB/s 也判定卡死重试
+_HEDGE_AFTER = 5.0                     # 尾片跑满 5 秒且有更快空闲源时发竞速请求
+_MAX_CHUNK_RETRIES = 6
 
 _MIN_PACKAGE_BYTES = 512 * 1024        # 真实 APK / win64.zip 至少数十 MB；<512KB 必为错误页
 _ZIP_MAGIC = b'PK\x03\x04'
@@ -127,12 +154,70 @@ def asset_name(ver: str, platform: str = '') -> str:
     return f'HFUTone-{v}-win64.zip'
 
 
-def download_candidates(ver: str, platform: str = '') -> list[tuple[str, str]]:
+def _parse_mirrors_json(text: str) -> list[tuple[str, str]]:
+    """解析并校验远端 mirrors.json，仅接受合法 https 模板（或 github 直连 '{url}'）。"""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return []
+    items = data.get('mirrors') if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return []
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for item in items[:16]:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get('name') or '').strip()
+        tpl = str(item.get('template') or '').strip()
+        if not name or name in seen or not _MIRROR_NAME_RE.match(name):
+            continue
+        if '{url}' not in tpl:
+            continue
+        if tpl != '{url}' and not tpl.startswith('https://'):
+            continue
+        seen.add(name)
+        out.append((name, tpl))
+    if out and 'github' not in seen:
+        out.append(('github', '{url}'))
+    return out
+
+
+def _load_remote_mirrors() -> list[tuple[str, str]]:
+    """尝试从 jsDelivr 拉取最新 web/mirrors.json（成功缓存 30 分钟，失败冷却 3 分钟），失败静默回退内置列表。"""
+    global _mirror_cache, _mirror_fail_until
+    now = time.time()
+    with _mirror_lock:
+        if _mirror_cache and (now - _mirror_cache[0]) < _MIRROR_TTL:
+            return list(_mirror_cache[1])
+        if now < _mirror_fail_until:
+            return list(DOWNLOAD_MIRRORS)
+    for url in _MIRROR_CONFIG_URLS:
+        try:
+            r = core.request('GET', url, timeout=3, tag='update', follow=True,
+                             extra_headers={'Accept': 'application/json'})
+        except Exception:                                  # noqa: BLE001
+            continue
+        if r.status == 200 and r.body:
+            parsed = _parse_mirrors_json(r.body)
+            if parsed:
+                with _mirror_lock:
+                    _mirror_cache = (now, list(parsed))
+                    _mirror_fail_until = 0.0
+                return parsed
+    with _mirror_lock:
+        _mirror_fail_until = time.time() + _MIRROR_FAIL_TTL
+    return list(DOWNLOAD_MIRRORS)
+
+
+def download_candidates(ver: str, platform: str = '',
+                        use_remote: bool = False) -> list[tuple[str, str]]:
     """构造某版本某平台的下载候选列表 [(镜像名, 完整URL), ...]。"""
     v = str(ver or '').strip().lstrip('vV')
     name = asset_name(v, platform)
     raw = f'{REPO}/releases/download/v{v}/{name}'
-    return [(m, tpl.format(url=raw)) for m, tpl in DOWNLOAD_MIRRORS]
+    mirrors = _load_remote_mirrors() if use_remote else list(DOWNLOAD_MIRRORS)
+    return [(m, tpl.format(url=raw)) for m, tpl in mirrors]
 
 
 def local_version(web_dir: Path) -> dict:
@@ -425,9 +510,108 @@ def _has_zip_head(path: Path) -> bool:
         return False
 
 
+def _parse_content_range_total(header: str) -> int:
+    """从 Content-Range: bytes 0-123/456789 解析总字节数，解析不到返回 0。"""
+    s = str(header or '').strip()
+    if '/' not in s:
+        return 0
+    tail = s.rsplit('/', 1)[-1].strip()
+    return int(tail) if tail.isdigit() else 0
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        while True:
+            buf = f.read(262144)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def _parse_sha256sums(text: str, target_name: str) -> str:
+    """从标准 SHA256SUMS.txt 文本中提取目标资产的 64 位十六进制 SHA-256。"""
+    want = str(target_name or '').strip()
+    if not text or not want:
+        return ''
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('#'):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, fname = parts[0].strip(), parts[1].strip().lstrip('*')
+        if not _SHA256_RE.match(digest):
+            continue
+        if fname == want or fname.rsplit('/', 1)[-1] == want:
+            return digest.lower()
+    return ''
+
+
+def _fetch_expected_sha256(ver: str, plat: str,
+                           ranked: list[dict] | None = None) -> str:
+    """从 Release 的 SHA256SUMS.txt 并发拉取目标安装包的期望 SHA-256；旧版无校验文件时返回空串。"""
+    v = str(ver or '').strip().lstrip('vV')
+    target = asset_name(v, plat)
+    if not v or not target:
+        return ''
+    raw_url = f'{REPO}/releases/download/v{v}/SHA256SUMS.txt'
+    urls: list[str] = []
+    seen: set[str] = set()
+    if ranked:
+        for item in ranked[:3]:
+            u = str(item.get('url') or '')
+            if target in u:
+                cand = u.replace(target, 'SHA256SUMS.txt')
+                if cand not in seen:
+                    seen.add(cand)
+                    urls.append(cand)
+    for _, tpl in _load_remote_mirrors():
+        if len(urls) >= 3:
+            break
+        cand = tpl.format(url=raw_url)
+        if cand not in seen:
+            seen.add(cand)
+            urls.append(cand)
+    if raw_url not in seen:
+        urls.append(raw_url)
+
+    def _get(u: str) -> str:
+        try:
+            req = urllib.request.Request(u, headers={
+                'User-Agent': 'HFUTone-Updater/1.0',
+                'Accept': 'text/plain, */*',
+            })
+            with urllib.request.urlopen(req, timeout=4.0) as resp:
+                if int(getattr(resp, 'status', 200) or 200) != 200:
+                    return ''
+                body = resp.read(16384).decode('utf-8', 'replace')
+                return _parse_sha256sums(body, target)
+        except Exception:                                  # noqa: BLE001
+            return ''
+
+    pool = ThreadPoolExecutor(max_workers=len(urls))
+    futs = [pool.submit(_get, u) for u in urls]
+    try:
+        for fut in as_completed(futs, timeout=4.5):
+            try:
+                got = fut.result()
+            except Exception:                              # noqa: BLE001
+                got = ''
+            if got:
+                return got
+    except TimeoutError:
+        pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return ''
+
+
 def _stream_urllib(url: str, part: Path, mirror: str,
                    resume: int = 0) -> tuple[bool, str]:
-    """流式下载；支持 Range 续传，连续 12 秒低于 30KB/s 就主动放弃换源。"""
+    """流式下载；支持 Range 续传，连续 8 秒平均低于 120KB/s 就主动放弃换源。"""
     headers = {
         'User-Agent': 'HFUTone-Updater/1.0',
         'Accept': 'application/octet-stream, */*',
@@ -485,7 +669,7 @@ def _stream_urllib(url: str, part: Path, mirror: str,
                     last_bytes = downloaded
                 if now - slow_at >= SLOW_WINDOW:
                     avg = (downloaded - slow_bytes) / max(0.1, now - slow_at)
-                    if avg < MIN_AVG_SPEED and (not total or downloaded < total * 0.5):
+                    if avg < MIN_AVG_SPEED and (not total or downloaded < total * 0.95):
                         return False, f'速度过慢（{int(avg / 1024)} KB/s），换源'
                     slow_at = now
                     slow_bytes = downloaded
@@ -608,8 +792,8 @@ def _probe_release_asset(ver: str, plat: str) -> bool | None:
     return False if seen_404 else None
 
 
-def _probe_mirror(item: tuple[str, str]) -> tuple[str, float, str]:
-    """拉前 128KB 测速，返回 (镜像名, 字节/秒, 错误)。"""
+def _probe_mirror_detail(item: tuple[str, str]) -> dict:
+    """拉前 384KB 测稳态吞吐并检测 Range 支持与总大小。"""
     mirror, url = item
     headers = {
         'User-Agent': 'HFUTone-Updater/1.0',
@@ -622,78 +806,543 @@ def _probe_mirror(item: tuple[str, str]) -> tuple[str, float, str]:
         with urllib.request.urlopen(req, timeout=_PROBE_TIMEOUT) as resp:
             code = int(getattr(resp, 'status', 200) or 200)
             if code not in (200, 206):
-                return mirror, 0.0, f'HTTP {code}'
-            head = resp.read(_PROBE_BYTES)
-            dt = max(0.001, time.monotonic() - t0)
-            if not head:
-                return mirror, 0.0, '无数据'
-            if not head.startswith(_ZIP_MAGIC):
-                return mirror, 0.0, '非安装包'
-            return mirror, len(head) / dt, ''
+                return {'mirror': mirror, 'url': url, 'speed': 0.0,
+                        'supports_range': False, 'total': 0, 'error': f'HTTP {code}'}
+            cr = str(resp.headers.get('Content-Range') or '').strip()
+            cl_s = str(resp.headers.get('Content-Length') or '').strip()
+            total = _parse_content_range_total(cr) if code == 206 else (
+                int(cl_s) if cl_s.isdigit() else 0)
+            if total and total < _MIN_PACKAGE_BYTES:
+                return {'mirror': mirror, 'url': url, 'speed': 0.0,
+                        'supports_range': False, 'total': total,
+                        'error': f'文件过小（{total} B）'}
+
+            warmup_target = min(_PROBE_WARMUP, _PROBE_BYTES)
+            warmup = resp.read(warmup_target)
+            if not warmup:
+                return {'mirror': mirror, 'url': url, 'speed': 0.0,
+                        'supports_range': False, 'total': total, 'error': '无数据'}
+            if not warmup.startswith(_ZIP_MAGIC):
+                return {'mirror': mirror, 'url': url, 'speed': 0.0,
+                        'supports_range': False, 'total': total, 'error': '非安装包'}
+
+            t_body = time.monotonic()
+            remain = max(0, _PROBE_BYTES - len(warmup))
+            rest = resp.read(remain) if remain > 0 else b''
+            t_end = time.monotonic()
+
+            if len(rest) >= 32 * 1024:
+                spd = len(rest) / max(0.005, t_end - t_body)
+            else:
+                spd = (len(warmup) + len(rest)) / max(0.005, t_end - t0)
+            supports_range = (
+                code == 206
+                and cr.lower().startswith('bytes 0-')
+                and total >= _MIN_PACKAGE_BYTES
+            )
+            return {
+                'mirror': mirror,
+                'url': url,
+                'speed': spd,
+                'supports_range': supports_range,
+                'total': total,
+                'error': '',
+            }
     except urllib.error.HTTPError as exc:
-        return mirror, 0.0, f'HTTP {exc.code}'
-    except Exception as exc:                           # noqa: BLE001
-        return mirror, 0.0, str(exc)[:60]
+        return {'mirror': mirror, 'url': url, 'speed': 0.0,
+                'supports_range': False, 'total': 0, 'error': f'HTTP {exc.code}'}
+    except Exception as exc:                               # noqa: BLE001
+        return {'mirror': mirror, 'url': url, 'speed': 0.0,
+                'supports_range': False, 'total': 0, 'error': str(exc)[:60]}
 
 
-def _rank_mirrors(ver: str, plat: str) -> list[tuple[str, str]]:
-    """下载前并发测速，按实测速度排序；全挂时退回原顺序。"""
+def _probe_mirror(item: tuple[str, str]) -> tuple[str, float, str]:
+    """兼容接口：返回 (镜像名, 字节/秒, 错误)。"""
+    d = _probe_mirror_detail(item)
+    return d['mirror'], float(d['speed']), str(d['error'])
+
+
+def _rank_mirrors_detailed(ver: str, plat: str,
+                           use_remote: bool = True) -> list[dict]:
+    """下载前并发测速，返回按稳态速度排序的镜像元数据列表。"""
     key = f'{ver}:{plat}'
     now = time.time()
     with _speed_lock:
         hit = _speed_cache.get(key)
     if hit and (now - hit[0]) < _SPEED_TTL:
-        return list(hit[1])
+        return [dict(x) for x in hit[1]]
 
-    cands = list(download_candidates(ver, plat))
-    if len(cands) <= 1:
-        return cands
+    cands = list(download_candidates(ver, plat, use_remote=use_remote))
+    if not cands:
+        return []
+    if len(cands) == 1:
+        d = _probe_mirror_detail(cands[0])
+        return [d]
 
-    speeds: list[tuple[str, float]] = []
+    healthy: list[dict] = []
+    errors_by_m: dict[str, str] = {}
     pool = ThreadPoolExecutor(max_workers=len(cands))
-    futs = {pool.submit(_probe_mirror, c): c for c in cands}
+    futs = {pool.submit(_probe_mirror_detail, c): c for c in cands}
     t_start = time.monotonic()
     try:
         for fut in as_completed(futs, timeout=_PROBE_TIMEOUT + 0.5):
+            c = futs[fut]
             try:
-                mirror, spd, err = fut.result()
-            except Exception as exc:                 # noqa: BLE001
-                mirror, spd, err = futs[fut][0], 0.0, str(exc)[:60]
-            if spd > 0:
-                speeds.append((mirror, spd))
-                # 已有 >=2 个快源，或 2.5 秒后已有可用源，不等死挂的慢镜像
-                if len(speeds) >= 2 and (time.monotonic() - t_start) >= 1.2:
+                d = fut.result()
+            except Exception as exc:                       # noqa: BLE001
+                d = {'mirror': c[0], 'url': c[1], 'speed': 0.0,
+                     'supports_range': False, 'total': 0, 'error': str(exc)[:60]}
+            if d['speed'] > 0:
+                healthy.append(d)
+                elapsed = time.monotonic() - t_start
+                # 至少等 2 秒收齐 >=3 个快源（给直连 github 等高带宽源机会），或 3.5 秒后已有可用源即出发
+                if len(healthy) >= 3 and elapsed >= 2.0:
                     break
-                if len(speeds) >= 1 and (time.monotonic() - t_start) >= 2.5:
+                if len(healthy) >= 1 and elapsed >= 3.5:
                     break
-            elif err:
-                core.log(f'[更新] 测速跳过 {mirror}：{err}')
+            elif d.get('error'):
+                errors_by_m[d['mirror']] = d['error']
+                core.log(f'[更新] 测速跳过 {d["mirror"]}：{d["error"]}')
     except TimeoutError:
         pass
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
-    if not speeds:
-        core.log('[更新] 全部镜像测速失败，按默认顺序尝试')
-        return cands
 
-    by_name = dict(cands)
-    speeds.sort(key=lambda x: -x[1])
-    ordered = [(m, by_name[m]) for m, _ in speeds]
-    seen_m = {m for m, _ in ordered}
+    if not healthy:
+        core.log('[更新] 全部镜像测速失败，按默认顺序尝试')
+        return [{'mirror': m, 'url': u, 'speed': 0.0, 'supports_range': False,
+                 'total': 0, 'error': errors_by_m.get(m, '')} for m, u in cands]
+
+    healthy.sort(key=lambda x: -x['speed'])
+    seen_m = {d['mirror'] for d in healthy}
+    ordered = list(healthy)
     for m, u in cands:
         if m not in seen_m:
-            ordered.append((m, u))
+            ordered.append({'mirror': m, 'url': u, 'speed': 0.0,
+                            'supports_range': False, 'total': 0,
+                            'error': errors_by_m.get(m, '')})
     core.log('[更新] 测速排序：' + ', '.join(
-        f'{m}={int(s / 1024)}KB/s' for m, s in speeds))
+        f'{d["mirror"]}={int(d["speed"] / 1024)}KB/s'
+        + ('(Range)' if d.get('supports_range') else '')
+        for d in healthy))
     with _speed_lock:
-        _speed_cache[key] = (now, list(ordered))
+        _speed_cache[key] = (now, [dict(x) for x in ordered])
     return ordered
+
+
+def _rank_mirrors(ver: str, plat: str) -> list[tuple[str, str]]:
+    """兼容接口：返回排序后的 [(镜像名, URL), ...]。"""
+    return [(d['mirror'], d['url']) for d in _rank_mirrors_detailed(ver, plat, use_remote=True)]
+
+
+def _load_chunk_meta(meta_path: Path, ver: str, total: int,
+                     chunk_size: int, num_chunks: int,
+                     part: Path) -> set[int]:
+    """读取上次分片下载进度；版本、大小、文件头完全一致才复用。"""
+    try:
+        if not (meta_path.is_file() and part.is_file()):
+            return set()
+        if part.stat().st_size != total:
+            return set()
+        d = json.loads(meta_path.read_text('utf-8'))
+        if (str(d.get('version') or '') != ver
+                or int(d.get('total') or 0) != total
+                or int(d.get('chunk_size') or 0) != chunk_size):
+            return set()
+        done = {int(i) for i in (d.get('done') or [])
+                if isinstance(i, int) and 0 <= i < num_chunks}
+        if 0 in done and not _has_zip_head(part):
+            return set()
+        return done
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def _save_chunk_meta(meta_path: Path, ver: str, total: int,
+                     chunk_size: int, done) -> None:
+    try:
+        payload = json.dumps({
+            'version': ver,
+            'total': total,
+            'chunk_size': chunk_size,
+            'done': sorted(done),
+        })
+        tmp = meta_path.with_suffix(meta_path.suffix + '.tmp')
+        tmp.write_text(payload, 'utf-8')
+        tmp.replace(meta_path)
+    except OSError:
+        pass
+
+
+def _download_chunked(ver: str, part: Path, total_size: int,
+                      range_mirrors: list[dict],
+                      expected_sha256: str = '') -> tuple[bool, str, bool]:
+    """多源并发 Range 分片下载（跨镜像调度 + 慢片熔断 + 尾片竞速 + 分片级断点续传）。
+
+    返回 (ok, error_msg, has_saved_chunks)。
+    """
+    meta_path = part.with_suffix(part.suffix + '.meta')
+    chunk_size = (_CHUNK_SIZE_LARGE if total_size >= _CHUNK_LARGE_THRESHOLD
+                  else _CHUNK_SIZE_SMALL)
+    num_chunks = (total_size + chunk_size - 1) // chunk_size
+
+    def _chunk_bounds(idx: int) -> tuple[int, int]:
+        start = idx * chunk_size
+        end = min(total_size, start + chunk_size) - 1
+        return start, end
+
+    def _chunk_len(idx: int) -> int:
+        s, e = _chunk_bounds(idx)
+        return e - s + 1
+
+    done_set = _load_chunk_meta(meta_path, ver, total_size, chunk_size, num_chunks, part)
+    if not done_set:
+        try:
+            with part.open('wb') as f:
+                f.truncate(total_size)
+            _save_chunk_meta(meta_path, ver, total_size, chunk_size, done_set)
+        except OSError as exc:
+            return False, f'初始化临时文件失败：{exc}', False
+
+    pending = deque(i for i in range(num_chunks) if i not in done_set)
+    if not pending:
+        if _is_valid_package(part) and (
+            not expected_sha256 or _sha256_file(part).lower() == expected_sha256.lower()
+        ):
+            try:
+                meta_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return True, '', True
+        done_set.clear()
+        pending = deque(range(num_chunks))
+
+    # 镜像状态池：优先并发使用前 3 个健康镜像，其余作为热备
+    mirrors: list[dict] = []
+    for d in range_mirrors:
+        mirrors.append({
+            'name': d['mirror'],
+            'url': d['url'],
+            'speed': max(float(d.get('speed') or 0.0), 100 * 1024.0),
+            'active': 0,
+            'cooldown_until': 0.0,
+            'fails': 0,
+            'not_found': False,
+        })
+
+    max_per_mirror = 4 if len(mirrors) == 1 else 2
+    worker_count = min(_MAX_WORKERS, max(1, len(mirrors) * max_per_mirror),
+                       max(1, len(pending)))
+
+    state_lock = threading.Lock()
+    file_lock = threading.Lock()
+    in_flight: dict[int, list[dict]] = {}
+    chunk_retries: dict[int, int] = {}
+    rx_samples: deque[tuple[float, int]] = deque()
+    rx_total = 0
+    last_report = 0.0
+    last_meta_save = time.monotonic()
+    unsaved_chunks = 0
+    fatal_err: list[str] = []
+
+    def _active_label() -> str:
+        active_names = [m['name'] for m in mirrors if m['active'] > 0]
+        if not active_names:
+            active_names = [m['name'] for m in mirrors[:2] if not m['not_found']]
+        label = '+'.join(active_names[:2]) if active_names else 'mirror'
+        total_act = sum(m['active'] for m in mirrors)
+        if total_act > 1:
+            return f'{label} ({total_act}线程)'
+        return label
+
+    def _report_progress(force: bool = False) -> None:
+        nonlocal last_report
+        now = time.monotonic()
+        if not force and (now - last_report) < 0.25:
+            return
+        last_report = now
+        while rx_samples and (now - rx_samples[0][0]) > 1.5:
+            rx_samples.popleft()
+        spd = 0
+        if len(rx_samples) >= 2:
+            dt = max(0.1, rx_samples[-1][0] - rx_samples[0][0])
+            spd = int(max(0, rx_samples[-1][1] - rx_samples[0][1]) / dt)
+        done_bytes = sum(_chunk_len(i) for i in done_set)
+        fly_bytes = sum(
+            max((a['bytes'] for a in attempts), default=0)
+            for cid, attempts in in_flight.items() if cid not in done_set
+        )
+        downloaded = min(total_size, done_bytes + fly_bytes)
+        pct = min(99, int(downloaded * 100 / total_size)) if total_size > 0 else 0
+        _set_dl(downloaded=downloaded, total=total_size,
+                percent=pct, speed=spd, mirror=_active_label())
+
+    def _has_other_healthy_mirror(cur_name: str, now: float) -> bool:
+        return any(
+            m['name'] != cur_name and not m['not_found']
+            and m['fails'] < 4 and now >= m['cooldown_until']
+            for m in mirrors
+        )
+
+    def _pick_mirror(now: float, exclude: set[str] | None = None) -> dict | None:
+        excl = exclude or set()
+        avail = [
+            m for m in mirrors
+            if m['name'] not in excl and not m['not_found']
+            and m['active'] < max_per_mirror and now >= m['cooldown_until']
+        ]
+        if avail:
+            avail.sort(key=lambda m: (-m['speed'], m['active']))
+            return avail[0]
+        # 所有非 404 镜像都在冷却时，挑最早解冻且未彻底死掉的兜底
+        fallback = [
+            m for m in mirrors
+            if m['name'] not in excl and not m['not_found']
+            and m['active'] < max_per_mirror and m['fails'] < 5
+        ]
+        if fallback:
+            fallback.sort(key=lambda m: (m['cooldown_until'], -m['speed']))
+            return fallback[0]
+        return None
+
+    def _acquire_task() -> tuple[int, dict, dict] | None:
+        """在 state_lock 下领取一个待下分片或尾片竞速任务。"""
+        now = time.monotonic()
+        if pending:
+            m = _pick_mirror(now)
+            if m is None:
+                return None
+            cid = pending.popleft()
+            m['active'] += 1
+            att = {'mirror': m['name'], 'started': now, 'bytes': 0,
+                   'abort': threading.Event()}
+            in_flight.setdefault(cid, []).append(att)
+            return cid, m, att
+        # 尾片竞速：没有未分配分片时，若某分片在慢源上跑满 _HEDGE_AFTER 秒且有更快空闲源，发备份请求
+        for cid, attempts in list(in_flight.items()):
+            if cid in done_set or len(attempts) >= 2:
+                continue
+            a0 = attempts[0]
+            if (now - a0['started']) < _HEDGE_AFTER:
+                continue
+            excl = {a['mirror'] for a in attempts}
+            m = _pick_mirror(now, exclude=excl)
+            if m is not None:
+                m['active'] += 1
+                att = {'mirror': m['name'], 'started': now, 'bytes': 0,
+                       'abort': threading.Event()}
+                attempts.append(att)
+                return cid, m, att
+        return None
+
+    def _fetch_one_chunk(cid: int, m: dict, att: dict) -> tuple[bool, bytes, str, float]:
+        start, end = _chunk_bounds(cid)
+        expected_len = end - start + 1
+        headers = {
+            'User-Agent': 'HFUTone-Updater/1.0',
+            'Accept': 'application/octet-stream, */*',
+            'Range': f'bytes={start}-{end}',
+        }
+        req = urllib.request.Request(m['url'], headers=headers)
+        t0 = time.monotonic()
+        buf = bytearray()
+        slow_at = t0
+        slow_bytes = 0
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                code = int(getattr(resp, 'status', 200) or 200)
+                if code != 206:
+                    return False, b'', f'HTTP {code}（不支持分片）', 0.0
+                cr = str(resp.headers.get('Content-Range') or '').strip()
+                if not cr.lower().startswith(f'bytes {start}-'):
+                    return False, b'', f'Range 偏移不匹配（{cr[:40]}）', 0.0
+                cr_total = _parse_content_range_total(cr)
+                if cr_total and cr_total != total_size:
+                    return False, b'', f'镜像文件大小不一致（{cr_total}!={total_size}）', 0.0
+
+                while len(buf) < expected_len:
+                    if _dl_cancel.is_set() or att['abort'].is_set():
+                        return False, b'', '已取消', 0.0
+                    want = min(65536, expected_len - len(buf))
+                    piece = resp.read(want)
+                    if not piece:
+                        break
+                    if cid == 0 and not buf and not piece.startswith(_ZIP_MAGIC):
+                        return False, b'', '镜像返回非安装包内容', 0.0
+                    buf.extend(piece)
+                    now = time.monotonic()
+                    with state_lock:
+                        att['bytes'] = len(buf)
+                        nonlocal rx_total
+                        rx_total += len(piece)
+                        rx_samples.append((now, rx_total))
+                        _report_progress()
+                    if (now - slow_at) >= _CHUNK_SLOW_WINDOW:
+                        avg = (len(buf) - slow_bytes) / max(0.1, now - slow_at)
+                        with state_lock:
+                            has_alt = _has_other_healthy_mirror(m['name'], now)
+                        if (has_alt and avg < _CHUNK_MIN_SPEED) or avg < _CHUNK_STALL_SPEED:
+                            return False, b'', f'分片过慢（{int(avg / 1024)} KB/s）', avg
+                        slow_at = now
+                        slow_bytes = len(buf)
+            if len(buf) != expected_len:
+                return False, b'', f'分片不完整（{len(buf)}/{expected_len}）', 0.0
+            dt = max(0.01, time.monotonic() - t0)
+            return True, bytes(buf), '', len(buf) / dt
+        except urllib.error.HTTPError as exc:
+            return False, b'', f'HTTP {exc.code}', 0.0
+        except Exception as exc:                           # noqa: BLE001
+            return False, b'', str(exc)[:100], 0.0
+
+    def _worker_loop() -> None:
+        while not _dl_cancel.is_set():
+            with state_lock:
+                if fatal_err or len(done_set) >= num_chunks:
+                    return
+                task = _acquire_task()
+                if task is None:
+                    if not pending and not in_flight:
+                        return
+            if task is None:
+                time.sleep(0.15)
+                continue
+
+            cid, m, att = task
+            ok, data, err, spd = _fetch_one_chunk(cid, m, att)
+
+            if ok and not _dl_cancel.is_set():
+                start, _ = _chunk_bounds(cid)
+                written = False
+                with file_lock:
+                    with state_lock:
+                        already = cid in done_set
+                    if not already:
+                        try:
+                            with part.open('r+b') as fp:
+                                fp.seek(start)
+                                fp.write(data)
+                            written = True
+                        except OSError as exc:
+                            ok = False
+                            err = f'写入分片失败：{exc}'
+                meta_snap = None
+                with state_lock:
+                    m['active'] = max(0, m['active'] - 1)
+                    if ok:
+                        m['fails'] = 0
+                        m['speed'] = m['speed'] * 0.6 + spd * 0.4
+                        if written:
+                            done_set.add(cid)
+                            nonlocal unsaved_chunks, last_meta_save
+                            unsaved_chunks += 1
+                            now_m = time.monotonic()
+                            if (unsaved_chunks >= 4
+                                    or (now_m - last_meta_save) >= 2.0
+                                    or len(done_set) >= num_chunks):
+                                meta_snap = sorted(done_set)
+                                unsaved_chunks = 0
+                                last_meta_save = now_m
+                        for other in in_flight.pop(cid, []):
+                            other['abort'].set()
+                        _report_progress(force=True)
+                    else:
+                        if cid in in_flight and att in in_flight[cid]:
+                            in_flight[cid].remove(att)
+                            if not in_flight[cid]:
+                                in_flight.pop(cid, None)
+                        fatal_err.append(err)
+                        return
+                if meta_snap is not None:
+                    with file_lock:
+                        _save_chunk_meta(meta_path, ver, total_size, chunk_size, meta_snap)
+            else:
+                now = time.monotonic()
+                with state_lock:
+                    m['active'] = max(0, m['active'] - 1)
+                    if cid in in_flight and att in in_flight[cid]:
+                        in_flight[cid].remove(att)
+                        if not in_flight[cid]:
+                            in_flight.pop(cid, None)
+                    if _dl_cancel.is_set() or cid in done_set:
+                        continue
+                    # 记录镜像失败/降权
+                    if '404' in err:
+                        m['not_found'] = True
+                    else:
+                        m['fails'] += 1
+                        if spd > 0:
+                            m['speed'] = min(m['speed'] * 0.5, spd)
+                        else:
+                            m['speed'] *= 0.4
+                        cooldown = 18.0 if m['fails'] < 3 else 60.0
+                        m['cooldown_until'] = now + cooldown
+                    # 若该分片没有其他在途竞速请求，重新入队重试
+                    if cid not in in_flight:
+                        retries = chunk_retries.get(cid, 0) + 1
+                        chunk_retries[cid] = retries
+                        if retries > _MAX_CHUNK_RETRIES or all(
+                            x['not_found'] or x['fails'] >= 5 for x in mirrors
+                        ):
+                            fatal_err.append(f'{m["name"]}: {err}')
+                            return
+                        pending.appendleft(cid)
+
+    with state_lock:
+        _report_progress(force=True)
+
+    threads = [
+        threading.Thread(target=_worker_loop, name=f'update-chunk-{i}', daemon=True)
+        for i in range(worker_count)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    if _dl_cancel.is_set():
+        for p in (part, meta_path):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return False, '已取消', False
+
+    if fatal_err or len(done_set) < num_chunks:
+        if unsaved_chunks > 0 and done_set:
+            _save_chunk_meta(meta_path, ver, total_size, chunk_size, done_set)
+        reason = fatal_err[0] if fatal_err else f'分片未完成（{len(done_set)}/{num_chunks}）'
+        return False, reason, bool(done_set)
+
+    if not _is_valid_package(part):
+        try:
+            meta_path.unlink(missing_ok=True)
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False, '校验失败（不是有效的安装包）', False
+
+    if expected_sha256:
+        actual = _sha256_file(part)
+        if actual.lower() != expected_sha256.lower():
+            try:
+                meta_path.unlink(missing_ok=True)
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False, 'SHA-256 校验不匹配', False
+
+    try:
+        meta_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return True, '', True
 
 
 def _download_worker(ver: str, plat: str, dest: Path) -> None:
     part = dest.with_suffix(dest.suffix + '.part')
-    # 残留的 .part 只有在文件头是 ZIP 时才允许续传；错误页残留直接丢掉
-    if part.exists() and not _has_zip_head(part):
+    meta_path = part.with_suffix(part.suffix + '.meta')
+    # 残留的非分片 .part 只有在文件头是 ZIP 时才允许续传；错误页残留直接丢掉
+    if part.exists() and not meta_path.exists() and not _has_zip_head(part):
         try:
             part.unlink()
         except OSError:
@@ -702,7 +1351,70 @@ def _download_worker(ver: str, plat: str, dest: Path) -> None:
     not_found_hits = 0
     _set_dl(state='downloading', mirror='', downloaded=0, total=0,
             percent=0, speed=0, error='')
-    for mirror, url in _rank_mirrors(ver, plat):
+
+    ranked = _rank_mirrors_detailed(ver, plat, use_remote=True)
+    if _dl_cancel.is_set():
+        _set_dl(state='cancelled', speed=0, error='已取消')
+        return
+    expected_sha256 = _fetch_expected_sha256(ver, plat, ranked)
+    if _dl_cancel.is_set():
+        _set_dl(state='cancelled', speed=0, error='已取消')
+        return
+    if expected_sha256:
+        core.log(f'[更新] 已获取期望校验和 {dest.name}: {expected_sha256[:12]}…')
+
+    # 优先走多源并发分片下载（有任意镜像支持 206 Range 且体积 >= _CHUNK_MIN_TOTAL）
+    range_mirrors = [
+        d for d in ranked
+        if d.get('supports_range') and int(d.get('total') or 0) >= _CHUNK_MIN_TOTAL
+    ]
+    if range_mirrors:
+        target_total = int(range_mirrors[0]['total'])
+        consistent = [d for d in range_mirrors if int(d.get('total') or 0) == target_total]
+        ok, err, had_chunks = _download_chunked(
+            ver, part, target_total, consistent, expected_sha256=expected_sha256,
+        )
+        if _dl_cancel.is_set():
+            _set_dl(state='cancelled', speed=0, error='已取消')
+            return
+        if ok:
+            try:
+                part.replace(dest)
+                size = dest.stat().st_size
+                _cleanup_old_updates(dest.parent, dest.name)
+                used = '+'.join(d['mirror'] for d in consistent[:3])
+                sha_tag = f', sha256={expected_sha256[:12]}' if expected_sha256 else ''
+                _set_dl(state='ready', downloaded=size, total=size,
+                        percent=100, speed=0, path=str(dest), error='')
+                core.log(f'[更新] 分片下载完成 {dest.name} ({size} B, 源={used}{sha_tag})')
+                return
+            except OSError as exc:
+                _set_dl(state='error', speed=0, error=f'保存安装包失败：{exc}')
+                return
+        last_err = err
+        core.log(f'[更新] 多源分片下载中断，原因：{err}')
+        if had_chunks:
+            # 已有分片落盘时保留 .part + .part.meta，用户点重试可直接从断点继续
+            _set_dl(state='error', speed=0, error=last_err)
+            return
+        # 分片 0 进度失败时清掉预分配文件，无缝退回单流下载
+        for p in (part, meta_path):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    # 回落单流下载前，若存在分片 .meta 说明 .part 是预分配的稀疏/乱序文件，
+    # 绝不能按文件体积发 Range 续传（否则会直接 416），必须先清理再从 0 开始单流下载。
+    if meta_path.exists():
+        for p in (part, meta_path):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    for item in ranked:
+        mirror, url = item['mirror'], item['url']
         if _dl_cancel.is_set():
             _set_dl(state='cancelled', speed=0, error='已取消')
             return
@@ -733,14 +1445,24 @@ def _download_worker(ver: str, plat: str, dest: Path) -> None:
             _set_dl(state='cancelled', speed=0, error='已取消')
             return
 
+        if ok and expected_sha256:
+            actual_sha = _sha256_file(part)
+            if actual_sha.lower() != expected_sha256.lower():
+                ok = False
+                err = 'SHA-256 校验不匹配'
+                try:
+                    part.unlink(missing_ok=True)
+                except OSError:
+                    pass
         if ok:
             try:
                 part.replace(dest)
                 size = dest.stat().st_size
                 _cleanup_old_updates(dest.parent, dest.name)
+                sha_tag = f', sha256={expected_sha256[:12]}' if expected_sha256 else ''
                 _set_dl(state='ready', downloaded=size, total=size,
                         percent=100, speed=0, path=str(dest), error='')
-                core.log(f'[更新] 下载完成 {dest.name} ({size} B, 源={mirror})')
+                core.log(f'[更新] 下载完成 {dest.name} ({size} B, 源={mirror}{sha_tag})')
                 return
             except OSError as exc:
                 last_err = f'保存安装包失败：{exc}'

@@ -323,6 +323,204 @@ bad_net = updater.check(WEB, force=True)
 check(bad_net.get('ok') is False and '网络不可达' in (bad_net.get('detail') or ''),
       f'网络全断时返回具体原因而非笼统无数据（实际 {bad_net.get("detail")}）')
 
+print('--- 9. 远端 mirrors.json 解析与安全校验 ---')
+_tpl0 = updater.DOWNLOAD_MIRRORS[0][1]
+_tpl1 = updater.DOWNLOAD_MIRRORS[1][1]
+raw_mirrors = json.dumps({
+    'mirrors': [
+        {'name': 'fast-a', 'template': _tpl0},
+        {'name': 'bad-http', 'template': _tpl0.replace('https:', 'http:')},
+        {'name': 'bad-no-var', 'template': _tpl0.replace('{url}', 'file')},
+        {'name': 'bad name!', 'template': _tpl1},
+        {'name': 'fast-b', 'template': _tpl1},
+    ]
+})
+parsed_m = updater._parse_mirrors_json(raw_mirrors)
+check([m for m, _ in parsed_m] == ['fast-a', 'fast-b', 'github'],
+      f'过滤非 https/非法模板并自动补齐 github 兜底（实际 {[m for m, _ in parsed_m]}）')
+
+print('--- 10. 稳态测速与 Range 探测 ---')
+pkg_tmp = _mktmp('updater-chunk')
+sample_apk = pkg_tmp / 'sample.apk'
+with zipfile.ZipFile(sample_apk, 'w', compression=zipfile.ZIP_STORED) as zf:
+    zf.writestr('AndroidManifest.xml', b'<manifest/>')
+    zf.writestr('classes.dex', bytes(i % 251 for i in range(680 * 1024)))
+pkg_bytes = sample_apk.read_bytes()
+pkg_sha = updater._sha256_file(sample_apk)
+_cand_urls = updater.download_candidates(NEXT, 'android')
+_u_range = _cand_urls[0][1]
+_u_200 = _cand_urls[1][1]
+_u_html = _cand_urls[2][1]
+
+
+class _FakeHTTPResp:
+    def __init__(self, status: int, data: bytes, headers: dict):
+        self.status = status
+        self._data = data
+        self._pos = 0
+        self.headers = headers
+
+    def read(self, n: int = -1) -> bytes:
+        if n is None or n < 0:
+            out = self._data[self._pos:]
+            self._pos = len(self._data)
+            return out
+        out = self._data[self._pos:self._pos + n]
+        self._pos += len(out)
+        return out
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+_orig_urlopen = updater.urllib.request.urlopen
+
+
+def _parse_range_hdr(req) -> tuple[int, int] | None:
+    rng = req.get_header('Range') or ''
+    if not rng.startswith('bytes='):
+        return None
+    s, _, e = rng[6:].partition('-')
+    start = int(s) if s.isdigit() else 0
+    end = int(e) if e.isdigit() else (len(pkg_bytes) - 1)
+    return start, min(end, len(pkg_bytes) - 1)
+
+
+def _fake_probe_open(req, timeout=15):
+    u = req.full_url
+    if u == _u_range:
+        se = _parse_range_hdr(req) or (0, len(pkg_bytes) - 1)
+        s, e = se
+        slice_b = pkg_bytes[s:e + 1]
+        return _FakeHTTPResp(206, slice_b, {
+            'Content-Range': f'bytes {s}-{e}/{len(pkg_bytes)}',
+            'Content-Length': str(len(slice_b)),
+        })
+    if u == _u_200:
+        return _FakeHTTPResp(200, pkg_bytes, {
+            'Content-Length': str(len(pkg_bytes)),
+        })
+    return _FakeHTTPResp(200, b'<html>error</html>', {'Content-Length': '18'})
+
+
+updater.urllib.request.urlopen = _fake_probe_open
+try:
+    pr1 = updater._probe_mirror_detail(('m-range', _u_range))
+    pr2 = updater._probe_mirror_detail(('m-200', _u_200))
+    pr3 = updater._probe_mirror_detail(('m-html', _u_html))
+    check(pr1['supports_range'] is True and pr1['total'] == len(pkg_bytes) and pr1['speed'] > 0,
+          '206 Range 镜像正确识别 supports_range、总大小与稳态速度')
+    check(pr2['supports_range'] is False and pr2['total'] == len(pkg_bytes) and pr2['speed'] > 0,
+          '仅支持 200 的镜像正确标记 supports_range=False')
+    check(pr3['speed'] == 0.0 and bool(pr3['error']),
+          '返回 HTML 错误页的镜像被测速直接淘汰')
+finally:
+    updater.urllib.request.urlopen = _orig_urlopen
+
+print('--- 11. 多源并发分片下载、跨源故障转移与分片级断点续传 ---')
+_orig_chunk_min = updater._CHUNK_MIN_TOTAL
+_orig_chunk_small = updater._CHUNK_SIZE_SMALL
+updater._CHUNK_MIN_TOTAL = 256 * 1024
+updater._CHUNK_SIZE_SMALL = 128 * 1024
+updater._dl_cancel.clear()
+
+req_log: list[tuple[str, int, int]] = []
+m1_failed_once = {'hit': False}
+
+
+def _fake_chunk_open(req, timeout=15):
+    u = req.full_url
+    s, e = _parse_range_hdr(req) or (0, len(pkg_bytes) - 1)
+    tag = 'm1' if u == _u_range else 'm2'
+    req_log.append((tag, s, e))
+    # 让 m1 在第 2 片（offset=256KB）模拟一次 502 故障，验证自动切到 m2 补齐
+    if tag == 'm1' and s == 256 * 1024 and not m1_failed_once['hit']:
+        m1_failed_once['hit'] = True
+        raise updater.urllib.error.HTTPError(u, 502, 'Bad Gateway', {}, None)
+    slice_b = pkg_bytes[s:e + 1]
+    return _FakeHTTPResp(206, slice_b, {
+        'Content-Range': f'bytes {s}-{e}/{len(pkg_bytes)}',
+        'Content-Length': str(len(slice_b)),
+    })
+
+
+updater.urllib.request.urlopen = _fake_chunk_open
+try:
+    part_file = pkg_tmp / 'out.apk.part'
+    meta_file = pkg_tmp / 'out.apk.part.meta'
+    mirrors_arg = [
+        {'mirror': 'm1', 'url': _u_range, 'speed': 800 * 1024.0,
+         'supports_range': True, 'total': len(pkg_bytes)},
+        {'mirror': 'm2', 'url': _u_200, 'speed': 600 * 1024.0,
+         'supports_range': True, 'total': len(pkg_bytes)},
+    ]
+    ok_c, err_c, _ = updater._download_chunked(
+        NEXT, part_file, len(pkg_bytes), mirrors_arg, expected_sha256=pkg_sha)
+    check(ok_c is True and not err_c, f'多源并发分片下载成功并自动容错切换（err={err_c}）')
+    check(updater._sha256_file(part_file) == pkg_sha, '拼装后的安装包 SHA-256 与原包逐字节一致')
+    check(not meta_file.exists(), '下载完成后自动清理 .part.meta')
+
+    # 分片级断点续传：预先写入第 0、1 片和 meta，验证只下载剩余分片
+    resume_part = pkg_tmp / 'resume.apk.part'
+    resume_meta = pkg_tmp / 'resume.apk.part.meta'
+    with resume_part.open('wb') as f:
+        f.truncate(len(pkg_bytes))
+        f.seek(0)
+        f.write(pkg_bytes[:256 * 1024])
+    resume_meta.write_text(json.dumps({
+        'version': NEXT,
+        'total': len(pkg_bytes),
+        'chunk_size': 128 * 1024,
+        'done': [0, 1],
+    }), 'utf-8')
+    req_log.clear()
+    ok_r, err_r, _ = updater._download_chunked(
+        NEXT, resume_part, len(pkg_bytes), mirrors_arg, expected_sha256=pkg_sha)
+    check(ok_r is True and not err_r, f'分片级断点续传成功（err={err_r}）')
+    check(all(s >= 256 * 1024 for _, s, _ in req_log),
+          '已完成的前两片未被重复下载')
+    check(updater._sha256_file(resume_part) == pkg_sha, '断点续传拼装结果 SHA-256 一致')
+finally:
+    updater.urllib.request.urlopen = _orig_urlopen
+    updater._CHUNK_MIN_TOTAL = _orig_chunk_min
+    updater._CHUNK_SIZE_SMALL = _orig_chunk_small
+
+# 7) SHA256SUMS.txt 解析 + 镜像失败冷却缓存
+sums_sample = (
+    f'{pkg_sha}  HFUTone-{NEXT}.apk\n'
+    f'{"0" * 64} *HFUTone-{NEXT}-win64.zip\n'
+    'not-a-sha  HFUTone-bad.apk\n'
+)
+check(updater._parse_sha256sums(sums_sample, f'HFUTone-{NEXT}.apk') == pkg_sha,
+      'SHA256SUMS.txt 正确提取目标 APK 校验和')
+check(updater._parse_sha256sums(sums_sample, f'HFUTone-{NEXT}-win64.zip') == '0' * 64,
+      'SHA256SUMS.txt 兼容二进制前缀 *')
+check(updater._parse_sha256sums(sums_sample, 'HFUTone-bad.apk') == '',
+      'SHA256SUMS.txt 拒绝非法长度哈希')
+
+_orig_req_m = updater.core.request
+_mirror_hits = {'n': 0}
+def _fail_mirror_req(*_a, **_kw):
+    _mirror_hits['n'] += 1
+    raise RuntimeError('offline')
+updater._mirror_cache = None
+updater._mirror_fail_until = 0.0
+updater.core.request = _fail_mirror_req
+try:
+    m1 = updater._load_remote_mirrors()
+    hits_after_1 = _mirror_hits['n']
+    m2 = updater._load_remote_mirrors()
+    check(bool(m1) and m1 == m2, '远端镜像配置拉取失败时平滑回退内置列表')
+    check(hits_after_1 == len(updater._MIRROR_CONFIG_URLS) and _mirror_hits['n'] == hits_after_1,
+          '远端镜像拉取失败写入冷却缓存，短时间不重复阻塞重试')
+finally:
+    updater.core.request = _orig_req_m
+    updater._mirror_cache = None
+    updater._mirror_fail_until = 0.0
+
 print()
 if fails:
     print(f'{len(fails)} 条不通过')

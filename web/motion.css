@@ -88,15 +88,16 @@
 }
 
 .mo-fold-animating {
+  contain: layout paint;
   transition:
-    max-height 280ms var(--mo-fluid),
-    opacity 220ms ease,
-    transform 280ms var(--mo-fluid);
-  will-change: max-height, opacity, transform;
+    height 220ms var(--mo-fluid),
+    padding-top 220ms var(--mo-fluid),
+    padding-bottom 220ms var(--mo-fluid),
+    opacity 180ms ease;
 }
 
 .set-fold-head::after {
-  transition: transform 260ms var(--mo-fluid);
+  transition: transform 220ms var(--mo-fluid);
 }
 
 /* ------------------------------------------------------------ 3. 触感水墨涟漪 */

@@ -51,6 +51,11 @@ body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) .empty-deck > :
 .fun-class-prog > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
 .fun-metric > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 2px !important; }
 .fun-badge > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 2px !important; }
+.set-overview > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.set-stat-pill > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.set-cross-links > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.set-btn-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.set-pool-bar > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
 .set-fold-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
 #setAiGroup .code-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
 .set-perm-chips > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
@@ -218,11 +223,15 @@ body:not(.is-android) .workspace.all-open > #liveCard .live-titles > :not(.mo-pi
 .autosign-test-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
 .cx-inter-bar > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 8px !important; }
 .cx-inter-card > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
-.cx-inter-info > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 2px !important; }
+.cx-inter-info > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 3px !important; }
 .cx-inter-hd-right > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
-.cx-q-title > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
-.cx-q-opts > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 7px !important; }
-.cx-q-opt > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 9px !important; }
+.cx-inter-ft > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.cx-q-title > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 7px !important; }
+.cx-q-opts > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 8px !important; }
+.cx-q-opt > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.cx-q-blank-list > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 8px !important; }
+.cx-q-blank-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.cx-topic-box > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 10px !important; }
 .cx-pick-box > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 14px !important; }
 .cx-pick-list > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
 .cx-acc-pill > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }

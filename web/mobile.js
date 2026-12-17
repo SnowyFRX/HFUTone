@@ -974,6 +974,12 @@
     // 接入 Android 系统返回键：先退出全屏视频，再关弹层/二级子页，再切回「课堂」Tab，最后才退后台保活
     var prevBack = window.HFUTBack;
     window.HFUTBack = function () {
+      var modeBd = $('scanModeBackdrop');
+      if (modeBd && modeBd.classList.contains('open')) {
+        if ($('scanModeClose')) { $('scanModeClose').click(); }
+        else { modeBd.classList.remove('open'); }
+        return true;
+      }
       var liveZoom = $('liveZoom');
       if (liveZoom && !liveZoom.hidden) {
         liveZoom.click();

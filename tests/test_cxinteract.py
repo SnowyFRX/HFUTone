@@ -348,6 +348,149 @@ class TestCxInteract(unittest.TestCase):
             self.assertEqual(x["status"], 1)
             self.assertIn("displayTime", x)
 
+    def test_fill_blank_and_auto_submit_quiz(self):
+        qlist = [
+            {
+                "id": 201,
+                "type": 2,
+                "ismust": 1,
+                "content": "<p>设 X~E(1)，则 P{X+Y>=1.6}=( )</p>",
+                "answer": [{"name": "1", "content": "<p>0.42;0.420</p>"}],
+                "personAnswer": None,
+                "studentAnswer": None,
+            },
+        ]
+        html_doc = f"<script>var questionList = {json.dumps(qlist)}; var active = {{\"status\": 1}};</script>"
+        api = _FakeApi(get_resp=core.Resp(200, html_doc, ""))
+        svc = ci.CxInteractService()
+        item = {
+            "activeId": "4299",
+            "type": 42,
+            "courseId": "10",
+            "classId": "20",
+            "url": f"{ci.MOBILELEARN}/widget/quiz/stu?activeId=4299",
+        }
+        svc.record_activity("10001", item)
+        det = svc.quiz_detail(api, "4299")
+        self.assertTrue(det["ok"])
+        self.assertTrue(det["hasCorrectAnswers"])
+        self.assertTrue(det["questions"][0]["supported"])
+        self.assertEqual(det["questions"][0]["suggestedBlanks"], ["0.42"])
+
+        auto_res = svc.auto_submit_quiz(api, item)
+        self.assertTrue(auto_res["ok"])
+        self.assertTrue(auto_res["submitted"])
+        self.assertEqual(auto_res["filled"], 1)
+        self.assertEqual(api.last_json_body[0]["personAnswer"]["content"], "0.42")
+        self.assertEqual(
+            api.last_json_body[0]["personAnswer"]["blankAnswer"],
+            [{"name": "1", "content": "0.42"}],
+        )
+
+    def test_topic_discussion_detect_and_reply(self):
+        detail_json = json.dumps({
+            "data": {
+                "title": "概率论课前讨论",
+                "content": "<p>请分享你的思路</p>",
+                "topicId": "t999",
+                "bbsid": "b888",
+                "status": 1,
+            }
+        })
+        api = _FakeApi(
+            get_resp=core.Resp(200, detail_json, ""),
+            post_resp=core.Resp(200, json.dumps({"result": 1, "msg": "回复成功"}), ""),
+        )
+        svc = ci.CxInteractService()
+        import time as _t
+        now_ms = int(_t.time() * 1000)
+        svc.record_activity("10001", {
+            "activeId": "5001",
+            "type": 5,
+            "courseId": "10",
+            "classId": "20",
+            "courseName": "概率论",
+            "name": "概率论课前讨论",
+            "startTime": now_ms,
+            "status": 1,
+        }, source="scan")
+        items = svc.list_interactions(api, allowed_types=(42, 43, 14, 11, 5))
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["typeName"], "主题讨论")
+        det = svc.topic_detail(api, "5001")
+        self.assertTrue(det["ok"])
+        self.assertTrue(det["topic"]["canReply"])
+        rep = svc.topic_reply(api, "10", "20", "5001", "我的观点")
+        self.assertTrue(rep["ok"])
+
+    def test_compute_auto_submit_at_timed_tail_strategy(self):
+        # 60 秒短题：50% 处提交，截止前留安全余量
+        t0 = 1_700_000_000
+        sub60, _ = ci.CxInteractService.compute_auto_submit_at(
+            t0 * 1000, (t0 + 60) * 1000, float(t0), jitter=0.0
+        )
+        self.assertGreaterEqual(sub60, t0 + 25)
+        self.assertLessEqual(sub60, t0 + 52)
+
+        # 600 秒长题：85% 处提交（510s 处），不早交也不超截止前 30s
+        sub600, _ = ci.CxInteractService.compute_auto_submit_at(
+            t0 * 1000, (t0 + 600) * 1000, float(t0), jitter=0.0
+        )
+        self.assertAlmostEqual(sub600, t0 + 510, delta=2)
+
+        # 发现晚了（第 300s 才发现 600s 题）：比例提前并仍留 >= 2s 准备时间
+        sub_late, _ = ci.CxInteractService.compute_auto_submit_at(
+            t0 * 1000, (t0 + 600) * 1000, float(t0 + 300), jitter=0.0
+        )
+        self.assertGreaterEqual(sub_late, t0 + 302)
+        self.assertLessEqual(sub_late, t0 + 570)
+
+    def test_timeless_scan_pick_ignored_and_submitted_quiz_persists(self):
+        """无时间戳的扫描选人不得复活，且今天已提交的随堂练习截止后刷新仍应保留。"""
+        import time as _t
+        svc = ci.CxInteractService()
+        api = _FakeApi()
+        now_ms = int(_t.time() * 1000)
+
+        # 扫描路无 startTime/endTime/msgTime 的选人（老师未点结束的历史残留）→ 必须过滤掉
+        svc.record_activity("10001", {
+            "activeId": "pick-timeless", "type": 11, "courseId": "1",
+            "courseName": "概率论与数理统计", "name": "选人",
+            "startTime": 0, "endTime": 0, "status": 1,
+        }, source="scan")
+        # 今天的随堂练习：提交后即使 endTime 已过，刷新列表仍保留作「已提交」凭证
+        svc.record_activity("10001", {
+            "activeId": "quiz-done", "type": 42, "courseId": "2",
+            "courseName": "乐", "name": "太棒了，是给吧",
+            "startTime": now_ms - 120_000, "endTime": now_ms + 60_000, "status": 1,
+        }, source="scan")
+        with svc._lock:
+            svc._submitted[("10001", "quiz-done")] = _t.time()
+            svc._activity_cache[("10001", "quiz-done")]["endTime"] = now_ms - 10_000
+
+        items = svc.list_interactions(api, allowed_types=(42, 43, 14, 11, 5))
+        self.assertEqual([x["activeId"] for x in items], ["quiz-done"])
+        self.assertTrue(items[0]["answered"])
+
+    def test_record_activity_preserves_alt_url_in_both_orders(self):
+        """无论 scan 先到还是 im 先到，scan 地址优先且另一个来源地址保留为 _urlAlt。"""
+        import time as _t
+        svc = ci.CxInteractService()
+        host = ci._ALLOWED_FETCH_DOMAINS[0]
+        now_ms = int(_t.time() * 1000)
+        u_scan = "https://" + host + "/scan?activeId=101"
+        u_im = "https://" + host + "/im?activeId=101"
+
+        # 场景 1：scan 先到，im 后到 —— 此前会丢掉 u_im 导致 _urlAlt 为空
+        svc.record_activity("10001", {"activeId": "101", "type": 42, "startTime": now_ms, "url": u_scan}, source="scan")
+        svc.record_activity("10001", {"activeId": "101", "type": 42, "msgTime": now_ms, "url": u_im}, source="im")
+        self.assertEqual(svc._resolve_trusted_urls("10001", "101"), [u_scan, u_im])
+
+        # 场景 2：im 先到，scan 后到 —— scan 升为主地址，im 落为备用地址
+        svc.record_activity("10001", {"activeId": "102", "type": 42, "msgTime": now_ms, "url": u_im}, source="im")
+        svc.record_activity("10001", {"activeId": "102", "type": 42, "startTime": now_ms, "url": u_scan}, source="scan")
+        self.assertEqual(svc._resolve_trusted_urls("10001", "102"), [u_scan, u_im])
+
 
 if __name__ == "__main__":
     unittest.main()

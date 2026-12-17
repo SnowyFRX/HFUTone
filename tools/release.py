@@ -19,11 +19,13 @@ token 不写进仓库，按顺序找：
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -129,6 +131,17 @@ def find_release(tag: str, tok: str) -> dict | None:
         raise
 
 
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        while True:
+            buf = f.read(262144)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
 def upload_asset(release_id: int, path: Path, name: str, tok: str) -> dict:
     # 大文件走 curl 流式上传，别把 250MB 读进内存
     cmd = [
@@ -151,6 +164,7 @@ def purge() -> None:
     for url in (
         f'https://purge.jsdelivr.net/gh/{REPO}@latest/web/version.json',
         f'https://purge.jsdelivr.net/gh/{REPO}@main/web/version.json',
+        f'https://purge.jsdelivr.net/gh/{REPO}@main/web/mirrors.json',
     ):
         try:
             with urllib.request.urlopen(url, timeout=30) as r:
@@ -202,11 +216,15 @@ def main() -> int:
         if not src.is_file():
             raise SystemExit(f'产物不存在：{src}')
 
+    checksums: list[tuple[str, str]] = []
     print(f'tag={tag} version={ver} notes={notes_path}')
     for src, name in assets:
-        print(f'  附件 {name}  {src.stat().st_size:,} B')
+        digest = sha256_file(src)
+        checksums.append((digest, name))
+        print(f'  附件 {name}  {src.stat().st_size:,} B  sha256={digest}')
 
     if args.dry_run:
+        print('  附带生成 SHA256SUMS.txt')
         print('(dry-run，没动远端)')
         return 0
 
@@ -237,16 +255,28 @@ def main() -> int:
         }, token_=tok)
         rel_id = rel['id']
 
-    existing = call('GET', f'/repos/{REPO}/releases/{rel_id}/assets', token_=tok)
-    for a in existing if isinstance(existing, list) else []:
-        for _, name in assets:
-            if a.get('name') == name:
-                print(f'  删旧附件 {name}')
-                call('DELETE', f'/repos/{REPO}/releases/assets/{a["id"]}', token_=tok)
+    sums_tmp = Path(tempfile.gettempdir()) / f'hfutone-{ver}-SHA256SUMS.txt'
+    sums_tmp.write_text(
+        ''.join(f'{digest}  {name}\n' for digest, name in checksums),
+        'utf-8',
+    )
+    upload_list = list(assets) + [(sums_tmp, 'SHA256SUMS.txt')]
+    try:
+        existing = call('GET', f'/repos/{REPO}/releases/{rel_id}/assets', token_=tok)
+        for a in existing if isinstance(existing, list) else []:
+            for _, name in upload_list:
+                if a.get('name') == name:
+                    print(f'  删旧附件 {name}')
+                    call('DELETE', f'/repos/{REPO}/releases/assets/{a["id"]}', token_=tok)
 
-    for src, name in assets:
-        got = upload_asset(rel_id, src, name, tok)
-        print(f'  上传 {name} -> {got.get("state")} {got.get("size")}')
+        for src, name in upload_list:
+            got = upload_asset(rel_id, src, name, tok)
+            print(f'  上传 {name} -> {got.get("state")} {got.get("size")}')
+    finally:
+        try:
+            sums_tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     if not args.skip_purge:
         print('purge CDN')

@@ -430,7 +430,7 @@ class CxSigner:
                         continue
                     have.add(aid)
                     signs.append(item)
-                elif t in (42, 43, 14, 11):
+                elif t in (42, 43, 14, 11, 5):
                     row = dict(a)
                     row['courseId'] = cid0
                     row['classId'] = str(course.get('classId') or '')
@@ -590,7 +590,7 @@ class CxSigner:
             return list(self._cache.values())
 
     def cached_raw_interactions(self) -> list[dict]:
-        """最近一次 scan() 顺带收集的课堂互动活动（activeType 42/43/14/11）。"""
+        """最近一次 scan() 顺带收集的课堂互动活动（activeType 42/43/14/11/5）。"""
         with self._lock:
             return list(getattr(self, '_last_interactions', []))
 

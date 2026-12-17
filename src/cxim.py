@@ -54,10 +54,11 @@ APP_KEY = cxchat.APP_KEY          # 'cx-dev#cxstudy'
 SDK_VERSION = '3.6.3'
 OS_TYPE_OTHER = 16
 HEARTBEAT_INTERVAL = 25.0
+HEARTBEAT_ACTIVE_SYNC_INTERVAL = 55.0
 HEARTBEAT_ACK_TIMEOUT = 15.0
 RX_IDLE_TIMEOUT = 50.0
 SIGN_ATYPES = (2, 74, 54)
-INTERACTION_ATYPES = (42, 43, 14, 11)
+INTERACTION_ATYPES = (42, 43, 14, 11, 5)
 WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
 
@@ -674,7 +675,7 @@ def fetch_roaming_activities(token: str, uid: str, groups: list[dict],
                         raw_meta, ts_hint=(entry.get('time') or 0))
                 except Exception:                        # noqa: BLE001
                     inter = None
-                if inter:
+                if inter and inter.get('msgTime'):
                     try:
                         on_interaction(inter)
                     except Exception:                    # noqa: BLE001
@@ -985,7 +986,17 @@ class BackendIMClient:
             frame = ws.recv_text()
             now = time.time()
             if frame is None:
-                if provisioned and now - last_hb >= HEARTBEAT_INTERVAL:
+                # 协议层去冗余：持续收到服务端 'h'/业务帧时拉长上行探活到 55s（保活 NAT + 防漏推），
+                # 一旦连续 25s 无任何下行立即主动探活，保持 15s 假活快检不退化。
+                need_hb = (
+                    provisioned
+                    and (now - last_hb) >= HEARTBEAT_INTERVAL
+                    and (
+                        (now - last_rx) >= HEARTBEAT_INTERVAL
+                        or (now - last_hb) >= HEARTBEAT_ACTIVE_SYNC_INTERVAL
+                    )
+                )
+                if need_hb:
                     self._send_pb(ws, encode_unread())
                     last_hb = now
                     if not hb_waiting_since:
@@ -1043,7 +1054,7 @@ class BackendIMClient:
                         self._last_heartbeat = now
                     self._set_state(
                         True, 'connected',
-                        f'后端实时在线（{self._groups_count} 个群 · 后台秒签）',
+                        f'实时在线（{self._groups_count} 群 · 秒签）',
                     )
                     core.log(f'[后端IM] 环信长连接已就绪（{self._groups_count} 个群）')
                     # 鉴权成功后立刻拉未读 + 发统计重建 + 后台补一次漫游历史
@@ -1138,7 +1149,7 @@ class BackendIMClient:
                                 page_hops[qkey] = hops
                                 _sync_queue_now(q_done, key=nkey, force=True)
 
-            if provisioned and now - last_hb >= HEARTBEAT_INTERVAL:
+            if provisioned and (now - last_hb) >= HEARTBEAT_ACTIVE_SYNC_INTERVAL:
                 self._send_pb(ws, encode_unread())
                 last_hb = now
                 if not hb_waiting_since:

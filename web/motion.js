@@ -173,45 +173,48 @@
         if (timer) { clearTimeout(timer); }
         body.removeEventListener('transitionend', onEnd);
         body.classList.remove('mo-fold-animating');
-        body.style.maxHeight = '';
+        body.style.height = '';
+        body.style.paddingTop = '';
+        body.style.paddingBottom = '';
         body.style.opacity = '';
-        body.style.transform = '';
         if (wasOpen) { details.open = false; }
         if (details.dataset) { delete details.dataset.moBusy; }
       }
       function onEnd(ev) {
-        if (ev && ev.target !== body) { return; }
+        if (ev && (ev.target !== body || ev.propertyName !== 'height')) { return; }
         finish(closing);
       }
 
       var closing = !!details.open;
       body.addEventListener('transitionend', onEnd);
-      timer = setTimeout(function () { finish(closing); }, 340);
+      timer = setTimeout(function () { finish(closing); }, 290);
 
       if (closing) {
-        var curH = body.scrollHeight;
-        body.style.maxHeight = curH + 'px';
+        var curH = body.offsetHeight;
+        body.style.height = curH + 'px';
         body.style.opacity = '1';
-        body.style.transform = 'translateY(0)';
         void body.offsetHeight;
         body.classList.add('mo-fold-animating');
         requestAnimationFrame(function () {
-          body.style.maxHeight = '0px';
+          body.style.height = '0px';
+          body.style.paddingTop = '0px';
+          body.style.paddingBottom = '0px';
           body.style.opacity = '0';
-          body.style.transform = 'translateY(-4px)';
         });
       } else {
         details.open = true;
-        var targetH = body.scrollHeight;
-        body.style.maxHeight = '0px';
+        var targetH = body.offsetHeight;
+        body.style.height = '0px';
+        body.style.paddingTop = '0px';
+        body.style.paddingBottom = '0px';
         body.style.opacity = '0';
-        body.style.transform = 'translateY(-4px)';
         void body.offsetHeight;
         body.classList.add('mo-fold-animating');
         requestAnimationFrame(function () {
-          body.style.maxHeight = targetH + 'px';
+          body.style.height = targetH + 'px';
+          body.style.paddingTop = '';
+          body.style.paddingBottom = '';
           body.style.opacity = '1';
-          body.style.transform = 'translateY(0)';
         });
       }
     });

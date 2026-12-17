@@ -917,7 +917,7 @@ class AutoSignEngine:
                     'need_action': '需要人工介入',
                     'failed': '签到失败',
                     'notice': _resolve_notice_title(trigger, name, detail),
-                    'answered': 'AI 已作答',
+                    'answered': '已自动交题' if platform == 'cx' else 'AI 已作答',
                 }.get(status, status)
                 title = f'[HFUTone] {plat_label}{st_label}：{name}'
                 content = f'触发方式：{trigger}\n详情：{detail}\n时间：{_now_str(now)}'

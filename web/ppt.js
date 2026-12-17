@@ -119,6 +119,85 @@
     if (yktRow) { yktRow.classList.toggle('is-dim', !yktOn); }
   }
 
+  /* 刷新顶部全局状态速览条与各折叠卡片实时摘要 */
+  function refreshSetOverview() {
+    var cxOn = !!($('setCxAutoSign') && $('setCxAutoSign').checked);
+    var yktOn = !!($('setYktAutoSign') && $('setYktAutoSign').checked);
+    var aiKey = ($('setAiKey') && $('setAiKey').value.trim()) || '';
+    var aiModel = ($('setAiModel') && $('setAiModel').value.trim()) || '';
+    var webhook = ($('setAutoWebhook') && $('setAutoWebhook').value.trim()) || '';
+    var mapKey = ($('setCxMapKey') && $('setCxMapKey').value.trim()) || '';
+
+    var pCx = $('setStatCx'), vCx = $('setStatCxVal');
+    if (pCx) { pCx.classList.toggle('is-on', cxOn); }
+    if (vCx) { vCx.textContent = cxOn ? '已开启' : '未开启'; }
+
+    var pYkt = $('setStatYkt'), vYkt = $('setStatYktVal');
+    if (pYkt) { pYkt.classList.toggle('is-on', yktOn); }
+    if (vYkt) { vYkt.textContent = yktOn ? '已开启' : '未开启'; }
+
+    var pAi = $('setStatAi'), vAi = $('setStatAiVal');
+    if (pAi) { pAi.classList.toggle('is-on', !!aiKey); }
+    if (vAi) { vAi.textContent = aiKey ? '已就绪' : '未配置'; }
+
+    var aiSub = $('setAiSub');
+    if (aiSub) {
+      aiSub.textContent = aiKey ? ('已配置 · ' + (aiModel || '未选模型')) : '未配置 API Key';
+      aiSub.classList.toggle('is-ok', !!aiKey);
+    }
+
+    var whSub = $('setWebhookSub');
+    if (whSub) {
+      whSub.textContent = webhook ? '已配置' : '未配置';
+      whSub.classList.toggle('is-ok', !!webhook);
+    }
+
+    var mkSub = $('setMapKeySub');
+    if (mkSub) {
+      mkSub.textContent = mapKey ? '已使用自定义 Key' : '内置腾讯 + 高德双路';
+      mkSub.classList.toggle('is-ok', !!mapKey);
+    }
+
+    var schedSub = $('setSchedSub');
+    if (schedSub) {
+      var parts = [];
+      if ($('setNightSleep') && $('setNightSleep').checked) { parts.push('夜间休眠'); }
+      if ($('setScheduleSmartPoll') && $('setScheduleSmartPoll').checked) { parts.push('智能轮询'); }
+      if ($('setPreLiveQrWatch') && $('setPreLiveQrWatch').checked) { parts.push('预盯流'); }
+      schedSub.textContent = parts.length ? parts.join(' · ') : '已全关闭';
+    }
+  }
+  window.HFUTRefreshSetOverview = refreshSetOverview;
+
+  /* 设置面板跨 Tab 定位并平滑柔光高亮目标卡片 */
+  function navigateSetting(pane, focusId) {
+    if (pane) {
+      var tab = document.querySelector('#settingsBackdrop .set-tab[data-pane="' + pane + '"]');
+      if (tab && !tab.classList.contains('is-on')) { tab.click(); }
+    }
+    if (!focusId) { return; }
+    var el = $(focusId);
+    if (!el) { return; }
+    if (el.tagName === 'DETAILS') {
+      el.open = true;
+    } else if (el.closest) {
+      var fold = el.closest('details.set-fold');
+      if (fold) { fold.open = true; }
+    }
+    setTimeout(function () {
+      try {
+        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      } catch (e) {
+        try { el.scrollIntoView(); } catch (_) {}
+      }
+      el.classList.remove('set-highlight');
+      void el.offsetWidth;
+      el.classList.add('set-highlight');
+      setTimeout(function () { el.classList.remove('set-highlight'); }, 1350);
+    }, 70);
+  }
+  window.HFUTSetNav = navigateSetting;
+
   function fillSettings(cfg) {
     S.cfg = cfg || {};
     var s = S.cfg;
@@ -152,8 +231,24 @@
                      this.checked ? '会连未激活课程一起扫' : '已跳过未激活课程，刷新更快');
       });
     }
+    if ($('setCxAutoQuiz') && !$('setCxAutoQuiz').dataset.wired) {
+      $('setCxAutoQuiz').dataset.wired = '1';
+      $('setCxAutoQuiz').addEventListener('change', function () {
+        saveSettings({ cx: { autoQuiz: this.checked } },
+                     this.checked ? '已开启随堂练习自动交题（仅自带参考答案时）' : '已关闭随堂练习自动交题');
+      });
+    }
+    if ($('setCxAutoFanout') && !$('setCxAutoFanout').dataset.wired) {
+      $('setCxAutoFanout').dataset.wired = '1';
+      $('setCxAutoFanout').addEventListener('change', function () {
+        saveSettings({ cx: { autoFanout: this.checked } },
+                     this.checked ? '已开启学习通动态码错峰帮签' : '已关闭学习通动态码错峰帮签');
+      });
+    }
     if ($('setCxAutoSign')) { $('setCxAutoSign').checked = !!cxcfg.autoSign; }
     if ($('setCxAutoLiveQr')) { $('setCxAutoLiveQr').checked = cxcfg.autoLiveQr !== false; }
+    if ($('setCxAutoQuiz')) { $('setCxAutoQuiz').checked = !!cxcfg.autoQuiz; }
+    if ($('setCxAutoFanout')) { $('setCxAutoFanout').checked = !!cxcfg.autoFanout; }
     if ($('setCxScanInactive')) { $('setCxScanInactive').checked = cxcfg.scanInactive !== false; }
     syncSubSwitches();
 
@@ -253,11 +348,6 @@
     if ($('setAiModel')) { $('setAiModel').value = aiCfg.model || ''; }
     if ($('setAiEffort')) { $('setAiEffort').value = aiCfg.reasoningEffort || 'high'; }
     if ($('setAiKey')) { $('setAiKey').value = aiCfg.apiKey || ''; }
-    if ($('setAiSub')) {
-      $('setAiSub').textContent = aiCfg.apiKey
-        ? ('已配置 · ' + (aiCfg.model || '未选模型'))
-        : '未配置 API Key';
-    }
     if ($('setAiFetchModels') && !$('setAiFetchModels').dataset.wired) {
       $('setAiFetchModels').dataset.wired = '1';
       $('setAiFetchModels').addEventListener('click', function () {
@@ -509,6 +599,7 @@
     if ($('setCxMapKey')) { $('setCxMapKey').value = cxcfg.mapKey || ''; }
     updatePlaceDist(cxcfg);
     renderLocationMemory(cxcfg.locationMemory || {});
+    refreshSetOverview();
   }
 
   var cachedCourseOpts = null;
@@ -724,6 +815,7 @@
     });
     if (countEl) {
       countEl.textContent = keys.length ? ('已定制 ' + keys.length + ' 门') : '默认全立即签';
+      countEl.classList.toggle('is-ok', keys.length > 0);
     }
     if (!box) { return; }
     while (box.firstChild) { box.removeChild(box.firstChild); }
@@ -775,6 +867,7 @@
     var keys = Object.keys(mem || {});
     if (countEl) {
       countEl.textContent = keys.length ? ('已记 ' + keys.length + ' 门') : '暂无';
+      countEl.classList.toggle('is-ok', keys.length > 0);
     }
     if (clearBtn) {
       clearBtn.hidden = !keys.length;
@@ -916,6 +1009,10 @@
           if (metaEl) { metaEl.textContent = faceMetaCache; }
           if (zoomBtn) { zoomBtn.hidden = false; }
           if (clearBtn) { clearBtn.hidden = false; }
+          if ($('setCxFaceSub')) {
+            $('setCxFaceSub').textContent = '已存底图 · ' + kb + ' KB';
+            $('setCxFaceSub').classList.add('is-ok');
+          }
         } else {
           faceMetaCache = '';
           if (img) { img.removeAttribute('src'); img.hidden = true; }
@@ -925,6 +1022,10 @@
           if (metaEl) { metaEl.textContent = '刷脸签到时勾选「存为本机底图」，或直接点下方按钮上传/拍照保存'; }
           if (zoomBtn) { zoomBtn.hidden = true; }
           if (clearBtn) { clearBtn.hidden = true; }
+          if ($('setCxFaceSub')) {
+            $('setCxFaceSub').textContent = '未保存';
+            $('setCxFaceSub').classList.remove('is-ok');
+          }
         }
       })
       .catch(function () {});
@@ -947,12 +1048,15 @@
     refreshFaceSetting();
     refreshAndroidPerms();
     backdrop.classList.add('open');
-    // 有未装的新版就落到「其他」档——「关于」在那儿，别让人自己翻
+    // 有未装的新版就落到「通用」档——「关于与更新」在那儿，别让人自己翻
     if (window.__updatePending) {
       var tab = document.querySelector('.set-tab[data-pane="misc"]');
       if (tab && !tab.classList.contains('is-on')) { tab.click(); }
     }
-    setTimeout(function () { var f = $('setAutoPlay'); if (f) { f.focus(); } }, 30);
+    setTimeout(function () {
+      var activeTab = document.querySelector('#settingsBackdrop .set-tab.is-on');
+      if (activeTab && activeTab.focus) { try { activeTab.focus(); } catch (e) {} }
+    }, 30);
   }
 
   function closeSettings() {
@@ -1070,7 +1174,7 @@
       }
     })();
 
-    // 设置分档：直播 / 签到 / 其他。安卓没有直播那档，按钮由 CSS 隐藏。
+    // 设置分档：自动化 / 账号地点 / AI 与提醒 / 通用（桌面与安卓统一 4 档）
     var setTabs = document.querySelectorAll('.set-tab');
     Array.prototype.forEach.call(setTabs, function (btn) {
       btn.addEventListener('click', function () {
@@ -1083,6 +1187,15 @@
         Array.prototype.forEach.call(document.querySelectorAll('.set-pane'), function (p) {
           p.hidden = p.getAttribute('data-pane') !== want;
         });
+        var grid = backdrop.querySelector('.set-grid');
+        if (grid) { grid.scrollTop = 0; }
+      });
+    });
+    // 顶部全局状态胶囊 & 跨页快捷入口点击直达
+    var jumpBtns = backdrop.querySelectorAll('[data-set-jump]');
+    Array.prototype.forEach.call(jumpBtns, function (jb) {
+      jb.addEventListener('click', function () {
+        navigateSetting(jb.getAttribute('data-set-jump'), jb.getAttribute('data-set-focus'));
       });
     });
 
@@ -1120,6 +1233,7 @@
     if ($('setYktAutoSign')) {
       $('setYktAutoSign').addEventListener('change', function () {
         syncSubSwitches();
+        refreshSetOverview();
         saveSettings({ ykt: { autoSign: this.checked } },
           this.checked ? '已开启雨课堂自动签到' : '已关闭雨课堂自动签到');
       });
@@ -1168,6 +1282,7 @@
       $('setCxAutoSign').addEventListener('change', function () {
         var on = this.checked;
         syncSubSwitches();
+        refreshSetOverview();
         saveSettings({ cx: { autoSign: on } },
           on ? '已开启学习通自动签到（IM 秒签 + 低频兜底）' : '已关闭学习通自动签到');
         if (on && window.HFUToneIM) {
@@ -2135,6 +2250,54 @@
     });
   }
 
+  function dispatchDecodedQr(d, opts, done) {
+    if (d && d.ok && d.platform === 'ykt' && d.url) {
+      if (window.HFUTYkt && typeof window.HFUTYkt.signLiveQr === 'function') {
+        var yktOpts = opts ? { mode: opts.mode, accountIds: opts.yktIds || [] } : { mode: 'solo', accountIds: [] };
+        return window.HFUTYkt.signLiveQr(d.url, yktOpts).then(done, done);
+      }
+      done();
+      toast('识别到雨课堂签到码，但雨课堂模块尚未就绪', 'warn', 'live-grab-qr');
+      return;
+    }
+    if (d && d.ok && d.platform === 'cx' && d.data && d.data.enc) {
+      if (window.HFUTCx && typeof window.HFUTCx.handleLiveQrDecoded === 'function') {
+        var cxOpts = opts ? { mode: opts.mode, fanoutUids: opts.cxUids || [] } : { mode: 'solo', fanoutUids: [] };
+        return window.HFUTCx.handleLiveQrDecoded(d.data, cxOpts).then(done, done);
+      }
+      done();
+      toast('识别到学习通签到码，但学习通模块尚未就绪', 'warn', 'live-grab-qr');
+      return;
+    }
+    done();
+    var msg = (d && (d.note || d.error)) || '当前画面暂未检测到学习通或雨课堂签到二维码';
+    toast(msg, 'warn', 'live-grab-qr');
+  }
+
+  function submitLiveGrabWithRefresh(plat, initialDecoded, opts) {
+    if (NV.grabBusy) { return; }
+    NV.grabBusy = true;
+    syncGrabButtons();
+    var done = function () {
+      NV.grabBusy = false;
+      syncGrabButtons();
+    };
+    // 选人确认后优先再抓一帧最新直播画面保鲜，避免 5 秒动态码过期；若画面切换无码则自动回退首帧码
+    var freshFrame = typeof window.HFUTLiveGrabFrame === 'function' ? window.HFUTLiveGrabFrame() : '';
+    if (!freshFrame) {
+      dispatchDecodedQr(initialDecoded, opts, done);
+      return;
+    }
+    api('/api/live/qr_frame', { image: freshFrame, platform: plat }).then(function (fresh) {
+      var useFresh = !!(fresh && fresh.ok && fresh.platform === plat && (
+        (plat === 'ykt' && fresh.url) || (plat === 'cx' && fresh.data && fresh.data.enc)
+      ));
+      dispatchDecodedQr(useFresh ? fresh : initialDecoded, opts, done);
+    }, function () {
+      dispatchDecodedQr(initialDecoded, opts, done);
+    });
+  }
+
   function grabQrNow() {
     if (NV.grabBusy) { return; }
     var cxLogged = !!(window.HFUTCx && typeof window.HFUTCx.isLoggedIn === 'function'
@@ -2157,25 +2320,40 @@
       syncGrabButtons();
     };
     api('/api/live/qr_frame', { image: frame, platform: 'auto' }).then(function (d) {
-      if (d && d.ok && d.platform === 'ykt' && d.url) {
-        if (window.HFUTYkt && typeof window.HFUTYkt.signLiveQr === 'function') {
-          return window.HFUTYkt.signLiveQr(d.url).then(done, done);
-        }
+      var plat = (d && d.ok && d.platform) ? String(d.platform) : '';
+      var hasPayload = (plat === 'ykt' && d.url) || (plat === 'cx' && d.data && d.data.enc);
+      if (!hasPayload) {
         done();
-        toast('识别到雨课堂签到码，但雨课堂模块尚未就绪', 'warn', 'live-grab-qr');
+        var msg = (d && (d.note || d.error)) || '当前画面暂未检测到学习通或雨课堂签到二维码';
+        toast(msg, 'warn', 'live-grab-qr');
         return;
       }
-      if (d && d.ok && d.platform === 'cx' && d.data && d.data.enc) {
-        if (window.HFUTCx && typeof window.HFUTCx.handleLiveQrDecoded === 'function') {
-          return window.HFUTCx.handleLiveQrDecoded(d.data).then(done, done);
-        }
+      if (plat === 'ykt' && !yktLogged) {
         done();
-        toast('识别到学习通签到码，但学习通模块尚未就绪', 'warn', 'live-grab-qr');
+        toast('识别到雨课堂签到码，请先登录雨课堂', 'warn', 'live-grab-qr');
         return;
       }
-      done();
-      var msg = (d && (d.note || d.error)) || '当前画面暂未检测到学习通或雨课堂签到二维码';
-      toast(msg, 'warn', 'live-grab-qr');
+      if (plat === 'cx' && !cxLogged) {
+        done();
+        toast('识别到学习通签到码，请先登录学习通', 'warn', 'live-grab-qr');
+        return;
+      }
+      if (window.HFUTYkt && typeof window.HFUTYkt.countLiveHelpers === 'function'
+          && typeof window.HFUTYkt.openLiveGrabModeSheet === 'function') {
+        return window.HFUTYkt.countLiveHelpers(plat).then(function (cnt) {
+          if (!cnt) {
+            // 对应平台无可用帮签副号：直接跳过弹窗一键提交
+            return dispatchDecodedQr(d, { mode: 'solo', yktIds: [], cxUids: [] }, done);
+          }
+          done();
+          window.HFUTYkt.openLiveGrabModeSheet(plat, function (opts) {
+            submitLiveGrabWithRefresh(plat, d, opts);
+          });
+        }, function () {
+          return dispatchDecodedQr(d, { mode: 'solo', yktIds: [], cxUids: [] }, done);
+        });
+      }
+      return dispatchDecodedQr(d, { mode: 'solo', yktIds: [], cxUids: [] }, done);
     }).catch(function () {
       done();
       toast('截帧识码请求失败，请稍后重试', 'warn', 'live-grab-qr');
@@ -3006,6 +3184,14 @@
       sum.textContent = warns.length
         ? ('待检查：' + warns.join('；') + '。')
         : '✓ 通知权限、高优横幅通道、悬浮窗与电池白名单均已就绪。';
+      var pPerm = $('setStatPerm'), vPerm = $('setStatPermVal');
+      if (pPerm) {
+        pPerm.classList.toggle('is-on', !warns.length);
+        pPerm.classList.toggle('is-warn', !!warns.length);
+      }
+      if (vPerm) {
+        vPerm.textContent = warns.length ? (warns.length + ' 项待处理') : '全部就绪';
+      }
     }
   }
   window.HFUTRefreshPerms = refreshAndroidPerms;

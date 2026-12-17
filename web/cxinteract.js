@@ -40,7 +40,79 @@
     if (t === 43) return 'INTERACTION · VOTE';
     if (t === 14) return 'INTERACTION · POLL';
     if (t === 11) return 'INTERACTION · PICK';
+    if (t === 5) return 'INTERACTION · TOPIC';
     return 'INTERACTION';
+  }
+
+  function isItemExpired(endTimeMs) {
+    var end = Number(endTimeMs || 0);
+    return !!(end > 0 && end <= Date.now());
+  }
+
+  function pad2(n) {
+    return (n < 10 ? '0' : '') + n;
+  }
+
+  function formatActivityMeta(item) {
+    var parts = [];
+    var ts = activityTimeMs(item);
+    if (ts > 0) {
+      var d = new Date(ts);
+      if (!isNaN(d.getTime())) {
+        var now = new Date();
+        var todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+        var dayMs = 24 * 3600 * 1000;
+        var dayLabel = '';
+        if (ts >= todayStart && ts < todayStart + dayMs) {
+          dayLabel = '今天 ';
+        } else if (ts >= todayStart - dayMs && ts < todayStart) {
+          dayLabel = '昨天 ';
+        } else {
+          dayLabel = pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ';
+        }
+        parts.push(dayLabel + pad2(d.getHours()) + ':' + pad2(d.getMinutes()));
+      }
+    }
+    var end = Number((item && item.endTime) || 0);
+    if (end > 0) {
+      var leftSec = Math.floor((end - Date.now()) / 1000);
+      if (leftSec <= 0) {
+        parts.push('已截止');
+      } else if (leftSec < 3600) {
+        parts.push('剩 ' + Math.max(1, Math.ceil(leftSec / 60)) + ' 分钟');
+      }
+    }
+    var autoAt = Number((item && item.autoSubmitAt) || 0);
+    if (autoAt > Date.now() && !item.answered) {
+      var ad = new Date(autoAt);
+      if (!isNaN(ad.getTime())) {
+        parts.push('预计 ' + pad2(ad.getHours()) + ':' + pad2(ad.getMinutes()) + ' 自动交');
+      }
+    }
+    return parts.join(' · ');
+  }
+
+  function lockModalInputs(reasonText) {
+    var bodyEl = $('cxInteractBody');
+    if (bodyEl) {
+      var ctrls = bodyEl.querySelectorAll('input, textarea');
+      for (var i = 0; i < ctrls.length; i++) {
+        ctrls[i].disabled = true;
+      }
+      var opts = bodyEl.querySelectorAll('.cx-q-opt');
+      for (var j = 0; j < opts.length; j++) {
+        if (opts[j].className.indexOf('is-disabled') === -1) {
+          opts[j].className += ' is-disabled';
+        }
+      }
+    }
+    var autoBtn = $('cxInteractAutoFill');
+    if (autoBtn) autoBtn.hidden = true;
+    var submitBtn = $('cxInteractSubmit');
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      if (reasonText) submitBtn.textContent = reasonText;
+    }
   }
 
   function toast(msg, isErr) {
@@ -109,6 +181,8 @@
         el.className = 'cx-inter-countdown is-urgent';
         clearInterval(state.countdownTimer);
         state.countdownTimer = null;
+        var alreadyDone = !!(state.currentDetail && state.currentDetail.active && state.currentDetail.active.answered);
+        lockModalInputs(alreadyDone ? '' : '已截止');
         return;
       }
       var m = Math.floor(left / 60);
@@ -144,8 +218,9 @@
   }
 
   function renderCard(bar, item, showCourse) {
+    var expired = !!(item.expired || isItemExpired(item.endTime));
     var card = doc.createElement('div');
-    card.className = 'cx-inter-card' + (item.answered ? ' is-done' : '');
+    card.className = 'cx-inter-card' + (item.answered ? ' is-done' : (expired ? ' is-expired' : ''));
 
     var badge = doc.createElement('span');
     badge.className = 'cx-inter-badge type-' + item.type;
@@ -158,8 +233,11 @@
     title.textContent = item.name || item.typeName || '课堂互动';
     var sub = doc.createElement('div');
     sub.className = 'cx-inter-course';
-    // 分组后组标题已经是课程名，组内不再重复
-    sub.textContent = showCourse ? (item.courseName || '') : '';
+    var meta = formatActivityMeta(item);
+    var subParts = [];
+    if (showCourse && item.courseName) subParts.push(item.courseName);
+    if (meta) subParts.push(meta);
+    sub.textContent = subParts.join(' · ');
     info.appendChild(title);
     if (sub.textContent) { info.appendChild(sub); }
 
@@ -168,8 +246,10 @@
     btn.className = 'cx-inter-open';
     if (item.type === 11) {
       btn.textContent = '查看点名';
+    } else if (item.type === 5) {
+      btn.textContent = item.answered ? '已回复' : (expired ? '已截止' : '去讨论');
     } else {
-      btn.textContent = item.answered ? '已提交' : '去作答';
+      btn.textContent = item.answered ? '已提交' : (expired ? '已截止' : '去作答');
     }
     btn.onclick = function () {
       openItem(item);
@@ -235,6 +315,13 @@
     var multi = visible.length > 1;
     for (var g = 0; g < order.length; g++) {
       var grp = groups[order[g]];
+      // 同课程内进行中排前，已提交/已截止排后
+      grp.items.sort(function (a, b) {
+        var aOff = (a.answered || a.expired || isItemExpired(a.endTime)) ? 1 : 0;
+        var bOff = (b.answered || b.expired || isItemExpired(b.endTime)) ? 1 : 0;
+        if (aOff !== bOff) return aOff - bOff;
+        return activityTimeMs(b) - activityTimeMs(a);
+      });
       if (multi) {
         var head = doc.createElement('div');
         head.className = 'cx-inter-group';
@@ -290,22 +377,71 @@
         return;
       }
       state.currentDetail = data;
-      startCountdown(data.active && data.active.endTime ? data.active.endTime : item.endTime);
-      renderQuestions(data);
+      var endMs = (data.active && data.active.endTime) ? data.active.endTime : item.endTime;
+      var answered = !!(data.active && data.active.answered);
+      var expired = isItemExpired(endMs) || (data.active && Number(data.active.status) === 2);
+      var locked = answered || expired;
+
+      if (item.type === 5) {
+        renderTopic(data, locked);
+      } else {
+        renderQuestions(data, locked);
+      }
+      startCountdown(endMs);
       if (autoBtn) {
-        autoBtn.hidden = !(item.type === 42 && data.hasCorrectAnswers);
+        autoBtn.hidden = locked || !(item.type === 42 && data.hasCorrectAnswers);
       }
       if (submitBtn) {
-        submitBtn.disabled = !!(data.active && data.active.answered);
-        submitBtn.textContent = (data.active && data.active.answered) ? '已参与' : '提交';
+        if (item.type === 5 && data.topic && !data.topic.canReply) {
+          submitBtn.hidden = true;
+        } else {
+          submitBtn.hidden = false;
+          submitBtn.disabled = locked;
+          submitBtn.textContent = answered ? (item.type === 5 ? '已回复' : '已参与') : (expired ? '已截止' : (item.type === 5 ? '发表回复' : '提交'));
+        }
       }
     });
   }
 
-  function renderQuestions(detail) {
+  function renderTopic(detail, locked) {
     var bodyEl = $('cxInteractBody');
     if (!bodyEl) return;
     bodyEl.innerHTML = '';
+    var topic = detail.topic || {};
+    var box = doc.createElement('div');
+    box.className = 'cx-topic-box';
+
+    var content = doc.createElement('div');
+    content.className = 'cx-topic-content';
+    if (topic.contentHtml) {
+      content.innerHTML = topic.contentHtml;
+    } else {
+      content.textContent = topic.title || '主题讨论（暂无正文说明）';
+    }
+    box.appendChild(content);
+
+    if (topic.canReply) {
+      var ta = doc.createElement('textarea');
+      ta.id = 'cxTopicReply';
+      ta.className = 'cx-q-textarea';
+      ta.rows = 4;
+      ta.placeholder = locked ? '当前讨论已结束或已回复' : '输入你的讨论观点...';
+      ta.disabled = !!locked;
+      box.appendChild(ta);
+    } else {
+      var tip = doc.createElement('div');
+      tip.className = 'cx-q-unsup';
+      tip.textContent = '已检测到主题讨论；当前课程讨论需前往学习通 App 回复';
+      box.appendChild(tip);
+    }
+    bodyEl.appendChild(box);
+  }
+
+  function renderQuestions(detail, locked) {
+    var bodyEl = $('cxInteractBody');
+    if (!bodyEl) return;
+    bodyEl.innerHTML = '';
+    var isLocked = !!locked || !!(detail.active && detail.active.answered);
 
     var qs = detail.questions || [];
     if (qs.length === 0) {
@@ -345,10 +481,34 @@
         var ta = doc.createElement('textarea');
         ta.className = 'cx-q-textarea';
         ta.rows = 3;
-        ta.placeholder = '请输入回答内容...';
+        ta.placeholder = isLocked ? '已结束或已作答' : '请输入回答内容...';
         ta.setAttribute('data-qid', String(q.id));
-        ta.disabled = !!(detail.active && detail.active.answered);
+        ta.disabled = isLocked;
         block.appendChild(ta);
+      } else if (q.type === 2) {
+        var blanks = (q.blanks && q.blanks.length > 0) ? q.blanks : [{ name: '1', suggested: '' }];
+        var blist = doc.createElement('div');
+        blist.className = 'cx-q-blank-list';
+        for (var bi = 0; bi < blanks.length; bi++) {
+          var brow = doc.createElement('div');
+          brow.className = 'cx-q-blank-row';
+          if (blanks.length > 1) {
+            var blab = doc.createElement('span');
+            blab.className = 'cx-q-blank-label';
+            blab.textContent = '第 ' + (bi + 1) + ' 空';
+            brow.appendChild(blab);
+          }
+          var binp = doc.createElement('input');
+          binp.type = 'text';
+          binp.className = 'cx-q-blank-input';
+          binp.placeholder = isLocked ? '已结束或已作答' : '请输入填空答案...';
+          binp.setAttribute('data-qid', String(q.id));
+          binp.setAttribute('data-bidx', String(bi));
+          binp.disabled = isLocked;
+          brow.appendChild(binp);
+          blist.appendChild(brow);
+        }
+        block.appendChild(blist);
       } else {
         var isMulti = (q.type === 1);
         var opts = q.options || [];
@@ -357,13 +517,13 @@
         for (var j = 0; j < opts.length; j++) {
           var opt = opts[j];
           var label = doc.createElement('label');
-          label.className = 'cx-q-opt';
+          label.className = 'cx-q-opt' + (isLocked ? ' is-disabled' : '');
           var inp = doc.createElement('input');
           inp.type = isMulti ? 'checkbox' : 'radio';
           inp.name = 'cx_q_' + q.id;
           inp.value = String(opt.name || '');
           inp.setAttribute('data-qid', String(q.id));
-          inp.disabled = !!(detail.active && detail.active.answered);
+          inp.disabled = isLocked;
           inp.onchange = (function (wrapEl) {
             return function () {
               var all = wrapEl.querySelectorAll('.cx-q-opt');
@@ -395,16 +555,48 @@
   }
 
   function autoFillCorrect() {
-    if (!state.currentDetail || !state.currentDetail.questions) return;
+    if (!state.currentDetail || !state.currentDetail.questions || !state.currentItem) return;
+    var endMs = (state.currentDetail.active && state.currentDetail.active.endTime) ? state.currentDetail.active.endTime : state.currentItem.endTime;
+    if ((state.currentDetail.active && state.currentDetail.active.answered) || isItemExpired(endMs)) {
+      toast('当前活动已截止或已作答', true);
+      return;
+    }
     var qs = state.currentDetail.questions;
     var filled = 0;
+    var hasUnsupportedReq = false;
+    var missingReq = false;
     for (var i = 0; i < qs.length; i++) {
       var q = qs[i];
-      if (q.type === 4 && q.suggestedText) {
-        var ta = doc.querySelector('textarea[data-qid="' + q.id + '"]');
-        if (ta) {
-          ta.value = q.suggestedText;
+      if (!q.supported) {
+        if (q.required) hasUnsupportedReq = true;
+        continue;
+      }
+      if (q.type === 4) {
+        if (q.suggestedText) {
+          var ta = doc.querySelector('textarea[data-qid="' + q.id + '"]');
+          if (ta) {
+            ta.value = q.suggestedText;
+            filled++;
+          }
+        } else if (q.required) {
+          missingReq = true;
+        }
+      } else if (q.type === 2) {
+        var sblanks = q.suggestedBlanks || [];
+        var binps = doc.querySelectorAll('input.cx-q-blank-input[data-qid="' + q.id + '"]');
+        var allBlankOk = binps.length > 0;
+        for (var bi = 0; bi < binps.length; bi++) {
+          var bval = (bi < sblanks.length && sblanks[bi]) ? String(sblanks[bi]) : '';
+          if (bval) {
+            binps[bi].value = bval;
+          } else {
+            allBlankOk = false;
+          }
+        }
+        if (allBlankOk) {
           filled++;
+        } else if (q.required) {
+          missingReq = true;
         }
       } else if (q.suggested && q.suggested.length > 0) {
         var inputs = doc.querySelectorAll('input[data-qid="' + q.id + '"]');
@@ -415,15 +607,33 @@
           }
         }
         filled++;
+      } else if (q.required) {
+        missingReq = true;
       }
     }
-    toast(filled > 0 ? '已填入参考答案，请核对后手动点击提交' : '未检测到参考答案', filled === 0);
+    if (filled === 0) {
+      toast('未检测到参考答案', true);
+      return;
+    }
+    if (hasUnsupportedReq || missingReq) {
+      toast('已填入 ' + filled + ' 题参考答案，其余必答题请补全后手动提交', false);
+      return;
+    }
+    toast('已填入全部参考答案，正在自动提交...', false);
+    submitCurrent();
   }
 
   function collectAnswers() {
     var answers = {};
     var detail = state.currentDetail;
-    if (!detail || !detail.questions) return { ok: false, msg: '题目未加载' };
+    if (!detail) return { ok: false, msg: '内容未加载' };
+    if (state.currentItem && state.currentItem.type === 5) {
+      var replyEl = $('cxTopicReply');
+      var rtxt = replyEl ? String(replyEl.value || '').trim() : '';
+      if (!rtxt) return { ok: false, msg: '请输入讨论回复内容' };
+      return { ok: true, answers: { reply: rtxt } };
+    }
+    if (!detail.questions) return { ok: false, msg: '题目未加载' };
     var qs = detail.questions;
     for (var i = 0; i < qs.length; i++) {
       var q = qs[i];
@@ -436,6 +646,21 @@
           return { ok: false, msg: '第 ' + (i + 1) + ' 题为必答题，请先作答' };
         }
         if (val) answers[qid] = val;
+      } else if (q.type === 2) {
+        var binps = doc.querySelectorAll('input.cx-q-blank-input[data-qid="' + qid + '"]');
+        var bvals = [];
+        var anyFilled = false;
+        var anyEmpty = false;
+        for (var bi = 0; bi < binps.length; bi++) {
+          var bv = String(binps[bi].value || '').trim();
+          bvals.push(bv);
+          if (bv) anyFilled = true;
+          else anyEmpty = true;
+        }
+        if (q.required && anyEmpty) {
+          return { ok: false, msg: '第 ' + (i + 1) + ' 题为必答填空题，请填写完整' };
+        }
+        if (anyFilled) answers[qid] = bvals;
       } else if (q.type === 1) {
         var cbs = doc.querySelectorAll('input[data-qid="' + qid + '"]:checked');
         var arr = [];
@@ -458,6 +683,12 @@
 
   function submitCurrent() {
     if (state.submitting || !state.currentItem) return;
+    var endMs = (state.currentDetail && state.currentDetail.active && state.currentDetail.active.endTime) ? state.currentDetail.active.endTime : state.currentItem.endTime;
+    if (isItemExpired(endMs)) {
+      lockModalInputs('已截止');
+      toast('该互动已截止，无法提交', true);
+      return;
+    }
     var collected = collectAnswers();
     if (!collected.ok) {
       toast(collected.msg, true);
@@ -512,11 +743,15 @@
           }, 900);
         }
       } else {
-        if (stillSame && submitBtn) {
+        var errMsg = String(data.msg || '提交失败');
+        if (stillSame && (errMsg.indexOf('已结束') >= 0 || errMsg.indexOf('已截止') >= 0)) {
+          lockModalInputs('已截止');
+          refreshList();
+        } else if (stillSame && submitBtn) {
           submitBtn.disabled = false;
-          submitBtn.textContent = '提交';
+          submitBtn.textContent = (state.currentItem && state.currentItem.type === 5) ? '发表回复' : '提交';
         }
-        toast(data.msg || '提交失败', true);
+        toast(errMsg, true);
       }
     });
   }

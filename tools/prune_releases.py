@@ -1,12 +1,14 @@
-"""按「只保留最新 Release 和最新 Tag」的规矩清理旧版本。
+"""按「保留最近 5 个 Release 和 Tag」的规矩清理更早的旧版本。
 
-2026-12-11 起固定规矩（见 AGENTS.md 发布节奏）：
-发版成功、附件回读验证通过后，立刻清掉除当前版本外的所有 Release 和 Tag。
+2026-12-17 起调整（见 AGENTS.md 发布节奏）：
+发版成功、附件回读验证通过后，保留最近 N 个（默认 5 个）Release 和 Tag，
+清理更早的旧版本，既方便用户回退，又避免历史版本无限堆积。
 
 用法：
-    python tools/prune_releases.py --dry-run     # 先看要删什么
-    python tools/prune_releases.py               # 真删
-    python tools/prune_releases.py --keep v2.3.6 # 指定保留版本
+    python tools/prune_releases.py --dry-run          # 先看要删什么
+    python tools/prune_releases.py                    # 按默认保留最近 5 个清理
+    python tools/prune_releases.py --keep-count 5     # 指定保留数量
+    python tools/prune_releases.py --keep v3.2.5      # 确保指定版本必保留
 
 只删 Release 页面和 Tag 引用，不碰任何 commit；已下载的安装包不受影响。
 """
@@ -14,6 +16,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -21,6 +25,7 @@ from pathlib import Path
 
 REPO = 'SnowyFRX/HFUTone'
 API = 'https://api.github.com'
+DEFAULT_KEEP_COUNT = 5
 TOKEN_CANDIDATES = [
     Path('D:/hfutone-secret/hfutone-gh-token'),
     Path.home() / '.dsh' / 'hfutone-gh-token',
@@ -102,9 +107,50 @@ def current_version() -> str:
         return ''
 
 
+def _semver_key(tag: str) -> tuple[int, tuple[int, ...], str]:
+    m = re.match(r'^v?(\d+(?:\.\d+)*)', str(tag or '').strip())
+    if m:
+        nums = tuple(int(x) for x in m.group(1).split('.'))
+        return (1, nums, tag)
+    return (0, (), str(tag or ''))
+
+
+def select_keep_tags(rels: list[dict], tags: list[str],
+                     must_keep: str, keep_count: int) -> list[str]:
+    """按版本号/发布时间从新到旧选出要保留的 tag（必含 must_keep，总数不超过 keep_count）。"""
+    limit = max(1, int(keep_count))
+    kept: list[str] = []
+
+    def _add(t: str) -> None:
+        t = str(t or '').strip()
+        if t and t not in kept and len(kept) < limit:
+            kept.append(t)
+
+    if must_keep:
+        _add(must_keep)
+
+    sorted_rels = sorted(
+        rels,
+        key=lambda r: (
+            _semver_key(r.get('tag_name') or ''),
+            str(r.get('published_at') or r.get('created_at') or ''),
+        ),
+        reverse=True,
+    )
+    for r in sorted_rels:
+        _add(r.get('tag_name') or '')
+
+    for t in sorted(tags, key=_semver_key, reverse=True):
+        _add(t)
+
+    return kept
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument('--keep', default='', help='保留的 tag，缺省取 web/version.json')
+    ap.add_argument('--keep', default='', help='确保保留的 tag，缺省取 web/version.json')
+    ap.add_argument('--keep-count', type=int, default=DEFAULT_KEEP_COUNT,
+                    help=f'保留最近 N 个 Release 和 Tag（默认 {DEFAULT_KEEP_COUNT}）')
     ap.add_argument('--dry-run', action='store_true')
     args = ap.parse_args()
 
@@ -113,17 +159,24 @@ def main() -> int:
         print('没找到 token（HFUTONE_GH_TOKEN 或秘密目录）')
         return 2
 
-    keep = (args.keep or current_version()).strip()
-    if not keep:
-        print('无法确定要保留的版本')
+    must_keep = (args.keep or current_version()).strip()
+    if not must_keep:
+        print('无法确定当前版本')
         return 2
-    print(f'保留: {keep}')
+    keep_count = max(1, int(args.keep_count))
+
+    rels = list_releases(tok)
+    tags = list_tags(tok)
+    keep_list = select_keep_tags(rels, tags, must_keep, keep_count)
+    keep_set = set(keep_list)
+
+    print(f'策略: 保留最近 {keep_count} 个（必留 {must_keep}）')
+    print(f'保留清单: {keep_list}')
     if args.dry_run:
         print('（dry-run，不删任何东西）')
 
     # ---- Release ----
-    rels = list_releases(tok)
-    old = [r for r in rels if (r.get('tag_name') or '') != keep]
+    old = [r for r in rels if (r.get('tag_name') or '') not in keep_set]
     print(f'\nRelease: 共 {len(rels)} 个，要删 {len(old)} 个')
     for r in old:
         name, rid = r.get('tag_name') or '', r.get('id')
@@ -135,8 +188,7 @@ def main() -> int:
               + ('' if st in (204, 200) else f'  {body[:120]}'))
 
     # ---- Tag（远端）----
-    tags = list_tags(tok)
-    old_tags = [t for t in tags if t != keep]
+    old_tags = [t for t in tags if t not in keep_set]
     print(f'\n远端 Tag: 共 {len(tags)} 个，要删 {len(old_tags)} 个')
     for t in old_tags:
         if args.dry_run:
@@ -148,16 +200,14 @@ def main() -> int:
               + ('' if st in (204, 200, 422) else f'  {body[:120]}'))
 
     # ---- Tag（本地）----
-    import subprocess
     root = Path(__file__).resolve().parent.parent
     if not args.dry_run:
-        # release.py 只在远端建 tag，本地可能还没有。先补回来，
-        # 否则下面按「除 keep 外全删」跑一遍，本地仍然没有 keep 这个 tag。
+        # release.py 只在远端建 tag，本地可能还没有，先同步回来再清旧 tag。
         subprocess.run(['git', 'fetch', 'origin', '--tags'], capture_output=True,
                        text=True, cwd=root)
     local = subprocess.run(['git', 'tag'], capture_output=True, text=True,
                            cwd=root).stdout.split()
-    old_local = [t for t in local if t != keep]
+    old_local = [t for t in local if t not in keep_set]
     print(f'\n本地 Tag: 共 {len(local)} 个，要删 {len(old_local)} 个')
     for t in old_local:
         if args.dry_run:
@@ -171,12 +221,16 @@ def main() -> int:
     if not args.dry_run:
         rels2 = list_releases(tok)
         tags2 = list_tags(tok)
-        print(f'\n回读: Release {len(rels2)} 个 '
-              f'{[r.get("tag_name") for r in rels2]}')
+        rel_tags2 = [r.get('tag_name') for r in rels2]
+        print(f'\n回读: Release {len(rels2)} 个 {rel_tags2}')
         print(f'     远端 Tag {len(tags2)} 个 {tags2}')
-        ok = (len(rels2) == 1 and [r.get('tag_name') for r in rels2] == [keep]
-              and tags2 == [keep])
-        print('\n[通过] 只剩最新版本' if ok else '\n[注意] 结果与预期不符')
+        ok = (len(rels2) <= keep_count
+              and len(tags2) <= keep_count
+              and must_keep in rel_tags2
+              and set(rel_tags2) <= keep_set
+              and set(tags2) <= keep_set)
+        print(f'\n[通过] 已保留最近 {len(rels2)} 个版本（上限 {keep_count}）'
+              if ok else '\n[注意] 结果与预期不符')
         return 0 if ok else 1
     return 0
 

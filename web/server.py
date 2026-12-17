@@ -725,7 +725,11 @@ DEFAULT_SETTINGS = {
             # 自动提交签到：由后端守护线程执行（桌面 + 安卓两端均支持，默认关）
             'autoSign': False,
             # 二维码签到自动从教室 PPT 直播截帧识码（仅校园网下生效）
-            'autoLiveQr': True},
+            'autoLiveQr': True,
+            # 随堂练习自带参考答案时后台自动填入并提交（默认关）
+            'autoQuiz': False,
+            # 主号/当前号签成功后，后台错峰串行帮签账号池中其他共有课副账号（默认关）
+            'autoFanout': False},
     'autoSign': {
         'pollIntervalSec': autosign.DEFAULT_POLL_INTERVAL,
         'webhookUrl': '',
@@ -1137,6 +1141,10 @@ def read_settings() -> dict:
                 blob['cx']['autoSign'] = cx['autoSign']
             if isinstance(cx.get('autoLiveQr'), bool):
                 blob['cx']['autoLiveQr'] = cx['autoLiveQr']
+            if isinstance(cx.get('autoQuiz'), bool):
+                blob['cx']['autoQuiz'] = cx['autoQuiz']
+            if isinstance(cx.get('autoFanout'), bool):
+                blob['cx']['autoFanout'] = cx['autoFanout']
             blob['cx']['locations'] = _clean_locations(cx.get('locations'))
             blob['cx']['locationMemory'] = _clean_location_memory(cx.get('locationMemory'))
             lid = str(cx.get('locationId') or '').strip()
@@ -1368,6 +1376,10 @@ def write_settings(patch: dict, force_ai: bool = False) -> dict:
                 cfg['cx'][k] = cx[k].strip()[:120]
         if isinstance(cx.get('scanInactive'), bool):
             cfg['cx']['scanInactive'] = cx['scanInactive']
+        if isinstance(cx.get('autoQuiz'), bool):
+            cfg['cx']['autoQuiz'] = cx['autoQuiz']
+        if isinstance(cx.get('autoFanout'), bool):
+            cfg['cx']['autoFanout'] = cx['autoFanout']
         if cx.get('placeSwitchKm') is not None:
             cfg['cx']['placeSwitchKm'] = _clamp(cx.get('placeSwitchKm'), 1, 200)
         mem = cx.get('locationMemory')
@@ -1408,6 +1420,8 @@ def write_settings(patch: dict, force_ai: bool = False) -> dict:
         os.replace(tmp, SETTINGS_FILE)
     except OSError:
         pass
+    if not (cfg.get('cx') or {}).get('autoQuiz'):
+        _cancel_all_auto_quiz()
     if 'AUTOSIGN' in globals():
         AUTOSIGN.notify_config_changed()
     return cfg
@@ -2437,19 +2451,158 @@ def _on_backend_im_activities(items: list[dict], realtime: bool,
         yktcore.log(f'[后端IM] {tag}：新增 {added} 条，入秒签队 {queued} 条')
 
 
+_AUTO_QUIZ_LOCK = threading.Lock()
+_AUTO_QUIZ_EVENTS: dict[tuple[str, str], threading.Event] = {}
+
+
+def _cancel_auto_quiz(uid: str, active_id: str) -> None:
+    """毫秒级唤醒并取消指定随堂练习的定时自动交题等待线程。"""
+    key = (str(uid or ''), str(active_id or '').strip())
+    with _AUTO_QUIZ_LOCK:
+        ev = _AUTO_QUIZ_EVENTS.get(key)
+    if ev is not None:
+        ev.set()
+
+
+def _cancel_all_auto_quiz(uid: str | None = None) -> None:
+    """关闭开关或账号登出/移除时，一次性唤醒并取消待提交线程（支持按 uid 过滤）。"""
+    target = str(uid or '').strip() if uid is not None else ''
+    with _AUTO_QUIZ_LOCK:
+        if target:
+            evs = [ev for (u, _aid), ev in _AUTO_QUIZ_EVENTS.items() if u == target]
+        else:
+            evs = list(_AUTO_QUIZ_EVENTS.values())
+    for ev in evs:
+        ev.set()
+
+
+def _maybe_schedule_auto_quiz(api, items: list[dict]) -> None:
+    """当用户开启「自动交随堂练习」时，按雨课堂同款限时尾声策略自动填入并定时提交（零 AI 依赖）。"""
+    try:
+        cfg = read_settings()
+        if not (cfg.get('cx') or {}).get('autoQuiz'):
+            return
+    except Exception:                                    # noqa: BLE001
+        return
+    uid = str(getattr(api, 'uid', '') or '')
+    if not uid:
+        return
+    for raw in (items or []):
+        if cxapi._int(raw.get('type'), 0) != 42:
+            continue
+        if raw.get('answered') or raw.get('expired'):
+            continue
+        if cxapi._int(raw.get('status'), 1) != 1:
+            continue
+        aid = str(raw.get('activeId') or '').strip()
+        if not aid or not CX_INTERACT.should_auto_attempt(uid, aid):
+            continue
+        snap = dict(raw)
+        found_ts = time.time()
+        cancel_ev = threading.Event()
+        with _AUTO_QUIZ_LOCK:
+            old_ev = _AUTO_QUIZ_EVENTS.get((uid, aid))
+            if old_ev is not None:
+                old_ev.set()
+            _AUTO_QUIZ_EVENTS[(uid, aid)] = cancel_ev
+
+        def _worker(target_api=api, target_item=snap, target_aid=aid, target_uid=uid,
+                    t0=found_ts, ev=cancel_ev):
+            import random
+            key = (target_uid, target_aid)
+            try:
+                jitter = random.uniform(-0.04, 0.04)
+                prep = CX_INTERACT.prepare_auto_quiz(target_api, target_item, found_at=t0, jitter=jitter)
+                if not prep.get('ready'):
+                    if prep.get('retryable'):
+                        CX_INTERACT.reset_auto_attempt(target_uid, target_aid)
+                    yktcore.log(
+                        f'[学习通][自动交题] activeId={target_aid} 跳过：{prep.get("msg")}')
+                    return
+                submit_at = float(prep.get('submitAt') or time.time())
+                eta_str = time.strftime('%H:%M:%S', time.localtime(submit_at))
+                yktcore.log(
+                    f'[学习通][自动交题] activeId={target_aid} 已就绪（{prep.get("reason")}），'
+                    f'预计 {eta_str} 提交 {prep.get("filled")} 题')
+                # 单次精准睡眠：零轮询 CPU 唤醒，手动提交或关开关时由 ev.set() 毫秒级打断
+                rem = submit_at - time.time()
+                if rem > 0 and not CX_INTERACT.is_submitted(target_uid, target_aid):
+                    ev.wait(timeout=rem)
+                if CX_INTERACT.is_submitted(target_uid, target_aid):
+                    CX_INTERACT.clear_auto_schedule(target_uid, target_aid)
+                    return
+                try:
+                    if not (read_settings().get('cx') or {}).get('autoQuiz'):
+                        CX_INTERACT.reset_auto_attempt(target_uid, target_aid)
+                        yktcore.log(f'[学习通][自动交题] activeId={target_aid} 已取消（开关已关闭）')
+                        return
+                except Exception:                        # noqa: BLE001
+                    pass
+                if ev.is_set():
+                    CX_INTERACT.clear_auto_schedule(target_uid, target_aid)
+                    return
+                res = CX_INTERACT.quiz_submit(
+                    target_api, prep['courseId'], prep['classId'], target_aid, prep['answers'])
+                CX_INTERACT.clear_auto_schedule(target_uid, target_aid)
+                yktcore.log(
+                    f'[学习通][自动交题] activeId={target_aid} '
+                    f'ok={res.get("ok")} msg={res.get("msg")}')
+                try:
+                    course_lbl = str(target_item.get('courseName') or '').strip()
+                    quiz_lbl = str(target_item.get('name') or '随堂练习').strip()
+                    ev_name = (f'{course_lbl} · {quiz_lbl}'
+                               if (course_lbl and course_lbl not in quiz_lbl) else quiz_lbl)
+                    if res.get('ok'):
+                        AUTOSIGN._record(
+                            'cx', 'answered', ev_name,
+                            f'已自动提交（共 {prep.get("filled") or 0} 题）',
+                            trigger='随堂练习自动交题',
+                            notify=True,
+                            ref_id=target_aid,
+                        )
+                    else:
+                        AUTOSIGN._record(
+                            'cx', 'failed', ev_name,
+                            f'自动交题失败：{res.get("msg") or "未知错误"}',
+                            trigger='随堂练习自动交题',
+                            notify=True,
+                            ref_id=target_aid,
+                        )
+                except Exception:                        # noqa: BLE001
+                    pass
+            except Exception as exc:                     # noqa: BLE001
+                CX_INTERACT.reset_auto_attempt(target_uid, target_aid)
+                yktcore.log(f'[学习通][自动交题] activeId={target_aid} 异常：{exc}')
+            finally:
+                with _AUTO_QUIZ_LOCK:
+                    if _AUTO_QUIZ_EVENTS.get(key) is ev:
+                        _AUTO_QUIZ_EVENTS.pop(key, None)
+
+        threading.Thread(target=_worker, name=f'cx-autoquiz-{aid}', daemon=True).start()
+
+
 def _on_backend_im_interaction(item: dict, account_uid: str = '') -> None:
-    """后端环信收到课堂互动（非签到）通知：只写缓存，绝不进入签到队列。"""
+    """后端环信收到课堂互动（非签到）通知：写缓存，并在开启自动交题时异步触发。"""
     try:
         uid = str(account_uid or '')
-        if not uid:
+        api = None
+        if uid:
+            slot = CX_POOL.get(uid)
+            if slot and getattr(slot, 'signer', None):
+                api = slot.signer.api
+        if api is None:
             try:
-                uid = str(CX.signer.api.uid or '')
+                api = CX.signer.api
+                if not uid:
+                    uid = str(api.uid or '')
             except Exception:                            # noqa: BLE001
-                uid = ''
+                api = None
         CX_INTERACT.record_activity(uid, item, source='im')
         yktcore.log(
             f'[后端IM] 收到课堂互动 type={item.get("type")} '
-            f'name={item.get("name")}（仅缓存，不自动提交）')
+            f'name={item.get("name")}')
+        if api is not None and cxapi._int(item.get('type'), 0) == 42:
+            _maybe_schedule_auto_quiz(api, [item])
     except Exception as exc:                             # noqa: BLE001
         yktcore.log(f'[后端IM] 记录互动事件异常：{exc}')
 
@@ -2663,6 +2816,184 @@ try:
 except Exception:                                            # noqa: BLE001
     pass
 
+def _trigger_cx_fanout(source_uid: str, item: dict, sign_ctx: dict | None = None,
+                       res: dict | None = None,
+                       target_uids: list[str] | None = None,
+                       force: bool = False) -> None:
+    """主号/当前号动态二维码签成功后，按需在后台 0.8~1.4s 错峰串行帮签共有课副账号。"""
+    if CX_POOL is None or not isinstance(item, dict):
+        return
+    aid = str(item.get('activeId') or '').strip()
+    ctx_chk = sign_ctx or {}
+    is_qr = (str(item.get('signType') or '').lower() == 'qrcode' or bool(str(ctx_chk.get('enc') or '').strip()))
+    if not aid or not is_qr:
+        return
+    try:
+        if not force and not (read_settings().get('cx') or {}).get('autoFanout'):
+            return
+        accs = CX_POOL.list_accounts().get('accounts') or []
+        if len(accs) < 2:
+            return
+    except Exception:                                        # noqa: BLE001
+        return
+
+    src_uid = str(source_uid or CX_POOL.active_uid() or '').strip()
+    ctx = dict(sign_ctx or {})
+    used_loc = (res or {}).get('usedLocation') if isinstance(res, dict) else None
+    if isinstance(used_loc, dict) and used_loc.get('lat') is not None and used_loc.get('lng') is not None:
+        lat = used_loc.get('lat')
+        lng = used_loc.get('lng')
+        address = str(used_loc.get('address') or ctx.get('address') or '')
+    else:
+        lat = ctx.get('lat')
+        lng = ctx.get('lng')
+        address = str(ctx.get('address') or '')
+    item_snap = dict(item)
+    label = str(item_snap.get('courseName') or item_snap.get('name') or '学习通签到')
+
+    def _worker():
+        try:
+            out = CX_POOL.fanout_sign(
+                src_uid,
+                item_snap,
+                pattern=str(ctx.get('pattern') or ''),
+                code=str(ctx.get('code') or ''),
+                enc=str(ctx.get('enc') or ''),
+                enc2=str(ctx.get('enc2') or ''),
+                address=address,
+                lat=lat,
+                lng=lng,
+                target_uids=target_uids,
+            )
+        except Exception as exc:                             # noqa: BLE001
+            core.log(f'[学习通] 多账号帮签异常：{exc}')
+            return
+        if out.get('dedup') or not out.get('total'):
+            return
+        signed = out.get('signed') or []
+        already = out.get('already') or []
+        skipped = out.get('skipped') or []
+        failed = out.get('failed') or []
+        aborted = bool(out.get('aborted'))
+        parts = []
+        if signed:
+            parts.append('已帮签：' + '、'.join(x.get('name') or x.get('uid') or '' for x in signed))
+        if already:
+            parts.append(f'已签过 {len(already)}')
+        if skipped:
+            parts.append(f'跳过 {len(skipped)}')
+        if failed:
+            f_txt = '、'.join(f"{x.get('name') or x.get('uid')}({x.get('reason') or '失败'})" for x in failed[:2])
+            parts.append(f'失败：{f_txt}')
+        if aborted and out.get('abortReason'):
+            parts.append(str(out['abortReason']))
+        summary = ' · '.join(parts) if parts else '无共有课副账号需要帮签'
+        core.log(f'[学习通] 多账号帮签完成 {label}：{summary}')
+        # 仅在真正帮签成功、失败或触发风控熔断时推守护通知；全是非共有课/已签过则静默不打扰
+        if signed or failed or aborted:
+            st = 'signed' if (signed and not failed and not aborted) else 'need_action'
+            try:
+                AUTOSIGN._record('cx', st, label, summary,
+                                 trigger='多账号帮签', notify=True,
+                                 ref_id=f'fanout:{aid}')
+            except Exception:                                # noqa: BLE001
+                pass
+
+    threading.Thread(target=_worker, name=f'cx-fanout-{aid}', daemon=True).start()
+
+
+_YKT_FANOUT_LOCK = threading.Lock()
+_YKT_FANOUT_INFLIGHT: set[str] = set()
+
+
+def _trigger_ykt_qr_fanout(lid: str, cid: str, cname: str, qr_url: str,
+                           account_ids: list[str] | None = None) -> None:
+    """雨课堂主号动态二维码签成功后，后台 0.2~0.4s 错峰串行帮签帮签池中的共有课室友号。"""
+    lid = str(lid or '').strip()
+    qr_url = str(qr_url or '').strip()
+    if not lid or not qr_url:
+        return
+    try:
+        pri = YKT.primary_summary()
+        helpers = [a for a in YKT.pool.list(exclude_user_id=pri.get('userId') or '')
+                   if a.get('hasApp') or a.get('hasWeb')]
+        if isinstance(account_ids, list):
+            wanted = {str(x).strip() for x in account_ids if str(x).strip()}
+            helpers = [a for a in helpers if str(a.get('id') or '') in wanted]
+    except Exception:                                        # noqa: BLE001
+        return
+    if not helpers:
+        return
+    with _YKT_FANOUT_LOCK:
+        if lid in _YKT_FANOUT_INFLIGHT:
+            return
+        _YKT_FANOUT_INFLIGHT.add(lid)
+
+    def _is_not_in_class(res_obj: dict) -> bool:
+        c = res_obj.get('code')
+        txt = f'{res_obj.get("msg") or ""} {res_obj.get("detail") or ""}'
+        return (c in (50004, 50014, 50015, 50019)
+                or any(k in txt for k in ('不在班', '未加入', '不是该班', '无权限', 'NOT_IN_CLASS')))
+
+    def _worker():
+        import random
+        signed, already, skipped, failed = [], [], [], []
+        try:
+            for info in helpers:
+                aid = info['id']
+                acc_name = info.get('name') or aid
+                time.sleep(random.uniform(0.2, 0.4))
+                try:
+                    inst = YKT.pool.get(aid)
+                    if not inst.cookie:
+                        skipped.append(acc_name)
+                        continue
+                    r = inst.signin_full(
+                        lid, cid, cname, allow_wait=False,
+                        sign_mode='scan', qr_url=qr_url,
+                        scan_free_first=False,
+                        allow_lid_fetch=False,
+                    )
+                    st_r = str(r.get('status') or '')
+                    if st_r in ('checked', 'already'):
+                        real_lid = str(r.get('lessonId') or lid).strip() or lid
+                        try:
+                            inst.store.mark_checked(real_lid)
+                        except Exception:                    # noqa: BLE001
+                            pass
+                        (already if st_r == 'already' else signed).append(acc_name)
+                    elif _is_not_in_class(r):
+                        skipped.append(acc_name)
+                    else:
+                        failed.append(f"{acc_name}({str(r.get('detail') or st_r or '失败')[:30]})")
+                except Exception as exc:                     # noqa: BLE001
+                    failed.append(f'{acc_name}({str(exc)[:30]})')
+        finally:
+            with _YKT_FANOUT_LOCK:
+                _YKT_FANOUT_INFLIGHT.discard(lid)
+        parts = []
+        if signed:
+            parts.append('已帮签：' + '、'.join(signed))
+        if already:
+            parts.append(f'已签过 {len(already)}')
+        if skipped:
+            parts.append(f'跳过 {len(skipped)}')
+        if failed:
+            parts.append('失败：' + '、'.join(failed[:2]))
+        summary = ' · '.join(parts) if parts else '无共有课室友需要帮签'
+        yktcore.log(f'[雨课堂] 动态码多账号帮签完成 {cname or lid}：{summary}')
+        if signed or failed:
+            st = 'signed' if (signed and not failed) else 'need_action'
+            try:
+                AUTOSIGN._record('ykt', st, cname or '雨课堂签到', summary,
+                                 trigger='多账号帮签', notify=True,
+                                 ref_id=f'fanout:{lid}')
+            except Exception:                                # noqa: BLE001
+                pass
+
+    threading.Thread(target=_worker, name=f'ykt-fanout-{lid}', daemon=True).start()
+
+
 AUTOSIGN = autosign.AutoSignEngine(
     get_settings=read_settings,
     get_cx=lambda: CX,
@@ -2676,7 +3007,7 @@ AUTOSIGN = autosign.AutoSignEngine(
     get_jw=lambda: JW.cached_payload(cached=True),
     get_jw_raw=lambda: JW,
     campus_reachable=lambda: _is_campus_live_reachable(),
-    on_event=lambda _ev: _notify_android_poll(),
+    on_event=lambda _ev: (_notify_android_poll(), _poke_telemetry_sync()),
     live_qr_ready_fn=_live_qr_ready_payload,
     cx_identity_fn=lambda: (CX_POOL.active_uid() if CX_POOL else '', CX_POOL.epoch if CX_POOL else 0),
 )
@@ -2868,7 +3199,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/cx/interactions':
             api = CX.signer.api
             items = CX_INTERACT.list_interactions(
-                api, CX.signer.cached_raw_interactions(), allowed_types=(42, 43, 14, 11))
+                api, CX.signer.cached_raw_interactions(), allowed_types=(42, 43, 14, 11, 5))
+            _maybe_schedule_auto_quiz(api, items)
             self._json({'ok': True, 'items': items})
             return
 
@@ -2896,6 +3228,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if typ == 14:
                 self._json(CX_INTERACT.questionnaire_detail(api, active_id))
+                return
+            if typ == 5:
+                self._json(CX_INTERACT.topic_detail(api, active_id))
                 return
             self._json({'ok': False, 'error': '该互动类型将在后续步骤支持'})
             return
@@ -3310,8 +3645,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             api = CX.signer.api
             if typ == 42:
-                self._json(CX_INTERACT.quiz_submit(
-                    api, course_id, class_id, active_id, answers))
+                res = CX_INTERACT.quiz_submit(
+                    api, course_id, class_id, active_id, answers)
+                if res.get('ok'):
+                    _cancel_auto_quiz(getattr(api, 'uid', ''), active_id)
+                self._json(res)
                 return
             if typ == 43:
                 if not answers:
@@ -3328,6 +3666,11 @@ class Handler(BaseHTTPRequestHandler):
             if typ == 14:
                 self._json(CX_INTERACT.questionnaire_submit(
                     api, course_id, class_id, active_id, answers))
+                return
+            if typ == 5:
+                reply_txt = str(answers.get('reply') or '').strip()
+                self._json(CX_INTERACT.topic_reply(
+                    api, course_id, class_id, active_id, reply_txt))
                 return
             self._json({'ok': False, 'msg': '该互动类型将在后续步骤支持'})
             return
@@ -3366,6 +3709,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not CX_POOL.remove(uid):
                     self._json({'ok': False, 'error': '账号不存在'})
                     return
+                _cancel_all_auto_quiz(uid)
                 CX_INTERACT.clear_cache(uid)
                 if old_active == uid:
                     _reset_cx_runtime_for_switch()
@@ -3471,6 +3815,7 @@ class Handler(BaseHTTPRequestHandler):
                 CX.qr_state = 'idle'
                 # 登出时把临时扫码会话一并丢掉，避免残留旧 store
                 _QR_NORMAL.clear()
+            _cancel_all_auto_quiz()
             CX_INTERACT.clear_cache()
             CX_IM.notify_login_changed()
             self._json({'ok': True})
@@ -3659,6 +4004,25 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 except Exception:                    # noqa: BLE001
                     pass
+                fanout_flag = body.get('fanout')
+                if fanout_flag is not False:
+                    f_uids = body.get('fanoutUids')
+                    _trigger_cx_fanout(
+                        str(CX.signer.api.uid or ''),
+                        item,
+                        {
+                            'pattern': str(body.get('pattern') or ''),
+                            'code': code_arg,
+                            'enc': enc_arg,
+                            'enc2': str(body.get('enc2') or ''),
+                            'address': str(body.get('address') or mem.get('address') or ''),
+                            'lat': body_lat if body_lat is not None else mem.get('lat'),
+                            'lng': body_lng if body_lng is not None else mem.get('lng'),
+                        },
+                        res,
+                        target_uids=f_uids if isinstance(f_uids, list) else None,
+                        force=(fanout_flag is True),
+                    )
             self._json(res)
             return
 
@@ -4502,17 +4866,25 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == '/api/ykt/fanout':
             # 多账号共有课签到：主账号始终在第一位立即提交（0ms），帮签池里已勾选的
-            # 室友按 150ms 错峰并发提交；全部复用主账号当前 lessonId，绝不浪费额
+            # 室友按 0.2~0.4s（200~400ms）随机错峰并发提交；全部复用主账号当前 lessonId，绝不浪费额
             # 外网络请求去逐个拉课表或换课号。
             qr = str(body.get('qrContent') or '').strip()
             lid = str(body.get('lessonId') or '').strip()
             cid = str(body.get('classroomId') or '').strip()
             cname = str(body.get('name') or '').strip()
+            import random
             include_primary = body.get('includePrimary')
             include_primary = True if include_primary is None else bool(include_primary)
             ids = body.get('accountIds')
-            stagger = int(body.get('staggerMs') or 150)
-            stagger = max(0, min(stagger, 1500))
+            # 雨课堂动态码窗口较短（约 5 秒），扫码批量帮签默认按 0.2~0.4 秒随机错峰
+            if body.get('staggerMinMs') is not None or body.get('staggerMaxMs') is not None:
+                s_min = max(0, min(int(body.get('staggerMinMs') or 200), 5000))
+                s_max = max(s_min, min(int(body.get('staggerMaxMs') or 400), 5000))
+            elif body.get('staggerMs') is not None:
+                s_val = max(0, min(int(body.get('staggerMs') or 0), 5000))
+                s_min = s_max = s_val
+            else:
+                s_min, s_max = 200, 400
             if not qr:
                 self._json({'ok': False, 'error': '缺少二维码内容'})
                 return
@@ -4540,6 +4912,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'ok': False, 'error': '没有可用账号'})
                 return
 
+            # 预先生成递增随机延迟表：第 0 个（主号）立即签，后续每个顺延 0.2~0.4s 错峰
+            delays_sec: list[float] = [0.0]
+            acc_delay = 0.0
+            for _ in range(1, len(plan)):
+                gap_ms = random.uniform(s_min, s_max) if s_max > s_min else float(s_min)
+                acc_delay += gap_ms / 1000.0
+                delays_sec.append(acc_delay)
+
             results = []
             lock = threading.Lock()
 
@@ -4552,8 +4932,8 @@ class Handler(BaseHTTPRequestHandler):
             fanout_scan_free = bool((read_settings().get('ykt') or {}).get('scanFreeFirst'))
 
             def _one(idx: int, aid: str, acc_name: str, inst: yktapi.Ykt) -> None:
-                if idx:
-                    time.sleep(idx * stagger / 1000.0)
+                if idx and delays_sec[idx] > 0:
+                    time.sleep(delays_sec[idx])
                 try:
                     if not inst.cookie:
                         with lock:
@@ -4561,10 +4941,10 @@ class Handler(BaseHTTPRequestHandler):
                                             'ok': False, 'stage': 'not_logged_in',
                                             'retryable': False, 'detail': '未登录'})
                         return
-                    # 严格使用主账号共有课 lessonId，窗口内不发额外 app/scan
+                    # 严格使用主账号共有课 lessonId，窗口内不发额外 app/scan；副号仅走动态二维码，不尝试免扫码
                     r = inst.signin_full(lid, cid, cname, allow_wait=False,
                                          sign_mode='scan', qr_url=qr,
-                                         scan_free_first=fanout_scan_free,
+                                         scan_free_first=(fanout_scan_free and aid == '__primary__'),
                                          allow_lid_fetch=False)
                     ok_one = r.get('status') in ('checked', 'already')
                     not_shared = (not ok_one) and _is_not_in_class(r)
@@ -4667,6 +5047,12 @@ class Handler(BaseHTTPRequestHandler):
                         AUTOSIGN.wake_ykt_questions()
                 except Exception as exc:             # noqa: BLE001
                     yktcore.log(f'[扫码签到] 同步自动签到引擎失败：{exc}')
+                if body.get('fanout') is True:
+                    f_ids = body.get('accountIds')
+                    _trigger_ykt_qr_fanout(
+                        real_lid, cid, cname, qr,
+                        account_ids=f_ids if isinstance(f_ids, list) else None,
+                    )
             self._json({'ok': ok, 'status': res.get('status'),
                         'detail': res.get('detail'), 'code': res.get('code'),
                         'msg': res.get('msg'),
@@ -5147,36 +5533,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == '/api/cloud/telemetry':
             # 统计：按需触发一次（前端在冷启动/登录态变化时调）
-            ver = ''
-            try:
-                ver = str(json.loads((HERE / 'version.json').read_text('utf-8'))
-                          .get('version') or '')
-            except (OSError, ValueError):
-                ver = ''
-            ykt_uid = cx_uid = ''
-            try:
-                ykt_uid = str((YKT.ykt.user or {}).get('userId') or '')
-            except Exception:                        # noqa: BLE001
-                ykt_uid = ''
-            try:
-                cx_uid = CX_POOL.primary_uid() if CX_POOL else ''
-            except Exception:                        # noqa: BLE001
-                cx_uid = ''
-            jw_on = False
-            try:
-                jw_on = bool(read_creds()[0])
-            except Exception:                        # noqa: BLE001
-                jw_on = False
-            counts = body.get('counts') if isinstance(body.get('counts'), dict) else {}
-            if not counts:
-                try:
-                    counts = AUTOSIGN.today_counts()
-                except Exception:                    # noqa: BLE001
-                    counts = {}
-            out = cloud.send_ping(yktcore.CONFIG_FILE.parent, yktcore.request, ver,
-                                  ykt_uid=ykt_uid, cx_uid=cx_uid,
-                                  jw_logged_in=jw_on, counts=counts,
-                                  force=bool(body.get('force')))
+            counts = body.get('counts') if isinstance(body.get('counts'), dict) else None
+            out = _run_telemetry_ping(counts=counts, force=bool(body.get('force')))
             self._json(out)
             return
 
@@ -5795,6 +6153,70 @@ def pick_port(preferred: int) -> int:
     raise SystemExit('没有可用端口')
 
 
+def _run_telemetry_ping(counts: dict | None = None, force: bool = False) -> dict:
+    """汇总当前版本、登录态与今日签到/AI 次数，交由 cloud.send_ping 按需去重上报。"""
+    ver = ''
+    try:
+        ver = str(json.loads((HERE / 'version.json').read_text('utf-8'))
+                  .get('version') or '')
+    except (OSError, ValueError):
+        ver = ''
+    ykt_uid = cx_uid = ''
+    try:
+        ykt_uid = str((YKT.ykt.user or {}).get('userId') or '')
+    except Exception:                                      # noqa: BLE001
+        ykt_uid = ''
+    try:
+        cx_uid = CX_POOL.primary_uid() if CX_POOL else ''
+    except Exception:                                      # noqa: BLE001
+        cx_uid = ''
+    jw_on = False
+    try:
+        jw_on = bool(read_creds()[0])
+    except Exception:                                      # noqa: BLE001
+        jw_on = False
+    use_counts = counts if isinstance(counts, dict) and counts else None
+    if not use_counts:
+        try:
+            use_counts = AUTOSIGN.today_counts()
+        except Exception:                                  # noqa: BLE001
+            use_counts = {}
+    return cloud.send_ping(yktcore.CONFIG_FILE.parent, yktcore.request, ver,
+                           ykt_uid=ykt_uid, cx_uid=cx_uid,
+                           jw_logged_in=jw_on, counts=use_counts,
+                           force=force)
+
+
+_TELEMETRY_WAKE = threading.Event()
+
+
+def _poke_telemetry_sync() -> None:
+    """签到/AI 等事件落盘时异步唤醒遥测线程，避免高频固定轮询。"""
+    _TELEMETRY_WAKE.set()
+
+
+def _start_telemetry_sync() -> None:
+    """事件驱动 + 30 分钟超低频兜底：夜间休眠与断网期间零磁盘 I/O 与零网络请求。"""
+    def _loop():
+        _TELEMETRY_WAKE.wait(timeout=25.0)
+        while True:
+            woke = _TELEMETRY_WAKE.is_set()
+            _TELEMETRY_WAKE.clear()
+            if woke:
+                # 合并短时间内的连续事件（如帮签多账号/连发多题），5 秒后再统一上报
+                time.sleep(5.0)
+                _TELEMETRY_WAKE.clear()
+            try:
+                online = _POWER_STATE.get('online', True)
+                sleeping = ('AUTOSIGN' in globals() and AUTOSIGN.is_sleeping())
+                if online and not sleeping:
+                    _run_telemetry_ping(force=False)
+            except Exception:                              # noqa: BLE001
+                pass
+            _TELEMETRY_WAKE.wait(timeout=1800.0)
+    threading.Thread(target=_loop, name='telemetry-sync', daemon=True).start()
+
+
 def main():
     startup_housekeeping()
     port = int(os.environ.get('HFUT_PORT') or 0) or pick_port(DEFAULT_PORT)
@@ -5803,6 +6225,7 @@ def main():
     CX_IM.start()
     AUTOSIGN.start()
     start_autopilot()
+    _start_telemetry_sync()
     srv.daemon_threads = True
     url = f'http://127.0.0.1:{port}/'
     print(json.dumps({'port': port, 'url': url}), flush=True)

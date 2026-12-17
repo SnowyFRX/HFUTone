@@ -250,6 +250,7 @@
       return;
     }
 
+    var hasCamScan = !!(window.HFUTAndroid && window.HFUTAndroid.decodeQrFrame);
     box.innerHTML = rows.map(function (x) {
       var i = S.signs.indexOf(x);
       var label = TYPE_TEXT[x.signType] || x.signType;
@@ -275,13 +276,19 @@
       if (x.fromChat) { metaParts.push('来自班级群'); }
       var metaHtml = metaParts.join(' · ');
 
+      var isQr = (x.signType === 'qrcode');
+      var camBtn = (hasCamScan && isQr && !x.ended)
+        ? ('<button data-act="camscan" data-i="' + i + '" type="button" class="'
+            + (x.signed ? 'is-qr-cta' : 'is-qr-primary') + '">'
+            + (x.signed ? '扫码帮签' : '扫码签到') + '</button>')
+        : '';
       var btn;
       if (x.signed) {
-        btn = '<button type="button" class="cx-sign-btn is-done" disabled>已签到 ✓</button>';
+        btn = '<button type="button" class="cx-sign-btn is-done" disabled>已签到 ✓</button>' + camBtn;
       } else if (x.missing && x.missing.length) {
-        btn = '<button data-act="sign" data-i="' + i + '" type="button" class="cx-sign-btn is-need">去签到 →</button>';
+        btn = camBtn + '<button data-act="sign" data-i="' + i + '" type="button" class="cx-sign-btn is-need">去签到 →</button>';
       } else {
-        btn = '<button data-act="sign" data-i="' + i + '" type="button" class="cx-sign-btn is-ready">立即签到</button>';
+        btn = camBtn + '<button data-act="sign" data-i="' + i + '" type="button" class="cx-sign-btn is-ready">立即签到</button>';
       }
 
       return ''
@@ -1733,12 +1740,12 @@
       });
       return Promise.resolve({ ok: false, status: 'need' });
     }
-    if (item && item.needFace && !ex.faceImage && !S.hasLocalFace) {
+    if (item && !item.signed && item.needFace && !ex.faceImage && !S.hasLocalFace) {
       paintState();
       openFaceCapture(item, ex, '');
       return Promise.resolve({ ok: false, status: 'need' });
     }
-    if (item && item.needPhoto && !ex.photoImage) {
+    if (item && !item.signed && item.needPhoto && !ex.photoImage) {
       paintState();
       openPhotoPrompt(item, ex);
       return Promise.resolve({ ok: false, status: 'need' });
@@ -2090,11 +2097,16 @@
     // 列表按钮用事件委托，行是动态渲染的
     if ((el = $('cxSigns'))) {
       el.addEventListener('click', function (e) {
-        var btn = e.target.closest('[data-act="sign"]');
+        var btn = e.target.closest('[data-act="camscan"], [data-act="sign"]');
         if (!btn) { return; }
         var i = Number(btn.dataset.i);
         var item = S.signs[i];
-        if (item) { signOne(item); }
+        if (!item) { return; }
+        if (btn.getAttribute('data-act') === 'camscan') {
+          openCxCameraScan(item);
+        } else {
+          signOne(item);
+        }
       });
     }
 
@@ -2259,7 +2271,7 @@
     return changed;
   }
 
-  function handleLiveQrDecoded(qrData) {
+  function handleLiveQrDecoded(qrData, opts) {
     if (!S.loggedIn) {
       toast('识别到学习通签到码，请先登录学习通', 'warn', 'live-grab-qr');
       return Promise.resolve({ ok: false });
@@ -2272,9 +2284,17 @@
       toast('学习通二维码缺少有效 enc 参数', 'warn', 'live-grab-qr');
       return Promise.resolve({ ok: false });
     }
+    var signExtra = { enc: enc, code: rawCode };
+    if (opts && opts.mode === 'solo') {
+      signExtra.fanout = false;
+    } else if (opts && opts.mode === 'multi') {
+      var hasCxTargets = Array.isArray(opts.fanoutUids) && opts.fanoutUids.length > 0;
+      signExtra.fanout = hasCxTargets;
+      if (hasCxTargets) { signExtra.fanoutUids = opts.fanoutUids; }
+    }
     function submitIfActive(t) {
       if (!t) { return null; }
-      if (t.signed) {
+      if (t.signed && !(opts && opts.mode === 'multi' && Array.isArray(opts.fanoutUids) && opts.fanoutUids.length)) {
         toast('该学习通签到已完成，无需重复提交', 'ok', 'live-grab-qr');
         return Promise.resolve({ ok: true, already: true });
       }
@@ -2283,7 +2303,7 @@
         return Promise.resolve({ ok: false, ended: true });
       }
       toast('已识别学习通签到码，正在提交…', 'ok', 'live-grab-qr');
-      return signOne(t, { enc: enc, code: rawCode });
+      return signOne(t, signExtra);
     }
     var target = resolveQrTarget(null, aid, true);
     var direct = submitIfActive(target);
@@ -2307,6 +2327,63 @@
       }
       toast('已识别学习通二维码' + (aid ? ('（活动 ' + aid + '）') : '') + '，当前账号暂无匹配的进行中签到', 'warn', 'live-grab-qr');
       return { ok: false };
+    });
+  }
+
+  function submitCxCameraQr(item, qrText, opts) {
+    return api('/api/cx/qr_parse', { text: String(qrText || '') }).then(function (p) {
+      if (!p || !p.ok || !p.data || !p.data.enc) {
+        var parseErr = (p && p.error) || '未解析出有效学习通签到码，请重试';
+        if (window.HFUTScan && window.HFUTScan.markError) { window.HFUTScan.markError(parseErr); }
+        if (window.HFUTScan && window.HFUTScan.resetLast) { window.HFUTScan.resetLast(); }
+        return { ok: false };
+      }
+      var target = resolveQrTarget(item, p.data.activeId, true) || item;
+      var extra = { enc: p.data.enc, code: p.data.code || '' };
+      if (opts && opts.mode === 'multi' && Array.isArray(opts.cxUids) && opts.cxUids.length) {
+        extra.fanout = true;
+        extra.fanoutUids = opts.cxUids;
+      } else {
+        extra.fanout = false;
+      }
+      return signOne(target, extra).then(function (r) {
+        if (r && r.ok) {
+          var okMsg = extra.fanout ? '主号已签，副号后台错峰帮签中' : '签到成功';
+          if (window.HFUTScan && window.HFUTScan.markSuccess) {
+            window.HFUTScan.markSuccess(okMsg);
+          } else if (window.HFUTScan) {
+            window.HFUTScan.stop();
+          }
+        } else if (r && r.status === 'need') {
+          // 需要人脸/滑块等额外验证时先收起取景框，把焦点让给验证弹层
+          if (window.HFUTScan) { window.HFUTScan.stop(); }
+        } else {
+          var failMsg = (r && (r.detail || r.error)) || '未成功，请对准新二维码重试';
+          if (window.HFUTScan && window.HFUTScan.markError) { window.HFUTScan.markError(failMsg); }
+          if (window.HFUTScan && window.HFUTScan.resetLast) { window.HFUTScan.resetLast(); }
+        }
+        return r;
+      });
+    }, function () {
+      if (window.HFUTScan && window.HFUTScan.markError) { window.HFUTScan.markError('二维码解析失败，请重试'); }
+      if (window.HFUTScan && window.HFUTScan.resetLast) { window.HFUTScan.resetLast(); }
+      return { ok: false };
+    });
+  }
+
+  function openCxCameraScan(item) {
+    if (!window.HFUTScan) { toast('扫码模块未加载', 'warn'); return; }
+    if (!window.HFUTYkt || typeof window.HFUTYkt.openCxQrModeSheet !== 'function') {
+      toast('选号模块未就绪', 'warn');
+      return;
+    }
+    window.HFUTYkt.openCxQrModeSheet(item, function (opts) {
+      var meta = (opts && opts.mode === 'multi' && opts.cxUids && opts.cxUids.length)
+        ? ('多账号共有课模式 · 主账号 + ' + opts.cxUids.length + ' 位副号（0.8~1.4s 随机错峰，独立指纹）')
+        : '单人极速模式 · 对准学习通投屏二维码，自动识别提交';
+      window.HFUTScan.start(function (qrText) {
+        return submitCxCameraQr(item, qrText, opts);
+      }, meta, { platform: 'cx' }).catch(function () { /* start 内部已提示 */ });
     });
   }
 
@@ -2345,6 +2422,20 @@ function renderCxAccounts() {
       ? ('当前使用：' + (activeAcc.remark || activeAcc.name || activeAcc.uid) +
          (activeAcc.school ? ' · ' + activeAcc.school : ''))
       : '尚未登录学习通账号';
+  }
+  var subEl = $('setCxPoolSub');
+  if (subEl) {
+    var curName = activeAcc ? (activeAcc.remark || activeAcc.name || activeAcc.uid) : '';
+    if (cxAccCache.length >= 2 && curName) {
+      subEl.textContent = cxAccCache.length + ' 个账号 · 当前 ' + curName;
+      subEl.classList.add('is-ok');
+    } else if (curName) {
+      subEl.textContent = '已登录 · ' + curName;
+      subEl.classList.add('is-ok');
+    } else {
+      subEl.textContent = '未登录';
+      subEl.classList.remove('is-ok');
+    }
   }
   if (pill && pillName) {
     if (cxAccCache.length >= 2 && activeAcc) {
@@ -2561,19 +2652,26 @@ function bindCxAccountEvents() {
   if (pill && !pill._cxBound) {
     pill._cxBound = true;
     pill.addEventListener('click', function () {
-      var sb = $('settingsBackdrop');
-      if (sb) sb.classList.add('open');
-      // P2-2（2026-12-17 审查）：设置页可能是「位置 / 其他」子页，
-      // 那时 #setCxPoolGroup 是隐藏的，scrollIntoView 等于什么都不做。
-      // 先切到「签到」子页（写法对齐 ykt.js 里 pill 的处理）。
-      var tab = document.querySelector('.set-tab[data-pane="sign"]');
-      if (tab && !tab.classList.contains('is-on')) { tab.click(); }
-      // 安卓端底栏要跟着切到「设置」，否则高亮错乱
+      // 安卓端底栏先切到「设置」，桌面端调用 openSettings 确保数据刷新
       if (typeof window.HFUTMobileTab === 'function') {
         try { window.HFUTMobileTab('settings'); } catch (e) { /* 桌面端没有这个 */ }
+      } else if (window.HFUTLivePpt && typeof window.HFUTLivePpt.openSettings === 'function') {
+        window.HFUTLivePpt.openSettings();
+      } else {
+        var sb = $('settingsBackdrop');
+        if (sb) sb.classList.add('open');
       }
-      var grp = $('setCxPoolGroup');
-      if (grp && grp.scrollIntoView) grp.scrollIntoView(true);
+      setTimeout(function () {
+        if (typeof window.HFUTSetNav === 'function') {
+          window.HFUTSetNav('loc', 'setCxPoolGroup');
+          return;
+        }
+        var tab = document.querySelector('.set-tab[data-pane="loc"]');
+        if (tab && !tab.classList.contains('is-on')) { tab.click(); }
+        var grp = $('setCxPoolGroup');
+        if (grp && grp.tagName === 'DETAILS') { grp.open = true; }
+        if (grp && grp.scrollIntoView) grp.scrollIntoView(true);
+      }, 60);
     });
   }
 }

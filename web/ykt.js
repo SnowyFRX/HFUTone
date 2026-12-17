@@ -705,7 +705,11 @@
     }
     var ext = window.HFUTLivePpt;
     if (ext && typeof ext.openSettings === 'function') { ext.openSettings(); }
-    var tab = document.querySelector('.set-tab[data-pane="misc"]');
+    if (typeof window.HFUTSetNav === 'function') {
+      window.HFUTSetNav('ai', 'setAiGroup');
+      return;
+    }
+    var tab = document.querySelector('.set-tab[data-pane="ai"]');
     if (tab && !tab.classList.contains('is-on')) { tab.click(); }
     var grp = document.getElementById('setAiGroup');
     if (grp) {
@@ -2423,22 +2427,48 @@
   }
 
   /* ------------------------------------------------ 课后一键导出随堂题解 (Markdown) */
-  // ---- 摄像头扫码（安卓 · 跟课走）：点哪节课的扫码就锁定哪节课，弹窗选单人/多账号 ----
+  // ---- 摄像头扫码与直播截帧识码共用同款选号弹窗（单人 vs 多账号） ----
   var scanMode = 'solo';            // 'solo' | 'multi'
+  var scanSheetMode = 'camera';     // 'camera' | 'cx_qr' | 'live'
+  var livePlatform = 'ykt';         // 'ykt' | 'cx'
   var scanTargetLesson = null;      // 用户点击的那一门具体课堂对象
-  var scanSelectedHelpers = {};     // aid -> true
+  var cxQrTarget = null;            // 学习通二维码卡片目标活动
+  var scanSelectedHelpers = {};     // ykt aid -> true
+  var liveCxAccCache = [];          // 学习通可用副账号列表
+  var liveSelectedCx = {};          // cx uid -> true
+  var liveGrabCallback = null;
+  var cxQrCallback = null;
   var scanPendingPrimary = true;
   var scanPendingHelpers = [];
   var scanSessionTotal = 1;
   var scanSessionSigned = 0;
 
+  function openScanModeBackdrop() {
+    var bd = $('scanModeBackdrop');
+    if (bd) {
+      bd.classList.add('open');
+      if (window.HFUTMotion && window.HFUTMotion.cascade) {
+        requestAnimationFrame(function () {
+          window.HFUTMotion.cascade(bd, '.scan-mode-card');
+        });
+      }
+    }
+  }
+
   function openScanModeSheet(targetRow) {
+    wireScanButton();
     var active = targetRow || currentYktLesson();
     if (!active) {
       toast('主账号当前没有进行中的课堂，请先刷新课程', 'warn');
       return;
     }
+    scanSheetMode = 'camera';
+    liveGrabCallback = null;
     scanTargetLesson = active;
+    var kicker = document.querySelector('#scanModeBackdrop .acc-kicker');
+    if (kicker) { kicker.textContent = 'SCAN CHECK-IN'; }
+    var ttl = $('scanModeTitle');
+    if (ttl) { ttl.textContent = '选择扫码签到方式'; }
     var lead = $('scanModeLead');
     if (lead) {
       lead.textContent = '目标课堂：' + (active.name || active.courseName || active.lessonId) +
@@ -2447,28 +2477,252 @@
     }
     loadAccounts().then(function () {
       renderScanModeChoices();
-      var bd = $('scanModeBackdrop');
-      if (bd) {
-        bd.classList.add('open');
-        if (window.HFUTMotion && window.HFUTMotion.cascade) {
-          requestAnimationFrame(function () {
-            window.HFUTMotion.cascade(bd, '.scan-mode-card');
-          });
-        }
-      }
+      openScanModeBackdrop();
+    });
+  }
+
+  function loadCxHelpers() {
+    return api('/api/cx/accounts').then(function (r) {
+      var list = (r && Array.isArray(r.accounts)) ? r.accounts : [];
+      var actUid = String((r && r.active_uid) || '');
+      liveCxAccCache = list.filter(function (a) {
+        return a && String(a.uid || '') !== actUid && String(a.status || 'ok') !== 'expired';
+      });
+      return liveCxAccCache;
+    }).catch(function () {
+      liveCxAccCache = [];
+      return liveCxAccCache;
+    });
+  }
+
+  function countLiveHelpers(platform) {
+    if (platform === 'cx') {
+      return loadCxHelpers().then(function (list) { return list.length; });
+    }
+    return loadAccounts().then(function () {
+      return accCache.filter(function (a) { return a.hasApp || a.hasWeb; }).length;
+    }).catch(function () { return 0; });
+  }
+
+  function openCxQrModeSheet(item, onConfirm) {
+    wireScanButton();
+    scanSheetMode = 'cx_qr';
+    cxQrTarget = item || null;
+    cxQrCallback = (typeof onConfirm === 'function') ? onConfirm : null;
+    liveGrabCallback = null;
+    var kicker = document.querySelector('#scanModeBackdrop .acc-kicker');
+    if (kicker) { kicker.textContent = 'SCAN CHECK-IN'; }
+    var ttl = $('scanModeTitle');
+    if (ttl) { ttl.textContent = '选择学习通扫码方式'; }
+    var lead = $('scanModeLead');
+    if (lead) {
+      var cname = (item && (item.courseName || item.name)) || '学习通二维码签到';
+      lead.textContent = '目标签到：' + cname +
+        (item && item.signed
+          ? '（当前账号已签，多账号模式将帮签所选共有课副号）'
+          : '（仅对当前这门共有课生效，0.8~1.4s 随机错峰且绝不复用人脸）');
+    }
+    loadCxHelpers().then(function () {
+      renderScanModeChoices();
+      openScanModeBackdrop();
+    });
+  }
+
+  function openLiveGrabModeSheet(platform, onConfirm) {
+    if (typeof platform === 'function') {
+      onConfirm = platform;
+      platform = 'ykt';
+    }
+    wireScanButton();
+    scanSheetMode = 'live';
+    livePlatform = (platform === 'cx') ? 'cx' : 'ykt';
+    liveGrabCallback = (typeof onConfirm === 'function') ? onConfirm : null;
+    cxQrCallback = null;
+    var kicker = document.querySelector('#scanModeBackdrop .acc-kicker');
+    if (kicker) { kicker.textContent = 'LIVE QR CHECK-IN'; }
+    var ttl = $('scanModeTitle');
+    if (ttl) {
+      ttl.textContent = livePlatform === 'cx' ? '选择学习通截帧方式' : '选择雨课堂截帧方式';
+    }
+    var lead = $('scanModeLead');
+    if (lead) {
+      lead.textContent = '已识别' + (livePlatform === 'cx' ? '学习通' : '雨课堂') +
+        '动态二维码；确认后优先抓取最新直播画面提交（画面变化时自动回退刚识别的码）。';
+    }
+    var loader = (livePlatform === 'cx') ? loadCxHelpers() : loadAccounts().catch(function () { return null; });
+    loader.then(function () {
+      renderScanModeChoices();
+      openScanModeBackdrop();
     });
   }
 
   function closeScanModeSheet() {
     var bd = $('scanModeBackdrop');
     if (bd) { bd.classList.remove('open'); }
+    liveGrabCallback = null;
+    cxQrCallback = null;
+  }
+
+  function confirmCxQr(mode) {
+    var cb = cxQrCallback;
+    var bd = $('scanModeBackdrop');
+    if (typeof cb !== 'function') {
+      cxQrCallback = null;
+      if (bd) { bd.classList.remove('open'); }
+      return;
+    }
+    if (mode === 'multi') {
+      var cxUids = liveCxAccCache
+        .filter(function (a) { return liveSelectedCx[a.uid] !== false; })
+        .map(function (a) { return String(a.uid); });
+      if (!cxUids.length) {
+        toast('请至少勾选 1 位学习通帮签副号', 'warn');
+        return;
+      }
+      cxQrCallback = null;
+      if (bd) { bd.classList.remove('open'); }
+      cb({ mode: 'multi', cxUids: cxUids });
+      return;
+    }
+    cxQrCallback = null;
+    if (bd) { bd.classList.remove('open'); }
+    cb({ mode: 'solo', cxUids: [] });
+  }
+
+  function confirmLiveGrab(mode) {
+    var cb = liveGrabCallback;
+    var bd = $('scanModeBackdrop');
+    if (typeof cb !== 'function') {
+      liveGrabCallback = null;
+      if (bd) { bd.classList.remove('open'); }
+      return;
+    }
+    if (mode === 'multi') {
+      if (livePlatform === 'cx') {
+        var cxUids = liveCxAccCache
+          .filter(function (a) { return liveSelectedCx[a.uid] !== false; })
+          .map(function (a) { return String(a.uid); });
+        if (!cxUids.length) {
+          toast('请至少勾选 1 位学习通帮签副号', 'warn');
+          return;
+        }
+        liveGrabCallback = null;
+        if (bd) { bd.classList.remove('open'); }
+        cb({ mode: 'multi', yktIds: [], cxUids: cxUids });
+        return;
+      }
+      var yktIds = accCache
+        .filter(function (a) { return (a.hasApp || a.hasWeb) && scanSelectedHelpers[a.id] !== false; })
+        .map(function (a) { return a.id; });
+      if (!yktIds.length) {
+        toast('请至少勾选 1 位雨课堂帮签室友', 'warn');
+        return;
+      }
+      liveGrabCallback = null;
+      if (bd) { bd.classList.remove('open'); }
+      cb({ mode: 'multi', yktIds: yktIds, cxUids: [] });
+      return;
+    }
+    liveGrabCallback = null;
+    if (bd) { bd.classList.remove('open'); }
+    cb({ mode: 'solo', yktIds: [], cxUids: [] });
   }
 
   function renderScanModeChoices() {
+    var chipsBox = $('scanModeChips');
+    var goBtn = $('scanModeMultiBtn');
+    var sub = $('scanModeMultiSub');
+    var soloSub = $('scanModeSoloSub');
+    var multiCard = $('scanModeMultiCard');
+
+    if (scanSheetMode === 'cx_qr' || (scanSheetMode === 'live' && livePlatform === 'cx')) {
+      var isCxCam = (scanSheetMode === 'cx_qr');
+      var cxPriSigned = !!(isCxCam && cxQrTarget && cxQrTarget.signed);
+      if (soloSub) {
+        soloSub.textContent = isCxCam
+          ? (cxPriSigned ? '当前学习通账号已签（如怀疑未同步可重扫）' : '仅提交当前学习通账号，对准投屏二维码即签')
+          : '仅提交当前学习通账号，识别到动态码后立即签到';
+      }
+      var readyCx = liveCxAccCache.slice();
+      readyCx.forEach(function (a) {
+        if (liveSelectedCx[a.uid] === undefined) { liveSelectedCx[a.uid] = true; }
+      });
+      if (!readyCx.length) {
+        if (chipsBox) {
+          chipsBox.innerHTML = '<span class="set-hint" style="margin:0">还没有未过期的学习通副账号，点右侧「管理帮签账号池」去添加。</span>';
+        }
+        if (goBtn) { goBtn.disabled = true; goBtn.textContent = '暂无帮签副号'; }
+        if (multiCard) { multiCard.classList.toggle('is-active', false); }
+        if (sub) { sub.textContent = '主账号 + 勾选的共有课副号（0.8~1.4s 随机错峰，仅动态码生效）'; }
+        return;
+      }
+      var pickedCx = 0;
+      if (chipsBox) {
+        chipsBox.innerHTML = readyCx.map(function (a) {
+          var on = liveSelectedCx[a.uid] !== false;
+          if (on) { pickedCx += 1; }
+          var nm = a.label || a.name || a.uid;
+          return '<button type="button" class="scan-mode-chip' + (on ? ' is-on' : ' is-off') +
+            '" data-helper-platform="cx" data-helper-id="' + esc(a.uid) + '">' +
+            (on ? '✓ ' : '') + esc(nm) + '</button>';
+        }).join('');
+      }
+      if (multiCard) { multiCard.classList.toggle('is-active', pickedCx > 0); }
+      if (sub) {
+        sub.textContent = cxPriSigned
+          ? ('当前账号已签，本次将 0.8~1.4s 随机错峰帮签所选 ' + pickedCx + ' 位共有课副号')
+          : ('主账号 + ' + pickedCx + ' 位共有课副号，0.8~1.4s 随机错峰提交（独立指纹、遇风控即熔断）');
+      }
+      if (goBtn) {
+        goBtn.disabled = pickedCx === 0;
+        if (pickedCx === 0) {
+          goBtn.textContent = '请至少勾选 1 位帮签副号';
+        } else if (isCxCam) {
+          goBtn.textContent = cxPriSigned
+            ? ('开始为 ' + pickedCx + ' 位副号扫码')
+            : ('开始多账号扫码（共 ' + (pickedCx + 1) + ' 人）');
+        } else {
+          goBtn.textContent = '开始多账号截帧签到（共 ' + (pickedCx + 1) + ' 人）';
+        }
+      }
+      return;
+    }
+
+    if (scanSheetMode === 'live' && livePlatform === 'ykt') {
+      if (soloSub) {
+        soloSub.textContent = '仅提交当前雨课堂主账号，识别到动态码后立即签到';
+      }
+      var readyYkt = accCache.filter(function (a) { return a.hasApp || a.hasWeb; });
+      readyYkt.forEach(function (a) {
+        if (scanSelectedHelpers[a.id] === undefined) { scanSelectedHelpers[a.id] = true; }
+      });
+      var pickedYkt = 0;
+      if (chipsBox) {
+        chipsBox.innerHTML = readyYkt.map(function (a) {
+          var on = scanSelectedHelpers[a.id] !== false;
+          if (on) { pickedYkt += 1; }
+          var tag = a.hasApp ? '' : ' (网页)';
+          return '<button type="button" class="scan-mode-chip' + (on ? ' is-on' : ' is-off') +
+            '" data-helper-platform="ykt" data-helper-id="' + esc(a.id) + '">' +
+            (on ? '✓ ' : '') + esc(a.name || a.id) + tag + '</button>';
+        }).join('');
+      }
+      if (multiCard) { multiCard.classList.toggle('is-active', pickedYkt > 0); }
+      if (sub) {
+        sub.textContent = '主账号 + ' + pickedYkt + ' 位同班室友，仅对共有课 0.2~0.4s 随机错峰提交';
+      }
+      if (goBtn) {
+        goBtn.disabled = pickedYkt === 0;
+        goBtn.textContent = pickedYkt === 0
+          ? '请至少勾选 1 位室友'
+          : ('开始多账号截帧签到（共 ' + (pickedYkt + 1) + ' 人）');
+      }
+      return;
+    }
+
     var priName = (accPrimary && accPrimary.loggedIn && accPrimary.name)
       || (state.loggedIn && state.user && state.user.name) || '主账号';
     var priSigned = !!(scanTargetLesson && scanTargetLesson.checkedAt);
-    var soloSub = $('scanModeSoloSub');
     if (soloSub) {
       soloSub.textContent = priSigned
         ? ('「' + priName + '」本节已签（如怀疑未同步可再次重扫）')
@@ -2479,19 +2733,15 @@
     ready.forEach(function (a) {
       if (scanSelectedHelpers[a.id] === undefined) { scanSelectedHelpers[a.id] = true; }
     });
-    var chipsBox = $('scanModeChips');
-    var goBtn = $('scanModeMultiBtn');
-    var sub = $('scanModeMultiSub');
     if (!ready.length) {
       if (chipsBox) {
         chipsBox.innerHTML = '<span class="set-hint" style="margin:0">还没有已登录的帮签室友账号，点右侧「管理帮签账号池」去添加。</span>';
       }
       if (goBtn) { goBtn.disabled = true; goBtn.textContent = '暂无帮签账号'; }
-      var multiCard = $('scanModeMultiCard');
       if (multiCard) {
         multiCard.classList.toggle('is-active', false);
       }
-    if (sub) { sub.textContent = '主账号 + 帮签账号池中已登录室友（仅对共有课生效）'; }
+      if (sub) { sub.textContent = '主账号 + 帮签账号池中已登录室友（仅对共有课生效）'; }
       return;
     }
     var pickedCount = 0;
@@ -2501,18 +2751,17 @@
         if (on) { pickedCount += 1; }
         var badge = a.hasApp ? '' : ' (网页)';
         return '<button type="button" class="scan-mode-chip' + (on ? ' is-on' : ' is-off') +
-          '" data-helper-id="' + esc(a.id) + '">' + (on ? '✓ ' : '') +
+          '" data-helper-platform="ykt" data-helper-id="' + esc(a.id) + '">' + (on ? '✓ ' : '') +
           esc(a.name || a.id) + badge + '</button>';
       }).join('');
     }
-    var multiCard = $('scanModeMultiCard');
     if (multiCard) {
       multiCard.classList.toggle('is-active', pickedCount > 0);
     }
     if (sub) {
       sub.textContent = priSigned
         ? ('主账号（' + priName + '）已签将自动跳过，本次仅签所选 ' + pickedCount + ' 位同班室友')
-        : ('主账号（' + priName + '）+ ' + pickedCount + ' 位同班室友，仅对共有课错峰提交');
+        : ('主账号（' + priName + '）+ ' + pickedCount + ' 位同班室友，仅对共有课 0.2~0.4s 错峰提交');
     }
     if (goBtn) {
       goBtn.disabled = pickedCount === 0;
@@ -2554,8 +2803,8 @@
         return;
       }
       meta = priSigned
-        ? ('帮签模式 · 主账号已签自动跳过，仅提交 ' + scanPendingHelpers.length + ' 位同班室友（150ms 错峰）')
-        : ('多账号共有课模式 · 主账号 + ' + scanPendingHelpers.length + ' 位室友（150ms 错峰，失败自动等下一码补签）');
+        ? ('帮签模式 · 主账号已签自动跳过，仅提交 ' + scanPendingHelpers.length + ' 位同班室友（0.2~0.4s 错峰）')
+        : ('多账号共有课模式 · 主账号 + ' + scanPendingHelpers.length + ' 位室友（0.2~0.4s 错峰，失败自动等下一码补签）');
     } else {
       scanPendingPrimary = true;
       scanPendingHelpers = [];
@@ -2579,31 +2828,56 @@
         $('scanModeClose').addEventListener('click', closeScanModeSheet);
       }
       if ($('scanModeSoloBtn')) {
-        $('scanModeSoloBtn').addEventListener('click', function () { launchCameraScan('solo'); });
+        $('scanModeSoloBtn').addEventListener('click', function () {
+          if (scanSheetMode === 'live') { confirmLiveGrab('solo'); return; }
+          if (scanSheetMode === 'cx_qr') { confirmCxQr('solo'); return; }
+          launchCameraScan('solo');
+        });
       }
       if ($('scanModeMultiBtn')) {
-        $('scanModeMultiBtn').addEventListener('click', function () { launchCameraScan('multi'); });
+        $('scanModeMultiBtn').addEventListener('click', function () {
+          if (scanSheetMode === 'live') { confirmLiveGrab('multi'); return; }
+          if (scanSheetMode === 'cx_qr') { confirmCxQr('multi'); return; }
+          launchCameraScan('multi');
+        });
       }
       if ($('scanModeChips')) {
         $('scanModeChips').addEventListener('click', function (e) {
           var chip = e.target.closest ? e.target.closest('button[data-helper-id]') : null;
           if (!chip) { return; }
           var hid = chip.getAttribute('data-helper-id');
-          scanSelectedHelpers[hid] = !(scanSelectedHelpers[hid] !== false);
+          var plat = chip.getAttribute('data-helper-platform') || 'ykt';
+          if (plat === 'cx') {
+            liveSelectedCx[hid] = !(liveSelectedCx[hid] !== false);
+          } else {
+            scanSelectedHelpers[hid] = !(scanSelectedHelpers[hid] !== false);
+          }
           renderScanModeChoices();
         });
       }
       if ($('scanModeGoSettings')) {
         $('scanModeGoSettings').addEventListener('click', function () {
+          var targetGrp = (scanSheetMode === 'cx_qr' ||
+            (scanSheetMode === 'live' && livePlatform === 'cx'))
+            ? 'setCxPoolGroup' : 'setYktPoolGroup';
           closeScanModeSheet();
-          // 跳转到「设置 → 签到 → 雨课堂帮签账号池」
-          var navSet = document.querySelector('.android-nav-btn[data-nav="settings"]');
+          var lz = $('liveZoom');
+          if (lz && lz.classList.contains('open') && $('liveZoomClose')) {
+            $('liveZoomClose').click();
+          }
+          // 跳转到「设置 → 账号地点 → 对应平台帮签账号池」
+          var navSet = document.querySelector('.android-nav-btn[data-android-tab="settings"]');
           if (navSet) { navSet.click(); }
           else if ($('btnSettings')) { $('btnSettings').click(); }
           setTimeout(function () {
-            var tabSign = document.querySelector('#settingsBackdrop .set-tab[data-pane="sign"]');
-            if (tabSign) { tabSign.click(); }
-            var grp = $('setYktPoolGroup');
+            if (typeof window.HFUTSetNav === 'function') {
+              window.HFUTSetNav('loc', targetGrp);
+              return;
+            }
+            var tabLoc = document.querySelector('#settingsBackdrop .set-tab[data-pane="loc"]');
+            if (tabLoc) { tabLoc.click(); }
+            var grp = $(targetGrp);
+            if (grp && grp.tagName === 'DETAILS') { grp.open = true; }
             if (grp && grp.scrollIntoView) { grp.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
           }, 90);
         });
@@ -2647,7 +2921,8 @@
         qrContent: qrText,
         lessonId: String(active.lessonId || ''),
         classroomId: String(active.classroomId || ''),
-        name: String(active.name || '')
+        name: String(active.name || ''),
+        fanout: false
       }).then(function (r) {
         if (r && r.ok) {
           toast('签到成功', 'ok');
@@ -2685,7 +2960,8 @@
       name: String(active.name || ''),
       includePrimary: scanPendingPrimary,
       accountIds: scanPendingHelpers,
-      staggerMs: 150
+      staggerMinMs: 200,
+      staggerMaxMs: 400
     }).then(function (r) {
       if (!r || !r.results) {
         var errMsg = (r && r.error) || '未知';
@@ -2784,6 +3060,12 @@
             : '<span class="acc-tag is-off">未登录</span>'));
       priBox.innerHTML = '<span class="set-pool-primary-left"><span class="set-pool-dot' + pDotCls +
         '" aria-hidden="true"></span><span>主账号（始终固定）：<b>' + esc(pName) + '</b></span></span>' + pTag;
+    }
+    var subEl = $('setYktPoolSub');
+    if (subEl) {
+      var nRoom = accCache.length;
+      subEl.textContent = nRoom ? ('主账号 + ' + nRoom + ' 位室友') : '仅主账号';
+      subEl.classList.toggle('is-ok', nRoom > 0);
     }
     var box = $('yktAccList');
     if (!box) { return; }
@@ -3028,21 +3310,57 @@
     return !!(state.loggedIn && firstPendingYktLesson());
   }
 
-  function signLiveQr(qrUrl) {
+  function signLiveQr(qrUrl, opts) {
     if (!state.loggedIn) {
       toast('识别到雨课堂签到码，请先登录雨课堂', 'warn', 'live-grab-qr');
       return Promise.resolve({ ok: false, error: 'not_logged_in' });
     }
+    var isMulti = !!(opts && opts.mode === 'multi' && Array.isArray(opts.accountIds) && opts.accountIds.length);
+    var active = firstPendingYktLesson() || (isMulti ? currentYktLesson() : null);
+    if (isMulti && active && active.lessonId) {
+      toast('已识别雨课堂动态码，正在多账号 0.2~0.4s 错峰提交…', 'ok', 'live-grab-qr');
+      return api('/api/ykt/fanout', {
+        qrContent: String(qrUrl || ''),
+        lessonId: String(active.lessonId || ''),
+        classroomId: String(active.classroomId || ''),
+        name: String(active.name || ''),
+        includePrimary: !active.checkedAt,
+        accountIds: opts.accountIds,
+        staggerMinMs: 200,
+        staggerMaxMs: 400
+      }).then(function (r) {
+        if (r && Array.isArray(r.results)) {
+          var okCnt = r.signed || 0;
+          var skipCnt = r.skipped || 0;
+          var failCnt = r.results.length - okCnt - skipCnt;
+          var parts = ['成功 ' + okCnt];
+          if (skipCnt) { parts.push('跳过 ' + skipCnt); }
+          if (failCnt > 0) { parts.push('未成 ' + failCnt); }
+          toast('雨课堂多账号截帧签到：' + parts.join(' · '), okCnt > 0 ? 'ok' : 'warn', 'live-grab-qr');
+          if (okCnt > 0 && window.HFUTFun && window.HFUTFun.playSignSound) { window.HFUTFun.playSignSound(); }
+          if (window.refreshAutoSignState) { window.refreshAutoSignState(); }
+          pull();
+          return r;
+        }
+        toast('雨课堂多账号签到失败：' + ((r && r.error) || '未知原因'), 'warn', 'live-grab-qr');
+        return r || { ok: false };
+      }, function () {
+        toast('雨课堂多账号签到提交失败，请重试', 'warn', 'live-grab-qr');
+        return { ok: false };
+      });
+    }
     // 只携带「未签到」的课堂 id；若列表里的课均已签或为空，则留空让后端
     // allow_lid_fetch=True 从二维码本身解析真实课号，避免错把新课 ticket 交到旧课。
-    var active = firstPendingYktLesson();
     toast('已识别雨课堂动态码，正在提交…', 'ok', 'live-grab-qr');
-    return api('/api/ykt/scan_signin', {
+    var payload = {
       qrContent: String(qrUrl || ''),
       lessonId: active ? String(active.lessonId || '') : '',
       classroomId: active ? String(active.classroomId || '') : '',
-      name: active ? String(active.name || '') : ''
-    }).then(function (r) {
+      name: active ? String(active.name || '') : '',
+      fanout: isMulti
+    };
+    if (isMulti) { payload.accountIds = opts.accountIds; }
+    return api('/api/ykt/scan_signin', payload).then(function (r) {
       if (r && r.ok) {
         var extra = (r.detail && r.detail !== '签到成功') ? ('（' + r.detail + '）') : '';
         toast('雨课堂签到成功！' + extra, 'ok', 'live-grab-qr');
@@ -3078,6 +3396,9 @@
                     setWidth: applySideWidth, showPanel: showPanel,
                     applyProbeState: applyProbeState,
                     hasPendingLesson: hasPendingLesson,
+                    countLiveHelpers: countLiveHelpers,
+                    openCxQrModeSheet: openCxQrModeSheet,
+                    openLiveGrabModeSheet: openLiveGrabModeSheet,
                     signLiveQr: signLiveQr,
                     render: render, state: state };
 })();
