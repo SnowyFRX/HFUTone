@@ -783,7 +783,7 @@ def iter_flv_from_client(
             # 否则只有音频的流（with_audio=False 时音频被提前 continue 掉）永远走不到
             # 超时判断，HTTP-FLV 连接会被无限挂住
             if (ts_base is None and not is_key and first_keyframe_timeout is not None
-                    and time.monotonic() - wait_t0 > float(first_keyframe_timeout)):
+                    and time.monotonic() - wait_t0 >= float(first_keyframe_timeout)):
                 raise TimeoutError('等待首个视频关键帧超时')
             if tag_type == MSG_AUDIO and not with_audio:
                 continue
