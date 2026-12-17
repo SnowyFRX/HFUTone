@@ -8,12 +8,26 @@
 """
 import json
 import sys
+import atexit
+import shutil
 import tempfile
 import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src'))
 import updater
+
+
+def _mktmp(tag: str = 't') -> Path:
+    """建一个跑完自动删的临时目录。
+
+    以前直接 mkdtemp() 不清理，一次 check_all 留几个，
+    十天堆出 2000 多个目录（2026-12-15 清理）。
+    prefix 带 hfutone- 是为了让 .gitignore 的 hfutone-*/ 兜住漏网的情况。
+    """
+    p = Path(tempfile.mkdtemp(prefix='hfutone-%s-' % tag))
+    atexit.register(shutil.rmtree, p, True)
+    return p
 
 fails = []
 
@@ -84,7 +98,7 @@ check(updater.ver_tuple('1.4') < updater.ver_tuple('1.4.1'), '缺位补 0')
 check(updater.ver_tuple('') == (0,), '空串不炸')
 
 print('--- 2. 降级：jsdelivr 挂了走 atom ---')
-tmp = Path(tempfile.mkdtemp())
+tmp = _mktmp('updater')
 updater.core.CONFIG_DIR = tmp
 
 calls = []
@@ -138,7 +152,7 @@ check(out.get('latest') == LOCAL, 'latest 回落到本地 %s' % LOCAL)
 check(out.get('stale') is True, '标了 stale')
 
 print('--- 2d. 本地版本文件缺失：不误报 ---')
-empty = Path(tempfile.mkdtemp())
+empty = _mktmp('updater')
 out = updater.check(empty, force=True)
 check(out.get('ok') is False, '不给 ok')
 check(out.get('error') == '本地版本缺失', '错误文案可展示')
@@ -156,7 +170,7 @@ forced = updater.check(WEB, force=True)
 check(forced.get('cached') is False, 'force=True 绕过缓存')
 
 print('--- 3b. 装上新版后，旧缓存必须失效 ---')
-fake_dir = Path(tempfile.mkdtemp())
+fake_dir = _mktmp('updater')
 (fake_dir / 'version.json').write_text(
     json.dumps({'version': '1.4.4', 'code': 0}), 'utf-8')
 
@@ -219,7 +233,7 @@ check(len(cands_win) >= 2 and cands_win[-1][0] == 'github'
       and cands_win[-1][1].endswith(f'HFUTone-{NEXT}-win64.zip'),
       '桌面下载源以 GitHub 直连兜底且对应 win64.zip')
 
-dl_tmp = Path(tempfile.mkdtemp())
+dl_tmp = _mktmp('updater')
 updater.core.CONFIG_DIR = dl_tmp
 bad_pkg = dl_tmp / 'updates' / f'HFUTone-{NEXT}.apk'
 bad_pkg.parent.mkdir(parents=True, exist_ok=True)

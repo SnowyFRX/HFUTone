@@ -89,6 +89,27 @@
     return el;
   }
 
+  /* 互动模块复用同一套 toast：它传的是布尔 isErr，这里映射成 app.css 的语义类。 */
+  window.cxToast = function (msg, isErr) {
+    toast(msg, isErr ? 'err' : 'ok');
+  };
+
+  function refreshCxInteractions() {
+    if (!S.loggedIn) {
+      resetCxInteractions();
+      return;
+    }
+    if (window.CxInteract && typeof window.CxInteract.refreshList === 'function') {
+      window.CxInteract.refreshList();
+    }
+  }
+
+  function resetCxInteractions() {
+    if (window.CxInteract && typeof window.CxInteract.reset === 'function') {
+      window.CxInteract.reset();
+    }
+  }
+
   function when(ts) {
     if (!ts) { return ''; }
     var d = new Date(Number(ts));
@@ -295,6 +316,7 @@
     paintState();
     paintList();
     promptCaptchaIfNeeded();
+    refreshCxInteractions();
   }
 
   function refresh() {
@@ -338,7 +360,14 @@
     if (msg) { msg.textContent = ''; }
     if (img) { img.hidden = true; }
     if (hint) { hint.textContent = '正在取二维码（超星那边要 3~5 秒）…'; }
-    api('/api/cx/qr').then(function (d) {
+    var qrUrl = '/api/cx/qr';
+    if (cxLoginMode === 'add') {
+      var addRemark = $('cxAddRemark');
+      qrUrl = '/api/cx/qr/new?mode=add'
+        + (addRemark && String(addRemark.value || '').trim()
+           ? '&remark=' + encodeURIComponent(String(addRemark.value).trim()) : '');
+    }
+    api(qrUrl).then(function (d) {
       if (!d || !d.ok || !d.uuid) {
         if (hint) { hint.textContent = '取二维码失败'; }
         if (msg) { msg.textContent = (d && d.error) || '请重试'; }
@@ -361,14 +390,24 @@
 
   function qrPoll() {
     if (!QR.uuid) { qrStop(); return; }
-    api('/api/cx/qr/poll').then(function (d) {
+    var pollMode = cxLoginMode;
+    api('/api/cx/qr/poll' + (pollMode === 'add' ? '?mode=add' : '')).then(function (d) {
       var msg = $('cxQrMsg');
       if (!d) { return; }
       if (d.state === 'ok') {
         qrStop();
         QR.uuid = '';
+        if (pollMode === 'add') {
+          toast('副账号已添加', 'ok');
+          resetCxLoginMode();
+          closeLogin();
+          loadCxAccounts();
+          return;
+        }
         // poll 的响应里已经带着登录态了，先用它把界面刷出来，
         // 别指望 refresh() 那一趟——它没回来之前界面还是「未登录」。
+        // P2-6（余项）：扫码登录成功后账号池多了一条，同步刷新列表
+        loadCxAccounts();
         if (d.loggedIn) {
           S.loggedIn = true;
           S.profile = d.profile || {};
@@ -406,19 +445,27 @@
     }).catch(function () { /* 轮询失败就等下一轮 */ });
   }
 
-  function openLogin() {
+  function openLogin(initialMode) {
     if ($('cxLoginMsg')) { $('cxLoginMsg').textContent = ''; }
     if ($('cxLoginBackdrop')) { $('cxLoginBackdrop').classList.add('open'); }
     QR.uuid = '';
-    qrMode('qr');
+    // P2-1（2026-12-17 审查）：原先固定 qrMode('qr')，即便紧接着要切到密码模式，
+    // 二维码请求也已经在路上，白打两次超星接口，还会在密码输入期间每 2 秒轮询。
+    // 现在允许调用方指定初始模式。
+    qrMode(initialMode || 'qr');
   }
 
   function closeLogin() {
     qrStop();
     if ($('cxLoginBackdrop')) { $('cxLoginBackdrop').classList.remove('open'); }
+    resetCxLoginMode();
   }
 
   function submitLogin() {
+    if (cxLoginMode === 'add') {
+      submitCxAddByPassword();
+      return;
+    }
     var phone = ($('cxPhone') && $('cxPhone').value || '').trim();
     var pwd = ($('cxPassword') && $('cxPassword').value || '');
     var msg = $('cxLoginMsg');
@@ -429,7 +476,8 @@
     S.busy = true;
     paintState();
     if (msg) { msg.textContent = '登录中…'; }
-    api('/api/cx/login', { phone: phone, password: pwd }).then(function (d) {
+    api('/api/cx/login', { phone: phone, password: pwd,
+    mode: (cxLoginMode === 'add' ? 'add' : 'normal') }).then(function (d) {
       S.busy = false;
       if (d && d.ok) {
         if ($('cxPassword')) { $('cxPassword').value = ''; }
@@ -438,6 +486,9 @@
         try { localStorage.setItem(LOGIN_AT_KEY, String(S.loggedAt)); } catch (e) {}
         toast('学习通登录成功', 'ok');
         if (window.HFUToneIM) { try { window.HFUToneIM.connect(true); } catch (e) { /* 忽略 */ } }
+        // P2-6（2026-12-17 审查）：登录成功后账号池里多了一条，
+        // 不刷新的话设置页仍显示「暂无已保存账号」，要整页重载才出现。
+        loadCxAccounts();
         // 同上：刚登录不触发全量扫描，避免被当机器人
         refresh();
       } else {
@@ -530,6 +581,7 @@
       }
       paintState();
       paintList();
+      refreshCxInteractions();
       if (d && d.ok) { autoSignIfEnabled(); }
     });
   }
@@ -1947,7 +1999,10 @@
         api('/api/cx/logout', {}).then(function () {
           S.signs = [];
           S.loaded = false;
+          resetCxInteractions();
           toast('已退出学习通', 'ok');
+          // P2-6：退出后账号池状态（哪条是活跃）也要刷新
+          loadCxAccounts();
           refresh();
         });
       });
@@ -2255,6 +2310,283 @@
     });
   }
 
+/* web/cx.js 追加：学习通多账号前端状态与交互（严格 ES5，与 ykt.js 交互完全一致） */
+var cxAccCache = [];
+var cxPrimaryUid = '';
+var cxActiveUid = '';
+var cxAccRenameUid = '';
+var cxAccConfirmDelUid = '';
+var cxLoginMode = 'normal'; /* 'normal' | 'add' */
+
+function loadCxAccounts() {
+  return fetch('/api/cx/accounts')
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (!d || !d.ok) return;
+      cxAccCache = d.accounts || [];
+      cxPrimaryUid = d.primaryUid || '';
+      cxActiveUid = d.activeUid || '';
+      renderCxAccounts();
+    })
+    .catch(function () {});
+}
+
+function renderCxAccounts() {
+  var primaryEl = $('setCxPoolPrimary');
+  var listEl = $('cxAccList');
+  var pill = $('cxAccPill');
+  var pillName = $('cxAccPillName');
+  var activeAcc = null;
+  for (var i = 0; i < cxAccCache.length; i++) {
+    if (cxAccCache[i].uid === cxActiveUid) { activeAcc = cxAccCache[i]; break; }
+  }
+  if (primaryEl) {
+    primaryEl.textContent = activeAcc
+      ? ('当前使用：' + (activeAcc.remark || activeAcc.name || activeAcc.uid) +
+         (activeAcc.school ? ' · ' + activeAcc.school : ''))
+      : '尚未登录学习通账号';
+  }
+  if (pill && pillName) {
+    if (cxAccCache.length >= 2 && activeAcc) {
+      pillName.textContent = (activeAcc.remark || activeAcc.name || activeAcc.uid) + ' · 切换';
+      pill.hidden = false;
+    } else {
+      pill.hidden = true;
+    }
+  }
+  if (!listEl) return;
+  if (!cxAccCache.length) {
+    listEl.innerHTML = '<p class="ykt-empty" style="margin:6px 0 2px">暂无已保存账号。点击右上角「+ 添加账号」扫码或密码绑定。</p>';
+    return;
+  }
+  listEl.innerHTML = cxAccCache.map(function (a) {
+    var isCur = (a.uid === cxActiveUid);
+    var isPri = (a.uid === cxPrimaryUid);
+    var tagHtml = isCur
+      ? '<span class="acc-tag">当前使用</span>'
+      : (a.loggedIn ? '<span class="acc-tag is-web">已就绪</span>'
+        : '<span class="acc-tag is-off">需重登</span>');
+    var priBadge = isPri ? '<span class="acc-tag is-off">主号</span>' : '';
+    var editing = (cxAccRenameUid === a.uid);
+    var confirming = (cxAccConfirmDelUid === a.uid);
+    var displayName = a.remark || a.name || a.uid;
+    var nameHtml = editing
+      ? '<input type="text" class="acc-rename-input" data-cx-rename="' + esc(a.uid) +
+        '" maxlength="24" value="' + esc(displayName) + '" placeholder="输入备注名">'
+      : '<div class="acc-name">' + esc(displayName) + priBadge + tagHtml + '</div>';
+    var btnsHtml = editing
+      ? '<button type="button" class="primary" data-cx-act="rename-save">保存</button>' +
+        '<button type="button" data-cx-act="rename-cancel">取消</button>'
+      : (isCur ? '' : '<button type="button" class="primary" data-cx-act="switch">切换</button>') +
+        '<button type="button" data-cx-act="rename">改名</button>' +
+        '<button type="button"' + (confirming ? ' class="is-danger"' : '') + ' data-cx-act="remove">' +
+        (confirming ? '确认删除' : '删除') + '</button>';
+    var meta = (a.school ? a.school + ' · ' : '') + 'UID ' + a.uid + (a.hasFace ? ' · 已存底图' : '');
+    return '<div class="acc-row" data-uid="' + esc(a.uid) + '">' +
+      '<div class="acc-main">' + nameHtml + '<div class="acc-meta">' + esc(meta) + '</div></div>' +
+      '<div class="acc-btns">' + btnsHtml + '</div></div>';
+  }).join('');
+}
+
+function postCxAccountAction(payload, onOk) {
+  fetch('/api/cx/accounts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (!d || !d.ok) {
+        if (typeof window.cxToast === 'function') window.cxToast((d && d.error) || '操作失败', true);
+        return;
+      }
+      if (onOk) onOk(d);
+    })
+    .catch(function () {
+      if (typeof window.cxToast === 'function') window.cxToast('网络请求失败', true);
+    });
+}
+
+/* 切号后的全链路前端刷新：互动重置 → 人脸底图状态刷新 → 课程与签到刷新 → 账号列表刷新 */
+function afterCxAccountSwitch() {
+  if (window.CxInteract) window.CxInteract.reset();
+  // 人脸刷新在 ppt.js 的 IIFE 里（refreshFaceSetting），经由导出对象调用。
+  if (window.HFUTLivePpt && typeof window.HFUTLivePpt.refreshFaceSetting === 'function') {
+    window.HFUTLivePpt.refreshFaceSetting();
+  }
+  // P1-5R（2026-12-17 第二轮审查）：
+  //   · 清掉旧号残留的登录时间与数据标记 —— 否则 doScan() 在
+  //     「未登录 / 受限 / 登录后 60 秒静默期」会直接短路，新号数据一个都不拉；
+  //   · refresh() 与 doScan() 必须串行：并行时 refresh 的旧快照会覆盖扫描结果。
+  S.loggedAt = 0;
+  S.loaded = false;
+  if (typeof refresh === 'function') {
+    refresh().then(function () {
+      if (S.loggedIn && typeof doScan === 'function') { doScan(true); }
+    }, function () {});
+  }
+  loadCxAccounts();
+}
+
+/* ---------- 账号管理事件绑定与新增副账号流程（ES5） ---------- */
+function resetCxLoginMode() {
+  cxLoginMode = 'normal';
+  var field = $('cxAddRemarkField');
+  if (field) field.hidden = true;
+  var remark = $('cxAddRemark');
+  if (remark) remark.value = '';
+}
+
+function openCxAddAccount() {
+  cxLoginMode = 'add';
+  QR.uuid = '';
+  var field = $('cxAddRemarkField');
+  if (field) field.hidden = false;
+  // P2-1：直接以密码模式打开，避免先拉二维码再切走
+  if (typeof openLogin === 'function') {
+    openLogin('pwd');
+  } else {
+    var bd = $('cxLoginBackdrop');
+    if (bd) bd.classList.add('open');
+  }
+}
+
+function submitCxAddByPassword() {
+  var phoneEl = $('cxPhone');
+  var pwdEl = $('cxPassword');
+  var remarkEl = $('cxAddRemark');
+  var phone = phoneEl ? String(phoneEl.value || '').trim() : '';
+  var pwd = pwdEl ? String(pwdEl.value || '') : '';
+  if (!phone || !pwd) {
+    if (typeof window.cxToast === 'function') window.cxToast('请输入手机号和密码', true);
+    return;
+  }
+  var remark = remarkEl ? String(remarkEl.value || '').trim() : '';
+  fetch('/api/cx/accounts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'add', phone: phone, password: pwd, remark: remark })
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (!d || !d.ok) {
+      if (typeof window.cxToast === 'function') window.cxToast((d && d.error) || '添加失败', true);
+      return;
+    }
+    if (typeof window.cxToast === 'function') window.cxToast('副账号已添加', false);
+    resetCxLoginMode();
+    if (typeof closeLogin === 'function') closeLogin();
+    loadCxAccounts();
+  }).catch(function () {
+    if (typeof window.cxToast === 'function') window.cxToast('网络请求失败', true);
+  });
+}
+
+/* 现有 cx.js 的 qrFetch()/qrPoll()/submitLogin()/closeLogin() 需按 cxLoginMode 分流：
+   - qrFetch: 请求 '/api/cx/qr/new?mode=add'（普通模式保持原 /api/cx/qr）
+   - qrPoll : 请求 '/api/cx/qr/poll?mode=add'；成功后若 cxLoginMode === 'add'，resetCxLoginMode() + loadCxAccounts()
+   - submitLogin: 开头加 if (cxLoginMode === 'add') { submitCxAddByPassword(); return; }
+   - closeLogin : 末尾调用 resetCxLoginMode()，避免下次普通登录残留备注输入框 */
+function bindCxAccountEvents() {
+  var listEl = $('cxAccList');
+  if (listEl && !listEl._cxBound) {
+    listEl._cxBound = true;
+    listEl.addEventListener('click', function (ev) {
+      var node = ev.target;
+      var btn = null;
+      while (node && node !== listEl) {
+        if (node.getAttribute && node.getAttribute('data-cx-act')) { btn = node; break; }
+        node = node.parentNode;
+      }
+      if (!btn) return;
+      var act = btn.getAttribute('data-cx-act');
+      var row = btn;
+      while (row && row !== listEl) {
+        if (row.className && String(row.className).indexOf('acc-row') !== -1) break;
+        row = row.parentNode;
+      }
+      var uid = row ? (row.getAttribute('data-uid') || '') : '';
+      if (!uid) return;
+      if (act === 'switch') {
+        postCxAccountAction({ action: 'switch', uid: uid }, function () {
+          cxActiveUid = uid;
+          afterCxAccountSwitch();
+        });
+      } else if (act === 'rename') {
+        cxAccRenameUid = uid;
+        cxAccConfirmDelUid = '';
+        renderCxAccounts();
+      } else if (act === 'rename-cancel') {
+        cxAccRenameUid = '';
+        renderCxAccounts();
+      } else if (act === 'rename-save') {
+        var inp = row ? row.querySelector('.acc-rename-input') : null;
+        var label = inp ? String(inp.value || '').trim() : '';
+        postCxAccountAction({ action: 'rename', uid: uid, remark: label }, function () {
+          cxAccRenameUid = '';
+          loadCxAccounts();
+        });
+      } else if (act === 'remove') {
+        if (cxAccConfirmDelUid !== uid) {
+          cxAccConfirmDelUid = uid;
+          renderCxAccounts();
+          return;
+        }
+        cxAccConfirmDelUid = '';
+        postCxAccountAction({ action: 'remove', uid: uid }, function () {
+          loadCxAccounts();
+          if (uid === cxActiveUid) {
+            if (window.CxInteract) window.CxInteract.reset();
+            if (window.HFUTLivePpt && typeof window.HFUTLivePpt.refreshFaceSetting === 'function') {
+              window.HFUTLivePpt.refreshFaceSetting();
+            }
+            // P1-5R：删掉最后一个账号后 S.loggedIn 会变 false，
+            // 串行之后就不会再发一次注定失败的扫描去污染 S.error。
+            S.loggedAt = 0;
+            S.loaded = false;
+            if (typeof refresh === 'function') {
+              refresh().then(function () {
+                if (S.loggedIn && typeof doScan === 'function') { doScan(true); }
+              }, function () {});
+            }
+          }
+        });
+      }
+    });
+  }
+  var addBtn = $('cxPoolAddBtn');
+  if (addBtn && !addBtn._cxBound) {
+    addBtn._cxBound = true;
+    addBtn.addEventListener('click', openCxAddAccount);
+  }
+  var pill = $('cxAccPill');
+  if (pill && !pill._cxBound) {
+    pill._cxBound = true;
+    pill.addEventListener('click', function () {
+      var sb = $('settingsBackdrop');
+      if (sb) sb.classList.add('open');
+      // P2-2（2026-12-17 审查）：设置页可能是「位置 / 其他」子页，
+      // 那时 #setCxPoolGroup 是隐藏的，scrollIntoView 等于什么都不做。
+      // 先切到「签到」子页（写法对齐 ykt.js 里 pill 的处理）。
+      var tab = document.querySelector('.set-tab[data-pane="sign"]');
+      if (tab && !tab.classList.contains('is-on')) { tab.click(); }
+      // 安卓端底栏要跟着切到「设置」，否则高亮错乱
+      if (typeof window.HFUTMobileTab === 'function') {
+        try { window.HFUTMobileTab('settings'); } catch (e) { /* 桌面端没有这个 */ }
+      }
+      var grp = $('setCxPoolGroup');
+      if (grp && grp.scrollIntoView) grp.scrollIntoView(true);
+    });
+  }
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', function () {
+    bindCxAccountEvents();
+    loadCxAccounts();
+  });
+} else {
+  bindCxAccountEvents();
+  loadCxAccounts();
+}
   window.HFUTCx = {
     refresh: refresh,
     activate: activate,

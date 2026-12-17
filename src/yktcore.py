@@ -30,6 +30,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -440,7 +441,8 @@ def _request_py(method: str, url: str, *, cookie: str = '', referer: str = '',
                 timeout: int = 20, extra_headers: dict | None = None,
                 tag: str = '', form: dict | None = None,
                 files: dict | None = None, follow: bool = False,
-                identity: tuple[bool, str, str] | None = None) -> Resp:
+                identity: tuple[bool, str, str] | None = None,
+                raw_body: bytes | None = None) -> Resp:
     """纯 Python 版 HTTP，等价于 curl 那条路径。
 
     存在的原因：Android 上没有 curl 可执行文件，而整套业务逻辑都靠 request()。
@@ -477,7 +479,9 @@ def _request_py(method: str, url: str, *, cookie: str = '', referer: str = '',
         extra['Referer'] = referer
 
     body: bytes | None = None
-    if data is not None:
+    if raw_body is not None:
+        body = raw_body
+    elif data is not None:
         body = json.dumps(data, ensure_ascii=False,
                           separators=(',', ':')).encode('utf-8')
         extra['Content-Type'] = 'application/json'
@@ -614,15 +618,17 @@ def request(method: str, url: str, *, cookie: str = '', referer: str = '',
             timeout: int = 20, extra_headers: dict | None = None,
             tag: str = '', form: dict | None = None,
             files: dict | None = None, follow: bool = False,
-            identity: tuple[bool, str, str] | None = None) -> Resp:
+            identity: tuple[bool, str, str] | None = None,
+            raw_body: bytes | None = None) -> Resp:
     """发一次请求。extra_headers 覆盖自定义头。
 
     data  按 JSON 序列化（雨课堂那一套接口都用 JSON）
     form  application/x-www-form-urlencoded（学习通全套接口都用这个）
     files multipart/form-data，{字段名: 本地文件路径}，和 form 可同时给
+    raw_body 原始字节请求体（优先级最高，学习通问卷重复同名键用）
     follow 跟随 3xx 跳转，登录链路要它
 
-    三种 body 互斥，按 data -> files -> form 的优先级取第一个非空的。
+    几种 body 互斥，按 raw_body -> data -> files -> form 的优先级取第一个非空的。
     """
     if replay_dir():
         r = _replay(url, with_headers)
@@ -635,7 +641,7 @@ def request(method: str, url: str, *, cookie: str = '', referer: str = '',
                            data=data, with_headers=with_headers,
                            timeout=timeout, extra_headers=extra_headers,
                            tag=tag, form=form, files=files, follow=follow,
-                           identity=identity)
+                           identity=identity, raw_body=raw_body)
 
     args = [curl_path(), '-s', '--max-time', str(int(timeout))]
     if follow:
@@ -687,7 +693,13 @@ def request(method: str, url: str, *, cookie: str = '', referer: str = '',
         args += ['-H', f'User-Agent: {UA}']
     for k, v in extra.items():
         args += ['-H', f'{k}: {(v or "")}'.replace('"', "'")]
-    if data is not None:
+    tmp_body_path = ''
+    if raw_body is not None:
+        fd, tmp_body_path = tempfile.mkstemp(prefix='hfutone-body-')
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(raw_body)
+        args += ['--data-binary', f'@{tmp_body_path}']
+    elif data is not None:
         args += ['-H', 'Content-Type: application/json',
                  '-d', json.dumps(data, ensure_ascii=False, separators=(',', ':'))]
     elif files:
@@ -714,6 +726,12 @@ def request(method: str, url: str, *, cookie: str = '', referer: str = '',
     except OSError as exc:
         log(f'[HTTP] {method} {url}  启动失败 {exc}')
         return Resp(0, '', '', 127, 0)
+    finally:
+        if tmp_body_path:
+            try:
+                os.unlink(tmp_body_path)
+            except OSError:
+                pass
 
     out = proc.stdout or ''
     err = proc.stderr or ''

@@ -7,8 +7,13 @@
 |---|---|---|---|---|
 | `ykt.json` | `yktcore.Store` | 登录态 + 用户 + 签到标记（见下） | 高 | 相当于退出登录，要重新登 |
 | `ykt-cookie.txt` | `Store.save_cookie` | web 身份的 `sessionid` 明文（旧版兼容读取） | **最高** | `ykt.json` 里同一份还在；两个都删才真退出 |
-| `cx.json` | `cxapi` | 学习通 cookie 与用户标识，DPAPI 加密 | 高 | 学习通要重登 |
-| `cx-face.jpg` | `cxapi.save_local_face` | 用户现场捕获并勾选保存的本机人脸底图 | 高 | 下次人脸签到重新现场拍一张 |
+| `cx.json` | `cxapi`（旧版） | 老版本单账号学习通 cookie 与用户标识；升级后改名为 `cx.json.bak` | 高 | 已迁到 `cx-acc-<uid>.json`，可删备份 |
+| `cx-accounts.json` | `cxpool` | 学习通多账号清单：uid、姓名、备注、主号/当前号 | 高 | 账号池丢失，要重新逐个登录 |
+| `cx-device.json` | `cxpool` | 所有学习通账号共用的 `uniqueId` 设备指纹 | 高 | 设备指纹变化可能触发风控 |
+| `cx-acc-<uid>.json` | `cxapi.CxStore` | 每个学习通账号独立的 cookie、用户与设备信息 | 高 | 对应账号要重新登录 |
+| `cx-signed-<uid>.json` | `cxsign` | 每个账号独立的本地已签记录 | 中 | 可能重复显示已签活动 |
+| `cx-block-<uid>.json` | `cxapi` | 每个账号独立的风控冷却截止时间戳 | 中 | 可能立刻撞回风控墙 |
+| `cx-face-<uid>.jpg` | `cxapi.save_local_face` | 每个账号独立的人脸底图（读时兼容旧 `cx-face.jpg`） | 高 | 下次人脸签到重新现场拍一张 |
 | `session.json` | `hfutlive` | 校园直播会话缓存 | 中 | 下次看直播重新握手 |
 | `courses.json` | `server` | 课表缓存 | 中（含课程名、教师） | 重新拉一次 |
 | `settings.json` | `server.read/write_settings` | 界面设置（见下） | 低（含坐标，会暴露位置） | 回默认值 |
@@ -69,7 +74,7 @@ autoSign: {pollIntervalSec, webhookUrl} 兜底轮询间隔与推送地址
 
 ## 备份与迁移
 
-只迁 `settings.json` 与 `ykt.json`/`cx.json`（换机要重新登录，DPAPI 绑机器）。
+只迁 `settings.json` 与 `ykt.json`；学习通整组 `cx-*.json` / `cx-face-*.jpg` 都绑设备且含登录态，换机建议重新登录。
 `logs/`、`bin/`、`update.json` 都不用带。
 
 ## 检查有没有把这些带进发布物

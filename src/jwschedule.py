@@ -226,6 +226,50 @@ def schedule_context(jw_data: dict | None,
     }
 
 
+def prelive_qr_context(jw_data: dict | None,
+                       now_dt: datetime.datetime | None = None,
+                       lead_sec: int = 60,
+                       hold_sec: int = 180) -> dict:
+    """精确到秒计算课前预盯流窗口 [start - lead_sec, start + hold_sec]。
+
+    返回 {'active': [...], 'nextWakeSec': float | None}。
+    key 固定为 pre:<YYYY-MM-DD>:<归一化课程名>:<HH:MM>（必须以 pre: 开头，
+    供 LiveQrWatcher 平台识别与正式任务 handoff 使用）。
+    """
+    dt = now_dt or datetime.datetime.now()
+    todays = today_courses(jw_data, dt)
+    if not todays:
+        return {'active': [], 'nextWakeSec': None}
+
+    lead = max(0, min(300, int(lead_sec)))
+    hold = max(60, min(600, int(hold_sec)))
+    today_iso = dt.date().isoformat()
+    cur_sec = dt.hour * 3600 + dt.minute * 60 + dt.second + dt.microsecond / 1e6
+
+    active: list[dict] = []
+    next_wake: float | None = None
+    for c in todays:
+        start_sec = float(c['startMin'] * 60)
+        win_start = start_sec - lead
+        win_end = start_sec + hold
+        norm = normalize_course_name(c['name']) or str(c['name'] or '').strip()
+        if win_start <= cur_sec <= win_end:
+            active.append({
+                'key': f'pre:{today_iso}:{norm}:{c["startTime"]}',
+                'name': c['name'],
+                'room': c.get('room', ''),
+                'startTime': c['startTime'],
+                'remSec': max(5.0, win_end - cur_sec),
+                'startSec': start_sec,
+            })
+        elif cur_sec < win_start:
+            wait = win_start - cur_sec
+            if next_wake is None or wait < next_wake:
+                next_wake = wait
+
+    return {'active': active, 'nextWakeSec': next_wake}
+
+
 def due_class_reminders(jw_data: dict | None,
                         now_dt: datetime.datetime | None = None,
                         lead_min: int = 10) -> list[dict]:

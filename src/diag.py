@@ -128,7 +128,7 @@ def _harvest_names() -> list[str]:
             names.append(home)
     except (OSError, RuntimeError):
         pass
-    for fname in ('ykt.json', 'cx.json', 'session.json', 'settings.json'):
+    for fname in ('ykt.json', 'cx.json', 'cx-accounts.json', 'session.json', 'settings.json'):
         data = _read_json(_config_dir() / fname)
         if data:
             _walk_personal(data, names)
@@ -592,8 +592,8 @@ def _configs() -> str:
         lines.append('文件      : (读不到这个目录)')
 
     detail: dict = {}
-    for name in ('ykt.json', 'cx.json', 'session.json', 'update.json',
-                 'courses.json'):
+    for name in ('ykt.json', 'cx.json', 'cx-accounts.json', 'cx-device.json',
+                 'session.json', 'update.json', 'courses.json'):
         raw = _read_json(cfg / name)
         if raw is not None:
             detail[name] = _shape(raw)
@@ -601,8 +601,9 @@ def _configs() -> str:
     if isinstance(settings, dict):
         detail['settings.json'] = _settings_bits(settings)
 
-    for name in ('ykt.json', 'cx.json', 'session.json', 'settings.json',
-                 'update.json', 'courses.json', 'client-errors.log',
+    for name in ('ykt.json', 'cx.json', 'cx-accounts.json', 'cx-device.json',
+                 'session.json', 'settings.json', 'update.json', 'courses.json',
+                 'client-errors.log',
                  'ykt-cookie.txt'):
         path = cfg / name
         try:

@@ -5,7 +5,7 @@
   2. 同一 problemId 用新快照的对象（状态最新），不重复；
   3. localStorage 缓存按 lessonId 隔离：换课不恢复上一节的题。
 
-另外做一组静态检查，确保 ykt.js 里未发布的预埋题确实不再渲染。
+另外做一组静态检查，确保 ykt.js 仍然渲染未发布的预埋题（该功能必须保留）。
 """
 from __future__ import annotations
 
@@ -149,11 +149,23 @@ def main() -> int:
         return 1
     print(f'  静态检查：{len(must_have)} 项全部命中')
 
-    # 未发布的预埋题不应再渲染
-    if "'<span class=\"q-badge is-closed\">未发布</span>'" in src:
-        print('ykt.js 仍在渲染「未发布」卡片')
+    # 未发布的预埋题**应该**渲染（2026-12-17 恢复）。
+    # 背景：bd16cc5（2026-12-10）以「老师可能永远不讲、占屏」为由删掉了这段，
+    # 但实际使用中提前看到题、让 AI 先算一遍价值更高，已恢复。
+    # 这里反过来守住「它必须还在」，防止以后又被悄悄删掉。
+    if "'<span class=\"q-badge is-closed\">未发布</span>'" not in src:
+        print('ykt.js 不再渲染「未发布」卡片（该功能被删了？）')
         return 1
-    print('  静态检查：未发布预埋题已不再渲染')
+    if 'var pending = slides.filter' not in src:
+        print('ykt.js 缺少 pending 计算（预埋题提取被删了？）')
+        return 1
+    if 'cards + later' not in src:
+        print('ykt.js 没有把未发布卡片拼进列表（cards + later）')
+        return 1
+    if '同时覆盖课件里预埋的未发布题' not in src:
+        print('ykt.js 的 hydrateAiCache() 缺少未发布预埋题缓存回填')
+        return 1
+    print('  静态检查：未发布预埋题渲染与 AI 缓存回填均已就位')
 
     proc = subprocess.run(
         ['node', '-e', NODE_SCRIPT],

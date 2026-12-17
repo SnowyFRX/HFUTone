@@ -147,6 +147,9 @@
         '已签 ' + (st.signed || 0)
       ];
       if (d.scheduleLabel) { parts.push(d.scheduleLabel); }
+      if (d.preLiveQrActive && d.preLiveQrActive.length) {
+        parts.push('预盯流：' + d.preLiveQrActive[0].course);
+      }
       if (st.imTriggered) { parts.push('IM 秒签 ' + st.imTriggered); }
       if (d.webhookConfigured) { parts.push('推送已配'); }
       meta.textContent = parts.join(' · ');

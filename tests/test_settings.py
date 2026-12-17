@@ -1,5 +1,7 @@
 import json
 import sys
+import atexit
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -7,7 +9,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src'))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'web'))
 import server
 
-tmp = Path(tempfile.mkdtemp())
+
+def _mktmp(tag: str = 't') -> Path:
+    """建一个跑完自动删的临时目录。
+
+    以前直接 mkdtemp() 不清理，一次 check_all 留几个，
+    十天堆出 2000 多个目录（2026-12-15 清理）。
+    prefix 带 hfutone- 是为了让 .gitignore 的 hfutone-*/ 兜住漏网的情况。
+    """
+    p = Path(tempfile.mkdtemp(prefix='hfutone-%s-' % tag))
+    atexit.register(shutil.rmtree, p, True)
+    return p
+
+tmp = _mktmp('settings')
 server.CRED_DIR = tmp
 server.SETTINGS_FILE = tmp / 'settings.json'
 

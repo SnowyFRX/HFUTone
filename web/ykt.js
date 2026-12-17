@@ -659,6 +659,18 @@
           options: (prob && prob.options) || []
         });
       });
+      // 同时覆盖课件里预埋的未发布题，命中后端预生成缓存后打开即看
+      slides.forEach(function (s) {
+        var prob = s && s.problem ? s.problem : null;
+        var pid = String((prob && prob.problemId) || '');
+        if (!pid || seen[pid]) { return; }
+        seen[pid] = true;
+        items.push({
+          problemId: pid,
+          body: (prob && prob.body) || '',
+          options: (prob && prob.options) || []
+        });
+      });
       items = items.filter(function (it) {
         // 错误态也要重新拉：后端预生成成功后应覆盖之前的失败气泡
         return it.problemId
@@ -876,14 +888,28 @@
     // 直接 filter 会让下标整体前移、倒计时错位。
     var visible = items.map(function (q, idx) { return { q: q, i: idx }; });
 
-    // 只显示 Q_CACHE 里的题 —— 它们都来自 WS timeline，也就是**老师已经发布**的。
-    // 课件里预埋的未发布题一律不显示：老师可能永远不讲，提前列出来只会占屏
-    // 和误导（"未发布"）。简单、确定、不会因为翻页而消失。
+    // 课件里预埋、还没发布的题：只摆出来给人看，不提前交（交了会被拒）。
+    // 2026-12-17 恢复：这段在 bd16cc5（2026-12-10）被删掉了，理由是
+    // 「老师可能永远不讲，提前列出来占屏」。但实际用起来，提前看到题、
+    // 让 AI 先算一遍，比空白面板有用得多 —— 恢复，并明确标「未发布」。
+    // 2026-12-17：补上「原始设计」里缺失的一环 —— 按老师当前放映页过滤。
+    // 场景：这次上课老师直接从第 32 页开始讲，前 31 页的预埋题就不该出现。
+    // 边界与后端 AI 预生成（autosign._prepare_from_presentation 的
+    // `idx < cur - 1` 跳过）完全对齐：保留当前页及前一页，更早的收起来。
+    // curIdx 为 -1（老师还没放映 / 页号未知）时不过滤，全量显示 ——
+    // 页号一旦出现，过滤立即生效。
+    var pending = slides.filter(function (s) {
+      return s && s.problem && !s.problem.published
+        && !items.some(function (q) {
+          return String(q.problemId) === String(s.problem.problemId);
+        })
+        && !(curIdx >= 0 && Number(s.index) < curIdx - 1);
+    });
     var pageNote = curIdx >= 0 ? ('老师放映至第 ' + (curIdx + 1) + ' 页 · ') : '';
     $('yktQCount').textContent = pageNote + (visible.length
-      ? visible.length + ' 道'
-      : '');
-    if (!visible.length) {
+      ? visible.length + ' 道' + (pending.length ? ' · 另有 ' + pending.length + ' 道未发布' : '')
+      : (pending.length ? pending.length + ' 道未发布' : ''));
+    if (!visible.length && !pending.length) {
       $('yktQStage').innerHTML = '<p class="pres-empty">这节课还没有题目。老师发了题再点 ↻ 拉一次。</p>';
       return;
     }
@@ -1010,6 +1036,22 @@
         + '</div>';
     }).join('');
 
+    // 未发布的预埋题：置底、标「未发布」、只给 AI 解析不给提交
+    var later = pending.map(function (s) {
+      var pid = String((s.problem && s.problem.problemId) || ('slide_' + s.index));
+      return '<div class="q-card is-pending" data-pid="' + esc(pid) + '">'
+        + '<div class="q-head">'
+        + '<span class="q-badge is-closed">未发布</span>'
+        + '<button type="button" class="q-ai-btn" data-act="ai" data-pid="' + esc(pid)
+        + '" data-slide-idx="' + s.index + '" data-type="随堂题">✦ AI 解析</button>'
+        + '<span class="q-left">课件第 ' + (s.index + 1) + ' 页</span>'
+        + '</div>'
+        + pageHtml(s)
+        + stemHtml(s.problem, pid, false, 0)
+        + aiBoxHtml(pid, !!(s && s.url), s.index, '随堂题')
+        + '</div>';
+    }).join('');
+
     // 重绘前记下滚动位置和展开的「已作答」卡片，画完恢复，
     // 避免列表跳回顶部、用户展开的内容自己收回去。
     var sheet = $('yktQBackdrop') ? $('yktQBackdrop').querySelector('.sheet') : null;
@@ -1023,7 +1065,7 @@
         }
       });
     }
-    $('yktQStage').innerHTML = cards;
+    $('yktQStage').innerHTML = cards + later;
     if (sheet) { sheet.scrollTop = scrollTop; }
     if (stageEl) {
       openPids.forEach(function (pid) {

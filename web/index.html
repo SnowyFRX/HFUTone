@@ -317,7 +317,15 @@
             </div>
           </div>
 
+          <button type="button" class="cx-acc-pill" id="cxAccPill" hidden>
+            <span class="cx-acc-pill-dot" aria-hidden="true"></span>
+            <span id="cxAccPillName">切换账号</span>
+          </button>
+
           <p class="cx-im-state" id="cxImState" role="status">群聊通知：未连接</p>
+
+          <div id="cxInteractBarTip" class="cx-inter-tip" role="status" hidden></div>
+          <div id="cxInteractBar" class="cx-inter-bar" aria-label="进行中的课堂互动" hidden></div>
 
           <div class="ykt-list" id="cxSigns" aria-label="进行中的签到">
             <!-- 行由 cx.js 注入 -->
@@ -737,6 +745,10 @@
     </div>
 
     <div class="cx-form" id="cxPwdPane" hidden>
+      <label class="cx-field" id="cxAddRemarkField" hidden>
+        <span>账号备注名（可选，留空用真实姓名）</span>
+        <input type="text" id="cxAddRemark" maxlength="24" placeholder="如：小号 / 室友A">
+      </label>
       <label class="cx-field">
         <span>手机号 / 账号</span>
         <input type="text" id="cxPhone" autocomplete="username" spellcheck="false" placeholder="13800138000">
@@ -832,6 +844,35 @@
       <button type="button" class="cx-face-clear" id="cxFaceClear" hidden>清除底图</button>
     </div>
   </div>
+</div>
+
+<!-- 学习通 · 课堂互动（随堂练习 / 投票 / 问卷 / 点名） -->
+<div class="backdrop" id="cxInteractModal" role="dialog" aria-modal="true" aria-labelledby="cxInteractTitle">
+  <div class="sheet cx-inter-sheet">
+    <div class="cx-face-head cx-inter-hd">
+      <div class="cx-face-head-text">
+        <span class="cx-face-kicker" id="cxInteractKicker">INTERACTION</span>
+        <h2 id="cxInteractTitle">课堂互动</h2>
+      </div>
+      <div class="cx-inter-hd-right">
+        <span id="cxInteractCountdown" class="cx-inter-countdown" hidden></span>
+        <button id="cxInteractClose" type="button" class="cx-face-x" aria-label="关闭" onclick="CxInteract.closeModal()">×</button>
+      </div>
+    </div>
+
+    <div id="cxInteractTip" class="cx-inter-tip" role="status" hidden></div>
+    <div id="cxInteractBody" class="cx-inter-body"></div>
+
+    <div class="sheet-actions cx-inter-ft">
+      <button id="cxInteractAutoFill" type="button" hidden onclick="CxInteract.autoFillCorrect()">一键填入</button>
+      <button id="cxInteractSubmit" type="button" class="primary" onclick="CxInteract.submitCurrent()">提交</button>
+    </div>
+  </div>
+</div>
+
+<!-- 题干图片放大预览层 -->
+<div class="backdrop cx-img-zoom" id="cxInteractImgZoom" role="dialog" aria-modal="true" aria-label="图片预览" onclick="this.classList.remove('open')">
+  <img id="cxInteractImgZoomEl" alt="题目图片放大预览" referrerpolicy="no-referrer">
 </div>
 
 <!-- 学习通 · 手势签到（九宫格画板） -->
@@ -1034,6 +1075,18 @@
         <div id="yktAccList" class="acc-list"></div>
       </div>
 
+      <div class="set-group" id="setCxPoolGroup">
+        <div class="set-pool-head">
+          <div>
+            <p class="set-title" style="margin:0">学习通多账号</p>
+            <p class="set-hint" id="cxAccHint" style="margin:3px 0 0">各账号凭据、已签记录、风控冷却与人脸底图完全隔离；切号后自动重连群聊通知。</p>
+          </div>
+          <button type="button" class="set-pool-add" id="cxPoolAddBtn">+ 添加账号</button>
+        </div>
+        <div class="set-pool-primary" id="setCxPoolPrimary">当前账号：加载中…</div>
+        <div id="cxAccList" class="acc-list"></div>
+      </div>
+
       <details class="set-group set-fold" id="setCourseRuleFold">
         <summary class="set-fold-head">
           <span>按课程定制签到策略</span>
@@ -1080,6 +1133,10 @@
           <label class="set-row">
             <span><b>课表驱动智能轮询（工大教务）</b><em>导入课表后生效，外校保持标准轮询</em></span>
             <input type="checkbox" class="set-switch" id="setScheduleSmartPoll" checked>
+          </label>
+          <label class="set-row">
+            <span><b>课前 1 分钟预盯流截码（工大教务）</b><em>导入课表且在校园网时，开课前 1 分钟静默起流，截到二维码即签；无码静默到截止</em></span>
+            <input type="checkbox" class="set-switch" id="setPreLiveQrWatch" checked>
           </label>
           <label class="set-row">
             <span><b>课前 10 分钟教室提醒（工大教务）</b><em>导入课表后本地准时提醒，未登录静默</em></span>
@@ -1722,6 +1779,7 @@
 <script src="cxgap.js?v=2026.12.15.1248"></script>
 <script src="gesture.js?v=2026.12.15.1248"></script>
 <script src="location.js?v=2026.12.15.1248"></script>
+<script src="cxinteract.js?v=2026.12.15.1248"></script>
 <script src="cx.js?v=2026.12.15.1248"></script>
 <script src="im.js?v=2026.12.15.1248"></script>
 <script src="ppt.js?v=2026.12.15.1248"></script>

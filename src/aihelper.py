@@ -625,6 +625,10 @@ def extract_answer_and_reason(text: str) -> tuple[str, str, float]:
             '', s, count=1).strip()
         if cleaned:
             reason = re.sub(r'\n?\s*置信度\s*[:：]\s*[^\n]*', '', cleaned).strip()
+    # 2026-12-17 用户反馈：模型不按「解析：」标签输出时（走上面的 elif 分支），
+    # 「预计耗时： 1」会残留在解析正文里被前端渲染出来——孤零零一个数字没人看得懂。
+    # 统一在 return 前再剥一次，覆盖所有分支。
+    reason = re.sub(r'\n?\s*预计耗时\s*[:：]\s*\d+(?:\.\d+)?\s*分钟?[^\n]*', '', reason).strip()
     return suggested, reason, est_minutes
 
 

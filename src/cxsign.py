@@ -27,6 +27,7 @@ import math
 import re
 import threading
 import time
+from pathlib import Path
 
 import cxapi as cx
 import jwschedule
@@ -51,15 +52,39 @@ _CHAT_LOCK = threading.Lock()
 _CHAT_SIGNS: list[dict] = []
 
 
-def set_chat_signs(items: list[dict]) -> int:
+def clear_chat_signs(account_uid: str = '') -> int:
+    """清空群聊签到池。
+
+    P1-4（2026-12-17 审查）：`_CHAT_SIGNS` 是模块级全局，切号后不清空的话，
+    账号 A 收到的群聊签到会串进账号 B 的列表并由 B 发起探测/签到。
+    传 account_uid 时只清该账号的条目，不传则全清。
+    """
+    au = str(account_uid or '').strip()
+    with _CHAT_LOCK:
+        if not au:
+            n = len(_CHAT_SIGNS)
+            _CHAT_SIGNS.clear()
+            return n
+        keep = [x for x in _CHAT_SIGNS if str(x.get('_accountUid') or '') != au]
+        n = len(_CHAT_SIGNS) - len(keep)
+        _CHAT_SIGNS[:] = keep
+        return n
+
+
+def set_chat_signs(items: list[dict], account_uid: str = '') -> int:
     """前端把 IM 消息里解析出的活动交过来，这里存着等 scan() 合并。
 
     环信的消息只能由客户端 SDK 收（REST 拿不到历史消息），所以「群聊签到」
     的数据来源是前端那条 WebSocket，不是后端。存最近 200 条，按 activeId 去重。
     """
     added = 0
+    au = str(account_uid or '').strip()
     with _CHAT_LOCK:
-        seen = {str(x.get('activeId') or '').strip() for x in _CHAT_SIGNS}
+        # 去重只在本账号范围内做：不同账号可能上同一位老师的课，activeId 相同
+        # 但归属不同，全局去重会让后来的账号漏掉这条通知。
+        seen = {str(x.get('activeId') or '').strip()
+                for x in _CHAT_SIGNS
+                if not au or str(x.get('_accountUid') or '') == au}
         for it in items or []:
             aid = str(it.get('activeId') or it.get('aid') or '').strip()
             if not aid or aid in seen:
@@ -72,6 +97,8 @@ def set_chat_signs(items: list[dict]) -> int:
                 'title': str(it.get('title') or it.get('atypeName') or '签到'),
                 'desc': str(it.get('atypeName') or ''),
                 'url': str(it.get('url') or ''),
+                # P1-4：记录归属账号，读时按当前账号过滤
+                '_accountUid': au,
             }
             _CHAT_SIGNS.append(item)
             seen.add(aid)
@@ -168,8 +195,9 @@ def _solve_point(obs: list[tuple[float, float, float]]) -> tuple[float, float] |
 class CxSigner:
     """一个学习通账号的签到器。线程安全性交给外层 STATE.lock。"""
 
-    def __init__(self, api: cx.Cx | None = None):
+    def __init__(self, api: cx.Cx | None = None, signed_path: Path | None = None):
         self.api = api or cx.Cx()
+        self._signed_path = Path(signed_path) if signed_path is not None else None
         self._lock = threading.RLock()
         self._cache: dict[str, dict] = {}      # courseId -> 课程
         self._last_scan = 0.0
@@ -208,15 +236,21 @@ class CxSigner:
         self._dead_chat_ids: set[str] = set()
         # 教务当前时段正在上课的课程名列表提供器：scan 时把它们置顶优先并发扫描
         self.priority_names_fn = None
+        # 最近一次 scan() 顺带收集的课堂互动活动（activeType 42/43/14/11）
+        self._last_interactions: list[dict] = []
 
     # -- 账号 --------------------------------------------------------------
 
     def _signed_file(self):
-        return core.CONFIG_DIR / 'cx-signed.json'
+        return self._signed_path if self._signed_path is not None else (
+            core.CONFIG_DIR / 'cx-signed.json')
 
     def _load_local_signed(self) -> None:
         try:
-            raw = json.loads(self._signed_file().read_text('utf-8'))
+            p = self._signed_file()
+            if p is None:
+                return
+            raw = json.loads(p.read_text('utf-8'))
         except (OSError, ValueError):
             return
         if not isinstance(raw, dict):
@@ -237,8 +271,10 @@ class CxSigner:
             if len(keep) > 200:
                 keep = dict(sorted(keep.items(), key=lambda kv: kv[1])[-200:])
             self._local_signed = keep
-            self._signed_file().write_text(
-                json.dumps(keep, ensure_ascii=False), 'utf-8')
+            p = self._signed_file()
+            if p is None:
+                return
+            p.write_text(json.dumps(keep, ensure_ascii=False), 'utf-8')
         except OSError:
             pass
 
@@ -328,12 +364,12 @@ class CxSigner:
     SCAN_WORKERS = 3
 
     def _scan_batch(self, courses: list[dict], workers: int | None = None):
-        """并发扫一批课程的活动。返回 (signs, ok_course_ids, ok_course_names)。"""
+        """并发扫一批课程的活动。返回 (signs, ok_course_ids, ok_course_names, have, course_live, interactions)。"""
         def _one(course: dict):
             try:
-                return course, self.api.activities(course['courseId'],
-                                                   course['classId'],
-                                                   course['cpi']), True
+                return course, self.api._raw_activities(course['courseId'],
+                                                        course['classId'],
+                                                        course['cpi']), True
             except Exception as exc:                       # noqa: BLE001
                 core.log(f'[学习通] 取活动失败 {course.get("name")}: {exc}')
                 return course, [], False
@@ -347,10 +383,11 @@ class CxSigner:
             results = [_one(c) for c in courses]
 
         signs: list[dict] = []
+        interactions: list[dict] = []
         have: set[str] = set()
         ok_course_ids: set[str] = set()
         ok_course_names: set[str] = set()
-        # 每门课本次实际扫到的活动 id：用来判断群聊活动是不是真的结束，
+        # 每门课本次实际扫到的签到活动 id：用来判断群聊活动是不是真的结束，
         # 而不是把「这门课这次没扫到（可能 joinclasstime 失败）」当成「没有活动」。
         course_live: dict[str, set[str]] = {}
         name_counts: dict[str, int] = {}
@@ -368,26 +405,38 @@ class CxSigner:
                 if nm0 and name_counts.get(nm0) == 1:
                     ok_course_names.add(nm0)
             for a in acts or []:
-                if cid0:
-                    aid0 = str(a.get('activeId') or '').strip()
-                    if aid0:
-                        course_live.setdefault(cid0, set()).add(aid0)
-                # 常规签到 type 在 2/74/54；放宽后名称含「签到」的其它 type 也认。
-                # 投票等非签到活动（type 不在列表、名称也不含签到）仍要排除。
-                if not a['status']:
+                if not a.get('status'):
                     continue
+                t = cx._int(a.get('type'), 0)
                 _nm = str(a.get('name') or '') + str(a.get('desc') or '')
-                if a['type'] not in SIGN_ACTIVE_TYPES and '签到' not in _nm:
-                    continue
-                aid = str(a.get('activeId') or '').strip()
-                if not aid or aid in have:
-                    continue
-                item = self._describe(course, a)
-                if item.get('ended') or item.get('signed'):
-                    continue
-                have.add(aid)
-                signs.append(item)
-        return signs, ok_course_ids, ok_course_names, have, course_live
+                if t in SIGN_ACTIVE_TYPES or '签到' in _nm:
+                    aid = str(a.get('activeId') or '').strip()
+                    if not aid:
+                        continue
+                    if cid0:
+                        course_live.setdefault(cid0, set()).add(aid)
+                    if aid in have:
+                        continue
+                    attend = {}
+                    try:
+                        attend = self.api.attend_info(aid)
+                    except Exception:                      # noqa: BLE001
+                        pass
+                    if cx._int(attend.get('status'), 0) == 1:
+                        continue
+                    a['_attend'] = attend
+                    item = self._describe(course, a)
+                    if item.get('ended') or item.get('signed'):
+                        continue
+                    have.add(aid)
+                    signs.append(item)
+                elif t in (42, 43, 14, 11):
+                    row = dict(a)
+                    row['courseId'] = cid0
+                    row['classId'] = str(course.get('classId') or '')
+                    row['courseName'] = nm0
+                    interactions.append(row)
+        return signs, ok_course_ids, ok_course_names, have, course_live, interactions
 
     def scan(self, force: bool = False, ttl: float = 90.0,
              fast: bool = False) -> dict:
@@ -472,7 +521,7 @@ class CxSigner:
                   if skip_ids else list(courses))
         if priority_ids and target:
             target.sort(key=lambda c: 0 if str(c.get('courseId') or '') in priority_ids else 1)
-        signs, ok_course_ids, ok_course_names, have, course_live = self._scan_batch(target)
+        signs, ok_course_ids, ok_course_names, have, course_live, interactions = self._scan_batch(target)
 
         # 群聊里的签到通知并进同一份列表：只补「课程中心没收录的班」或「本次未扫到的进行中活动」，
         # 已经在 ok_course_ids 扫过但不在 have 里的旧群聊通知说明早已结束或已签，直接淘汰。
@@ -493,13 +542,14 @@ class CxSigner:
             self._cache = {c['courseId']: c for c in courses}
             self._last_scan = now
             self._last_signs = signs
+            self._last_interactions = interactions
 
         if pending_rest and not self._inactive_filling:
             self._inactive_filling = True
 
             def _fill_inactive():
                 try:
-                    extra, _, _, _, _ = self._scan_batch(pending_rest)
+                    extra, _, _, _, _, extra_inter = self._scan_batch(pending_rest)
                     if extra:
                         with self._lock:
                             merged = {str(x.get('activeId')): x
@@ -511,6 +561,13 @@ class CxSigner:
                                 key=lambda z: cx._int(z.get('startTime'), 0),
                                 reverse=True)
                         core.log(f'[学习通] 后台补扫未激活课程，再补 {len(extra)} 条签到')
+                    if extra_inter:
+                        with self._lock:
+                            merged_i = {str(x.get('activeId')): x
+                                        for x in getattr(self, '_last_interactions', [])}
+                            for x in extra_inter:
+                                merged_i.setdefault(str(x.get('activeId')), x)
+                            self._last_interactions = list(merged_i.values())
                 except Exception as exc:               # noqa: BLE001
                     core.log(f'[学习通] 补扫未激活课程失败：{exc}')
                 finally:
@@ -526,6 +583,16 @@ class CxSigner:
         return {'ok': True, 'courses': rows,
                 'inactive': sum(1 for c in rows if c.get('inactive')),
                 'signs': list(getattr(self, '_last_signs', [])), 'error': ''}
+
+    def cached_courses(self) -> list[dict]:
+        """最近一次 scan() 拿到的课程列表（只读副本）。"""
+        with self._lock:
+            return list(self._cache.values())
+
+    def cached_raw_interactions(self) -> list[dict]:
+        """最近一次 scan() 顺带收集的课堂互动活动（activeType 42/43/14/11）。"""
+        with self._lock:
+            return list(getattr(self, '_last_interactions', []))
 
     def _lookup_cpi(self, course_id: str, class_id: str) -> str:
         """手动加课没填 cpi 时，用 clazzperson 现查一次（结果缓存）。"""
@@ -567,8 +634,17 @@ class CxSigner:
         ok_names = ok_course_names or set()
         live_aids = known_live_ids or set()
         # 前端/后端 IM 推上来的活动
+        # P1-4：只取本账号的条目。未标记归属的（旧数据）一并放行，保持兼容。
+        _self_uid = str(getattr(self.api, 'uid', '') or '').strip()
         with _CHAT_LOCK:
-            chat_items = list(_CHAT_SIGNS)
+            if _self_uid:
+                chat_items = [
+                    x for x in _CHAT_SIGNS
+                    if not str(x.get('_accountUid') or '').strip()
+                    or str(x.get('_accountUid') or '').strip() == _self_uid
+                ]
+            else:
+                chat_items = list(_CHAT_SIGNS)
         if chat_items:
             early_dead: list[str] = []
             candidates: list[dict] = []

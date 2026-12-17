@@ -199,7 +199,7 @@ cxim.SimpleWebSocket = _ws_factory
 try:
     client = cxim.BackendIMClient(
         get_cx_state=lambda: type('_Cx', (), {'logged_in': True})(),
-        on_activities=lambda acts, rt: received_realtime.append((acts, rt)),
+        on_activities=lambda acts, rt, account_uid='': received_realtime.append((acts, rt)),
     )
     try:
         client._session_once('10086', 'replay_tok', [])

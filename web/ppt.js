@@ -180,6 +180,16 @@
         });
       }
     }
+    if ($('setPreLiveQrWatch')) {
+      $('setPreLiveQrWatch').checked = acfg.preLiveQrWatch !== false;
+      if (!$('setPreLiveQrWatch').dataset.wired) {
+        $('setPreLiveQrWatch').dataset.wired = '1';
+        $('setPreLiveQrWatch').addEventListener('change', function () {
+          saveSettings({ autoSign: { preLiveQrWatch: this.checked } },
+                       this.checked ? '已开启课前 1 分钟预盯流截码' : '已关闭课前预盯流截码');
+        });
+      }
+    }
     if ($('setClassRemind')) {
       $('setClassRemind').checked = acfg.classRemind !== false;
       if (!$('setClassRemind').dataset.wired) {
@@ -2867,5 +2877,6 @@
   // 安卓 WebView 切网时 online 事件经常不触发，前台定时补报一次兜底
   TimerHub.every('ppt.online', 30000, reportOnlineState, { pauseOffline: false });
 
-  window.HFUTLivePpt = { openSettings: openSettings, poll: poll };
+  window.HFUTLivePpt = { openSettings: openSettings, poll: poll,
+                       refreshFaceSetting: refreshFaceSetting };
 })();

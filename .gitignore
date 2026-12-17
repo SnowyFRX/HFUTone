@@ -62,3 +62,6 @@ hfutone-cxblock-*/
 # 测试临时目录（tempfile.gettempdir 在本机可能回退到仓库根）
 # 含 mock cookie / 账号 store，绝不能入库
 hfutone-*/
+
+# 本地 AI 工作区记忆（不属项目产物，不入库）
+.workbuddy-ai/

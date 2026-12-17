@@ -87,8 +87,7 @@ class BlockStateTest(unittest.TestCase):
 
     def test_expired_returns_zero(self):
         # 手动塞一个过去的时间戳
-        cxapi._BLOCK_UNTIL = time.time() - 10
-        cxapi._BLOCK_LOADED = True
+        cxapi._BLOCK_CACHE[str(cxapi._block_file())] = time.time() - 10
         self.assertEqual(cxapi.blocked_until(), 0.0)
 
     def test_clear_block(self):
@@ -204,8 +203,7 @@ class LogoutKeepsBlockTest(unittest.TestCase):
         cxapi.note_block(BLOCKED_BODY)
         until = cxapi.blocked_until()
         # 模拟进程重启：内存态清零后重新从独立文件读
-        cxapi._BLOCK_UNTIL = 0.0
-        cxapi._BLOCK_LOADED = False
+        cxapi._BLOCK_CACHE.clear()
         self.assertAlmostEqual(cxapi.blocked_until(), until, places=0)
 
 

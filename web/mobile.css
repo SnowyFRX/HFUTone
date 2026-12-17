@@ -1701,3 +1701,26 @@ body.is-android #setYktPoolGroup .acc-btns button {
   body.is-android .brand h1 { font-size: 17px !important; }
   body.is-android .android-guard-pill { padding: 3px 8px; font-size: 11px; }
 }
+
+/* ============================================================
+   移动端底部抽屉适配 — 追加至 web/mobile.css
+   ============================================================ */
+@media (max-width: 640px) {
+  #cxInteractModal {
+    align-items: flex-end;
+    padding: 0;
+  }
+  #cxInteractModal .cx-inter-sheet {
+    width: 100%;
+    max-height: 88vh;
+    border-radius: 18px 18px 0 0;
+    padding: 18px 16px calc(14px + env(safe-area-inset-bottom, 0px));
+  }
+  .cx-inter-card {
+    padding: 10px 11px;
+  }
+  .cx-q-opt {
+    min-height: 46px;
+    padding: 10px 12px;
+  }
+}

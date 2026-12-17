@@ -159,6 +159,7 @@ class LiveQrWatcher:
         on_still_watching: Callable[[dict], None] | None = None,
         soft_notify_after: float = 35.0,
         match_url: Callable[[str], bool] | None = None,
+        max_no_stream_retries: int | None = None,
     ) -> bool:
         """启动后台异步盯流；已在盯同一 key 或成功启动返回 True，满载/非法参数返回 False。"""
         k = str(key or '').strip()
@@ -174,7 +175,8 @@ class LiveQrWatcher:
 
         th = threading.Thread(
             target=self._run,
-            args=(task, hosts, sign_fn, on_done, on_still_watching, float(soft_notify_after or 0.0), match_url),
+            args=(task, hosts, sign_fn, on_done, on_still_watching,
+                  float(soft_notify_after or 0.0), match_url, max_no_stream_retries),
             name=f'liveqr-{k[:24]}',
             daemon=True,
         )
@@ -191,6 +193,7 @@ class LiveQrWatcher:
         on_still_watching: Callable[[dict], None] | None,
         soft_notify_after: float,
         match_url: Callable[[str], bool] | None,
+        max_no_stream_retries: int | None = None,
     ) -> None:
         started_m = self._clock()
         deadline = started_m + task.max_duration
@@ -364,9 +367,12 @@ class LiveQrWatcher:
                     break
                 if saw_no_stream:
                     no_stream_count += 1
-                    if no_stream_count > len(self.NO_STREAM_BACKOFF):
+                    limit = (len(self.NO_STREAM_BACKOFF) if max_no_stream_retries is None
+                             else max(1, int(max_no_stream_retries)))
+                    if no_stream_count > limit:
                         break
-                    wait_delay = self.NO_STREAM_BACKOFF[no_stream_count - 1]
+                    idx = min(no_stream_count - 1, len(self.NO_STREAM_BACKOFF) - 1)
+                    wait_delay = self.NO_STREAM_BACKOFF[idx]
                 else:
                     wait_delay = self._restart_delay
                 # 重连前短歇，可被 cancel 立刻打断

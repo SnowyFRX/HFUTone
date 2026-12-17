@@ -38,6 +38,8 @@ import yktapi                                                       # noqa: E402
 import yktcore                                                      # noqa: E402
 import cxapi                                                        # noqa: E402
 import cxsign                                                       # noqa: E402
+import cxinteract                                                   # noqa: E402
+import cxpool                                                       # noqa: E402
 import cxchat                                                       # noqa: E402
 import cxim                                                         # noqa: E402
 import yktapplogin                                                  # noqa: E402
@@ -220,7 +222,7 @@ def _fresh_live_courses(api, *, course_name: str = '', max_age: float = 60.0) ->
     return lives
 
 
-def _resolve_ppt_for_course(course_name: str = '') -> tuple[str, str]:
+def _resolve_ppt_for_course(course_name: str = '', *, strict: bool = False) -> tuple[str, str]:
     """按课程名定位当前正在直播的教室 PPT 流（仅校园网/EasyConnect 直连），返回 (rtmp_url, hls_url)。"""
     if not _is_campus_live_reachable():
         return '', ''
@@ -244,7 +246,11 @@ def _resolve_ppt_for_course(course_name: str = '') -> tuple[str, str]:
     try:
         api = STATE.ensure_api()
         lives = _fresh_live_courses(api, course_name=course_name, max_age=60.0)
-        candidates = _rank_live_courses(lives, course_name=course_name)[:4]
+        candidates = _rank_live_courses(lives, course_name=course_name)
+        if strict and course_name:
+            candidates = [c for c in candidates
+                          if jwschedule.course_names_match(course_name, str(c.get('name') or ''))]
+        candidates = candidates[:4]
         for picked in candidates:
             lid = str(picked.get('id') or '')
             if not lid:
@@ -429,6 +435,9 @@ def _is_campus_reachable_for_watch() -> bool:
     return _is_campus_live_reachable(force=True)
 
 
+_PRELIVE_HOSTS = tuple(yktqr.CX_HOSTS) + tuple(yktqr.YKT_HOSTS)
+
+
 def _iter_live_qr_codes(
     course_name: str,
     hosts: tuple,
@@ -437,6 +446,8 @@ def _iter_live_qr_codes(
     on_frame,
 ):
     """给 LiveQrWatcher 提供的统一长连接识码源（桌面单 ffmpeg 长连接 + 安卓 RTMP 持续关键帧 / HLS 兜底）。"""
+    _prelive = tuple(hosts) == _PRELIVE_HOSTS      # 只有预盯流传合并 hosts
+    _ykt_like = any(h in hosts for h in yktqr.YKT_HOSTS)
     if not _is_campus_reachable_for_watch():
         yield {
             'fatal': True, 'permanent': True, 'status': 'offline',
@@ -446,19 +457,27 @@ def _iter_live_qr_codes(
 
     # 1) 旧桌面 MJPEG 正在跑：零额外连接直接复用
     if PPT_RELAY.running:
-        seq = int(PPT_RELAY.snapshot().get('seq') or 0)
-        while not stop_event.is_set() and PPT_RELAY.running:
-            seq, frame, _at = PPT_RELAY.wait_frame(seq, timeout=1.0)
-            if not frame:
-                continue
-            on_frame(frame)
-            yield yktqr.decode_frame(frame, hosts=hosts, label=label)
-        return
+        _reuse = True
+        if _prelive and course_name:
+            try:
+                _reuse = jwschedule.course_names_match(
+                    course_name, str(PPT_RELAY.snapshot().get('title') or ''))
+            except Exception:                            # noqa: BLE001
+                _reuse = True
+        if _reuse:
+            seq = int(PPT_RELAY.snapshot().get('seq') or 0)
+            while not stop_event.is_set() and PPT_RELAY.running:
+                seq, frame, _at = PPT_RELAY.wait_frame(seq, timeout=1.0)
+                if not frame:
+                    continue
+                on_frame(frame)
+                yield yktqr.decode_frame(frame, hosts=hosts, label=label)
+            return
 
     # 尚未配置统一认证凭据且无现成缓存流时直接快速短路，避免后台白跑 5 分钟重试
     u_cred, p_cred = read_creds()
     if not u_cred or not p_cred:
-        rtmp_cached, hls_cached = _resolve_ppt_for_course(course_name)
+        rtmp_cached, hls_cached = _resolve_ppt_for_course(course_name, strict=_prelive)
         if not rtmp_cached and not hls_cached:
             yield {
                 'fatal': True, 'permanent': True, 'status': 'no_creds',
@@ -467,7 +486,7 @@ def _iter_live_qr_codes(
             return
         rtmp_url, hls_url = rtmp_cached, hls_cached
     else:
-        rtmp_url, hls_url = _resolve_ppt_for_course(course_name)
+        rtmp_url, hls_url = _resolve_ppt_for_course(course_name, strict=_prelive)
 
     if not rtmp_url and not hls_url:
         yield {'fatal': True, 'no_stream': True, 'note': '当前没有找到正在直播的教室 PPT 流'}
@@ -476,7 +495,7 @@ def _iter_live_qr_codes(
     # 2) 桌面端有 ffmpeg：单条 ffmpeg 长连接持续吐 JPEG 帧（按平台码刷新窗口自适应帧率省 CPU）
     if STREAM_HUB.has_ffmpeg():
         src = rtmp_url or hls_url
-        fps = 1.2 if hosts == yktqr.YKT_HOSTS else 0.75
+        fps = 1.2 if _ykt_like else 0.75
         for frame in STREAM_HUB.iter_frames(src, fps=fps, stop_event=stop_event):
             if stop_event.is_set():
                 return
@@ -490,7 +509,7 @@ def _iter_live_qr_codes(
             import rtmp2flv
             codec_failed = False
             got_any_kf = False
-            interval = 0.9 if hosts == yktqr.YKT_HOSTS else 2.0
+            interval = 0.9 if _ykt_like else 2.0
             for kf in rtmp2flv.iter_h264_keyframes(
                 rtmp_url, stop_event=stop_event, min_interval=interval,
             ):
@@ -515,7 +534,7 @@ def _iter_live_qr_codes(
     # 4) 安卓端兜底：持续轮询 HLS 最新 .ts 分片（seen_segs 去重 + 长分片中点抽帧）
     if hls_url and yktqr._java_decoder() is not None:
         seen_segs: set[str] = set()
-        wait_sec = 1.2 if hosts == yktqr.YKT_HOSTS else 2.0
+        wait_sec = 1.2 if _ykt_like else 2.0
         while not stop_event.is_set():
             try:
                 raw_m3u8, _, final_m3u8 = _fetch_hls_bytes(hls_url, timeout=6.0)
@@ -626,6 +645,7 @@ LIVE_QR_WATCHER = liveqr.LiveQrWatcher(
     _iter_live_qr_codes,
     campus_check=_is_campus_reachable_for_watch,
     on_state_change=_on_live_qr_watch_state,
+    max_concurrent=3,          # 预盯流 + 正式学习通 + 正式雨课堂
 )
 
 
@@ -710,6 +730,9 @@ DEFAULT_SETTINGS = {
         'scheduleSmartPoll': True,
         'classRemind': True,
         'examRemind': True,
+        'preLiveQrWatch': True,     # 总闸；默认开启（仅在导入课表+校园网+开启自动截码时生效）
+        'preLiveQrLeadSec': 60,     # 提前启动秒数 0~300，默认 60 => 07:59:00
+        'preLiveQrHoldSec': 180,    # 开课后持续秒数 60~600，默认 180 => 08:03:00
         'courseRules': {},
     },
     'jw': {
@@ -1059,6 +1082,14 @@ def read_settings() -> dict:
             for ak in ('scheduleSmartPoll', 'classRemind', 'examRemind'):
                 if isinstance(auto_cfg.get(ak), bool):
                     blob['autoSign'][ak] = auto_cfg[ak]
+            if isinstance(auto_cfg.get('preLiveQrWatch'), bool):
+                blob['autoSign']['preLiveQrWatch'] = auto_cfg['preLiveQrWatch']
+            for _lk, _lo, _hi in (('preLiveQrLeadSec', 0, 300), ('preLiveQrHoldSec', 60, 600)):
+                if auto_cfg.get(_lk) is not None:
+                    try:
+                        blob['autoSign'][_lk] = max(_lo, min(_hi, int(auto_cfg[_lk])))
+                    except (TypeError, ValueError):
+                        pass
             if isinstance(auto_cfg.get('courseRules'), dict):
                 blob['autoSign']['courseRules'] = _clean_course_rules(auto_cfg['courseRules'])
         jw_cfg = raw.get('jw')
@@ -1238,6 +1269,14 @@ def write_settings(patch: dict, force_ai: bool = False) -> dict:
         for ak in ('scheduleSmartPoll', 'classRemind', 'examRemind'):
             if isinstance(auto_cfg.get(ak), bool):
                 cfg['autoSign'][ak] = auto_cfg[ak]
+        if isinstance(auto_cfg.get('preLiveQrWatch'), bool):
+            cfg['autoSign']['preLiveQrWatch'] = auto_cfg['preLiveQrWatch']
+        for _lk, _lo, _hi in (('preLiveQrLeadSec', 0, 300), ('preLiveQrHoldSec', 60, 600)):
+            if auto_cfg.get(_lk) is not None:
+                try:
+                    cfg['autoSign'][_lk] = max(_lo, min(_hi, int(auto_cfg[_lk])))
+                except (TypeError, ValueError):
+                    pass
         if isinstance(auto_cfg.get('courseRules'), dict):
             cur_rules = cfg['autoSign'].setdefault('courseRules', {})
             cur_rules.update(_clean_course_rules(auto_cfg['courseRules']))
@@ -2261,16 +2300,46 @@ def _commit_helper_store(tmp_store: yktcore.Store, user: dict,
 
 
 # ------------------------------------------------------------- 学习通签到
+def _cx_priority_names() -> list[str]:
+    """当前时段正在上的课程名，扫描时置顶。JW 是后初始化的，取值时才引用。"""
+    try:
+        return jwschedule.schedule_context(
+            JW.cached_payload(cached=True)).get('activeNames') or []
+    except Exception:                                    # noqa: BLE001
+        return []
+
+
+def _apply_cx_signer_settings(signer) -> None:
+    """把设置灌进任意一个 signer（每个账号 slot 与无账号 fallback 都走这里）。"""
+    cx_cfg = read_settings()['cx']
+    signer.default_location = dict(cx_cfg['location'] or {})
+    signer.probe_warn_km = float(cx_cfg.get('probeWarnKm') or 5.0)
+    signer.map_key = str(cx_cfg.get('mapKey') or '')
+    signer.place_switch_km = float(cx_cfg.get('placeSwitchKm') or 10.0)
+    signer.scan_inactive = bool(cx_cfg.get('scanInactive', True))
+    by_id = {x['id']: x for x in (cx_cfg.get('locations') or [])}
+    signer.primary_location = dict(by_id.get(cx_cfg.get('primaryId')) or {})
+    signer.secondary_location = dict(by_id.get(cx_cfg.get('secondaryId')) or {})
+    signer.extra_courses = list(cx_cfg.get('extraCourses') or [])
+    signer.priority_names_fn = _cx_priority_names
+
+
+def _init_cx_signer(signer) -> None:
+    """CxPool 创建新账号 slot 时注入设置，避免切号后设置丢失。"""
+    _apply_cx_signer_settings(signer)
+
+
 class CxState:
     """学习通签到状态。协议在 src/cxapi.py + cxsign.py，这里只管并发和缓存。
 
-    跟雨课堂分开一个对象，因为它是另一套账号体系（学习通 cookie vs
-    雨课堂 sessionid），两边可以同时登录、互不影响。
+    多账号下 signer 是动态属性：永远指向 CxPool 当前账号的 slot。
+    没有账号时返回纯内存 fallback，绝不重建 cx.json。
     """
 
-    def __init__(self):
+    def __init__(self, pool=None):
         self.lock = threading.RLock()
-        self.signer = cxsign.CxSigner()
+        self.pool = pool
+        self._fallback_signer = None
         self.qr_uuid = ''
         self.qr_enc = ''
         self.qr_state = 'idle'
@@ -2278,6 +2347,19 @@ class CxState:
         self.qr_born = 0.0
         self.last_scan = 0.0
         self.error = ''
+
+    @property
+    def signer(self):
+        slot = self.pool.active() if self.pool is not None else None
+        if slot is not None:
+            return slot.signer
+        if self._fallback_signer is None:
+            uid = getattr(self.pool, 'unique_id', '') if self.pool is not None else ''
+            store = cxapi.CxStore(path=None, unique_id=uid, persist=False)
+            api = cxapi.Cx(store=store)
+            self._fallback_signer = cxsign.CxSigner(api=api, signed_path=None)
+            _apply_cx_signer_settings(self._fallback_signer)
+        return self._fallback_signer
 
     @property
     def logged_in(self) -> bool:
@@ -2305,24 +2387,12 @@ class CxState:
             }
 
     def sync_location(self) -> None:
-        """把设置里的默认坐标灌给签到器。
-
-        每次扫描/签到前调一次，这样在设置里改完坐标不用重启就生效。
-        """
-        cx_cfg = read_settings()['cx']
-        self.signer.default_location = dict(cx_cfg['location'] or {})
-        self.signer.probe_warn_km = float(cx_cfg.get('probeWarnKm') or 5.0)
-        self.signer.map_key = str(cx_cfg.get('mapKey') or '')
-        self.signer.place_switch_km = float(cx_cfg.get('placeSwitchKm') or 10.0)
-        self.signer.scan_inactive = bool(cx_cfg.get('scanInactive', True))
-        by_id = {x['id']: x for x in (cx_cfg.get('locations') or [])}
-        self.signer.primary_location = dict(by_id.get(cx_cfg.get('primaryId')) or {})
-        self.signer.secondary_location = dict(by_id.get(cx_cfg.get('secondaryId')) or {})
+        """把设置灌给当前账号的签到器；每次扫描/签到前调一次。"""
+        _apply_cx_signer_settings(self.signer)
 
     def sync_extra_courses(self) -> None:
-        """把设置里的手动加课灌给签到器（课程中心没收录的课，如商益学）。"""
-        self.signer.extra_courses = list(
-            read_settings()['cx']['extraCourses'] or [])
+        """与 sync_location 同源：手动加课也在 _apply_cx_signer_settings 里同步。"""
+        _apply_cx_signer_settings(self.signer)
 
     def scan(self, force: bool = True, fast: bool = False) -> dict:
         with self.lock:
@@ -2340,16 +2410,117 @@ class CxState:
                 return {'ok': False, 'courses': [], 'signs': [], 'error': self.error}
 
 
-CX = CxState()
+CX_POOL = cxpool.CxPool(yktcore.CONFIG_DIR, init_signer_fn=_init_cx_signer)
+CX = CxState(pool=CX_POOL)
+CX_INTERACT = cxinteract.CxInteractService()
 
 
-def _on_backend_im_activities(items: list[dict], realtime: bool) -> None:
+def _on_backend_im_activities(items: list[dict], realtime: bool,
+                              account_uid: str = '') -> None:
     """后端环信长连接收到群聊签到后，直接并入列表并触发秒签（不依赖 WebView）。"""
-    added = cxsign.set_chat_signs(items)
-    queued = AUTOSIGN.on_im_events(items, realtime=realtime)
+    added = cxsign.set_chat_signs(items, account_uid=account_uid)
+    queued = AUTOSIGN.on_im_events(items, realtime=realtime, account_uid=account_uid)
     if added or queued:
         tag = '实时推送' if realtime else '漫游补录'
         yktcore.log(f'[后端IM] {tag}：新增 {added} 条，入秒签队 {queued} 条')
+
+
+def _on_backend_im_interaction(item: dict, account_uid: str = '') -> None:
+    """后端环信收到课堂互动（非签到）通知：只写缓存，绝不进入签到队列。"""
+    try:
+        uid = str(account_uid or '')
+        if not uid:
+            try:
+                uid = str(CX.signer.api.uid or '')
+            except Exception:                            # noqa: BLE001
+                uid = ''
+        CX_INTERACT.record_activity(uid, item, source='im')
+        yktcore.log(
+            f'[后端IM] 收到课堂互动 type={item.get("type")} '
+            f'name={item.get("name")}（仅缓存，不自动提交）')
+    except Exception as exc:                             # noqa: BLE001
+        yktcore.log(f'[后端IM] 记录互动事件异常：{exc}')
+
+
+# 扫码新增副账号用的临时会话：绝不写 .config/cx.json，确认成功后才转正。
+_QR_ADD = {'store': None, 'api': None, 'uuid': '', 'enc': '', 'remark': ''}
+# P0-1（2026-12-17 第三轮审查）：普通扫码登录同样走临时 store，
+# 这里必须有自己的会话槽。上一轮只写了用法没写定义，/api/cx/qr 每次都 NameError。
+_QR_NORMAL = {'store': None, 'api': None}
+
+
+def _cx_accounts_payload() -> dict:
+    meta = CX_POOL.list_accounts()
+    rows = []
+    for a in meta.get('accounts') or []:
+        uid = str(a.get('uid') or '')
+        slot = CX_POOL.get(uid)
+        rows.append({
+            'uid': uid,
+            'name': str(a.get('name') or ''),
+            'remark': str(a.get('label') or ''),
+            'school': str(a.get('school') or ''),
+            'loggedIn': bool(slot is not None and slot.api.ready),
+            'hasFace': bool(cxapi.has_local_face(uid)),
+            'status': str(a.get('status') or 'ok'),
+        })
+    return {
+        'ok': True,
+        'primaryUid': str(meta.get('primary_uid') or ''),
+        'activeUid': str(meta.get('active_uid') or ''),
+        'epoch': int(meta.get('epoch') or CX_POOL.epoch),
+        'accounts': rows,
+    }
+
+
+def _cx_promote_login_if_needed(api) -> bool:
+    """把临时 store 的登录态落到 cx-acc-<uid>.json，并重建该账号的 slot。
+
+    返回 True 表示活跃账号从旧 uid 换成了另一个 uid（调用方要跑切号重置）。
+
+    P0-2（2026-12-17 第三轮审查）：上一版在 `active_uid == uid` 时直接 return ''，
+    前提是「cookie 已经写回它自己的文件」—— 那个前提在改成临时 store 登录之后
+    已经不成立：临时 store 是纯内存（persist=False），不落盘就等于凭据被 GC 丢弃。
+    症状是同号登出/过期后重登，接口回 ok=True 但 loggedIn 仍 False。
+
+    现在「落盘」与「是否换号」拆开：
+      · 无论同号还是换号，一律 add_from_temp_store 落盘 + 驱逐旧 slot；
+      · 只有 old_active 与 uid 不同，才返回 True 触发切号重置。
+    """
+    uid = str(getattr(api, 'uid', '') or '').strip()
+    if not uid:
+        return False
+    old_active = str(CX_POOL.active_uid() or '').strip()
+    user_info = {'uid': uid, 'name': getattr(api, 'name', ''),
+                 'school': getattr(api, 'school', '')}
+    CX_POOL.add_from_temp_store(api.store, user_info, make_active=True)
+    # 临时登录用的是 cx-block-add.json，落盘后顺手清掉目标账号自己的旧封禁
+    try:
+        cxapi.clear_block(yktcore.CONFIG_DIR / f'cx-block-{uid}.json')
+    except Exception:                                # noqa: BLE001
+        pass
+    return bool(old_active and old_active != uid)
+
+
+def _reset_cx_runtime_for_switch() -> None:
+    """切号/删当前号后统一重置：自动签到、互动缓存、IM 长连接、前端快照。"""
+    if 'AUTOSIGN' in globals():
+        AUTOSIGN.reset_cx_state()
+    CX.last_scan = 0.0
+    CX.error = ''
+    CX_INTERACT.clear_cache()
+    # P1-4：切号必须清空群聊签到池，否则旧号的消息会串进新号的列表
+    try:
+        _cleared = cxsign.clear_chat_signs()
+        if _cleared:
+            yktcore.log(f'[学习通] 切号清空群聊签到池 {_cleared} 条')
+    except Exception:                                # noqa: BLE001
+        pass
+    if 'CX_IM' in globals():
+        CX_IM.reset_for_account_switch()
+        CX_IM.notify_login_changed()
+    if 'AUTOSIGN' in globals():
+        AUTOSIGN.resume()
 
 
 _POWER_STATE = {'foreground': True, 'online': True}
@@ -2469,18 +2640,12 @@ CX_IM = cxim.BackendIMClient(
     on_activities=_on_backend_im_activities,
     should_connect=_cx_im_should_connect,
     priority_courses_fn=_today_priority_courses,
+    on_interaction=_on_backend_im_interaction,
 )
 
 JW = jwapi.JwClient(get_credentials=read_creds)
 try:
     JW.use_webvpn = bool((read_settings().get('jw') or {}).get('webVpn'))
-except Exception:                                            # noqa: BLE001
-    pass
-
-# 学习通并发扫描优先扫教务当前正在上的课程
-try:
-    CX.signer.priority_names_fn = lambda: jwschedule.schedule_context(
-        JW.cached_payload(cached=True)).get('activeNames') or []
 except Exception:                                            # noqa: BLE001
     pass
 
@@ -2499,6 +2664,7 @@ AUTOSIGN = autosign.AutoSignEngine(
     campus_reachable=lambda: _is_campus_live_reachable(),
     on_event=lambda _ev: _notify_android_poll(),
     live_qr_ready_fn=_live_qr_ready_payload,
+    cx_identity_fn=lambda: (CX_POOL.active_uid() if CX_POOL else '', CX_POOL.epoch if CX_POOL else 0),
 )
 
 
@@ -2685,6 +2851,41 @@ class Handler(BaseHTTPRequestHandler):
         def one(name: str, default: str = '') -> str:
             return (q.get(name) or [default])[0]
 
+        if path == '/api/cx/interactions':
+            api = CX.signer.api
+            items = CX_INTERACT.list_interactions(
+                api, CX.signer.cached_raw_interactions(), allowed_types=(42, 43, 14, 11))
+            self._json({'ok': True, 'items': items})
+            return
+
+        if path == '/api/cx/pick':
+            active_id = one('activeId').strip()
+            if not active_id:
+                self._json({'ok': False, 'state': 'error',
+                            'picked': False, 'chosen': [], 'error': '缺少 activeId'})
+                return
+            self._json(CX_INTERACT.pick_attend(CX.signer.api, active_id))
+            return
+
+        if path == '/api/cx/interaction/detail':
+            typ = cxapi._int(one('type', '0'), 0)
+            active_id = one('activeId').strip()
+            if not active_id:
+                self._json({'ok': False, 'error': '缺少 activeId'})
+                return
+            api = CX.signer.api
+            if typ == 42:
+                self._json(CX_INTERACT.quiz_detail(api, active_id))
+                return
+            if typ == 43:
+                self._json(CX_INTERACT.vote_detail(api, active_id))
+                return
+            if typ == 14:
+                self._json(CX_INTERACT.questionnaire_detail(api, active_id))
+                return
+            self._json({'ok': False, 'error': '该互动类型将在后续步骤支持'})
+            return
+
         if path == '/api/cx/captcha/start':
             # 取一张滑块验证码：返回背景/拼图地址 + token/iv/ts，前端拖完再回来换 validate
             ref = one('referer') or 'https://mobilelearn.chaoxing.com/'
@@ -2742,16 +2943,60 @@ class Handler(BaseHTTPRequestHandler):
             self._json(out)
             return
 
+        if path == '/api/cx/accounts':
+            self._json(_cx_accounts_payload())
+            return
+
+        if path == '/api/cx/qr/new':
+            mode = one('mode') or 'normal'
+            if mode == 'add':
+                try:
+                    store = cxapi.CxStore(
+                        path=None, unique_id=CX_POOL.unique_id, persist=False)
+                    api = cxapi.Cx(store=store,
+                                   block_path=yktcore.CONFIG_DIR / 'cx-block-add.json')
+                    data = api.login_qr_new()
+                    with CX.lock:
+                        _QR_ADD.update({'store': store, 'api': api,
+                                        'uuid': data['uuid'], 'enc': data['enc'],
+                                        'remark': one('remark')})
+                    img = ''
+                    if data.get('uuid'):
+                        url = (cxapi.PASSPORT + '/createqr?'
+                               + urllib.parse.urlencode({'uuid': data['uuid'],
+                                                         'fid': '-1', 'type': '3'}))
+                        try:
+                            raw = yktcore.fetch_bytes(
+                                url, referer=cxapi.PASSPORT + '/login',
+                                cookie=api.cookie, timeout=20)
+                            if raw:
+                                img = ('data:image/png;base64,'
+                                       + base64.b64encode(raw).decode('ascii'))
+                        except Exception:                # noqa: BLE001
+                            pass
+                    self._json({'ok': bool(data.get('uuid')), 'uuid': data.get('uuid'),
+                                'enc': data.get('enc'), 'img': img, 'mode': 'add'})
+                except Exception as e:                  # noqa: BLE001
+                    self._json({'ok': False, 'error': friendly_error(e)})
+                return
+
         if path == '/api/cx/qr':
             # 取一个二维码登录用的 uuid/enc。图由前端用 uuid 画，不依赖外链。
             try:
-                data = CX.signer.api.login_qr_new()
+                # P1-2R：同样用临时 store，避免扫码登录把新账号写进旧账号文件
+                _store_n = cxapi.CxStore(
+                    path=None, unique_id=CX_POOL.unique_id, persist=False)
+                _api_n = cxapi.Cx(
+                    store=_store_n,
+                    block_path=yktcore.CONFIG_DIR / 'cx-block-add.json')
+                data = _api_n.login_qr_new()
                 with CX.lock:
                     CX.qr_uuid = data['uuid']
                     CX.qr_enc = data['enc']
                     CX.qr_state = 'waiting'
                     CX.qr_msg = '等待扫码…'
                     CX.qr_born = time.time()
+                    _QR_NORMAL.update({'store': _store_n, 'api': _api_n})
                 if not data['uuid']:
                     self._json({'ok': False, 'error': '取二维码失败'})
                     return
@@ -2777,9 +3022,14 @@ class Handler(BaseHTTPRequestHandler):
                    urllib.parse.urlencode({'uuid': u, 'fid': '-1', 'type': '3'}))
             # 必须带上取码时的会话 cookie：createqr 用匿名会话会被服务端当成
             # 另一个会话，轮询那边立刻回「会话已失效」。
+            # P1-1（2026-12-17 第三轮审查）：取码走的是 _QR_NORMAL 的临时 store，
+            # 这里若还传 CX.signer.api.cookie，就是拿旧账号/空的会话去要图。
+            with CX.lock:
+                _qr_api = _QR_NORMAL.get('api')
+            _qr_cookie = _qr_api.cookie if _qr_api is not None else CX.signer.api.cookie
             try:
                 raw = yktcore.fetch_bytes(url, referer=cxapi.PASSPORT + '/login',
-                                          cookie=CX.signer.api.cookie, timeout=20)
+                                          cookie=_qr_cookie, timeout=20)
             except Exception:                        # noqa: BLE001
                 raw = None
             if not raw:
@@ -2790,13 +3040,51 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == '/api/cx/qr/poll':
             # 前端每 2 秒问一次。扫码成功后就拉用户信息（拿 sc/cid）。
+            mode = one('mode') or 'normal'
+            if mode == 'add':
+                with CX.lock:
+                    api_add = _QR_ADD.get('api')
+                    uid_add = str(_QR_ADD.get('uuid') or '')
+                    enc_add = str(_QR_ADD.get('enc') or '')
+                    remark_add = str(_QR_ADD.get('remark') or '')
+                if api_add is None or not uid_add:
+                    self._json({'ok': False, 'state': 'idle', 'message': '没有二维码'})
+                    return
+                try:
+                    state, msg = api_add.login_qr_poll(uid_add, enc_add)
+                except Exception as e:                  # noqa: BLE001
+                    self._json({'ok': False, 'state': 'error',
+                                'message': friendly_error(e)})
+                    return
+                if state == 'ok':
+                    ok, msg = api_add.refresh_user()
+                    if not ok:
+                        self._json({'ok': False, 'state': 'fail', 'message': msg})
+                        return
+                    user_info = {'uid': api_add.uid, 'name': api_add.name,
+                                 'school': api_add.school}
+                    new_uid = CX_POOL.add_from_temp_store(
+                        api_add.store, user_info, make_active=False)
+                    if remark_add:
+                        CX_POOL.rename(new_uid, remark_add)
+                    with CX.lock:
+                        _QR_ADD.update({'store': None, 'api': None,
+                                        'uuid': '', 'enc': '', 'remark': ''})
+                    self._json({'ok': True, 'state': 'ok', 'uid': new_uid,
+                                'message': '副账号已添加'})
+                else:
+                    self._json({'ok': False, 'state': state, 'message': msg})
+                return
             with CX.lock:
                 uid, enc = CX.qr_uuid, CX.qr_enc
             if not uid:
                 self._json({'ok': False, 'state': 'idle', 'message': '没有二维码'})
                 return
             try:
-                state, msg = CX.signer.api.login_qr_poll(uid, enc)
+                # P1-2R：normal 模式从临时会话取 api，不要碰 CX.signer.api
+                with CX.lock:
+                    api_qr = _QR_NORMAL.get('api') or CX.signer.api
+                state, msg = api_qr.login_qr_poll(uid, enc)
             except Exception as e:                   # noqa: BLE001
                 self._json({'ok': False, 'state': 'error',
                             'message': friendly_error(e)})
@@ -2807,7 +3095,14 @@ class Handler(BaseHTTPRequestHandler):
                 if state in ('ok', 'fail', 'expired'):
                     CX.qr_uuid = ''
             if state == 'ok':
-                CX_IM.notify_login_changed()
+                _switched = _cx_promote_login_if_needed(api_qr)
+                with CX.lock:
+                    _QR_NORMAL.clear()
+                if _switched:
+                    _reset_cx_runtime_for_switch()
+                else:
+                    CX_INTERACT.clear_cache()
+                    CX_IM.notify_login_changed()
             self._json({'ok': state == 'ok', 'state': state, 'message': msg,
                         'loggedIn': CX.logged_in,
                         'profile': CX.signer.profile() if CX.logged_in else {}})
@@ -2910,8 +3205,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == '/api/cx/face':
-            fp = Path(cxapi.local_face_path())
-            saved = cxapi.has_local_face()
+            uid = str(CX.signer.api.uid or '')
+            fp = Path(cxapi.local_face_path(uid))
+            saved = cxapi.has_local_face(uid)
             if one('img') == '1':
                 if not saved:
                     self._send(404, b'no local face', 'text/plain; charset=utf-8')
@@ -2983,21 +3279,157 @@ class Handler(BaseHTTPRequestHandler):
     def _cx_post(self, path: str):
         body = self._body()
 
+        if path == '/api/cx/interaction/submit':
+            typ = cxapi._int(body.get('type'), 0)
+            active_id = str(body.get('activeId') or '').strip()
+            course_id = str(body.get('courseId') or '').strip()
+            class_id = str(body.get('classId') or '').strip()
+            answers = body.get('answers')
+            if not active_id or not isinstance(answers, dict):
+                self._json({'ok': False, 'msg': '参数不完整'})
+                return
+            api = CX.signer.api
+            if typ == 42:
+                self._json(CX_INTERACT.quiz_submit(
+                    api, course_id, class_id, active_id, answers))
+                return
+            if typ == 43:
+                if not answers:
+                    self._json({'ok': False, 'msg': '请选择投票选项'})
+                    return
+                qid = next(iter(answers))
+                opt = answers.get(qid)
+                if isinstance(opt, list):
+                    opt = opt[0] if opt else ''
+                self._json(CX_INTERACT.vote_submit(
+                    api, course_id, class_id, active_id,
+                    str(qid), str(opt or '')))
+                return
+            if typ == 14:
+                self._json(CX_INTERACT.questionnaire_submit(
+                    api, course_id, class_id, active_id, answers))
+                return
+            self._json({'ok': False, 'msg': '该互动类型将在后续步骤支持'})
+            return
+
+        if path == '/api/cx/accounts':
+            action = str(body.get('action') or '').strip()
+            if action == 'switch':
+                uid = str(body.get('uid') or '').strip()
+                if not any(str(a.get('uid') or '') == uid
+                           for a in (CX_POOL.list_accounts().get('accounts') or [])):
+                    self._json({'ok': False, 'error': '账号不存在'})
+                    return
+                # P1-1（2026-12-17 审查）：顺序必须先是 set_active 再 reset。
+                # _reset_cx_runtime_for_switch 里会 CX_IM.notify_login_changed()，
+                # 那一刻 im 线程读 CX.signer 拿到的必须是**新账号**；反过来写的话
+                # IM 按旧号重连、旧号群消息又因 account_uid != active_uid 被丢弃，
+                # 新号秒签静默失效。
+                CX_POOL.set_active(uid)
+                _reset_cx_runtime_for_switch()
+                self._json({'ok': True})
+                return
+            if action == 'rename':
+                uid = str(body.get('uid') or '').strip()
+                remark = str(body.get('remark') or '').strip()
+                if not CX_POOL.rename(uid, remark):
+                    self._json({'ok': False, 'error': '账号不存在'})
+                    return
+                self._json({'ok': True})
+                return
+            if action == 'remove':
+                uid = str(body.get('uid') or '').strip()
+                old_active = CX_POOL.active_uid()
+                if not CX_POOL.remove(uid):
+                    self._json({'ok': False, 'error': '账号不存在'})
+                    return
+                CX_INTERACT.clear_cache(uid)
+                if old_active == uid:
+                    _reset_cx_runtime_for_switch()
+                self._json({'ok': True})
+                return
+            if action == 'add':
+                phone = str(body.get('phone') or '').strip()
+                pwd = str(body.get('password') or '')
+                remark = str(body.get('remark') or '').strip()
+                if not phone or not pwd:
+                    self._json({'ok': False, 'error': '要手机号和密码'})
+                    return
+                try:
+                    store = cxapi.CxStore(
+                        path=None, unique_id=CX_POOL.unique_id, persist=False)
+                    api_add = cxapi.Cx(
+                        store=store,
+                        block_path=yktcore.CONFIG_DIR / 'cx-block-add.json')
+                    ok, msg = api_add.login_by_password(phone, pwd)
+                    if not ok:
+                        self._json({'ok': False, 'error': msg})
+                        return
+                    ok, msg = api_add.refresh_user()
+                    if not ok:
+                        self._json({'ok': False, 'error': msg})
+                        return
+                    user_info = {'uid': api_add.uid, 'name': api_add.name,
+                                 'school': api_add.school}
+                    new_uid = CX_POOL.add_from_temp_store(
+                        store, user_info, make_active=False)
+                    if remark:
+                        CX_POOL.rename(new_uid, remark)
+                except Exception as e:                  # noqa: BLE001
+                    self._json({'ok': False, 'error': friendly_error(e)})
+                    return
+                self._json({'ok': True, 'uid': new_uid})
+                return
+            self._json({'ok': False, 'error': '未知操作'})
+            return
+
+        if path == '/api/cx/accounts/refresh':
+            for a in (CX_POOL.list_accounts().get('accounts') or []):
+                uid = str(a.get('uid') or '')
+                slot = CX_POOL.get(uid)
+                if slot is None:
+                    CX_POOL.set_status(uid, 'expired')
+                    continue
+                try:
+                    ok, _msg = slot.api.refresh_user()
+                except Exception:                       # noqa: BLE001
+                    ok = False
+                CX_POOL.set_status(uid, 'ok' if ok else 'expired')
+            self._json(_cx_accounts_payload())
+            return
+
         if path == '/api/cx/login':
             phone = str(body.get('phone') or '').strip()
             pwd = str(body.get('password') or '')
             if not phone or not pwd:
                 self._json({'ok': False, 'error': '要手机号和密码'})
                 return
+            # P1-2R（2026-12-17 第二轮审查）：**一律**用临时 store 登录。
+            # login_by_password 内部的 _absorb_cookies() / refresh_user() 会在
+            # promote 之前就把 cookie 和 user 写进 self.store —— 若用 CX.signer.api，
+            # 那是当前活跃账号的文件，新账号凭据会直接覆写旧账号（并污染内存槽位）。
+            # 只有临时 store（persist=False）能保证「登录期间不碰任何账号文件」。
             try:
-                ok, msg = CX.signer.api.login_by_password(phone, pwd)
+                store = cxapi.CxStore(
+                    path=None, unique_id=CX_POOL.unique_id, persist=False)
+                api_login = cxapi.Cx(
+                    store=store,
+                    block_path=yktcore.CONFIG_DIR / 'cx-block-add.json')
+                ok, msg = api_login.login_by_password(phone, pwd)
             except Exception as e:                   # noqa: BLE001
                 self._json({'ok': False, 'error': friendly_error(e)})
                 return
             with CX.lock:
                 CX.error = '' if ok else msg
             if ok:
-                CX_IM.notify_login_changed()
+                if _cx_promote_login_if_needed(api_login):
+                    # 换了账号：旧号的 AUTOSIGN 追踪、群聊池、IM 去重游标都要清。
+                    # 该函数内部已经调过 CX_INTERACT.clear_cache() 与
+                    # CX_IM.notify_login_changed()，这里不再重复触发。
+                    _reset_cx_runtime_for_switch()
+                else:
+                    CX_INTERACT.clear_cache()
+                    CX_IM.notify_login_changed()
             self._json({'ok': ok, 'error': '' if ok else msg,
                         'profile': CX.signer.profile() if ok else {}})
             return
@@ -3010,6 +3442,9 @@ class Handler(BaseHTTPRequestHandler):
             with CX.lock:
                 CX.qr_uuid = CX.qr_enc = ''
                 CX.qr_state = 'idle'
+                # 登出时把临时扫码会话一并丢掉，避免残留旧 store
+                _QR_NORMAL.clear()
+            CX_INTERACT.clear_cache()
             CX_IM.notify_login_changed()
             self._json({'ok': True})
             return
@@ -3108,7 +3543,7 @@ class Handler(BaseHTTPRequestHandler):
                     with open(face_tmp, 'wb') as ff:
                         ff.write(face_raw)
                     if body.get('saveFace'):
-                        cxapi.save_local_face(face_raw)
+                        cxapi.save_local_face(face_raw, str(CX.signer.api.uid or ''))
                 except Exception as e:               # noqa: BLE001
                     if face_tmp:
                         try:
@@ -3202,8 +3637,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == '/api/cx/face':
             action = str(body.get('action') or '').strip()
+            uid = str(CX.signer.api.uid or '')
             if action == 'clear':
-                removed = cxapi.clear_local_face()
+                removed = cxapi.clear_local_face(uid)
                 self._json({'ok': True, 'saved': False, 'removed': removed})
                 return
             b64 = str(body.get('image') or '').strip()
@@ -3215,7 +3651,7 @@ class Handler(BaseHTTPRequestHandler):
                 raw = base64.b64decode(raw_b64)
                 if not raw:
                     raise ValueError('空的图片数据')
-                cxapi.save_local_face(raw)
+                cxapi.save_local_face(raw, uid)
             except Exception as e:                   # noqa: BLE001
                 self._json({'ok': False, 'error': friendly_error(e)})
                 return
@@ -3253,7 +3689,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'ok': False, 'error': 'items 要数组'})
                 return
             realtime = bool(body.get('realtime', True))
-            added = cxsign.set_chat_signs(items)
+            # P1-4：前端推来的消息属于「当前活跃账号」，显式标记归属
+            _cur_uid = str(getattr(CX.signer.api, 'uid', '') or '')
+            added = cxsign.set_chat_signs(items, account_uid=_cur_uid)
             queued = AUTOSIGN.on_im_events(items, realtime=realtime)
             if added:
                 yktcore.log(f'[群聊] 收到 {added} 条新活动（共 {len(cxsign._CHAT_SIGNS)} 条，入秒签队 {queued} 条）')
@@ -3577,6 +4015,12 @@ class Handler(BaseHTTPRequestHandler):
                 items, err, cur_si = YKT.ykt.questions(lid, wait)
             except Exception as e:               # noqa: BLE001
                 items, err = [], str(e)
+            # 注意：**不要**把课件里的预埋未发布题并进 items。
+            # 前端 renderQuestions() 会自己从 PRES_CACHE 的 slides 取未发布题，
+            # 渲染成「未发布」卡片（带 AI 解析、不给提交按钮）。
+            # 若在这里合并，会有两个后果：
+            #   · 前端的 pending 去重会把它当成「已发布」，未发布卡片消失；
+            #   · autosign 的 AI 自动提交会尝试交这些题（服务端无记录，必失败）。
             self._json({'ok': not err, 'error': err, 'lessonId': lid,
                         'items': items, 'at': int(time.time()),
                         # 老师当前放映页（0-based，-1 = 没拿到）
@@ -4680,7 +5124,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:                        # noqa: BLE001
                 ykt_uid = ''
             try:
-                cx_uid = str((CX.signer.api.store.get_user() or {}).get('uid') or '')
+                cx_uid = CX_POOL.primary_uid() if CX_POOL else ''
             except Exception:                        # noqa: BLE001
                 cx_uid = ''
             jw_on = False

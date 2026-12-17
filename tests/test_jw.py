@@ -4,6 +4,8 @@
 """
 import json
 import sys
+import atexit
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -14,6 +16,18 @@ import cxcrypto as cc                                        # noqa: E402
 import webvpn                                                # noqa: E402
 import jwapi                                                 # noqa: E402
 import jwnews                                                # noqa: E402
+
+
+def _mktmp(tag: str = 't') -> Path:
+    """建一个跑完自动删的临时目录。
+
+    以前直接 mkdtemp() 不清理，一次 check_all 留几个，
+    十天堆出 2000 多个目录（2026-12-15 清理）。
+    prefix 带 hfutone- 是为了让 .gitignore 的 hfutone-*/ 兜住漏网的情况。
+    """
+    p = Path(tempfile.mkdtemp(prefix='hfutone-%s-' % tag))
+    atexit.register(shutil.rmtree, p, True)
+    return p
 
 fails = []
 
@@ -83,7 +97,7 @@ check(len(courses) == 1 and courses[0]['name'] == '高等数学' and courses[0][
       f'datum 解析与周次压缩正确（{courses[0]["weekText"] if courses else "空"}）')
 
 print('--- 4. CAS 登录（含图形验证码）与课表四步链路 + 本地缓存 ---')
-tmp = Path(tempfile.mkdtemp())
+tmp = _mktmp('jw')
 cache_file = tmp / 'jw-cache.json'
 cli = jwapi.JwClient(cache_path=cache_file, get_credentials=lambda: ('2023210001', 'secret123'))
 

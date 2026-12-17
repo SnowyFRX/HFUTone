@@ -57,6 +57,7 @@ HEARTBEAT_INTERVAL = 25.0
 HEARTBEAT_ACK_TIMEOUT = 15.0
 RX_IDLE_TIMEOUT = 50.0
 SIGN_ATYPES = (2, 74, 54)
+INTERACTION_ATYPES = (42, 43, 14, 11)
 WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
 
@@ -315,8 +316,8 @@ def decode_sync_dl(buf: bytes) -> dict[str, Any]:
     return out
 
 
-def decode_meta_to_activity(meta_bytes: bytes) -> dict[str, Any] | None:
-    """把一条 easemob.pb.Meta（ns=1 CHAT）解码为学习通签到活动，非签到返回 None。"""
+def _decode_meta_course_att(meta_bytes: bytes) -> tuple[int, dict[str, Any] | None]:
+    """把 easemob.pb.Meta（ns=1 CHAT）解出 (msg_id, att_chat_course)。"""
     msg_id = 0
     ns = -1
     payload = b''
@@ -328,7 +329,7 @@ def decode_meta_to_activity(meta_bytes: bytes) -> dict[str, Any] | None:
         elif f == 6 and wt == 2:
             payload = v
     if ns != 1 or not payload:
-        return None
+        return 0, None
 
     # MessageBody: field 5 = repeated KeyValue ext
     ext: dict[str, Any] = {}
@@ -367,9 +368,17 @@ def decode_meta_to_activity(meta_bytes: bytes) -> dict[str, Any] | None:
         except ValueError:
             att = None
     if not isinstance(att, dict):
-        return None
+        return 0, None
     course_att = att.get('att_chat_course')
     if not isinstance(course_att, dict):
+        return 0, None
+    return msg_id, course_att
+
+
+def decode_meta_to_activity(meta_bytes: bytes) -> dict[str, Any] | None:
+    """把一条 easemob.pb.Meta（ns=1 CHAT）解码为学习通签到活动，非签到返回 None。"""
+    msg_id, course_att = _decode_meta_course_att(meta_bytes)
+    if not course_att:
         return None
     aid = str(course_att.get('aid') or '').strip()
     if not aid:
@@ -396,6 +405,40 @@ def decode_meta_to_activity(meta_bytes: bytes) -> dict[str, Any] | None:
         'title': title,
         'atypeName': atype_name,
         'url': str(course_att.get('url') or ''),
+        'msgId': str(msg_id) if msg_id else '',
+    }
+
+
+def decode_meta_to_interaction(meta_bytes: bytes) -> dict[str, Any] | None:
+    """把一条 easemob.pb.Meta 解码为课堂互动活动（42/43/14/11），非互动返回 None。"""
+    msg_id, course_att = _decode_meta_course_att(meta_bytes)
+    if not course_att:
+        return None
+    aid = str(course_att.get('aid') or '').strip()
+    if not aid:
+        return None
+    atype_raw = course_att.get('atype')
+    try:
+        atype_int = int(atype_raw) if atype_raw is not None else -1
+    except (TypeError, ValueError):
+        atype_int = -1
+    if atype_int not in INTERACTION_ATYPES:
+        return None
+    atype_name = str(course_att.get('atypeName') or '')
+    title = str(course_att.get('title') or atype_name or '课堂互动')
+    ci = course_att.get('courseInfo')
+    ci = ci if isinstance(ci, dict) else {}
+    return {
+        'activeId': aid,
+        'courseId': str(ci.get('courseid') or ''),
+        'classId': str(ci.get('classid') or ''),
+        'courseName': str(ci.get('coursename') or ''),
+        'type': atype_int,
+        'name': title,
+        'url': str(course_att.get('url') or ''),
+        'startTime': 0,
+        'endTime': 0,
+        'status': 1,
         'msgId': str(msg_id) if msg_id else '',
     }
 
@@ -554,8 +597,12 @@ class SimpleWebSocket:
 # ============================================================================
 
 def fetch_roaming_activities(token: str, uid: str, groups: list[dict],
-                             max_groups: int = 10) -> list[dict]:
-    """用环信 messageroaming 接口拉取各班级群最近历史消息并解出签到活动。"""
+                             max_groups: int = 10, on_interaction=None) -> list[dict]:
+    """用环信 messageroaming 接口拉取各班级群最近历史消息并解出签到活动。
+
+    顺带发现课堂互动（42/43/14/11）时通过 on_interaction(inter) 回调交给调用方，
+    不混入返回的签到列表。
+    """
     if not token or not uid or not groups:
         return []
 
@@ -586,11 +633,24 @@ def fetch_roaming_activities(token: str, uid: str, groups: list[dict],
             if not raw_b64:
                 continue
             try:
-                act = decode_meta_to_activity(base64.b64decode(raw_b64))
+                raw_meta = base64.b64decode(raw_b64)
+                act = decode_meta_to_activity(raw_meta)
             except Exception:                            # noqa: BLE001
+                raw_meta = b''
                 act = None
             if act:
                 found.append(act)
+                continue
+            if raw_meta and on_interaction:
+                try:
+                    inter = decode_meta_to_interaction(raw_meta)
+                except Exception:                        # noqa: BLE001
+                    inter = None
+                if inter:
+                    try:
+                        on_interaction(inter)
+                    except Exception:                    # noqa: BLE001
+                        pass
         return found
 
     out: list[dict] = []
@@ -630,11 +690,14 @@ class BackendIMClient:
         on_activities: Callable[[list[dict], bool], None],
         should_connect: Callable[[], tuple[bool, str]] | None = None,
         priority_courses_fn: Callable[[], list[str]] | None = None,
+        on_interaction: Callable[[dict, str], None] | None = None,
     ):
         self._get_cx = get_cx_state
         self._on_activities = on_activities
         self._should_connect = should_connect
         self._priority_courses_fn = priority_courses_fn
+        self._on_interaction = on_interaction
+        self._account_uid = ''
 
         self.lock = threading.RLock()
         self._stop = threading.Event()
@@ -693,6 +756,22 @@ class BackendIMClient:
             ws.close()
         self._wake.set()
 
+    def reset_for_account_switch(self) -> None:
+        """切号：清空旧账号的消息去重与漫游游标，并断开旧连接。"""
+        with self.lock:
+            self._roaming_done_uid = ''
+            self._last_roaming_at = 0.0
+            self._seen_msg_ids.clear()
+            self._group_last_active.clear()
+            self._account_uid = ''
+        ws = self._ws
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:                            # noqa: BLE001
+                pass
+        self._wake.set()
+
     def notify_policy_changed(self) -> None:
         """前后台切换、网络通断或夜间休眠状态变化时唤醒守护线程。"""
         if self._should_connect is not None:
@@ -724,6 +803,10 @@ class BackendIMClient:
     def _credentials(self) -> tuple[str, str, str]:
         """从学习通登录态取出 (im_uid, im_pwd, err)。缺 imAccount 时现场补拉一次。"""
         cx_state = self._get_cx()
+        try:
+            self._account_uid = str(getattr(getattr(cx_state, 'signer', None), 'api', None).uid or '')
+        except Exception:                                # noqa: BLE001
+            self._account_uid = ''
         if not getattr(cx_state, 'logged_in', False):
             return '', '', '学习通未登录'
         store = cx_state.signer.api.store
@@ -946,9 +1029,13 @@ class BackendIMClient:
                         # 课表优先 + 活跃度排序：今天有课的班级群强制置顶进前 10，
                         # 其余按最近收到消息时间排序（新学期零历史消息的课也不会漏补）。
                         ranked = self._rank_groups(groups)
+                        # P2-7（2026-12-17 第二轮审查）：把 account_uid 作为参数
+                        # 在启动线程时冻结，而不是让子线程自己读 self._account_uid。
+                        # 否则切号恰好发生在 start() 与子线程入口之间时，
+                        # 回调会带空 uid → _cx_identity_ok('') 放行 → 串进新号。
                         threading.Thread(
                             target=self._pull_roaming_bg,
-                            args=(token, uid, ranked),
+                            args=(token, uid, ranked, str(self._account_uid or '')),
                             name='cx-im-roam',
                             daemon=True,
                         ).start()
@@ -976,12 +1063,23 @@ class BackendIMClient:
                     acts: list[dict] = []
                     for mbytes in sdl['metas']:
                         act = decode_meta_to_activity(mbytes)
-                        if not act:
+                        if act:
+                            mid = act.get('msgId') or ''
+                            if not self._remember_msg_id(mid):
+                                continue
+                            acts.append(act)
                             continue
-                        mid = act.get('msgId') or ''
+                        inter = decode_meta_to_interaction(mbytes)
+                        if not inter:
+                            continue
+                        mid = inter.get('msgId') or ''
                         if not self._remember_msg_id(mid):
                             continue
-                        acts.append(act)
+                        if self._on_interaction:
+                            try:
+                                self._on_interaction(inter, self._account_uid)
+                            except Exception as exc:     # noqa: BLE001
+                                core.log(f'[后端IM] 分发互动事件异常：{exc}')
 
                     if acts:
                         with self.lock:
@@ -989,7 +1087,7 @@ class BackendIMClient:
                             self._last_message = now
                         core.log(f'[后端IM] 实时收到 {len(acts)} 条群聊签到通知')
                         try:
-                            self._on_activities(acts, True)
+                            self._on_activities(acts, True, self._account_uid)
                         except Exception as exc:         # noqa: BLE001
                             core.log(f'[后端IM] 分发签到事件异常：{exc}')
 
@@ -1074,14 +1172,24 @@ class BackendIMClient:
                 self._seen_msg_ids.popitem(last=False)
             return True
 
-    def _pull_roaming_bg(self, token: str, uid: str, groups: list[dict]) -> None:
+    def _pull_roaming_bg(self, token: str, uid: str, groups: list[dict],
+                         account_uid: str = '') -> None:
+        # P1-4 / P2-7（2026-12-17 审查）：
+        # 优先用调用方在启动线程时冻结的 account_uid；没有才退回现读。
+        # 拉取期间用户可能切号，若回调里读 self._account_uid，
+        # 旧号的漫游结果会被打上新号的 uid，绕过 _cx_identity_ok 的身份过滤。
+        if not account_uid:
+            account_uid = str(self._account_uid or '')
         try:
-            acts = fetch_roaming_activities(token, uid, groups)
+            cb = None
+            if self._on_interaction:
+                cb = lambda inter: self._on_interaction(inter, account_uid)
+            acts = fetch_roaming_activities(token, uid, groups, on_interaction=cb)
             if acts:
                 with self.lock:
                     self._received += len(acts)
                 core.log(f'[后端IM] 漫游补录 {len(acts)} 条群聊签到历史')
-                self._on_activities(acts, False)
+                self._on_activities(acts, False, account_uid)
         except Exception as exc:                         # noqa: BLE001
             core.log(f'[后端IM] 漫游补录异常：{exc}')
 
