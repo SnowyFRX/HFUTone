@@ -1,6 +1,6 @@
 {
-  "version": "3.2.4",
-  "code": 61,
-  "notes": "重塑设置页交互与视觉质感：桌面/安卓统一升级右置胶囊拨动开关（Toggle Switch），按「学习通自动化 / 雨课堂自动化」拆卡归类并引入子开关缩进引线与父开关联动弱化，优化顶部分段导航栏去双层套娃感、精简说明文案消除孤字换行；同步内置国内多源并发更新检查。",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v3.2.4"
+  "version": "3.2.5",
+  "code": 62,
+  "notes": "新增雨课堂课前预盯流与课间条件补盯、学习通课堂互动与随堂练习、直播首帧与播放停滞修复；新增实验性「免扫码签到」开关（默认关，签到时优先尝试免扫码通道，失败自动回退原有流程）。",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v3.2.5"
 }

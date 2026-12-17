@@ -15,7 +15,7 @@ Windows 一个绿色免安装 `HFUTone.exe`，Android 一个独立 APK，两端�
 
 ## 下载与安装
 
-> 当前版本：**v3.2.4**（设置页胶囊开关与平台分组重塑）
+> 当前版本：**v3.2.5**（预盯流 / 课间补盯、课堂互动与随堂练习、实验性免扫码开关）
 
 前往 [Releases](https://github.com/SnowyFRX/HFUTone/releases) 下载最新版：
 
