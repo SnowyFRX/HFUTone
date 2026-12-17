@@ -223,7 +223,7 @@ def download_candidates(ver: str, platform: str = '',
 def local_version(web_dir: Path) -> dict:
     """读随包发布的 version.json（构建时就在 web/ 里）。"""
     try:
-        d = json.loads((Path(web_dir) / 'version.json').read_text('utf-8'))
+        d = json.loads((Path(web_dir) / 'version.json').read_text('utf-8-sig'))
         return {'version': str(d.get('version') or ''),
                 'code': int(d.get('code') or 0)}
     except (OSError, ValueError):

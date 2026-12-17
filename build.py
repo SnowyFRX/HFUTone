@@ -50,7 +50,7 @@ def _stamp_version() -> None:
     # 版本号只在这里对齐，人不用两头改。
     pkg = HERE / 'web' / 'version.json'
     try:
-        meta = json.loads(pkg.read_text('utf-8'))
+        meta = json.loads(pkg.read_text('utf-8-sig'))
         if str(meta.get('version') or '') != product or int(meta.get('code') or 0) != code:
             meta['version'] = product
             meta['code'] = code

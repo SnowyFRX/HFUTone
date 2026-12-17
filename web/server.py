@@ -5469,7 +5469,7 @@ class Handler(BaseHTTPRequestHandler):
         """公告查询：合并网络拉取结果与本机已读，同时返回未读列表与全部有效公告。"""
         ver = ''
         try:
-            ver = str(json.loads((HERE / 'version.json').read_text('utf-8'))
+            ver = str(json.loads((HERE / 'version.json').read_text('utf-8-sig'))
                       .get('version') or '')
         except (OSError, ValueError):
             ver = ''
@@ -6157,7 +6157,7 @@ def _run_telemetry_ping(counts: dict | None = None, force: bool = False) -> dict
     """汇总当前版本、登录态与今日签到/AI 次数，交由 cloud.send_ping 按需去重上报。"""
     ver = ''
     try:
-        ver = str(json.loads((HERE / 'version.json').read_text('utf-8'))
+        ver = str(json.loads((HERE / 'version.json').read_text('utf-8-sig'))
                   .get('version') or '')
     except (OSError, ValueError):
         ver = ''
