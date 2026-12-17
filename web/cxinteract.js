@@ -363,6 +363,7 @@
           inp.name = 'cx_q_' + q.id;
           inp.value = String(opt.name || '');
           inp.setAttribute('data-qid', String(q.id));
+          inp.disabled = !!(detail.active && detail.active.answered);
           inp.onchange = (function (wrapEl) {
             return function () {
               var all = wrapEl.querySelectorAll('.cx-q-opt');
@@ -468,6 +469,8 @@
     }
 
     var submitBtn = $('cxInteractSubmit');
+    var submitSeq = state.reqSeq;
+    var submitAid = state.currentItem.activeId;
     state.submitting = true;
     if (submitBtn) {
       submitBtn.disabled = true;
@@ -478,7 +481,7 @@
       type: state.currentItem.type,
       courseId: state.currentItem.courseId,
       classId: state.currentItem.classId,
-      activeId: state.currentItem.activeId,
+      activeId: submitAid,
       answers: collected.answers
     };
 
@@ -488,8 +491,9 @@
       body: JSON.stringify(payload)
     }, function (err, data) {
       state.submitting = false;
+      var stillSame = (submitSeq === state.reqSeq && isModalOpen() && state.currentItem && state.currentItem.activeId === submitAid);
       if (err || !data) {
-        if (submitBtn) {
+        if (stillSame && submitBtn) {
           submitBtn.disabled = false;
           submitBtn.textContent = '提交';
         }
@@ -498,11 +502,17 @@
       }
       if (data.ok) {
         toast(data.msg || '提交成功', false);
-        if (submitBtn) submitBtn.textContent = '已提交';
         refreshList();
-        setTimeout(function () { closeModal(); }, 900);
+        if (stillSame) {
+          if (submitBtn) submitBtn.textContent = '已提交';
+          setTimeout(function () {
+            if (submitSeq === state.reqSeq && state.currentItem && state.currentItem.activeId === submitAid) {
+              closeModal();
+            }
+          }, 900);
+        }
       } else {
-        if (submitBtn) {
+        if (stillSame && submitBtn) {
           submitBtn.disabled = false;
           submitBtn.textContent = '提交';
         }
@@ -526,6 +536,7 @@
 
     state.pickStartTs = Date.now();
     state.pickInFlight = false;
+    var lastPickData = null;
 
     function renderPick(data) {
       if (!bodyEl) return;
@@ -580,7 +591,14 @@
       if (state.pickInFlight || !isModalOpen()) return;
       if (Date.now() - state.pickStartTs >= 180000) {
         stopTimers();
-        renderPick({ ok: true, state: 'running', picked: false, chosen: [], paused: true });
+        var snap = lastPickData ? {
+          ok: lastPickData.ok,
+          state: lastPickData.state,
+          picked: !!lastPickData.picked,
+          chosen: lastPickData.chosen || [],
+          paused: true
+        } : { ok: true, state: 'running', picked: false, chosen: [], paused: true };
+        renderPick(snap);
         toast('已自动暂停轮询，可点击「继续刷新」', false);
         return;
       }
@@ -597,6 +615,9 @@
           renderPick({ ok: false, state: 'error', picked: false, chosen: [], error: '点名状态查询失败' });
           toast('点名状态查询失败', true);
           return;
+        }
+        if (data.ok && data.state !== 'error') {
+          lastPickData = data;
         }
         renderPick(data);
         if (!data.ok || data.state === 'error' || data.error === 'API_ACCESS_BLOCKED' || data.state === 'ended') {

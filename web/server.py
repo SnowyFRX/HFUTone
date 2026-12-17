@@ -2506,11 +2506,13 @@ def _cx_promote_login_if_needed(api) -> bool:
     user_info = {'uid': uid, 'name': getattr(api, 'name', ''),
                  'school': getattr(api, 'school', '')}
     CX_POOL.add_from_temp_store(api.store, user_info, make_active=True)
-    # 临时登录用的是 cx-block-add.json，落盘后顺手清掉目标账号自己的旧封禁
-    try:
-        cxapi.clear_block(yktcore.CONFIG_DIR / f'cx-block-{uid}.json')
-    except Exception:                                # noqa: BLE001
-        pass
+    # 临时登录用的是 cx-block-add.json，落盘后顺手清掉目标账号与临时登录的旧封禁
+    for _bp in (yktcore.CONFIG_DIR / f'cx-block-{uid}.json',
+                yktcore.CONFIG_DIR / 'cx-block-add.json'):
+        try:
+            cxapi.clear_block(_bp)
+        except Exception:                            # noqa: BLE001
+            pass
     return bool(old_active and old_active != uid)
 
 
@@ -2557,7 +2559,7 @@ def _cx_im_should_connect() -> tuple[bool, str]:
     global _LAST_NET_PROBE
     # 学习通账号被风控限制期间连 IM 也是白撞墙，直接停到解除时间
     try:
-        until = cxapi.blocked_until()
+        until = cxapi.blocked_until(getattr(CX.signer.api, 'block_path', None))
     except Exception:                                # noqa: BLE001
         until = 0.0
     if until:
@@ -2919,7 +2921,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/cx/captcha/img':
             # 验证码图在 captcha-b.chaoxing.com，带 Referer 才给，走本地代理也避开前端跨域
             u = one('u')
-            if not u.startswith(('http://', 'https://')):
+            if not cxinteract._is_allowed_url(u, ('chaoxing.com', 'cldisk.com')):
                 self._send(400, b'bad url', 'text/plain; charset=utf-8')
                 return
             try:
@@ -2945,7 +2947,7 @@ class Handler(BaseHTTPRequestHandler):
             out = CX.payload()
             # 账号被封期间前端要显示横幅并置灰按钮
             try:
-                until = cxapi.blocked_until()
+                until = cxapi.blocked_until(getattr(CX.signer.api, 'block_path', None))
             except Exception:                        # noqa: BLE001
                 until = 0.0
             out['blockedUntil'] = int(until * 1000) if until else 0
@@ -2991,6 +2993,8 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:                  # noqa: BLE001
                     self._json({'ok': False, 'error': friendly_error(e)})
                 return
+            self._json({'ok': False, 'error': '仅支持 mode=add，普通扫码请使用 /api/cx/qr'})
+            return
 
         if path == '/api/cx/qr':
             # 取一个二维码登录用的 uuid/enc。图由前端用 uuid 画，不依赖外链。
@@ -3079,6 +3083,10 @@ class Handler(BaseHTTPRequestHandler):
                         api_add.store, user_info, make_active=False)
                     if remark_add:
                         CX_POOL.rename(new_uid, remark_add)
+                    try:
+                        cxapi.clear_block(yktcore.CONFIG_DIR / 'cx-block-add.json')
+                    except Exception:                # noqa: BLE001
+                        pass
                     with CX.lock:
                         _QR_ADD.update({'store': None, 'api': None,
                                         'uuid': '', 'enc': '', 'remark': ''})
@@ -3332,6 +3340,9 @@ class Handler(BaseHTTPRequestHandler):
                            for a in (CX_POOL.list_accounts().get('accounts') or [])):
                     self._json({'ok': False, 'error': '账号不存在'})
                     return
+                if CX_POOL.active_uid() == uid:
+                    self._json({'ok': True})
+                    return
                 # P1-1（2026-12-17 审查）：顺序必须先是 set_active 再 reset。
                 # _reset_cx_runtime_for_switch 里会 CX_IM.notify_login_changed()，
                 # 那一刻 im 线程读 CX.signer 拿到的必须是**新账号**；反过来写的话
@@ -3387,6 +3398,10 @@ class Handler(BaseHTTPRequestHandler):
                         store, user_info, make_active=False)
                     if remark:
                         CX_POOL.rename(new_uid, remark)
+                    try:
+                        cxapi.clear_block(yktcore.CONFIG_DIR / 'cx-block-add.json')
+                    except Exception:                # noqa: BLE001
+                        pass
                 except Exception as e:                  # noqa: BLE001
                     self._json({'ok': False, 'error': friendly_error(e)})
                     return
@@ -3470,7 +3485,7 @@ class Handler(BaseHTTPRequestHandler):
             out = CX.scan(force=bool(body.get('force', True)),
                           fast=bool(body.get('fast', False)))
             try:
-                until = cxapi.blocked_until()
+                until = cxapi.blocked_until(getattr(CX.signer.api, 'block_path', None))
             except Exception:                        # noqa: BLE001
                 until = 0.0
             out['blockedUntil'] = int(until * 1000) if until else 0

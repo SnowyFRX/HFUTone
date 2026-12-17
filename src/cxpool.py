@@ -173,8 +173,7 @@ class CxPool:
             return str(self._meta.get("active_uid") or "")
 
     def face_path_for(self, uid: str) -> Path:
-        per = self.config_dir / f"cx-face-{uid}.jpg"
-        return per if per.exists() else (self.config_dir / "cx-face.jpg")
+        return self.config_dir / f"cx-face-{uid}.jpg"
 
     def get(self, uid: str) -> CxSlot | None:
         uid = str(uid or "").strip()

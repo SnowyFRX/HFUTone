@@ -243,7 +243,6 @@ def extract_js_json(text: str, var_names: tuple[str, ...]) -> Any:
                 while pos < len(chunk) and chunk[pos] in " \t\r\n":
                     pos += 1
                 # 兼容 questionList = JSON.parse("...") / JSON.parse('...') 形态
-                wrapped = False
                 if chunk.startswith("JSON.parse", pos):
                     pos += len("JSON.parse")
                     while pos < len(chunk) and chunk[pos] in " \t\r\n":
@@ -252,7 +251,6 @@ def extract_js_json(text: str, var_names: tuple[str, ...]) -> Any:
                         pos += 1
                         while pos < len(chunk) and chunk[pos] in " \t\r\n":
                             pos += 1
-                        wrapped = True
                 if pos >= len(chunk):
                     continue
                 # 兼容 questionList = "[...]" / JSON.parse('[...]')（字符串再解一层）
@@ -269,7 +267,11 @@ def extract_js_json(text: str, var_names: tuple[str, ...]) -> Any:
                         while i < len(chunk):
                             c = chunk[i]
                             if c == "\\" and i + 1 < len(chunk):
-                                buf.append(chunk[i + 1])
+                                nxt = chunk[i + 1]
+                                if nxt in ("'", "\\"):
+                                    buf.append(nxt)
+                                else:
+                                    buf.append("\\" + nxt)
                                 i += 2
                                 continue
                             if c == "'":
@@ -650,7 +652,7 @@ class CxInteractService:
                 "id": str(active_id),
                 "type": 42,
                 "status": _safe_int(raw_active.get("status"), 1),
-                "endTime": _safe_int(raw_active.get("endTime"), 0),
+                "endTime": _norm_ms(raw_active.get("endTime")),
                 "isAnony": False,
                 "answered": answered_all,
             },
@@ -674,6 +676,8 @@ class CxInteractService:
                 return {"ok": False, "msg": refreshed.get("error", "题目缓存已过期，请重新打开")}
             with self._lock:
                 cached = self._quiz_cache.get((uid, str(active_id)))
+        if not cached:
+            return {"ok": False, "msg": "题目缓存已过期，请重新打开"}
 
         submit_list = copy.deepcopy(cached["quiz_list"])
         for idx, q in enumerate(submit_list):
@@ -778,7 +782,7 @@ class CxInteractService:
                 "id": str(active_id),
                 "type": 43,
                 "status": _safe_int(active.get("status"), 1),
-                "endTime": _safe_int(active.get("endTime") or active.get("endtime"), 0),
+                "endTime": _norm_ms(active.get("endTime") or active.get("endtime")),
                 "isAnony": _safe_int(raw_anony, 0) == 1,
                 "answered": answered,
             },
@@ -869,7 +873,7 @@ class CxInteractService:
                 "id": str(active_id),
                 "type": 14,
                 "status": _safe_int(active.get("status"), 1),
-                "endTime": _safe_int(active.get("endTime") or active.get("endtime"), 0),
+                "endTime": _norm_ms(active.get("endTime") or active.get("endtime")),
                 "isAnony": _safe_int(raw_anony, 0) == 1,
                 "answered": answered,
             },
