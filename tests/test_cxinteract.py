@@ -11,9 +11,12 @@ import cxinteract as ci
 
 
 class _FakeApi:
-    def __init__(self, uid="10001", get_resp=None, post_resp=None, post_json_resp=None):
+    def __init__(self, uid="10001", get_resp=None, post_resp=None, post_json_resp=None,
+                 get_map=None):
         self.uid = uid
         self._get_resp = get_resp or core.Resp(200, "", "")
+        self._get_map = get_map or {}
+        self.get_calls = []
         self._post_resp = post_resp or core.Resp(200, json.dumps({"status": 1, "type": 42}), "")
         self._post_json_resp = post_json_resp or core.Resp(200, json.dumps({"result": 1, "msg": "ok"}), "")
         self.last_json_body = None
@@ -22,6 +25,9 @@ class _FakeApi:
         return json.loads(resp.body)
 
     def _get(self, url, *args, **kwargs):
+        self.get_calls.append(url)
+        if url in self._get_map:
+            return self._get_map[url]
         return self._get_resp
 
     def _post(self, url, *args, **kwargs):
@@ -130,6 +136,10 @@ class TestCxInteract(unittest.TestCase):
             '<body onload="x(questionList=[{"id":4}])">',
             '<script>window.questionList = [{"id":5}];</script>',
             '<script>quizList = [{"id":6}];</script>',
+            '<script>var questionList = JSON.parse(\'[{"id":7}]\');</script>',
+            '<script>questionList = "[{\\"id\\":8}]";</script>',
+            '<div data-q="{&quot;questionList&quot;:[]}"></div>'
+            '<script>var questionList = [{"id":9}];</script>',
         ]
         for html in cases:
             got = ci.extract_js_json(html, ('questionList', 'quizList'))
@@ -139,6 +149,204 @@ class TestCxInteract(unittest.TestCase):
         # 不相关的内容不能被误认
         self.assertIsNone(ci.extract_js_json('<script>other=[1,2];</script>',
                                              ('questionList', 'quizList')))
+
+    def test_quiz_detail_follows_redirect(self):
+        """学习通练习地址 302 到真正的题目页，必须手动跟随（对齐 course_helper）。"""
+        qlist = [{"id": 1, "type": 0, "ismust": 1, "content": "<p>题干</p>",
+                  "answer": [{"name": "A", "content": "甲", "isanswer": True}]}]
+        first = "https://mobilelearn.chaoxing.com/pptTestPaperStu/quiz?activeId=77"
+        second = "https://mobilelearn.chaoxing.com/pptTestPaperStu/quiz2?activeId=77"
+        api = _FakeApi(get_map={
+            first: core.Resp(302, "", "HTTP/1.1 302 Found\r\nLocation: /pptTestPaperStu/quiz2?activeId=77\r\n"),
+            second: core.Resp(200, "<script>var questionList = %s; var active = {\"status\":1};</script>"
+                               % json.dumps(qlist), ""),
+        })
+        svc = ci.CxInteractService()
+        svc.record_activity("10001", {
+            "activeId": "77", "type": 42, "courseId": "1", "classId": "2",
+            "url": first,
+        })
+        res = svc.quiz_detail(api, "77")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(api.get_calls, [first, second])
+        self.assertEqual(res["questions"][0]["id"], "1")
+
+    def test_quiz_detail_403_on_primary_falls_back_to_alt_url(self):
+        """主地址 403 被风控时继续试备用地址，不能直接放弃。"""
+        qlist = [{"id": 1, "type": 0, "ismust": 1, "content": "<p>题干</p>",
+                  "answer": [{"name": "A", "content": "甲", "isanswer": True}]}]
+        primary = "https://mobilelearn.chaoxing.com/pptTestPaperStu/quiz?activeId=78"
+        alt = "https://mobilelearn.chaoxing.com/pptTestPaperStu/quiz?activeId=78&from=im"
+        api = _FakeApi(get_map={
+            primary: core.Resp(403, "API_ACCESS_BLOCKED", ""),
+            alt: core.Resp(200, "<script>var questionList = %s; var active = {\"status\":1};</script>"
+                           % json.dumps(qlist), ""),
+        })
+        svc = ci.CxInteractService()
+        svc.record_activity("10001", {
+            "activeId": "78", "type": 42, "courseId": "1", "url": alt,
+        }, source="im")
+        svc.record_activity("10001", {
+            "activeId": "78", "type": 42, "courseId": "1", "url": primary,
+        }, source="scan")
+        res = svc.quiz_detail(api, "78")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(api.get_calls, [primary, alt])
+        self.assertEqual(res["questions"][0]["id"], "1")
+
+    def test_quiz_detail_all_urls_403_reports_blocked(self):
+        primary = "https://mobilelearn.chaoxing.com/pptTestPaperStu/quiz?activeId=79"
+        alt = "https://mobilelearn.chaoxing.com/pptTestPaperStu/quiz?activeId=79&from=im"
+        api = _FakeApi(get_map={
+            primary: core.Resp(403, "API_ACCESS_BLOCKED", ""),
+            alt: core.Resp(403, "API_ACCESS_BLOCKED", ""),
+        })
+        svc = ci.CxInteractService()
+        svc.record_activity("10001", {
+            "activeId": "79", "type": 42, "courseId": "1", "url": alt,
+        }, source="im")
+        svc.record_activity("10001", {
+            "activeId": "79", "type": 42, "courseId": "1", "url": primary,
+        }, source="scan")
+        res = svc.quiz_detail(api, "79")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res.get("error"), "API_ACCESS_BLOCKED")
+        self.assertEqual(api.get_calls, [primary, alt])
+
+    def test_quiz_detail_blocked_primary_and_broken_alt_not_reported_blocked(self):
+        """主地址 403、备用地址 200 但页面解析失败：不能误报 API_ACCESS_BLOCKED。"""
+        primary = "https://mobilelearn.chaoxing.com/pptTestPaperStu/quiz?activeId=80"
+        alt = "https://mobilelearn.chaoxing.com/pptTestPaperStu/quiz?activeId=80&from=im"
+        api = _FakeApi(get_map={
+            primary: core.Resp(403, "API_ACCESS_BLOCKED", ""),
+            alt: core.Resp(200, "<html><body>页面结构变了</body></html>", ""),
+        })
+        svc = ci.CxInteractService()
+        svc.record_activity("10001", {
+            "activeId": "80", "type": 42, "courseId": "1", "url": alt,
+        }, source="im")
+        svc.record_activity("10001", {
+            "activeId": "80", "type": 42, "courseId": "1", "url": primary,
+        }, source="scan")
+        res = svc.quiz_detail(api, "80")
+        self.assertFalse(res["ok"])
+        self.assertNotEqual(res.get("error"), "API_ACCESS_BLOCKED")
+        self.assertTrue(res.get("degraded"))
+        self.assertEqual(api.get_calls, [primary, alt])
+
+    def test_old_activity_expires_and_does_not_resurrect(self):
+        """上午的互动（消息时间/开始时间在几小时前）不能出现在列表，也不能被重放复活。"""
+        import time as _t
+        svc = ci.CxInteractService()
+        api = _FakeApi()
+        now_ms = int(_t.time() * 1000)
+        old_ms = now_ms - 4 * 3600 * 1000
+        svc.record_activity("10001", {
+            "activeId": "old-im", "type": 42, "courseId": "1",
+            "courseName": "概率论与数理统计", "msgTime": old_ms,
+        }, source="im")
+        svc.record_activity("10001", {
+            "activeId": "old-scan", "type": 11, "courseId": "1",
+            "courseName": "概率论与数理统计", "startTime": old_ms, "endTime": 0,
+        }, source="scan")
+        svc.record_activity("10001", {
+            "activeId": "new-im", "type": 42, "courseId": "1",
+            "courseName": "概率论与数理统计", "msgTime": now_ms,
+        }, source="im")
+        items = svc.list_interactions(api, allowed_types=(42, 43, 14, 11))
+        self.assertEqual([x["activeId"] for x in items], ["new-im"])
+        # 旧活动再次被漫游/扫描灌进来也不得复活
+        svc.record_activity("10001", {
+            "activeId": "old-im", "type": 42, "courseId": "1",
+            "courseName": "概率论与数理统计", "msgTime": old_ms,
+        }, source="im")
+        items = svc.list_interactions(api, allowed_types=(42, 43, 14, 11))
+        self.assertEqual([x["activeId"] for x in items], ["new-im"])
+
+    def test_record_merge_keeps_scan_time_and_url(self):
+        """IM 推送的互动 startTime/endTime=0、url 不同，不能覆盖扫描拿到的真实时间和地址。"""
+        import time as _t
+        svc = ci.CxInteractService()
+        api = _FakeApi()
+        now_ms = int(_t.time() * 1000)
+        scan_url = "https://mobilelearn.chaoxing.com/pptTestPaperStu/quiz?activeId=88"
+        svc.record_activity("10001", {
+            "activeId": "88", "type": 42, "courseId": "9", "classId": "10",
+            "courseName": "线性代数", "startTime": now_ms, "endTime": now_ms + 1800000,
+            "url": scan_url,
+        }, source="scan")
+        svc.record_activity("10001", {
+            "activeId": "88", "type": 42, "courseId": "", "classId": "",
+            "courseName": "线性代数", "startTime": 0, "endTime": 0,
+            "msgTime": now_ms, "url": "https://mobilelearn.chaoxing.com/other",
+        }, source="im")
+        items = svc.list_interactions(api, allowed_types=(42,))
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["startTime"], now_ms)
+        self.assertEqual(items[0]["endTime"], now_ms + 1800000)
+        self.assertEqual(items[0]["url"], scan_url)
+        self.assertEqual(items[0]["courseId"], "9")
+
+    def test_group_key_aligned_across_im_and_scan(self):
+        """同一门课的 IM 行（缺 courseId）和扫描行必须落到同一个 groupKey。"""
+        import time as _t
+        svc = ci.CxInteractService()
+        api = _FakeApi()
+        now_ms = int(_t.time() * 1000)
+        svc.record_activity("10001", {
+            "activeId": "g1", "type": 42, "courseId": "", "courseName": "概率论与数理统计",
+            "msgTime": now_ms,
+        }, source="im")
+        svc.record_activity("10001", {
+            "activeId": "g2", "type": 11, "courseId": "555", "classId": "666",
+            "courseName": "概率论与数理统计", "startTime": now_ms, "endTime": now_ms + 3600000,
+        }, source="scan")
+        items = svc.list_interactions(api, allowed_types=(42, 11))
+        self.assertEqual(len(items), 2)
+        self.assertEqual({x["groupKey"] for x in items}, {"555"})
+        self.assertEqual({x["groupName"] for x in items}, {"概率论与数理统计"})
+
+
+    def test_only_active_and_recent_days_shown(self):
+        """只展示前台状态（status==1）且日期为前天/昨天/今天的活动。"""
+        import time as _t
+        svc = ci.CxInteractService()
+        api = _FakeApi()
+        now = _t.time()
+        lt = _t.localtime(now)
+        today_start = _t.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+        day = 86400
+        future_end = int((today_start + 5 * day) * 1000)
+        # 前天中午 / 昨天中午 / 今天中午（仍在进行中）→ 应展示
+        for idx, offset in enumerate((2, 1, 0)):
+            ts = int((today_start - offset * day + 12 * 3600) * 1000)
+            svc.record_activity("10001", {
+                "activeId": f"in{idx}", "type": 42, "courseId": "1",
+                "courseName": "课程", "startTime": ts,
+                "endTime": future_end, "status": 1,
+            }, source="scan")
+        # 大前天 / 明天 / 非前台状态（即使仍在时间窗内）→ 不展示
+        old_ts = int((today_start - 3 * day + 12 * 3600) * 1000)
+        tomorrow_ts = int((today_start + day + 12 * 3600) * 1000)
+        svc.record_activity("10001", {
+            "activeId": "old3", "type": 42, "courseId": "1", "courseName": "课程",
+            "startTime": old_ts, "endTime": future_end, "status": 1,
+        }, source="scan")
+        svc.record_activity("10001", {
+            "activeId": "future", "type": 42, "courseId": "1", "courseName": "课程",
+            "startTime": tomorrow_ts, "endTime": future_end, "status": 1,
+        }, source="scan")
+        svc.record_activity("10001", {
+            "activeId": "inactive", "type": 42, "courseId": "1", "courseName": "课程",
+            "startTime": int((today_start + 12 * 3600) * 1000),
+            "endTime": future_end, "status": 0,
+        }, source="scan")
+        items = svc.list_interactions(api, allowed_types=(42,))
+        ids = {x["activeId"] for x in items}
+        self.assertEqual(ids, {"in0", "in1", "in2"})
+        for x in items:
+            self.assertEqual(x["status"], 1)
+            self.assertIn("displayTime", x)
 
 
 if __name__ == "__main__":

@@ -733,6 +733,7 @@ DEFAULT_SETTINGS = {
         'preLiveQrWatch': True,     # 总闸；默认开启（仅在导入课表+校园网+开启自动截码时生效）
         'preLiveQrLeadSec': 60,     # 提前启动秒数 0~300，默认 60 => 07:59:00
         'preLiveQrHoldSec': 180,    # 开课后持续秒数 60~600，默认 180 => 08:03:00
+        'breakQrWatch': True,       # 课间条件补盯：仅连堂课且有未签未截止二维码活动时，课间静默补盯
         'courseRules': {},
     },
     'jw': {
@@ -1084,6 +1085,8 @@ def read_settings() -> dict:
                     blob['autoSign'][ak] = auto_cfg[ak]
             if isinstance(auto_cfg.get('preLiveQrWatch'), bool):
                 blob['autoSign']['preLiveQrWatch'] = auto_cfg['preLiveQrWatch']
+            if isinstance(auto_cfg.get('breakQrWatch'), bool):
+                blob['autoSign']['breakQrWatch'] = auto_cfg['breakQrWatch']
             for _lk, _lo, _hi in (('preLiveQrLeadSec', 0, 300), ('preLiveQrHoldSec', 60, 600)):
                 if auto_cfg.get(_lk) is not None:
                     try:
@@ -1271,6 +1274,8 @@ def write_settings(patch: dict, force_ai: bool = False) -> dict:
                 cfg['autoSign'][ak] = auto_cfg[ak]
         if isinstance(auto_cfg.get('preLiveQrWatch'), bool):
             cfg['autoSign']['preLiveQrWatch'] = auto_cfg['preLiveQrWatch']
+        if isinstance(auto_cfg.get('breakQrWatch'), bool):
+            cfg['autoSign']['breakQrWatch'] = auto_cfg['breakQrWatch']
         for _lk, _lo, _hi in (('preLiveQrLeadSec', 0, 300), ('preLiveQrHoldSec', 60, 600)):
             if auto_cfg.get(_lk) is not None:
                 try:

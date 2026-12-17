@@ -5,6 +5,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -93,8 +94,11 @@ def _read_rtmp_cmd(sock: socket.socket, chunk_size_box: list[int]) -> list:
 class _MockRtmpServer:
     """本机回环 RTMP 1.0 模拟服务器：完整走通握手 + connect/createStream/play + 音视频/Aggregate 推流。"""
 
-    def __init__(self, *, use_aggregate: bool = False) -> None:
+    def __init__(self, *, use_aggregate: bool = False,
+                 p_first: bool = False, early_audio: bool = False) -> None:
         self.use_aggregate = use_aggregate
+        self.p_first = p_first
+        self.early_audio = early_audio
         self.received_cmds: list[list] = []
         self.got_ping_resp = False
         self.sps = b'\x67\x64\x00\x1f\xac\xd9\x40\x78\x02\x27\xe5\xc0\x44\x00\x00\x03'
@@ -203,16 +207,25 @@ class _MockRtmpServer:
         p_payload = b'\x27\x01\x00\x00\x00' + struct.pack('>I', len(p_nalu)) + p_nalu
 
         if self.use_aggregate:
+            if self.p_first or self.early_audio:
+                raise ValueError('aggregate 模式不支持 p_first/early_audio')
             agg = (
-                rtmp2flv.flv_tag(rtmp2flv.MSG_AUDIO, 50040, aac_raw)
-                + rtmp2flv.flv_tag(rtmp2flv.MSG_VIDEO, 50040, idr_payload)
+                rtmp2flv.flv_tag(rtmp2flv.MSG_VIDEO, 50040, idr_payload)
+                + rtmp2flv.flv_tag(rtmp2flv.MSG_AUDIO, 50040, aac_raw)
                 + rtmp2flv.flv_tag(rtmp2flv.MSG_VIDEO, 50080, p_payload)
             )
             _send_chunked(conn, 6, rtmp2flv.MSG_AGGREGATE, agg, ts=50040, sid=1, chunk_size=256)
         else:
             _send_chunked(conn, 5, rtmp2flv.MSG_AUDIO, aac_seq, ts=50000, sid=1, chunk_size=256)
-            _send_chunked(conn, 5, rtmp2flv.MSG_AUDIO, aac_raw, ts=50040, sid=1, chunk_size=256)
+            if self.p_first:
+                # 中途加入：先推半路 P 帧（早于首个关键帧），随后才来 IDR
+                _send_chunked(conn, 6, rtmp2flv.MSG_VIDEO, p_payload, ts=50020, sid=1, chunk_size=256)
+            if self.early_audio:
+                # 音频包时间戳早于首个关键帧，且关键帧后还有一帧正常音频
+                _send_chunked(conn, 5, rtmp2flv.MSG_AUDIO, aac_raw, ts=50030, sid=1, chunk_size=256)
             _send_chunked(conn, 6, rtmp2flv.MSG_VIDEO, idr_payload, ts=50040, sid=1, chunk_size=256)
+            _send_chunked(conn, 5, rtmp2flv.MSG_AUDIO, aac_raw,
+                          ts=50060 if self.early_audio else 50040, sid=1, chunk_size=256)
             _send_chunked(conn, 6, rtmp2flv.MSG_VIDEO, p_payload, ts=50080, sid=1, chunk_size=256)
 
         # 发 NetStream.Play.Stop 优雅收尾
@@ -321,6 +334,69 @@ class Rtmp2FlvTest(unittest.TestCase):
             self.assertEqual([t[1] for t in v_tags], [0, 0, 40])
         finally:
             srv.close()
+
+    def test_flv_drops_p_frames_until_first_keyframe(self):
+        """中途加入先收到 P 帧时必须丢弃，首个视频媒体帧必须是关键帧且 ts=0。"""
+        srv = _MockRtmpServer(use_aggregate=False, p_first=True)
+        try:
+            raw = b''.join(rtmp2flv.iter_flv_chunks(srv.url, with_audio=False))
+            _flags, tags = _parse_flv_stream(raw)
+            v_tags = [t for t in tags if t[0] == rtmp2flv.MSG_VIDEO]
+            # SeqHdr(0) + 首个关键帧(0) + 关键帧后的 P(40)；半路 P(50020) 必须被丢弃
+            self.assertEqual([t[1] for t in v_tags], [0, 0, 40])
+            media = [t for t in v_tags if t[2][1] != 0]
+            self.assertEqual((media[0][2][0] >> 4) & 0x0F, 1)
+            self.assertEqual(media[0][1], 0)
+        finally:
+            srv.close()
+
+    def test_flv_drops_audio_earlier_than_first_keyframe(self):
+        """早于首个关键帧的音频包直接丢弃，不能钳成 0 制造乱序时间戳。"""
+        srv = _MockRtmpServer(use_aggregate=False, p_first=True, early_audio=True)
+        try:
+            raw = b''.join(rtmp2flv.iter_flv_chunks(srv.url, with_audio=True))
+            _flags, tags = _parse_flv_stream(raw)
+            v_media = [t for t in tags if t[0] == rtmp2flv.MSG_VIDEO and t[2][1] != 0]
+            a_tags = [t for t in tags if t[0] == rtmp2flv.MSG_AUDIO]
+            # 音频 SeqHdr(0) + 关键帧后的音频(20)；早于关键帧的 50030 被丢弃
+            self.assertEqual([t[1] for t in a_tags], [0, 20])
+            self.assertEqual([t[1] for t in v_media], [0, 40])
+            self.assertTrue(all(0 <= t[1] <= 100 for t in tags))
+        finally:
+            srv.close()
+
+    def test_flv_keyframe_wait_timeout(self):
+        """一直等不到首个关键帧时抛 TimeoutError，避免连接无限挂起。"""
+        srv = _MockRtmpServer(use_aggregate=False, p_first=True)
+        try:
+            with self.assertRaises(TimeoutError):
+                b''.join(rtmp2flv.iter_flv_chunks(
+                    srv.url, with_audio=False, first_keyframe_timeout=0.0))
+        finally:
+            srv.close()
+
+    def test_flv_audio_only_stream_times_out_with_audio_disabled(self):
+        """只有音频的源 + with_audio=False：音频被剔除也必须照常计时超时，不能无限循环。"""
+        class _AudioOnlyClient:
+            def __init__(self):
+                self.closed = False
+
+            def iter_media_messages(self):
+                for i in range(200):
+                    time.sleep(0.02)
+                    yield rtmp2flv.MSG_AUDIO, 1000 + i * 20, b'\xaf\x01\xde\xad'
+
+            def close(self):
+                self.closed = True
+
+        client = _AudioOnlyClient()
+        gen = rtmp2flv.iter_flv_from_client(
+            client, with_audio=False, first_keyframe_timeout=0.12)
+        self.assertEqual(next(gen), rtmp2flv.flv_header(has_video=True, has_audio=False))
+        with self.assertRaises(TimeoutError):
+            for _ in gen:
+                pass
+        self.assertTrue(client.closed)
 
     def test_grab_h264_keyframe_extracts_annex_b(self):
         srv = _MockRtmpServer(use_aggregate=False)

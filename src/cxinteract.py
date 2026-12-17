@@ -10,7 +10,9 @@ import threading
 import time
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import quote, urlencode, urlparse
+from urllib.parse import quote, urlencode, urljoin, urlparse
+
+import yktcore as core
 
 INTERACTION_TYPES = {
     42: "随堂练习",
@@ -22,6 +24,8 @@ INTERACTION_TYPES = {
 MOBILELEARN = "https://mobilelearn.chaoxing.com"
 _QUIZ_CACHE_TTL = 900       # 15 分钟
 _ACTIVITY_CACHE_TTL = 3600  # 1 小时
+# 活动没有 endTime 时，按「开始时间 + 90 分钟」判过期（一节大课的上限）
+_ACTIVITY_DEFAULT_WINDOW = 90 * 60
 
 _SAFE_TAGS = {"p", "br", "b", "strong", "i", "em", "u", "sub", "sup", "span", "div", "img"}
 _VOID_TAGS = {"br", "img"}
@@ -38,6 +42,73 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return int(val)
     except (TypeError, ValueError):
         return default
+
+
+def _norm_ms(val: Any) -> int:
+    """时间统一成毫秒时间戳（接口有秒也有毫秒），无效值归 0。"""
+    ms = _safe_int(val, 0)
+    if ms <= 0:
+        return 0
+    if ms < 10_000_000_000:
+        ms *= 1000
+    return ms
+
+
+def _norm_course_name(name: Any) -> str:
+    """课程名归一化：去掉空白、忽略大小写，用于分组键与跨来源对齐。"""
+    return re.sub(r"\s+", "", str(name or "")).casefold()
+
+
+def _activity_ref_ms(item: dict) -> int:
+    """活动归属日期用的时间基准：开始时间 → 消息时间 → 结束时间 → 首次见到。"""
+    for k in ("startTime", "msgTime", "endTime"):
+        ms = _norm_ms(item.get(k))
+        if ms:
+            return ms
+    first_s = float(item.get("_first_seen") or item.get("_ts") or 0)
+    return int(first_s * 1000) if first_s else 0
+
+
+def _activity_active(item: dict) -> bool:
+    """只展示「前台状态」（进行中）的活动，status==1。"""
+    return _safe_int(item.get("status"), 0) == 1
+
+
+def _activity_in_display_range(item: dict, now_s: float) -> bool:
+    """只展示前天 / 昨天 / 今天（本地日期）的活动。"""
+    ref_ms = _activity_ref_ms(item)
+    if not ref_ms:
+        return False
+    lt = time.localtime(now_s)
+    today_start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday,
+                               0, 0, 0, 0, 0, -1))
+    day_ms = 86400 * 1000
+    start_ms = int(today_start * 1000) - 2 * day_ms
+    end_ms = int(today_start * 1000) + day_ms
+    return start_ms <= ref_ms < end_ms
+
+
+def _activity_expired(item: dict, now_s: float) -> bool:
+    """互动是否已过期。
+
+    优先级：结束时间 → 开始时间 + 默认窗口 → 消息发送时间 + 缓存 TTL
+    → 首次见到时间 + 缓存 TTL。IM 推送的互动没有 startTime/endTime，
+    只能靠消息时间（msgTime）判断它是不是上午的旧消息。
+    """
+    now_ms = int(now_s * 1000)
+    end_ms = _norm_ms(item.get("endTime"))
+    if end_ms:
+        return end_ms < now_ms
+    start_ms = _norm_ms(item.get("startTime"))
+    if start_ms:
+        return start_ms + _ACTIVITY_DEFAULT_WINDOW * 1000 < now_ms
+    msg_ms = _norm_ms(item.get("msgTime"))
+    if msg_ms:
+        return msg_ms + _ACTIVITY_CACHE_TTL * 1000 < now_ms
+    first_s = float(item.get("_first_seen") or item.get("_ts") or 0)
+    if not first_s:
+        return True
+    return (now_s - first_s) > _ACTIVITY_CACHE_TTL
 
 
 def _is_allowed_url(url: str, allowed_domains: tuple[str, ...]) -> bool:
@@ -156,6 +227,9 @@ def extract_js_json(text: str, var_names: tuple[str, ...]) -> Any:
     scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", text, flags=re.I | re.S)
     pools = list(scripts)
     pools.append(text)          # 兜底：全文再来一遍
+    unescaped = html.unescape(text)
+    if unescaped != text:
+        pools.append(unescaped)  # 兜底：数据被 HTML 转义过（&quot; 等）
 
     for chunk in pools:
         for name in var_names:
@@ -168,7 +242,50 @@ def extract_js_json(text: str, var_names: tuple[str, ...]) -> Any:
                 pos = m.end()
                 while pos < len(chunk) and chunk[pos] in " \t\r\n":
                     pos += 1
-                if pos >= len(chunk) or chunk[pos] not in "[{":
+                # 兼容 questionList = JSON.parse("...") / JSON.parse('...') 形态
+                wrapped = False
+                if chunk.startswith("JSON.parse", pos):
+                    pos += len("JSON.parse")
+                    while pos < len(chunk) and chunk[pos] in " \t\r\n":
+                        pos += 1
+                    if pos < len(chunk) and chunk[pos] == "(":
+                        pos += 1
+                        while pos < len(chunk) and chunk[pos] in " \t\r\n":
+                            pos += 1
+                        wrapped = True
+                if pos >= len(chunk):
+                    continue
+                # 兼容 questionList = "[...]" / JSON.parse('[...]')（字符串再解一层）
+                if chunk[pos] in ("'", '"'):
+                    qc = chunk[pos]
+                    if qc == '"':
+                        try:
+                            s, _ = decoder.raw_decode(chunk, pos)
+                        except json.JSONDecodeError:
+                            s = None
+                    else:
+                        buf: list[str] = []
+                        i = pos + 1
+                        while i < len(chunk):
+                            c = chunk[i]
+                            if c == "\\" and i + 1 < len(chunk):
+                                buf.append(chunk[i + 1])
+                                i += 2
+                                continue
+                            if c == "'":
+                                break
+                            buf.append(c)
+                            i += 1
+                        s = "".join(buf)
+                    if isinstance(s, str):
+                        try:
+                            obj = json.loads(s)
+                            if isinstance(obj, (list, dict)):
+                                return obj
+                        except ValueError:
+                            pass
+                    continue
+                if chunk[pos] not in "[{":
                     continue
                 try:
                     obj, _ = decoder.raw_decode(chunk, pos)
@@ -235,32 +352,66 @@ class CxInteractService:
             "activeId": aid,
             "type": atype,
             "typeName": INTERACTION_TYPES[atype],
-            "courseId": str(item.get("courseId") or ""),
-            "classId": str(item.get("classId") or ""),
-            "courseName": str(item.get("courseName") or ""),
-            "name": str(item.get("name") or INTERACTION_TYPES[atype]),
+            "courseId": str(item.get("courseId") or "").strip(),
+            "classId": str(item.get("classId") or "").strip(),
+            "courseName": str(item.get("courseName") or "").strip(),
+            "name": str(item.get("name") or INTERACTION_TYPES[atype]).strip(),
             "status": _safe_int(item.get("status"), 1),
-            "startTime": _safe_int(item.get("startTime"), 0),
-            "endTime": _safe_int(item.get("endTime"), 0),
-            "url": str(item.get("url") or ""),
+            "startTime": _norm_ms(item.get("startTime")),
+            "endTime": _norm_ms(item.get("endTime")),
+            "msgTime": _norm_ms(item.get("msgTime")),
+            "url": str(item.get("url") or "").strip(),
             "source": source,
+            "_urlSource": source,
+            "_urlAlt": "",
             "_ts": now,
         }
         with self._lock:
             key = (str(uid), aid)
             prev = self._activity_cache.get(key)
             if isinstance(prev, dict):
-                # 2026-12-17 实测：原先每次都把 _ts 刷成 now，
-                # 于是 _ACTIVITY_CACHE_TTL 永远不触发 —— 只要活动还在 IM 推送里，
-                # 上午的互动就会一直挂在列表上。现在：
-                #   · _first_seen 冻结在第一次见到它的时刻（TTL 按它算）；
+                # 2026-12-17 实测：原先每次都把 _ts 刷成 now，且 IM 推送的
+                # startTime/endTime=0、url 可能和扫描路不同，直接整条覆盖会把
+                # 扫描拿到的真实时间/地址冲掉，上午的互动于是永远不过期。
+                # 现在改为「合并」：
+                #   · 缺失的课程信息 / 时间用旧值补全；
+                #   · 扫描路（taskactivelist）的 url 与 course_helper 的 active.url
+                #     一致，优先级高于 IM 群消息里的 url；
+                #   · _first_seen 冻结在第一次见到它的时刻；
                 #   · _ts 只在内容真的变了（换标题 / 换时间 / 换状态）时刷新。
+                for k in ("courseId", "classId", "courseName"):
+                    if not normalized[k]:
+                        normalized[k] = str(prev.get(k) or "")
+                if not normalized["startTime"]:
+                    normalized["startTime"] = _norm_ms(prev.get("startTime"))
+                if not normalized["endTime"]:
+                    normalized["endTime"] = _norm_ms(prev.get("endTime"))
+                if not normalized["msgTime"]:
+                    normalized["msgTime"] = _norm_ms(prev.get("msgTime"))
+                prev_url = str(prev.get("url") or "")
+                prev_alt = str(prev.get("_urlAlt") or "")
+                if not normalized["url"]:
+                    normalized["url"] = prev_url
+                    normalized["_urlSource"] = prev.get("_urlSource") or prev.get("source") or ""
+                elif source != "scan" and prev.get("_urlSource") == "scan" and prev_url:
+                    normalized["url"] = prev_url
+                    normalized["_urlSource"] = "scan"
+                # 保留另一个来源的地址作兜底：万一主地址解析失败还能试备用地址
+                for u in (prev_url, prev_alt):
+                    if u and u != normalized["url"]:
+                        normalized["_urlAlt"] = u
+                        break
                 normalized["_first_seen"] = prev.get("_first_seen") or prev.get("_ts") or now
                 same = all(prev.get(k) == normalized.get(k)
                            for k in ("name", "startTime", "endTime", "status", "url"))
                 normalized["_ts"] = prev.get("_ts") if same else now
             else:
                 normalized["_first_seen"] = now
+            # 已过期活动（上午的互动被漫游重放 / 扫描缓存重新灌入）不再入库，
+            # 同时把缓存里的旧记录清掉，防止反复复活。
+            if _activity_expired(normalized, now):
+                self._activity_cache.pop(key, None)
+                return
             self._activity_cache[key] = normalized
 
     def clear_cache(self, uid: str | None = None):
@@ -287,47 +438,71 @@ class CxInteractService:
             self.record_activity(uid, it, source="scan")
 
         now_s = time.time()
-        now_ms = int(now_s * 1000)
         out = []
         with self._lock:
+            # 课程名 → courseId 对齐表：IM 推送的互动偶尔缺 courseId，
+            # 若直接拿 courseName 当分组键，会和扫描路（有 courseId）分成两组。
+            name_to_cid: dict[str, str] = {}
+            cid_to_name: dict[str, str] = {}
+            for (k_uid, _aid), item in self._activity_cache.items():
+                if k_uid != uid:
+                    continue
+                cid = str(item.get("courseId") or "").strip()
+                cname = str(item.get("courseName") or "").strip()
+                if cid and cname:
+                    cid_to_name.setdefault(cid, cname)
+                    name_to_cid.setdefault(_norm_course_name(cname), cid)
+
             for (k_uid, aid), item in list(self._activity_cache.items()):
-                if now_s - item.get("_ts", 0) > _ACTIVITY_CACHE_TTL:
+                # 过期判定（2026-12-17 加强）：
+                # IM 推送的互动通常只有 activeId / 课程名，没有 endTime，
+                # 现在统一交给 _activity_expired：结束时间 → 开始时间+窗口
+                # → 消息时间+TTL → 首次见到时间+TTL。
+                if _activity_expired(item, now_s):
                     del self._activity_cache[(k_uid, aid)]
                     continue
                 if k_uid != uid or item.get("type") not in allowed_types:
                     continue
-                # 过期判定（2026-12-17 加强）：
-                # IM 推送的互动通常只有 activeId / 课程名，没有 endTime，
-                # 原先 `if end_ms and ...` 对 0 直接放行 → 上午的活动留到下午。
-                # 现在三级兜底：结束时间 → 开始时间+默认窗口 → 首次见到时刻+TTL。
-                end_ms = _safe_int(item.get("endTime"), 0)
-                start_ms = _safe_int(item.get("startTime"), 0)
-                first_s = float(item.get("_first_seen") or item.get("_ts") or 0)
-                if end_ms:
-                    if end_ms < now_ms:
-                        continue
-                elif start_ms:
-                    # 互动类活动很少超过 45 分钟；没有结束时间就按它算
-                    if start_ms + 45 * 60 * 1000 < now_ms:
-                        continue
-                elif first_s and (now_s - first_s) > _ACTIVITY_CACHE_TTL:
+                # 展示过滤：只保留前台状态（进行中）且日期在前天/昨天/今天的活动
+                if not _activity_active(item):
                     continue
-                row = {k: v for k, v in item.items() if k not in ("_ts", "_first_seen")}
+                if not _activity_in_display_range(item, now_s):
+                    continue
+                row = {k: v for k, v in item.items()
+                       if k not in ("_ts", "_first_seen", "_urlSource", "_urlAlt")}
+                row["displayTime"] = _activity_ref_ms(item)
                 row["answered"] = (uid, aid) in self._submitted
+                cid = str(item.get("courseId") or "").strip()
+                cname = str(item.get("courseName") or "").strip()
+                if not cid and cname:
+                    cid = name_to_cid.get(_norm_course_name(cname), "")
+                if not cname and cid:
+                    cname = cid_to_name.get(cid, "")
+                row["courseId"] = cid or row.get("courseId") or ""
+                row["courseName"] = cname or row.get("courseName") or ""
                 # 2026-12-17：给前端一个稳定的分组键。同一门课的多个互动
                 # （选人 + 随堂练习）收束到一组里，不再一条条散着铺。
-                row["groupKey"] = str(item.get("courseId") or item.get("courseName")
-                                      or item.get("classId") or "other")
-                row["groupName"] = str(item.get("courseName") or "未命名课程")
+                row["groupKey"] = (cid or _norm_course_name(cname)
+                                   or str(item.get("classId") or "").strip() or "other")
+                row["groupName"] = cname or "未命名课程"
                 out.append(row)
-        out.sort(key=lambda x: x.get("startTime") or 0, reverse=True)
+        out.sort(key=lambda x: (x.get("startTime") or x.get("msgTime") or 0),
+                 reverse=True)
         return out
 
     def _resolve_trusted_url(self, uid: str, active_id: str) -> str:
+        urls = self._resolve_trusted_urls(uid, active_id)
+        return urls[0] if urls else ""
+
+    def _resolve_trusted_urls(self, uid: str, active_id: str) -> list[str]:
         with self._lock:
-            item = self._activity_cache.get((str(uid), str(active_id)))
-        url = (item or {}).get("url") or ""
-        return url if _is_allowed_url(url, _ALLOWED_FETCH_DOMAINS) else ""
+            item = self._activity_cache.get((str(uid), str(active_id))) or {}
+        out: list[str] = []
+        for u in (item.get("url") or "", item.get("_urlAlt") or ""):
+            u = str(u or "").strip()
+            if u and u not in out and _is_allowed_url(u, _ALLOWED_FETCH_DOMAINS):
+                out.append(u)
+        return out
 
     # ---------- P1: 随堂练习 (type=42) ----------
     def quiz_status(self, api, class_id: str, active_id: str) -> dict:
@@ -341,20 +516,73 @@ class CxInteractService:
         st = _safe_int(data.get("status"), 0)
         return {"active": st == 1, "status": st, "type": _safe_int(data.get("type"), 42)}
 
+    def _fetch_quiz_page(self, api, url: str):
+        """抓取练习页，最多手动跟随 3 次 3xx 跳转。
+
+        对齐 course_helper（lib/course_helper/api/api_service.dart）：它的 Dio
+        默认 followRedirects=false，但 sendRequest 里用 allowRedirects 手动循环
+        跟最多 3 跳。学习通的练习地址会 302 到真正的题目页；不跟随只能拿到一个
+        空壳 302 响应，于是永远报「题目解析失败（页面结构变更）」。
+        """
+        cur = url
+        resp = None
+        for _ in range(4):
+            resp = api._get(cur, with_headers=True)
+            status = getattr(resp, "status", 0)
+            if status not in (301, 302, 303, 307, 308):
+                return resp, cur
+            try:
+                loc = resp.header("location")
+            except Exception:                            # noqa: BLE001
+                loc = ""
+            if not loc:
+                return resp, cur
+            nxt = urljoin(cur, loc)
+            if not _is_allowed_url(nxt, _ALLOWED_FETCH_DOMAINS):
+                return resp, cur
+            # 跟浏览器 / Dio CookieJar 一样，吸收跳转响应里的 Set-Cookie
+            try:
+                if hasattr(api, "_absorb_cookies"):
+                    api._absorb_cookies(resp)
+            except Exception:                            # noqa: BLE001
+                pass
+            cur = nxt
+        return resp, cur
+
     def quiz_detail(self, api, active_id: str) -> dict:
         uid = str(getattr(api, "uid", "") or "")
-        url = self._resolve_trusted_url(uid, active_id)
-        if not url:
+        urls = self._resolve_trusted_urls(uid, active_id)
+        if not urls:
             return {"ok": False, "degraded": True, "error": "未找到可信练习地址，请先刷新课程或前往学习通 App 作答"}
 
-        resp = api._get(url)
-        if getattr(resp, "status", 0) == 403 or "API_ACCESS_BLOCKED" in (getattr(resp, "body", "") or ""):
-            return {"ok": False, "error": "API_ACCESS_BLOCKED"}
-        html_text = getattr(resp, "body", "") or ""
+        resp = None
+        final_url = ""
+        html_text = ""
+        raw_list = None
+        raw_active = {}
+        blocked_hit = False
+        all_blocked = True
+        for url in urls:
+            resp, final_url = self._fetch_quiz_page(api, url)
+            if getattr(resp, "status", 0) == 403 or "API_ACCESS_BLOCKED" in (getattr(resp, "body", "") or ""):
+                # 主地址被风控拦截时继续试备用地址（IM 推送 url / 扫描 url 互为兜底）
+                blocked_hit = True
+                continue
+            all_blocked = False
+            html_text = getattr(resp, "body", "") or ""
+            raw_list = extract_js_json(html_text, ("questionList", "quizList"))
+            raw_active = extract_js_json(html_text, ("active",)) or {}
+            if isinstance(raw_list, list):
+                break
 
-        raw_list = extract_js_json(html_text, ("questionList", "quizList"))
-        raw_active = extract_js_json(html_text, ("active",)) or {}
         if not isinstance(raw_list, list):
+            if blocked_hit and all_blocked:
+                return {"ok": False, "error": "API_ACCESS_BLOCKED"}
+            core.log(
+                f'[学习通][随堂练习] 题目解析失败 activeId={active_id} '
+                f'status={getattr(resp, "status", 0)} url={final_url} '
+                f'len={len(html_text)} hasQ={"questionList" in html_text} '
+                f'hasQuiz={"quizList" in html_text}')
             return {"ok": False, "degraded": True, "error": "题目解析失败（页面结构变更），请前往学习通 App 作答"}
 
         with self._lock:

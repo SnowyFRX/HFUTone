@@ -14,6 +14,8 @@
 """
 from __future__ import annotations
 
+import datetime
+import json
 import sys
 import tempfile
 import threading
@@ -109,15 +111,45 @@ def _make_engine(**kw):
 
 
 class _FakeCxSigner:
-    def __init__(self, last_signs=None, rescan_items=None, sign_result=None, courses=None):
+    def __init__(self, last_signs=None, rescan_items=None, sign_result=None, courses=None,
+                 live_ids=None, attend=None, live_error=False):
         self._last_signs = list(last_signs or [])
         self.rescan_items = list(rescan_items or [])
         self.courses = list(courses or [{'courseId': 'c1', 'classId': 'cl1', 'cpi': 'p1', 'name': '高等数学'}])
         self.sign_calls: list[tuple] = []
         self.rescan_calls: list[dict] = []
         self.sign_result = dict(sign_result or {'ok': True, 'status': 'signed', 'detail': '签到成功', 'needs': []})
+        # 课间活性确认替身：live_ids=None 时按 rescan_items 推导在播集合；
+        # live_error=True 模拟接口异常（live_active_ids 返回 None）
+        self.live_ids = None if live_ids is None else set(live_ids)
+        self.attend = dict(attend or {})
+        self.live_error = bool(live_error)
+        self.live_calls: list[tuple] = []
+        self.attend_calls: list[str] = []
         bpath = str(Path(tempfile.gettempdir()) / 'hfutone-prelive-test-block-none.json')
-        self.api = type('Api', (), {'block_path': bpath, 'courses': lambda _s, include_rest=False: []})()
+        outer = self
+
+        class _Api:
+            block_path = bpath
+
+            def courses(self, include_rest=False):
+                return []
+
+            def live_active_ids(self, course_id, class_id):
+                outer.live_calls.append((course_id, class_id))
+                if outer.live_error:
+                    return None
+                if outer.live_ids is not None:
+                    return set(outer.live_ids)
+                return {str(it.get('activeId') or '') for it in outer.rescan_items
+                        if isinstance(it, dict)
+                        and not it.get('signed') and not it.get('ended')}
+
+            def attend_info(self, active_id):
+                outer.attend_calls.append(str(active_id))
+                return dict(outer.attend)
+
+        self.api = _Api()
 
     def parse_qr(self, url: str):
         return {'activeId': '555', 'enc': 'e1', 'code': '1'}, ''
@@ -199,6 +231,38 @@ class PreliveContextTest(unittest.TestCase):
         ctx = jwschedule.prelive_qr_context(jw, __import__('datetime').datetime(2026, 12, 17, 8, 3, 1))
         self.assertEqual(ctx['active'], [])
         self.assertIsNone(ctx['nextWakeSec'])
+
+    def test_break_window_and_key(self):
+        jw = _jw_data()
+        # 08:44:29 未进课间窗，1 秒后唤醒（08:45 - 30s = 08:44:30）
+        ctx = jwschedule.break_qr_context(jw, datetime.datetime(2026, 12, 17, 8, 44, 29))
+        self.assertEqual(ctx['active'], [])
+        self.assertAlmostEqual(ctx['nextWakeSec'], 1.0, places=3)
+        # 08:45:00 进窗：key 带 :brk1 后缀，窗口至 08:56:00
+        ctx = jwschedule.break_qr_context(jw, datetime.datetime(2026, 12, 17, 8, 45, 0))
+        self.assertEqual(len(ctx['active']), 1)
+        slot = ctx['active'][0]
+        self.assertEqual(slot['key'], 'pre:2026-12-17:高等数学:08:00:brk1')
+        self.assertEqual(slot['name'], '高等数学')
+        self.assertEqual(slot['breakStart'], '08:45')
+        self.assertEqual(slot['breakEnd'], '08:55')
+        self.assertTrue(slot['brk'])
+        self.assertAlmostEqual(slot['remSec'], 660.0, places=3)
+        # 08:56:00 仍在窗内；08:56:01 出窗
+        ctx = jwschedule.break_qr_context(jw, datetime.datetime(2026, 12, 17, 8, 56, 0))
+        self.assertEqual(len(ctx['active']), 1)
+        ctx = jwschedule.break_qr_context(jw, datetime.datetime(2026, 12, 17, 8, 56, 1))
+        self.assertEqual(ctx['active'], [])
+        # 单节课（非连堂）没有课间补盯窗口
+        jw_single = {
+            'week1Monday': '2026-09-07',
+            'courses': [{
+                'name': '大学物理', 'room': 'B101', 'weekday': 4, 'weeks': [15],
+                'startTime': '08:00', 'endTime': '08:45', 'startUnit': 1, 'endUnit': 1,
+            }],
+        }
+        ctx = jwschedule.break_qr_context(jw_single, datetime.datetime(2026, 12, 17, 8, 45, 0))
+        self.assertEqual(ctx['active'], [])
 
 
 class WatcherRetryTest(unittest.TestCase):
@@ -399,16 +463,31 @@ class CxPreliveSignTest(unittest.TestCase):
 
 
 class YktPreliveTest(unittest.TestCase):
-    def test_no_lesson_caches_qr_and_wakes_poll(self):
+    def test_no_lesson_caches_qr_and_cools_down_without_wake(self):
         state = _FakeYktState(lessons=[], last_refresh_at=time.time())
         eng = _make_engine(get_ykt=lambda: state)
+        eng._next_ykt_poll = 42.0
+        eng._wake.clear()
         url = 'https://changjiang.yuketang.cn/v2/api/web/checkin/qr?k=1'
         out = eng._prelive_ykt_sign('高等数学', url)
         self.assertFalse(out['done'])
-        self.assertEqual(state.refresh_calls, 0)
+        self.assertEqual(state.refresh_calls, 1)
         self.assertEqual(eng._prelive_last_ykt_qr.get('高等数学', ('', 0))[0], url)
-        self.assertEqual(eng._next_ykt_poll, 0.0)
-        self.assertTrue(eng._wake.is_set())
+        # 不再清零 _next_ykt_poll、不再 _wake.set()
+        self.assertEqual(eng._next_ykt_poll, 42.0)
+        self.assertFalse(eng._wake.is_set())
+
+    def test_single_unsigned_lesson_fallback_when_name_unmatched(self):
+        lesson = {'lessonId': 'L9', 'classroomId': 'C9', 'name': '线性代数', 'signinStatus': 0}
+        api = _FakeYktApi(sign_result={'ok': True, 'status': 'checked', 'detail': '已签'})
+        state = _FakeYktState(lessons=[lesson], api=api, last_refresh_at=time.time())
+        eng = _make_engine(get_ykt=lambda: state)
+        out = eng._prelive_ykt_sign('高等数学', 'https://changjiang.yuketang.cn/v2/qr')
+        self.assertTrue(out['done'])
+        self.assertTrue(out['signed'])
+        self.assertEqual(state.refresh_calls, 0)
+        self.assertEqual(len(api.calls), 1)
+        self.assertEqual(api.calls[0]['lid'], 'L9')
 
     def test_cached_lesson_used_without_refresh_and_signed(self):
         lesson = {'lessonId': 'L1', 'classroomId': 'C1', 'name': '高等数学', 'signinStatus': 0}
@@ -568,6 +647,465 @@ class OnDoneRobustnessTest(unittest.TestCase):
                  and ev.get('refId') == 'L2']
         self.assertEqual(len(need2), 1)
         self.assertEqual(eng._prelive_done.get(pre_key), 'expired')
+
+
+class PreliveCooldownTest(unittest.TestCase):
+    """P2-1 / P2-2：预盯流防抖与风控保护回归。"""
+
+    def _prelive_sign_fn(self, eng, w, now, cfg, cx_on, ykt_on):
+        eng._tick_prelive_qr(now, cfg, cx_on, ykt_on)
+        self.assertEqual(len(w.watch_calls), 1)
+        return w.watch_calls[0]['sign_fn']
+
+    def test_ykt_no_lesson_refresh_cooldown_30s(self):
+        now = [_local_ts(2026, 12, 17, 7, 59, 0)]
+        state = _FakeYktState(lessons=[], last_refresh_at=time.time())
+        w = _FakeWatcher()
+        eng = _make_engine(
+            get_ykt=lambda: state, live_qr_watcher=w,
+            get_jw=_jw_data, campus_reachable=lambda: True,
+            clock=lambda: now[0],
+        )
+        eng._next_ykt_poll = 123.0
+        cfg = {'autoSign': {'preLiveQrWatch': True, 'preLiveQrLeadSec': 60, 'preLiveQrHoldSec': 180}}
+        sign_fn = self._prelive_sign_fn(eng, w, now[0], cfg, False, True)
+        eng._wake.clear()
+        # 连续喂 5 张码且 lessons 为空：只允许 1 次 refresh，不重复清零轮询时间/唤醒
+        for i in range(5):
+            out = sign_fn(f'https://changjiang.yuketang.cn/v2/api/web/checkin/qr?k={i}')
+            self.assertFalse(out['done'])
+        self.assertEqual(state.refresh_calls, 1)
+        self.assertEqual(eng._next_ykt_poll, 123.0)
+        self.assertFalse(eng._wake.is_set())
+        # 推进 31s 后再喂新码：才允许第 2 次 refresh
+        now[0] += 31.0
+        out = sign_fn('https://changjiang.yuketang.cn/v2/api/web/checkin/qr?k=5')
+        self.assertFalse(out['done'])
+        self.assertEqual(state.refresh_calls, 2)
+        # 冷却期内的新码不 refresh
+        now[0] += 10.0
+        out = sign_fn('https://changjiang.yuketang.cn/v2/api/web/checkin/qr?k=6')
+        self.assertFalse(out['done'])
+        self.assertIn('冷却中', out['detail'])
+        self.assertEqual(state.refresh_calls, 2)
+
+    def test_cx_rescan_debounce_60s_and_max_two(self):
+        now = [_local_ts(2026, 12, 17, 7, 59, 0)]
+        signer = _FakeCxSigner(last_signs=[], rescan_items=[])
+        w = _FakeWatcher()
+        eng = _make_engine(
+            get_cx=lambda: _FakeCx(signer), live_qr_watcher=w,
+            get_jw=_jw_data, campus_reachable=lambda: True,
+            clock=lambda: now[0],
+        )
+        cfg = {'autoSign': {'preLiveQrWatch': True, 'preLiveQrLeadSec': 60, 'preLiveQrHoldSec': 180}}
+        sign_fn = self._prelive_sign_fn(eng, w, now[0], cfg, True, False)
+        # 连续 5 张码：只 rescan 1 次
+        for i in range(5):
+            out = sign_fn(f'https://mobilelearn.chaoxing.com/widget/sign/e?id=555&enc=e1&k={i}')
+            self.assertFalse(out['done'])
+        self.assertEqual(len(signer.rescan_calls), 1)
+        self.assertEqual(signer.rescan_calls[0]['name'], '高等数学')
+        # 满 60s 后才允许第 2 次
+        now[0] += 61.0
+        out = sign_fn('https://mobilelearn.chaoxing.com/widget/sign/e?id=555&enc=e1&k=5')
+        self.assertFalse(out['done'])
+        self.assertEqual(len(signer.rescan_calls), 2)
+        # 单窗口上限 2 次：再满 60s 也被上限拦截
+        now[0] += 61.0
+        out = sign_fn('https://mobilelearn.chaoxing.com/widget/sign/e?id=555&enc=e1&k=6')
+        self.assertFalse(out['done'])
+        self.assertIn('等待 IM', out['detail'])
+        self.assertEqual(len(signer.rescan_calls), 2)
+
+    def test_cx_blocked_returns_blocked_without_rescan(self):
+        now = [_local_ts(2026, 12, 17, 7, 59, 0)]
+        signer = _FakeCxSigner(last_signs=[], rescan_items=[])
+        bpath = Path(tempfile.gettempdir()) / f'hfutone-prelive-test-block-{time.time_ns()}.json'
+        bpath.write_text(json.dumps({'blockedUntil': time.time() + 600}), 'utf-8')
+        signer.api.block_path = str(bpath)
+        eng = _make_engine(get_cx=lambda: _FakeCx(signer), clock=lambda: now[0])
+        try:
+            out = eng._prelive_cx_sign(
+                '高等数学', 'https://mobilelearn.chaoxing.com/widget/sign/e?id=555&enc=e1')
+            self.assertTrue(out['done'])
+            self.assertFalse(out['signed'])
+            self.assertEqual(out['status'], 'blocked')
+            self.assertEqual(out['detail'], '学习通封禁中')
+            self.assertEqual(signer.rescan_calls, [])
+        finally:
+            try:
+                bpath.unlink()
+            except OSError:
+                pass
+
+    def test_ykt_busy_does_not_enter_cooldown(self):
+        now = [_local_ts(2026, 12, 17, 7, 59, 0)]
+        state = _FakeYktState(lessons=[], last_refresh_at=time.time())
+        state.busy = True
+        eng = _make_engine(get_ykt=lambda: state, clock=lambda: now[0])
+        st: dict = {}
+        out = eng._prelive_ykt_sign(
+            '高等数学', 'https://changjiang.yuketang.cn/v2/qr?k=1', state=st)
+        self.assertFalse(out['done'])
+        self.assertEqual(state.refresh_calls, 0)
+        self.assertNotIn('last_ykt_miss_at', st)
+        # busy 解除后同一窗口内立刻刷新命中，不被误冷却 30s
+        state.busy = False
+        state.lessons = [{'lessonId': 'L1', 'classroomId': 'C1',
+                          'name': '高等数学', 'signinStatus': 0}]
+        out = eng._prelive_ykt_sign(
+            '高等数学', 'https://changjiang.yuketang.cn/v2/qr?k=2', state=st)
+        self.assertTrue(out['done'])
+        self.assertEqual(state.ykt.calls[0]['lid'], 'L1')
+
+    def test_ykt_row_without_lesson_id_does_not_call_signin(self):
+        state = _FakeYktState(lessons=[
+            {'lessonId': '', 'classroomId': 'C1', 'name': '高等数学', 'signinStatus': 0},
+        ])
+        eng = _make_engine(get_ykt=lambda: state)
+        out = eng._prelive_ykt_sign(
+            '高等数学', 'https://changjiang.yuketang.cn/v2/qr?k=3')
+        self.assertFalse(out['done'])
+        self.assertEqual(state.ykt.calls, [])
+
+
+class BreakQrWatchTest(unittest.TestCase):
+    """课间条件补盯：连堂课课间仅在有待补盯二维码活动时才起流。"""
+
+    def _cfg(self, **kw):
+        base = {'preLiveQrWatch': True, 'preLiveQrLeadSec': 60,
+                'preLiveQrHoldSec': 180, 'breakQrWatch': True}
+        base.update(kw)
+        return {'autoSign': base}
+
+    def _cx_pending_engine(self, rescan_items, **signer_kw):
+        now_ref = [_local_ts(2026, 12, 17, 8, 45, 0)]
+        signer = _FakeCxSigner(last_signs=[], rescan_items=rescan_items, **signer_kw)
+        w = _FakeWatcher()
+        eng = _make_engine(
+            get_cx=lambda: _FakeCx(signer), live_qr_watcher=w,
+            get_jw=_jw_data, campus_reachable=lambda: True,
+            clock=lambda: now_ref[0],
+        )
+        eng._cx_track['555'] = {
+            'done': False, 'attempts': 0, 'next_try': 0.0, 'notified_need': False,
+            'qr_watch_done': True,
+            'qr_item': {'activeId': '555', 'courseId': 'c1', 'classId': 'cl1',
+                        'courseName': '高等数学', 'name': '二维码签到',
+                        'signType': 'qrcode', 'endTime': 0},
+        }
+        return eng, w, signer, now_ref
+
+    def test_break_no_pending_skips_watch_and_campus(self):
+        now = _local_ts(2026, 12, 17, 8, 45, 0)
+        w = _FakeWatcher()
+        campus_calls = [0]
+
+        def _campus():
+            campus_calls[0] += 1
+            return True
+
+        eng = _make_engine(live_qr_watcher=w, get_jw=_jw_data,
+                           campus_reachable=_campus, clock=lambda: now)
+        eng._tick_prelive_qr(now, self._cfg(), True, True)
+        self.assertEqual(w.watch_calls, [])
+        self.assertEqual(campus_calls[0], 0)
+
+    def test_break_cx_pending_confirmed_starts_watch_and_signs(self):
+        fresh = {'activeId': '555', 'courseId': 'c1', 'courseName': '高等数学',
+                 'name': '二维码签到', 'signType': 'qrcode', 'endTime': 0}
+        eng, w, signer, now_ref = self._cx_pending_engine([fresh])
+        eng._tick_prelive_qr(now_ref[0], self._cfg(), True, True)
+        self.assertEqual(len(w.watch_calls), 1)
+        call = w.watch_calls[0]
+        self.assertEqual(call['key'], 'pre:2026-12-17:高等数学:08:00:brk1')
+        self.assertEqual(call['label'], '课间补盯')
+        self.assertEqual(call['max_no_stream_retries'], 28)
+        self.assertAlmostEqual(call['max_duration'], 660.0, places=3)
+        self.assertEqual(len(signer.rescan_calls), 1)
+        self.assertEqual(signer.rescan_calls[0]['name'], '高等数学')
+        # 课间截到码后复用预盯流签名路径，签上即停
+        out = call['sign_fn']('https://mobilelearn.chaoxing.com/widget/sign/e?id=555&enc=e1')
+        self.assertTrue(out['done'])
+        self.assertTrue(out['signed'])
+        self.assertEqual(signer.sign_calls, [('555', 'e1', '1')])
+        self.assertEqual(eng._prelive_done.get(call['key']), 'signed')
+
+    def test_break_cx_signed_skips_watch_and_marks_done(self):
+        # 真实情况：已签活动会从 live_active_ids 列表消失，attend_info 回 status=1
+        eng, w, signer, now_ref = self._cx_pending_engine(
+            [], live_ids=set(), attend={'status': 1})
+        eng._record('cx', 'need_action', '高等数学 · 二维码签到', '需人工完成：二维码',
+                    trigger='课前预盯流', notify=True, ref_id='555',
+                    item={'activeId': '555', 'courseId': 'c1', 'courseName': '高等数学'})
+        eng._tick_prelive_qr(now_ref[0], self._cfg(), True, True)
+        self.assertEqual(w.watch_calls, [])
+        self.assertTrue(eng._cx_track['555'].get('done'))
+        self.assertIn('pre:2026-12-17:高等数学:08:00:brk1', eng._prelive_done)
+        evs = [ev for ev in eng._events
+               if ev.get('platform') == 'cx' and ev.get('refId') == '555']
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0].get('status'), 'signed')
+        self.assertEqual(evs[0].get('detail'), '已签到（课间确认）')
+        self.assertEqual(evs[0].get('trigger'), '课间补盯')
+        self.assertEqual(signer.attend_calls, ['555'])
+        self.assertEqual(eng._stats['signed'], 1)
+
+    def test_break_cx_ended_resolves_without_watch(self):
+        eng, w, signer, now_ref = self._cx_pending_engine(
+            [], live_ids=set(), attend={'status': 0})
+        eng._record('cx', 'need_action', '高等数学 · 二维码签到', '需人工完成：二维码',
+                    trigger='课前预盯流', notify=True, ref_id='555',
+                    item={'activeId': '555', 'courseId': 'c1', 'courseName': '高等数学'})
+        eng._tick_prelive_qr(now_ref[0], self._cfg(), True, True)
+        self.assertEqual(w.watch_calls, [])
+        self.assertTrue(eng._cx_track['555'].get('done'))
+        self.assertIn('pre:2026-12-17:高等数学:08:00:brk1', eng._prelive_done)
+        evs = [ev for ev in eng._events
+               if ev.get('platform') == 'cx' and ev.get('refId') == '555']
+        self.assertEqual(evs[0].get('status'), 'signed')
+        self.assertEqual(evs[0].get('detail'), '签到已结束')
+        self.assertEqual(eng._stats['signed'], 0)
+
+    def test_break_cx_liveness_unknown_retries_next_tick(self):
+        # live_active_ids 返回 None（网络/接口异常）：不标 done、不拉流，下一拍恢复后能起流
+        fresh = {'activeId': '555', 'courseId': 'c1', 'courseName': '高等数学',
+                 'name': '二维码签到', 'signType': 'qrcode', 'endTime': 0}
+        eng, w, signer, now_ref = self._cx_pending_engine(
+            [fresh], live_error=True)
+        key = 'pre:2026-12-17:高等数学:08:00:brk1'
+        eng._tick_prelive_qr(now_ref[0], self._cfg(), True, True)
+        self.assertEqual(w.watch_calls, [])
+        self.assertFalse(eng._cx_track['555'].get('done'))
+        self.assertNotIn(key, eng._prelive_done)
+        self.assertEqual(signer.attend_calls, [])
+        # 下一拍接口恢复
+        signer.live_error = False
+        signer.live_ids = {'555'}
+        eng._tick_prelive_qr(now_ref[0], self._cfg(), True, True)
+        self.assertEqual(len(w.watch_calls), 1)
+        self.assertEqual(w.watch_calls[0]['key'], key)
+
+    def test_break_cx_attend_unknown_does_not_resolve(self):
+        # 不在在播列表但 attend_info 空回包/异常：不能把「查不到状态」当「已结束」结案，
+        # 本轮不标 done、不拉流，下一拍拿到明确状态后再结案
+        eng, w, signer, now_ref = self._cx_pending_engine(
+            [], live_ids=set(), attend={})
+        eng._record('cx', 'need_action', '高等数学 · 二维码签到', '需人工完成：二维码',
+                    trigger='课前预盯流', notify=True, ref_id='555',
+                    item={'activeId': '555', 'courseId': 'c1', 'courseName': '高等数学'})
+        eng._tick_prelive_qr(now_ref[0], self._cfg(), True, True)
+        self.assertEqual(w.watch_calls, [])
+        self.assertFalse(eng._cx_track['555'].get('done'))
+        self.assertNotIn('pre:2026-12-17:高等数学:08:00:brk1', eng._prelive_done)
+        evs = [ev for ev in eng._events
+               if ev.get('platform') == 'cx' and ev.get('refId') == '555']
+        self.assertEqual(evs[0].get('status'), 'need_action')
+        self.assertEqual(signer.attend_calls, ['555'])
+        # 下一拍拿到明确状态（已签）
+        signer.attend = {'status': 1}
+        eng._tick_prelive_qr(now_ref[0], self._cfg(), True, True)
+        self.assertTrue(eng._cx_track['555'].get('done'))
+        self.assertIn('pre:2026-12-17:高等数学:08:00:brk1', eng._prelive_done)
+
+    def test_break_cx_attend_status_daiquan_resolves_not_counted(self):
+        eng, w, signer, now_ref = self._cx_pending_engine(
+            [], live_ids=set(), attend={'status': 2})
+        eng._tick_prelive_qr(now_ref[0], self._cfg(), True, True)
+        self.assertEqual(w.watch_calls, [])
+        self.assertTrue(eng._cx_track['555'].get('done'))
+        self.assertEqual(eng._stats['signed'], 0)
+
+    def test_break_cx_same_course_two_activities_keeps_other_prelive(self):
+        # 同一门课两个二维码活动：签掉一个不能取消另一个还在跑的课间补盯/预盯任务
+        eng, w, signer, now_ref = self._cx_pending_engine([])
+        key = 'pre:2026-12-17:高等数学:08:00:brk1'
+        w.tasks[key] = {'key': key, 'course': '高等数学', 'label': '课间补盯'}
+        eng._cx_track['556'] = {
+            'done': False, 'attempts': 0, 'next_try': 0.0, 'notified_need': False,
+            'qr_watch_done': True,
+            'qr_item': {'activeId': '556', 'courseId': 'c1', 'classId': 'cl1',
+                        'courseName': '高等数学', 'name': '普通签到',
+                        'signType': 'qrcode', 'endTime': 0},
+        }
+        eng.mark_resolved('cx', '555', detail='已签到（课间确认）',
+                          count_signed=True, trigger='课间补盯')
+        self.assertNotIn(key, w.cancelled)
+        self.assertNotIn(key, eng._prelive_done)
+        # 另一个活动也结案后，才取消任务并按结果语义标 done
+        eng.mark_resolved('cx', '556', detail='签到已结束', trigger='课间补盯')
+        self.assertIn(key, w.cancelled)
+        self.assertEqual(eng._prelive_done.get(key), 'expired')
+
+    def test_prelive_cx_signed_activity_does_not_stop_other_pending(self):
+        # 同课程还有另一个待补盯活动时，截到已签活动的二维码不能结束整个预盯/课间任务
+        signer = _FakeCxSigner(last_signs=[
+            {'activeId': '555', 'courseId': 'c1', 'courseName': '高等数学',
+             'name': '签到A', 'signed': True},
+            {'activeId': '556', 'courseId': 'c1', 'courseName': '高等数学',
+             'name': '签到B', 'signed': False},
+        ])
+        eng = _make_engine(get_cx=lambda: _FakeCx(signer))
+        eng._cx_track['555'] = {'done': True, 'qr_watch_done': False,
+                                'qr_item': {'activeId': '555', 'courseName': '高等数学'}}
+        eng._cx_track['556'] = {
+            'done': False, 'qr_watch_done': True,
+            'qr_item': {'activeId': '556', 'courseId': 'c1', 'courseName': '高等数学',
+                        'endTime': 0},
+        }
+        out = eng._prelive_cx_sign(
+            '高等数学', 'https://mobilelearn.chaoxing.com/widget/sign/e?id=555&enc=e1')
+        self.assertFalse(out['done'])
+        self.assertIn('继续等待', out['detail'])
+        # 另一个活动也结案后，已签活动的二维码才结束任务
+        eng._cx_track['556']['done'] = True
+        out2 = eng._prelive_cx_sign(
+            '高等数学', 'https://mobilelearn.chaoxing.com/widget/sign/e?id=555&enc=e1')
+        self.assertTrue(out2['done'])
+        self.assertEqual(out2['status'], 'already')
+
+    def test_break_cx_two_activities_uses_latest_end_time(self):
+        # 同一门课两个活动：一个 5s 后截止、一个 300s 后截止，不能因为前者快截止就把整个补盯标 expired
+        now_ref = [_local_ts(2026, 12, 17, 8, 45, 0)]
+        now_ms = int(now_ref[0] * 1000)
+        soon = {'activeId': '555', 'courseId': 'c1', 'classId': 'cl1', 'courseName': '高等数学',
+                'name': '签到A', 'signType': 'qrcode', 'endTime': now_ms + 5000}
+        later = {'activeId': '556', 'courseId': 'c1', 'classId': 'cl1', 'courseName': '高等数学',
+                 'name': '签到B', 'signType': 'qrcode', 'endTime': now_ms + 300000}
+        signer = _FakeCxSigner(rescan_items=[soon, later], live_ids={'555', '556'})
+        w = _FakeWatcher()
+        eng = _make_engine(get_cx=lambda: _FakeCx(signer), live_qr_watcher=w,
+                           get_jw=_jw_data, campus_reachable=lambda: True,
+                           clock=lambda: now_ref[0])
+        for it in (soon, later):
+            eng._cx_track[it['activeId']] = {
+                'done': False, 'attempts': 0, 'next_try': 0.0, 'notified_need': False,
+                'qr_watch_done': True, 'qr_item': dict(it),
+            }
+        key = 'pre:2026-12-17:高等数学:08:00:brk1'
+        eng._tick_prelive_qr(now_ref[0], self._cfg(), True, True)
+        self.assertEqual(len(w.watch_calls), 1)
+        self.assertEqual(w.watch_calls[0]['key'], key)
+        # 以较晚截止的活动为准（300s，小于窗口剩余 660s）
+        self.assertAlmostEqual(w.watch_calls[0]['max_duration'], 300.0, places=1)
+        self.assertNotIn(key, eng._prelive_done)
+
+    def test_break_cx_uses_item_course_ids_without_lookup(self):
+        # qr_item 自带 courseId/classId/cpi 时直接用，不再按课名找课程（cached_courses 为空也不受影响）
+        fresh = {'activeId': '555', 'courseId': 'c9', 'classId': 'cl9', 'cpi': 'p9',
+                 'courseName': '高等数学', 'name': '二维码签到',
+                 'signType': 'qrcode', 'endTime': 0}
+        eng, w, signer, now_ref = self._cx_pending_engine([fresh], live_ids={'555'})
+        signer.courses = []
+        eng._cx_track['555']['qr_item'].update({'courseId': 'c9', 'classId': 'cl9', 'cpi': 'p9'})
+        eng._tick_prelive_qr(now_ref[0], self._cfg(), True, True)
+        self.assertEqual(len(w.watch_calls), 1)
+        self.assertEqual(signer.live_calls, [('c9', 'cl9')])
+
+    def test_break_ykt_pending_starts_and_verify_blocked_skips(self):
+        lesson = {'lessonId': 'L1', 'classroomId': 'C1', 'name': '高等数学', 'signinStatus': 0}
+        now = _local_ts(2026, 12, 17, 8, 45, 0)
+        state = _FakeYktState(lessons=[lesson], last_refresh_at=time.time())
+        w = _FakeWatcher()
+        eng = _make_engine(get_ykt=lambda: state, live_qr_watcher=w,
+                           get_jw=_jw_data, campus_reachable=lambda: True,
+                           clock=lambda: now)
+        eng._ykt_track['L1'] = {'done': False, 'attempts': 0, 'next_try': 0.0,
+                                'notified_need': True, 'awaiting_scan': True,
+                                'verify_blocked': False}
+        eng._tick_prelive_qr(now, self._cfg(), True, True)
+        self.assertEqual(len(w.watch_calls), 1)
+        self.assertEqual(w.watch_calls[0]['key'], 'pre:2026-12-17:高等数学:08:00:brk1')
+        self.assertEqual(w.watch_calls[0]['label'], '课间补盯')
+
+        # 51203 需新版客户端（verify_blocked）的课不白拉流
+        state2 = _FakeYktState(lessons=[lesson], last_refresh_at=time.time())
+        w2 = _FakeWatcher()
+        eng2 = _make_engine(get_ykt=lambda: state2, live_qr_watcher=w2,
+                            get_jw=_jw_data, campus_reachable=lambda: True,
+                            clock=lambda: now)
+        eng2._ykt_track['L1'] = {'done': False, 'attempts': 0, 'next_try': 0.0,
+                                 'notified_need': True, 'awaiting_scan': True,
+                                 'verify_blocked': True}
+        eng2._tick_prelive_qr(now, self._cfg(), True, True)
+        self.assertEqual(w2.watch_calls, [])
+
+    def test_break_switch_off_and_prelive_off_independent(self):
+        fresh = {'activeId': '555', 'courseId': 'c1', 'courseName': '高等数学',
+                 'name': '二维码签到', 'signType': 'qrcode', 'endTime': 0}
+        eng, w, signer, now_ref = self._cx_pending_engine([fresh])
+        eng._tick_prelive_qr(now_ref[0], self._cfg(breakQrWatch=False), True, True)
+        self.assertEqual(w.watch_calls, [])
+        self.assertEqual(signer.rescan_calls, [])
+        # 关闭课前预盯不影响独立开启的课间补盯
+        eng2, w2, signer2, now2 = self._cx_pending_engine([fresh])
+        eng2._tick_prelive_qr(now2[0], self._cfg(preLiveQrWatch=False), True, True)
+        self.assertEqual(len(w2.watch_calls), 1)
+        self.assertEqual(w2.watch_calls[0]['label'], '课间补盯')
+
+    def test_break_sign_done_records_break_trigger(self):
+        eng = _make_engine()
+        key = 'pre:2026-12-17:高等数学:08:00:brk1'
+        eng._prelive_on_done(key, '高等数学', {
+            'signed': True, 'status': 'signed', 'detail': '课间截码签到成功',
+            'raw': {'_prelive_platform': 'cx', '_aid': '555',
+                    '_item': {'activeId': '555', 'courseId': 'c1', 'courseName': '高等数学'},
+                    '_label': '高等数学 · 二维码签到', '_course_id': 'c1',
+                    '_course': '高等数学'},
+        })
+        evs = [ev for ev in eng._events
+               if ev.get('status') == 'signed' and ev.get('refId') == '555']
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0].get('trigger'), '课间补盯')
+        self.assertEqual(eng._prelive_done.get(key), 'signed')
+
+    def test_prelive_end_reminds_once_with_break_hint(self):
+        eng, w, signer, now_ref = self._cx_pending_engine([])
+        eng._prelive_on_done('pre:2026-12-17:高等数学:08:00', '高等数学',
+                             {'signed': False, 'status': 'not_seen', 'detail': ''})
+        evs = [ev for ev in eng._events
+               if ev.get('status') == 'need_action' and ev.get('refId') == '555']
+        self.assertEqual(len(evs), 1)
+        self.assertIn('课间若补亮码会自动再试', evs[0].get('detail'))
+        self.assertTrue(eng._cx_track['555'].get('notified_need'))
+        # 已提醒过不再重复推送（课间补盯结束也不重复）
+        eng._prelive_on_done('pre:2026-12-17:高等数学:08:00:brk1', '高等数学',
+                             {'signed': False, 'status': 'not_seen', 'detail': ''})
+        evs2 = [ev for ev in eng._events
+                if ev.get('status') == 'need_action' and ev.get('refId') == '555']
+        self.assertEqual(len(evs2), 1)
+
+
+class LiveActiveIdsTest(unittest.TestCase):
+    """cxapi.live_active_ids 不再强依赖 status==1：按起止时间窗判断在播。"""
+
+    def _api_with(self, rows):
+        import cxapi
+        api = cxapi.Cx.__new__(cxapi.Cx)
+        api._get = lambda url, params=None, **kw: None
+        api._json = lambda r: {'data': {'activeList': rows}}
+        return api
+
+    def test_window_based_without_status(self):
+        now_ms = int(time.time() * 1000)
+        api = self._api_with([
+            {'id': 'a1', 'startTime': now_ms - 60000, 'endTime': now_ms + 60000},
+            {'id': 'a2', 'startTime': now_ms - 60000, 'endTime': now_ms - 1000},
+            {'id': 'a3', 'startTime': now_ms + 60000, 'endTime': now_ms + 120000},
+            {'id': 'a4'},                                   # 无时间无 status：列表本身即进行中
+            {'id': 'a5', 'status': 0},                      # 无时间但明确非进行中
+            {'id': 'a6', 'endTime': now_ms + 60000},        # 缺开始时间：没结束就算在播
+        ])
+        self.assertEqual(api.live_active_ids('c1', 'cl1'), {'a1', 'a4', 'a6'})
+
+    def test_bad_payload_returns_none(self):
+        import cxapi
+        api = cxapi.Cx.__new__(cxapi.Cx)
+        api._get = lambda url, params=None, **kw: None
+        api._json = lambda r: {'result': 0}
+        self.assertIsNone(api.live_active_ids('c1', 'cl1'))
+        self.assertIsNone(api.live_active_ids('', 'cl1'))
 
 
 if __name__ == '__main__':

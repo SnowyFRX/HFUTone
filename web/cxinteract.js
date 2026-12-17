@@ -181,22 +181,49 @@
     bar.appendChild(card);
   }
 
+  // 只展示「前台状态」（进行中，status==1）且日期为前天/昨天/今天的活动
+  function activityTimeMs(it) {
+    var t = Number(it.startTime || it.msgTime || it.endTime || it.displayTime || 0);
+    if (!t) t = Number(it.displayTime || 0);
+    return isFinite(t) ? t : 0;
+  }
+
+  function isDisplayableActivity(it) {
+    if (!it) return false;
+    if (Number(it.status) !== 1) return false;
+    var ts = activityTimeMs(it);
+    if (!ts) return false;
+    var d = new Date(ts);
+    if (isNaN(d.getTime())) return false;
+    var now = new Date();
+    var todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    var dayMs = 24 * 3600 * 1000;
+    // [前天 00:00, 明天 00:00) → 前天、昨天、今天
+    return d.getTime() >= todayStart - 2 * dayMs && d.getTime() < todayStart + dayMs;
+  }
+
   function renderBar() {
     var bar = $('cxInteractBar');
     if (!bar) return;
     bar.innerHTML = '';
-    if (!state.items || state.items.length === 0) {
+
+    var visible = [];
+    for (var vi = 0; vi < (state.items || []).length; vi++) {
+      if (isDisplayableActivity(state.items[vi])) visible.push(state.items[vi]);
+    }
+    if (visible.length === 0) {
       bar.hidden = true;
       return;
     }
     bar.hidden = false;
 
     // 2026-12-17：按课程收束。同一门课的「选人 + 随堂练习」归到一组，
-    // 组标题用课程名；只有一组时不显示标题，省一屏空间。
+    // 组标题用课程名；只要不止一条互动就显示组标题（同一门课多条也收束），
+    // 只有一条时不显示标题，省一屏空间。
     var order = [];
     var groups = {};
-    for (var i = 0; i < state.items.length; i++) {
-      var it = state.items[i];
+    for (var i = 0; i < visible.length; i++) {
+      var it = visible[i];
       var key = it.groupKey || it.courseId || it.courseName || 'other';
       if (!groups[key]) {
         groups[key] = { name: it.groupName || it.courseName || '未命名课程', items: [] };
@@ -205,7 +232,7 @@
       groups[key].items.push(it);
     }
 
-    var multi = order.length > 1;
+    var multi = visible.length > 1;
     for (var g = 0; g < order.length; g++) {
       var grp = groups[order[g]];
       if (multi) {

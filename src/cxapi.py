@@ -879,6 +879,8 @@ class Cx:
                     row['desc'] = str(a.get('nameTwo') or a.get('nameFour') or '')
                 if not row['endTime']:
                     row['endTime'] = end
+                if not row['url']:
+                    row['url'] = str(a.get('url') or '')
             # otherId 判签到类型（0 普通/2 二维码/3 手势/4 位置/5 签到码）
             other = a.get('otherId')
             if other is not None:
@@ -936,10 +938,20 @@ class Cx:
             aid = str(a.get('id') or '').strip()
             if not aid:
                 continue
-            st = _int(a.get('status'), 0)
+            start = _int(a.get('startTime'), 0)
             end = _int(a.get('endTime'), 0)
-            if st == 1 and (not end or now <= end):
-                live.add(aid)
+            if start or end:
+                # 有起止时间就按时间窗判断（showNotStartedActive=0 已过滤未开始），
+                # 不再强依赖 status==1：部分接口版本不回 status 或语义不同
+                if start and now < start:
+                    continue
+                if end and now > end:
+                    continue
+            else:
+                st_raw = a.get('status')
+                if st_raw is not None and str(st_raw) != '' and _int(st_raw, 0) != 1:
+                    continue
+            live.add(aid)
         return live
 
     # -- 签到详情 ----------------------------------------------------------

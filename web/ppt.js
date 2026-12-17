@@ -190,6 +190,16 @@
         });
       }
     }
+    if ($('setBreakQrWatch')) {
+      $('setBreakQrWatch').checked = acfg.breakQrWatch !== false;
+      if (!$('setBreakQrWatch').dataset.wired) {
+        $('setBreakQrWatch').dataset.wired = '1';
+        $('setBreakQrWatch').addEventListener('change', function () {
+          saveSettings({ autoSign: { breakQrWatch: this.checked } },
+                       this.checked ? '已开启课间条件补盯' : '已关闭课间条件补盯');
+        });
+      }
+    }
     if ($('setClassRemind')) {
       $('setClassRemind').checked = acfg.classRemind !== false;
       if (!$('setClassRemind').dataset.wired) {
@@ -1530,6 +1540,8 @@
     // 一次 6.5 秒看门狗误判就把流永久拉黑，切回来只能走 HLS（延迟 7 秒）；
     // 冷却到期会自动重试 FLV，兼顾"真不可用"与"只是一时慢"。
     flvCool: {},
+    // 无 HLS 时 FLV 自动重连计数（streamUrl -> 次数）：出画面/切流/手动拉取时清零
+    flvRetry: {},
     // 降级到 HLS 时上报过的流（同一条流同一会话只报一次，避免刷爆日志）
     hlsReport: {},
     flvHardFailed: false,
@@ -1537,6 +1549,9 @@
     lastSyncedMode: '',
     grabBusy: false,
     streamUrl: '',
+    currentSt: null,
+    lastProgressAt: 0,
+    stableSince: 0,
     streams: [],
     stoppedByUser: false,
     scripts: {}
@@ -1654,6 +1669,9 @@
     NV.active = false;
     NV.mode = '';
     NV.streamUrl = '';
+    NV.currentSt = null;
+    NV.lastProgressAt = 0;
+    NV.stableSince = 0;
     notifyMobileLiveMode(true);
   }
 
@@ -1668,6 +1686,18 @@
 
   function updateNativeMetrics() {
     if (!NV.active || !videoEl || !videoEl.videoWidth) { return; }
+    // 真正出画/有进度：清首帧看门狗
+    var now = Date.now();
+    var gap = NV.lastProgressAt ? (now - NV.lastProgressAt) : 0;
+    NV.lastProgressAt = now;
+    // 自动重连计数只在「连续稳定播放 ≥5s」后才清零：
+    // 若流出一帧就卡住，timeupdate 只来一次、gap 会变大，计数保留，重试上限仍然有效；
+    // 切流 / 手动拉取时已在 startNativeStream / requestStartLive 里主动清零。
+    if (!NV.stableSince || gap > 3000) {
+      NV.stableSince = now;
+    } else if (now - NV.stableSince >= 5000 && NV.flvRetry && Object.keys(NV.flvRetry).length) {
+      NV.flvRetry = {};
+    }
     if (NV.flvWatchdog) {
       clearTimeout(NV.flvWatchdog);
       NV.flvWatchdog = 0;
@@ -1692,9 +1722,39 @@
     }
   }
 
+  // 首帧就绪（loadeddata / canplay）：安卓 WebView 可能已解出第一帧但没触发 playing，
+  // 这里先撤「正在获取…」遮罩并补一次 play()；但不清看门狗、不当作已顺畅播放，
+  // 万一自动播放被拦（画面停在第一帧不动），首帧看门狗仍会兜底重连/降级。
+  function onNativeReadyFrame() {
+    if (!NV.active || !videoEl || !videoEl.videoWidth) { return; }
+    // 首帧到达即刷新进度时间：否则等关键帧耗时较长时（后端最多等 12s），
+    // 首帧刚解出、timeupdate 还没来，stallTick 就会拿旧的 lastProgressAt
+    // 判成「停滞 8s」把刚起好的流掐掉
+    NV.lastProgressAt = Date.now();
+    if (!S.drew) {
+      S.drew = true;
+      if (stage) { stage.classList.add('is-live'); }
+      syncDesktopLiveState(true);
+      setEmpty('', false);
+    }
+    if (videoEl.paused) {
+      try {
+        var pr = videoEl.play();
+        if (pr && pr.catch) {
+          pr.catch(function () {
+            videoEl.muted = true;
+            try { videoEl.play(); } catch (_) {}
+          });
+        }
+      } catch (_) {}
+    }
+  }
+
   if (videoEl) {
     videoEl.addEventListener('playing', updateNativeMetrics);
     videoEl.addEventListener('timeupdate', updateNativeMetrics);
+    videoEl.addEventListener('loadeddata', onNativeReadyFrame);
+    videoEl.addEventListener('canplay', onNativeReadyFrame);
   }
 
   function renderChannelPills(streams) {
@@ -1733,6 +1793,9 @@
     NV.active = true;
     NV.mode = 'hls';
     NV.streamUrl = st.hls;
+    NV.currentSt = st;
+    NV.lastProgressAt = Date.now();
+    NV.stableSince = 0;
     notifyMobileLiveMode();
     if (channelsBar && NV.streams.length > 1) { channelsBar.hidden = false; }
     if (btnStop) { btnStop.hidden = false; }
@@ -1788,10 +1851,16 @@
     });
   }
 
-  // 首帧看门狗：10 秒（原来 6.5 秒）。
-  // 切流时后端要先关旧 FFmpeg、再起新的、再和 RTMP 源重新握手，
-  // 6.5 秒在"刚切完流"的场景下不够，会误判 FLV 不可用。
-  var FLV_WATCHDOG_MS = 10000;
+  // 首帧看门狗：15 秒。
+  // 后端 rtmp2flv 等首个关键帧的超时是 12s（FIRST_KEYFRAME_TIMEOUT_SEC），前端看门狗必须
+  // 比它更长：先让后端自己超时并把错误回传给播放器（用户看到的是「正在重连」），
+  // 而不是前端先判死、把后端还在等的流掐掉。切流时后端还要先关旧 FFmpeg、再起新的、
+  // 再和 RTMP 源重新握手，12~15 秒窗口更稳。
+  var FLV_WATCHDOG_MS = 15000;
+  // 无 HLS 时 FLV 自动重连上限（用户无需手动反复切流；用尽后给出「手动拉取」）
+  var FLV_MAX_AUTO_RETRY = 2;
+  // 已出画面后停滞判定：8s 内没有任何 timeupdate 进度视为卡死
+  var FLV_STALL_MS = 8000;
   // 判失败后的冷却期：90 秒。过期后切回来还能再试 FLV。
   var FLV_COOL_MS = 90000;
 
@@ -1811,6 +1880,87 @@
     } catch (e) { /* 上报失败不影响播放 */ }
   }
 
+  // 无 HLS 时的 FLV 恢复/重连诊断上报（与 HLS fallback 分开，避免日志里出现误导性的
+  // 「HLS fallback」字样；同一条流同一原因+序号只报一次）。
+  function reportLiveIssue(st, reason, extra) {
+    var rk = 'issue:' + String((st && (st.rtmp || st.key)) || 'x')
+      + ':' + String(reason || 'issue') + ':' + String(extra || '');
+    if (NV.hlsReport[rk]) { return; }
+    NV.hlsReport[rk] = 1;
+    try {
+      api('/api/client_log', {
+        kind: 'live',
+        source: 'ppt.js/' + String(reason || 'issue'),
+        message: 'FLV recover reason=' + String(reason || '')
+          + ' ch=' + ((st && st.key) || '?')
+          + (extra ? (' ' + extra) : '')
+          + ' url=' + String((st && st.rtmp) || '').slice(0, 70)
+      });
+    } catch (e) { /* 上报失败不影响播放 */ }
+  }
+
+  // FLV 播放异常的统一恢复入口（首帧看门狗 / 播放停滞 / mpegts ERROR 共用）：
+  //   - 有 HLS：记冷却并降级 HLS；
+  //   - 无 HLS：自动重连 FLV，最多 FLV_MAX_AUTO_RETRY 次；用尽后停在「手动拉取」。
+  // 注意：无 HLS 重连绝不能写 NV.flvCool —— startNativeStream 会因冷却把 allowFlv 判 false，
+  // target 又为空直接 return false，页面就彻底黑屏了。
+  function recoverFlvPlayback(st, reason) {
+    if (!NV.active || NV.mode !== 'flv' || !st) { return; }
+    if (st.hls) {
+      NV.flvCool[st.rtmp] = Date.now() + FLV_COOL_MS;
+      reportHlsFallback(st, reason, '');
+      startHlsFallback(st);
+      return;
+    }
+    if (!canPlayH264Mse || NV.flvHardFailed || !st.rtmp) {
+      reportLiveIssue(st, reason, 'giveup');
+      NV.lastError = '直播流暂时中断，请点「手动拉取」重试';
+      teardownNativeVideo(true);
+      if (stage) { stage.classList.remove('is-live'); }
+      syncDesktopLiveState(false);
+      S.drew = false;
+      setEmpty(NV.lastError, true);
+      return;
+    }
+    var n = Number(NV.flvRetry[st.rtmp] || 0);
+    if (n >= FLV_MAX_AUTO_RETRY) {
+      reportLiveIssue(st, reason, 'giveup');
+      NV.lastError = '直播流暂时中断，请点「手动拉取」重试';
+      teardownNativeVideo(true);
+      if (stage) { stage.classList.remove('is-live'); }
+      syncDesktopLiveState(false);
+      S.drew = false;
+      setEmpty(NV.lastError, true);
+      return;
+    }
+    NV.flvRetry[st.rtmp] = n + 1;
+    reportLiveIssue(st, reason, 'retry=' + (n + 1));
+    setEmpty('直播流连接波动，正在重连（' + (n + 1) + '/' + FLV_MAX_AUTO_RETRY + '）…', false);
+    teardownNativeVideo(true);
+    S.drew = false;
+    if (stage) { stage.classList.remove('is-live'); }
+    startNativeStream(st, true);
+  }
+
+  // 播放停滞检测：仅 FLV 模式且已出过画面（videoWidth>0）时生效；
+  // 暂停/结束状态不算卡死（避免锁屏省电暂停时误重连）。
+  function stallTick() {
+    if (!NV.active || NV.mode !== 'flv' || !videoEl || !NV.currentSt) { return; }
+    if (typeof document !== 'undefined' && document.hidden) { return; }
+    if (!videoEl.videoWidth) { return; }
+    if (videoEl.paused || videoEl.ended) { return; }
+    var last = Number(NV.lastProgressAt || 0);
+    if (!last) { return; }
+    if (Date.now() - last < FLV_STALL_MS) { return; }
+    recoverFlvPlayback(NV.currentSt, 'stall');
+  }
+
+  if (typeof setInterval === 'function') {
+    setInterval(function () {
+      try { stallTick(); } catch (_) {}
+    }, 2000);
+  }
+
   function startNativeStream(st, canFlv) {
     if (!videoEl || !st || !canPlayNativeVideo) { return false; }
 
@@ -1826,6 +1976,7 @@
     if (NV.active && sameStreamHls) { return true; }
     if (st.rtmp && prevUrl && prevUrl !== st.rtmp && !sameStreamHls) {
       delete NV.flvCool[st.rtmp];
+      delete NV.flvRetry[st.rtmp];
     }
 
     var coolUntil = Number(NV.flvCool[st.rtmp] || 0) || 0;
@@ -1858,20 +2009,20 @@
       NV.active = true;
       NV.mode = 'flv';
       NV.streamUrl = st.rtmp;
+      NV.currentSt = st;
+      NV.lastProgressAt = Date.now();
+      NV.stableSince = 0;
       notifyMobileLiveMode();
       if (liveTitleEl) { liveTitleEl.textContent = formatLiveTitle(st.name || 'PPT'); }
-      // 首帧看门狗：超时仍没画面就降级 HLS，并给这个流记一段冷却（不是永久拉黑）
-      if (st.hls) {
-        NV.flvWatchdog = setTimeout(function () {
-          NV.flvWatchdog = 0;
-          if (NV.active && NV.mode === 'flv' && NV.streamUrl === st.rtmp
-              && (!videoEl || !videoEl.videoWidth)) {
-            NV.flvCool[st.rtmp] = Date.now() + FLV_COOL_MS;
-            reportHlsFallback(st, 'watchdog', 'timeoutMs=' + FLV_WATCHDOG_MS);
-            startHlsFallback(st);
-          }
-        }, FLV_WATCHDOG_MS);
-      }
+      // 首帧看门狗：无论有没有 HLS 都生效。超时仍没画面：
+      //   - 有 HLS 就降级并给这个流记冷却；
+      //   - 没有 HLS 就自动重连 FLV（最多 2 次），替用户完成「反复切流重试」。
+      NV.flvWatchdog = setTimeout(function () {
+        NV.flvWatchdog = 0;
+        if (!NV.active || NV.mode !== 'flv' || NV.streamUrl !== st.rtmp) { return; }
+        if (videoEl && videoEl.videoWidth && videoEl.currentTime > 0) { return; }
+        recoverFlvPlayback(st, 'watchdog');
+      }, FLV_WATCHDOG_MS);
       loadVendorScript('vendor/mpegts.min.js', 'mpegts', function (ok) {
         if (!NV.active || NV.streamUrl !== st.rtmp) { return; }
         if (!ok || !window.mpegts || !window.mpegts.isSupported()) {
@@ -1912,18 +2063,9 @@
           if (NV.player !== p || !NV.active || NV.streamUrl !== st.rtmp) { return; }
           if (NV.flvWatchdog) { clearTimeout(NV.flvWatchdog); NV.flvWatchdog = 0; }
           var errInfo = String(errType || '') + '/' + String(errDetail || '');
-          if (st.hls) {
-            NV.flvCool[st.rtmp] = Date.now() + FLV_COOL_MS;
-            reportHlsFallback(st, 'mpegts-error', 'err=' + errInfo);
-            startHlsFallback(st);
-          } else {
-            NV.lastError = '直播流暂时中断，请点「手动拉取」重试';
-            teardownNativeVideo(true);
-            if (stage) { stage.classList.remove('is-live'); }
-            syncDesktopLiveState(false);
-            S.drew = false;
-            setEmpty(NV.lastError, true);
-          }
+          reportLiveIssue(st, 'mpegts-error', 'err=' + errInfo);
+          // 有 HLS 降级 HLS；无 HLS 也自动重连（最多 2 次），不直接甩给用户手动重试
+          recoverFlvPlayback(st, 'mpegts-error');
         });
       });
       return true;
@@ -2699,6 +2841,7 @@
     NV.stoppedByUser = false;
     NV.lastError = '';
     NV.flvCool = {};
+    NV.flvRetry = {};
     NV.hlsReport = {};
     notifyMobileLiveMode(true);
     var payload = canPlayNativeVideo ? { mode: 'native' } : {};

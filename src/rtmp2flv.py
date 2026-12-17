@@ -747,16 +747,44 @@ class RtmpClient:
 
 # ==================================================================== 高层封装：FLV 流与 H.264 关键帧
 
+# 等待首个视频关键帧的最长时间（秒）：超时结束本次转封装（抛 TimeoutError），
+# 避免只有音频/残缺流把 HTTP-FLV 连接无限挂住，让前端能感知并重连。
+FIRST_KEYFRAME_TIMEOUT_SEC = 12.0
+
+
 def iter_flv_from_client(
     client: RtmpClient,
     *,
     with_audio: bool = False,
+    first_keyframe_timeout: float | None = FIRST_KEYFRAME_TIMEOUT_SEC,
 ) -> Iterator[bytes]:
-    """从已完成 connect_and_play() 的 RtmpClient 无损生成 HTTP-FLV 字节块。"""
+    """从已完成 connect_and_play() 的 RtmpClient 无损生成 HTTP-FLV 字节块。
+
+    关键点（2026-12-17 修复安卓端所有流首帧卡死）：
+      1. 发完 FLV 头 / Sequence Header / Metadata 后，必须等到第一个视频关键帧
+         （frame_type == 1，AVC 还要求 AVCPacketType == 1）才开始转发媒体帧；
+         中途加入时源端可能先推半路 P 帧，直接喂给 MSE 会静默卡死不出画。
+      2. 以首个关键帧的时间戳作为 ts_base；之后早于 ts_base 的包（典型是与视频交错、
+         比关键帧早几十毫秒的音频包）直接丢弃，不再钳成 0 制造重复/乱序时间戳。
+      3. 等待首个关键帧超过 first_keyframe_timeout 抛 TimeoutError，防止无视频关键帧的流
+         无限挂起。
+    """
     try:
         yield flv_header(has_video=True, has_audio=bool(with_audio))
         ts_base: int | None = None
+        wait_t0 = time.monotonic()
         for tag_type, ts, payload in client.iter_media_messages():
+            is_key = (
+                tag_type == MSG_VIDEO and len(payload) >= 2
+                and ((payload[0] >> 4) & 0x0F) == 1
+                and ((payload[0] & 0x0F) != 7 or payload[1] == 1)
+            )
+            # 超时检查必须放在「剔除音频 / 丢弃非关键帧」之前：
+            # 否则只有音频的流（with_audio=False 时音频被提前 continue 掉）永远走不到
+            # 超时判断，HTTP-FLV 连接会被无限挂住
+            if (ts_base is None and not is_key and first_keyframe_timeout is not None
+                    and time.monotonic() - wait_t0 > float(first_keyframe_timeout)):
+                raise TimeoutError('等待首个视频关键帧超时')
             if tag_type == MSG_AUDIO and not with_audio:
                 continue
             if tag_type == MSG_DATA_AMF0:
@@ -774,10 +802,15 @@ def iter_flv_from_client(
                 yield flv_tag(tag_type, 0, payload)
                 continue
             if ts_base is None:
+                if not is_key:
+                    continue
                 ts_base = ts
+                yield flv_tag(MSG_VIDEO, 0, payload)
+                continue
             rel_ts = (ts - ts_base) & 0xFFFFFFFF
             if rel_ts > 0x7FFFFFFF:
-                rel_ts = 0
+                # 早于基准时间戳的包（常见于关键帧前已入队的音频帧）直接丢弃
+                continue
             yield flv_tag(tag_type, rel_ts, payload)
     finally:
         client.close()
@@ -790,13 +823,14 @@ def iter_flv_chunks(
     connect_timeout: float = 6.0,
     rw_timeout: float = 10.0,
     client_holder: list[RtmpClient] | None = None,
+    first_keyframe_timeout: float | None = FIRST_KEYFRAME_TIMEOUT_SEC,
 ) -> Iterator[bytes]:
     """直连 RTMP 源并无损封装为标准 HTTP-FLV 字节块流。
 
     - with_audio=False 时彻底剔除音频 Tag（与桌面 ffmpeg -an 行为一致），
       避免校内学生流异常音频包击穿浏览器 MSE；
-    - 对首帧之后的媒体时间戳做零基对齐（Sequence Header 保持 0），防止 mpegts.js
-      遇到高基准时间戳时卡缓冲。
+    - 等待首个视频关键帧后才开始转发媒体帧，以关键帧时间戳做零基对齐
+      （Sequence Header 保持 0），防止 mpegts.js 遇到高基准时间戳或 P 帧开头卡缓冲。
     """
     client = RtmpClient(url, connect_timeout=connect_timeout, rw_timeout=rw_timeout)
     if client_holder is not None:
@@ -806,7 +840,8 @@ def iter_flv_chunks(
     except Exception:
         client.close()
         raise
-    yield from iter_flv_from_client(client, with_audio=with_audio)
+    yield from iter_flv_from_client(
+        client, with_audio=with_audio, first_keyframe_timeout=first_keyframe_timeout)
 
 
 def _extract_meta_dimensions(payload: bytes) -> tuple[int, int]:

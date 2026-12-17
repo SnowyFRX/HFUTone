@@ -316,10 +316,28 @@ def decode_sync_dl(buf: bytes) -> dict[str, Any]:
     return out
 
 
-def _decode_meta_course_att(meta_bytes: bytes) -> tuple[int, dict[str, Any] | None]:
-    """把 easemob.pb.Meta（ns=1 CHAT）解出 (msg_id, att_chat_course)。"""
+def _norm_msg_time(v: Any) -> int:
+    """环信消息时间统一成毫秒时间戳；秒级自动换算，异常值归 0。"""
+    try:
+        ms = int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+    if ms <= 0:
+        return 0
+    if ms < 10_000_000_000:
+        ms *= 1000
+    return ms
+
+
+def _decode_meta_course_att(meta_bytes: bytes) -> tuple[int, dict[str, Any] | None, int]:
+    """把 easemob.pb.Meta（ns=1 CHAT）解出 (msg_id, att_chat_course, msg_time_ms)。
+
+    easemob.pb.Meta 字段：1=id、5=ns、6=payload、7=服务器时间戳（毫秒）。
+    时间戳是区分「刚发的互动」和「漫游翻出来的上午历史」的唯一可靠依据。
+    """
     msg_id = 0
     ns = -1
+    msg_time = 0
     payload = b''
     for f, wt, v in _pb_parse(meta_bytes):
         if f == 1 and wt == 0:
@@ -328,8 +346,10 @@ def _decode_meta_course_att(meta_bytes: bytes) -> tuple[int, dict[str, Any] | No
             ns = int(v)
         elif f == 6 and wt == 2:
             payload = v
+        elif f == 7 and wt == 0:
+            msg_time = _norm_msg_time(v)
     if ns != 1 or not payload:
-        return 0, None
+        return 0, None, 0
 
     # MessageBody: field 5 = repeated KeyValue ext
     ext: dict[str, Any] = {}
@@ -368,16 +388,16 @@ def _decode_meta_course_att(meta_bytes: bytes) -> tuple[int, dict[str, Any] | No
         except ValueError:
             att = None
     if not isinstance(att, dict):
-        return 0, None
+        return 0, None, 0
     course_att = att.get('att_chat_course')
     if not isinstance(course_att, dict):
-        return 0, None
-    return msg_id, course_att
+        return 0, None, 0
+    return msg_id, course_att, msg_time
 
 
 def decode_meta_to_activity(meta_bytes: bytes) -> dict[str, Any] | None:
     """把一条 easemob.pb.Meta（ns=1 CHAT）解码为学习通签到活动，非签到返回 None。"""
-    msg_id, course_att = _decode_meta_course_att(meta_bytes)
+    msg_id, course_att, msg_time = _decode_meta_course_att(meta_bytes)
     if not course_att:
         return None
     aid = str(course_att.get('aid') or '').strip()
@@ -406,14 +426,20 @@ def decode_meta_to_activity(meta_bytes: bytes) -> dict[str, Any] | None:
         'atypeName': atype_name,
         'url': str(course_att.get('url') or ''),
         'msgId': str(msg_id) if msg_id else '',
+        'msgTime': msg_time,
     }
 
 
-def decode_meta_to_interaction(meta_bytes: bytes) -> dict[str, Any] | None:
-    """把一条 easemob.pb.Meta 解码为课堂互动活动（42/43/14/11），非互动返回 None。"""
-    msg_id, course_att = _decode_meta_course_att(meta_bytes)
+def decode_meta_to_interaction(meta_bytes: bytes, ts_hint: Any = 0) -> dict[str, Any] | None:
+    """把一条 easemob.pb.Meta 解码为课堂互动活动（42/43/14/11），非互动返回 None。
+
+    ts_hint：漫游接口条目上的 time 字段，Meta 里没有时间戳时兜底。
+    """
+    msg_id, course_att, msg_time = _decode_meta_course_att(meta_bytes)
     if not course_att:
         return None
+    if not msg_time:
+        msg_time = _norm_msg_time(ts_hint)
     aid = str(course_att.get('aid') or '').strip()
     if not aid:
         return None
@@ -440,6 +466,7 @@ def decode_meta_to_interaction(meta_bytes: bytes) -> dict[str, Any] | None:
         'endTime': 0,
         'status': 1,
         'msgId': str(msg_id) if msg_id else '',
+        'msgTime': msg_time,
     }
 
 
@@ -643,7 +670,8 @@ def fetch_roaming_activities(token: str, uid: str, groups: list[dict],
                 continue
             if raw_meta and on_interaction:
                 try:
-                    inter = decode_meta_to_interaction(raw_meta)
+                    inter = decode_meta_to_interaction(
+                        raw_meta, ts_hint=(entry.get('time') or 0))
                 except Exception:                        # noqa: BLE001
                     inter = None
                 if inter:
@@ -1183,7 +1211,14 @@ class BackendIMClient:
         try:
             cb = None
             if self._on_interaction:
-                cb = lambda inter: self._on_interaction(inter, account_uid)
+                def cb(inter):
+                    # 漫游每次重连都会把各群最近历史整段重放一遍：不按 msgId 去重，
+                    # 上午的互动会在缓存过期后被重新灌回来（_first_seen 重新计时），
+                    # 于是一直挂在列表上。
+                    mid = str(inter.get('msgId') or '')
+                    if mid and not self._remember_msg_id(mid):
+                        return
+                    self._on_interaction(inter, account_uid)
             acts = fetch_roaming_activities(token, uid, groups, on_interaction=cb)
             if acts:
                 with self.lock:

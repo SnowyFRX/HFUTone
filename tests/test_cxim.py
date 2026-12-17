@@ -69,6 +69,31 @@ check(act is not None and act['activeId'] == '7000182999999', '签到 Meta 解�
 check(act['courseId'] == '269364950' and act['courseName'] == '高等数学', '课程信息解码完整')
 check(act['msgId'] == '987654321', '消息 ID 提取正确')
 
+# Meta 字段 7 = 服务器时间戳（毫秒）；互动解码要带上 msgTime，用于过滤上午旧消息
+inter_json = json.dumps({
+    'att_chat_course': {
+        'aid': 7000188888888, 'atype': 42, 'atypeName': '随堂练习', 'title': '随堂练习',
+        'url': 'https://mobilelearn.chaoxing.com/pptTestPaperStu/quiz?activeId=7000188888888',
+        'courseInfo': {'courseid': 269364950, 'classid': 160114240, 'coursename': '高等数学'},
+    },
+}, ensure_ascii=False)
+kv_inter = cxim._pb_str(1, 'attachment') + cxim._pb_varint(2, 8) + cxim._pb_str(6, inter_json)
+inter_body = cxim._pb_varint(1, 2) + cxim._pb_bytes(5, kv_inter)
+meta_inter = (
+    cxim._pb_varint(1, 987654322)
+    + cxim._pb_varint(5, 1)
+    + cxim._pb_bytes(6, inter_body)
+    + cxim._pb_varint(7, 1797500000000)
+)
+inter = cxim.decode_meta_to_interaction(meta_inter)
+check(inter is not None and inter.get('msgTime') == 1797500000000,
+      'Meta 字段 7 时间戳解出 msgTime（毫秒）')
+inter_hint = cxim.decode_meta_to_interaction(
+    cxim._pb_varint(1, 987654323) + cxim._pb_varint(5, 1) + cxim._pb_bytes(6, inter_body),
+    ts_hint=1797500000)
+check(inter_hint is not None and inter_hint.get('msgTime') == 1797500000000,
+      'Meta 缺时间戳时用漫游条目 time 兜底（秒级自动换算毫秒）')
+
 # 自定义标题签到（标题不含“签到”字样但 atype=2/74/54）必须保留
 custom_json = json.dumps({
     'att_chat_course': {
