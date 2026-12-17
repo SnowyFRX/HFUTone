@@ -1038,6 +1038,10 @@
           <span><b>等待分钟数</b><em>发题后等多久提交（1~180）</em></span>
           <input type="number" id="setYktUnlimitedDelay" min="1" max="180" value="5">
         </label>
+        <label class="set-row" id="setYktScanFreeFirstRow">
+          <span><b>免扫码签到（实验性）</b><em>签到时优先尝试免扫码通道，失败自动回退原有流程</em></span>
+          <input type="checkbox" class="set-switch" id="setYktScanFreeFirst">
+        </label>
       </div>
 
       <p class="set-liveqr-ready" id="setLiveQrReadyHint" hidden></p>

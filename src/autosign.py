@@ -833,6 +833,14 @@ class AutoSignEngine:
         v = (c.get('ykt') or {}).get('qrAutoSign')
         return True if v is None else bool(v)
 
+    def _ykt_scan_free_first(self, cfg: dict | None = None) -> bool:
+        """雨课堂签到时是否优先尝试免扫码通道（设置 ykt.scanFreeFirst）。
+
+        实验性开关，默认关：只在显式打开时传给 signin_full，失败会自动回退。
+        """
+        c = cfg if cfg is not None else self._cfg()
+        return bool((c.get('ykt') or {}).get('scanFreeFirst'))
+
     def _poll_interval(self, cfg: dict | None = None) -> int:
         c = cfg if cfg is not None else self._cfg()
         raw = (c.get('autoSign') or {}).get('pollIntervalSec', DEFAULT_POLL_INTERVAL)
@@ -1966,6 +1974,7 @@ class AutoSignEngine:
                 sign_mode='scan',
                 qr_url=url,
                 allow_lid_fetch=False,
+                scan_free_first=self._ykt_scan_free_first(),
             )
         except Exception as exc:                             # noqa: BLE001
             return {'done': False, 'detail': str(exc)[:120]}
@@ -2484,6 +2493,7 @@ class AutoSignEngine:
                 sign_mode='scan',
                 qr_url=url,
                 allow_lid_fetch=False,
+                scan_free_first=self._ykt_scan_free_first(),
             )
             return self._map_ykt_qr_result(res)
 
@@ -2662,6 +2672,7 @@ class AutoSignEngine:
                     pass
 
         sign_mode = ((cfg.get('ykt') or {}).get('signMode') or 'app')
+        scan_free_first = self._ykt_scan_free_first(cfg)
         signed = need = failed = 0
         now = self._clock()
 
@@ -2823,7 +2834,7 @@ class AutoSignEngine:
             if _ent and (now - float(_ent[1] or 0.0)) <= 20.0:
                 qr_cached = str(_ent[0] or '')
             _sign_kwargs = dict(allow_wait=False, signin_status=row.get('signinStatus') or 0,
-                                sign_mode=sign_mode)
+                                sign_mode=sign_mode, scan_free_first=scan_free_first)
             if qr_cached:
                 _sign_kwargs.update(sign_mode='scan', qr_url=qr_cached, allow_lid_fetch=False)
             try:
@@ -2922,6 +2933,7 @@ class AutoSignEngine:
                             # autosign 已经拿到 lessonId，禁止在 5 秒窗口里
                             # 再发一次 app/scan 换课号（P0-1）
                             allow_lid_fetch=False,
+                            scan_free_first=scan_free_first,
                         )
                     except Exception:                    # noqa: BLE001
                         if self._stop.wait(YKT_QR_GRAB_GAP):

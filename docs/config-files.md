@@ -47,6 +47,8 @@ streams: {teacher, student, ppt}       三路直播各开不开（安卓端忽�
 ppt: {fps: 20, quality: 4}             课件推流参数
 ykt: {signMode: app|scan|both,         app = 只走 App 头（主形态）
       autoSign: bool,                  scan = 交给 /api/v3/app/scan 解析二维码
+      scanFreeFirst: bool,             实验性：签到时优先尝试免扫码通道（source=91），
+                                       失败自动回退原有流程；默认关，手动/自动签到都生效
       aiAutoAnswer: bool}              限时客观题按时限自动提交（默认关）
 cx: {location: {address, lat, lng},    位置签到的「当前地点」（旧字段，仍双写）
      locations: [{id, name, address, lat, lng}],  地点档案，最多 20 条

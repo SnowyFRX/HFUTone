@@ -166,6 +166,46 @@ check(rules_got.get('c_delay', {}).get('mode') == 'delay'
 code, _ = req('POST', '/api/settings', {'autoSign': {'courseRulesDelete': ['c_man']}})
 check(code == 200, '删除单条 courseRule 成功')
 
+print('--- 2b. 雨课堂签到入口透传免扫码实验开关 ---')
+
+
+class _FakeScanYkt:
+    cookie = 'sessionid=fake'
+
+    def __init__(self):
+        self.kwargs = []
+
+    def signin_full(self, lid, cid, cname, **kw):
+        self.kwargs.append(dict(kw))
+        return {'ok': False, 'status': 'failed', 'detail': 'stub', 'code': 1, 'msg': ''}
+
+
+_old_primary = sv.YKT._primary
+_fake_scan = _FakeScanYkt()
+sv.YKT._primary = _fake_scan
+try:
+    sv.write_settings({'ykt': {'scanFreeFirst': True}})
+    code, _ = req('POST', '/api/ykt/checkin',
+                  {'lessonId': 'L1', 'classroomId': 'C1', 'name': '课'})
+    check(code == 200 and _fake_scan.kwargs
+          and _fake_scan.kwargs[-1].get('scan_free_first') is True,
+          f'/api/ykt/checkin 开启时应透传 scan_free_first=True（实际 {_fake_scan.kwargs}）')
+    code, _ = req('POST', '/api/ykt/checkin_all',
+                  {'items': [{'lessonId': 'L1', 'classroomId': 'C1', 'name': '课'}]})
+    check(code == 200 and _fake_scan.kwargs[-1].get('scan_free_first') is True,
+          f'/api/ykt/checkin_all 开启时应透传 scan_free_first=True（实际 {_fake_scan.kwargs[-1]}）')
+    code, _ = req('POST', '/api/ykt/scan_signin',
+                  {'qrContent': 'https://x/y?enc=1', 'lessonId': 'L1'})
+    check(code == 200 and _fake_scan.kwargs[-1].get('scan_free_first') is True,
+          f'/api/ykt/scan_signin 开启时应透传 scan_free_first=True（实际 {_fake_scan.kwargs[-1]}）')
+    sv.write_settings({'ykt': {'scanFreeFirst': False}})
+    code, _ = req('POST', '/api/ykt/scan_signin',
+                  {'qrContent': 'https://x/y?enc=1', 'lessonId': 'L1'})
+    check(code == 200 and _fake_scan.kwargs[-1].get('scan_free_first') is False,
+          f'/api/ykt/scan_signin 关闭时应传 False（实际 {_fake_scan.kwargs[-1]}）')
+finally:
+    sv.YKT._primary = _old_primary
+
 srv.shutdown()
 
 print('--- 3. Cx.courses() 15 分钟短缓存与 logout 失效 ---')

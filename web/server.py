@@ -694,6 +694,9 @@ DEFAULT_SETTINGS = {
             # 动态码截到就自动 verify+checkin。默认开=保持旧行为（原来截到码就会试签）；
             # 关掉则只把二维码放大给人用官方 App 扫。
             'qrAutoSign': True,
+            # 实验性：签到时优先尝试免扫码通道（source=91），失败自动回退原有流程。
+            # 默认关；手动签到与自动签到都生效。
+            'scanFreeFirst': False,
             # 不限时题目的提交策略：notice=仅提醒 / delay=发题后 N 分钟 / ai=AI 估时
             'unlimitedMode': 'notice', 'unlimitedDelayMin': 5},
     'cx': {'location': {'address': '', 'lat': 0.0, 'lng': 0.0},
@@ -1053,6 +1056,8 @@ def read_settings() -> dict:
                 blob['ykt']['autoSign'] = ykt['autoSign']
             if isinstance(ykt.get('qrAutoSign'), bool):
                 blob['ykt']['qrAutoSign'] = ykt['qrAutoSign']
+            if isinstance(ykt.get('scanFreeFirst'), bool):
+                blob['ykt']['scanFreeFirst'] = ykt['scanFreeFirst']
             if isinstance(ykt.get('aiAutoAnswer'), bool):
                 blob['ykt']['aiAutoAnswer'] = ykt['aiAutoAnswer']
             um = str(ykt.get('unlimitedMode') or '').strip().lower()
@@ -1242,6 +1247,8 @@ def write_settings(patch: dict, force_ai: bool = False) -> dict:
             cfg['ykt']['autoSign'] = ykt['autoSign']
         if isinstance(ykt.get('qrAutoSign'), bool):
             cfg['ykt']['qrAutoSign'] = ykt['qrAutoSign']
+        if isinstance(ykt.get('scanFreeFirst'), bool):
+            cfg['ykt']['scanFreeFirst'] = ykt['scanFreeFirst']
         if isinstance(ykt.get('aiAutoAnswer'), bool):
             cfg['ykt']['aiAutoAnswer'] = ykt['aiAutoAnswer']
         um = str(ykt.get('unlimitedMode') or '').strip().lower()
@@ -4312,6 +4319,7 @@ class Handler(BaseHTTPRequestHandler):
                     allow_wait=bool(body.get('wait')),
                     signin_status=known.get('signinStatus') or 0,
                     sign_mode=cfg['ykt']['signMode'],
+                    scan_free_first=bool(cfg['ykt'].get('scanFreeFirst')),
                     qr_url=str(body.get('qr') or ''))
             except Exception as e:               # noqa: BLE001
                 self._json({'ok': False, 'error': str(e)})
@@ -4384,12 +4392,14 @@ class Handler(BaseHTTPRequestHandler):
                     if not lid:
                         continue
                     try:
+                        _ykt_cfg = read_settings()['ykt']
                         res = YKT.ykt.signin_full(
                             lid, str(item.get('classroomId') or ''),
                             str(item.get('name') or ''),
                             allow_wait=bool(body.get('wait')),
                             signin_status=item.get('signinStatus') or 0,
-                            sign_mode=read_settings()['ykt']['signMode'],
+                            sign_mode=_ykt_cfg['signMode'],
+                            scan_free_first=bool(_ykt_cfg.get('scanFreeFirst')),
                             qr_url=str((item or {}).get('qr') or ''))
                     except Exception as e:       # noqa: BLE001
                         res = {'ok': False, 'status': 'failed', 'lessonId': lid,
@@ -4524,6 +4534,8 @@ class Handler(BaseHTTPRequestHandler):
                 return (c in (50004, 50014, 50015, 50019)
                         or any(k in txt for k in ('不在班', '未加入', '不是该班', '无权限', 'NOT_IN_CLASS')))
 
+            fanout_scan_free = bool((read_settings().get('ykt') or {}).get('scanFreeFirst'))
+
             def _one(idx: int, aid: str, acc_name: str, inst: yktapi.Ykt) -> None:
                 if idx:
                     time.sleep(idx * stagger / 1000.0)
@@ -4537,6 +4549,7 @@ class Handler(BaseHTTPRequestHandler):
                     # 严格使用主账号共有课 lessonId，窗口内不发额外 app/scan
                     r = inst.signin_full(lid, cid, cname, allow_wait=False,
                                          sign_mode='scan', qr_url=qr,
+                                         scan_free_first=fanout_scan_free,
                                          allow_lid_fetch=False)
                     ok_one = r.get('status') in ('checked', 'already')
                     not_shared = (not ok_one) and _is_not_in_class(r)
@@ -4610,6 +4623,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 res = YKT.ykt.signin_full(lid, cid, cname, allow_wait=False,
                                           sign_mode='scan', qr_url=qr,
+                                          scan_free_first=bool(
+                                              read_settings()['ykt'].get('scanFreeFirst')),
                                           # 有 lessonId 就别在 5 秒窗口里再换一次
                                           allow_lid_fetch=not bool(lid))
             except Exception as exc:                 # noqa: BLE001

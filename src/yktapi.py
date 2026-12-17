@@ -34,6 +34,11 @@ CDN = core.CDN_BASE
 #   正常返回。以前把它列进来会让拉课堂列表偶发误判成"登录过期"。
 AUTH_FAIL_CODES = (50000, 50005)
 
+# 实验性「免扫码」通道：签到请求的 source 从 21 换成 91 时服务端不校验动态码
+# （实测）。只在设置 ykt.scanFreeFirst 打开时由 signin_full 优先尝试一次，
+# 失败自动回退原有流程；默认关闭，不影响任何现有链路。
+SCANFREE_SOURCE = 91
+
 
 class AuthExpired(RuntimeError):
     """登录态失效（cookie 过期 / 被顶号）。调用方应该清掉 cookie 让用户重扫。"""
@@ -482,12 +487,13 @@ class Ykt:
     APP_HEADERS = core.APP_HEADERS
 
     def app_checkin(self, lesson_id: str, user_id=None,
-                    ticket: str = '') -> tuple[Resp, Cred]:
+                    ticket: str = '', source: int = 21) -> tuple[Resp, Cred]:
         """伪装 App 客户端进班（设置里 signMode=app 或 both 走这条）。
 
         只在这一次请求上换 App 头 + 空 Referer，不动整个会话：
         实测长江雨课堂的 web cookie 在纯 App 身份下会 UNAUTHENTICATED，
         所以不能全局伪装，只能"借"一次。能不能过 50070 要看真课。
+        source 默认 21；实验性免扫码通道传 SCANFREE_SOURCE(91)。
         """
         uid = str(user_id or '').strip()
         if not uid or uid == '0':
@@ -499,7 +505,7 @@ class Ykt:
         if uid and uid != '0':
             hdr['x-uid'] = uid
 
-        data = {'source': 21, 'lessonId': str(lesson_id), 'joinIfNotIn': True}
+        data = {'source': source, 'lessonId': str(lesson_id), 'joinIfNotIn': True}
         t = str(ticket or '').strip()
         if t:
             data['ticket'] = t
@@ -507,7 +513,7 @@ class Ykt:
         r = self._req('POST', SERVER + '/api/v3/lesson/checkin',
                          cookie=self.cookie, referer='',
                          data=data, with_headers=True, timeout=25,
-                         extra_headers=hdr, tag='checkin-app')
+                         extra_headers=hdr, tag=f'checkin-app src={source}')
         cred = Cred(lesson_id,
                     bearer=r.header('set-auth'),
                     lesson_token=str(core.jstr(r.body, 'lessonToken') or ''))
@@ -517,6 +523,17 @@ class Ykt:
         log(f'[App签到] lesson={lesson_id} uid={uid or "?"} ticket={"有" if t else "无"} '
             f'code={core.jcode(r.body)} msg={core.jstr(r.body, "msg") or ""}')
         return r, cred
+
+    def _scanfree_checkin(self, lesson_id: str) -> tuple[Resp, Cred]:
+        """实验性免扫码进班：按当前身份用 source=91 调一次 checkin。
+
+        身份规则与普通路径一致：App 身份必须走 App 头 + 空 Referer，
+        web 身份走普通 checkin，不能混搭。
+        """
+        if self.app_identity:
+            return self.app_checkin(lesson_id, self._resolve_uid(),
+                                    source=SCANFREE_SOURCE)
+        return self.checkin(lesson_id, source=SCANFREE_SOURCE)
 
     def rollcall(self, lesson_id: str, classroom_id: str) -> tuple[int, str, bool]:
         """考勤签到活动。返回 (活动数, 明细, 是否确认我有记录)。
@@ -954,7 +971,8 @@ class Ykt:
                     name: str = '', allow_wait: bool = False,
                     signin_status: int | bool = 0,
                     sign_mode: str = 'both', qr_url: str = '',
-                    allow_lid_fetch: bool = True) -> dict:
+                    allow_lid_fetch: bool = True,
+                    scan_free_first: bool = False) -> dict:
         """完整签到判定：进班 -> 签到结论 -> 动态码等窗口 -> 结论。
 
         返回 {ok, status, detail, code, msg, cred}，status 取
@@ -964,6 +982,10 @@ class Ykt:
         checkin 的 code 0 只说明"进班成功"——老师还没发起签到时它照样返回 0，
         那时候报 joined（已进班 · 待签到），绝不能提前把红点关掉：真签到一开，
         用户要能立刻看到还没签。
+
+        scan_free_first=True（设置 ykt.scanFreeFirst，默认关）：先走一次
+        source=91 的免扫码进班；只有 code==0 才采纳（走下面统一的成功判定），
+        非 0 / 异常一律丢弃并原样回退现有流程。
         """
         result = {'ok': False, 'status': 'failed', 'detail': '', 'code': None,
                   'msg': '', 'lessonId': lesson_id, 'name': name,
@@ -976,16 +998,38 @@ class Ykt:
 
         r, cred = None, Cred()
         code, msg = None, ''
+        self._last_scan_meta = {}
+        # 记住本次是否开了免扫码：creds_for 静默补签时沿用同一 source（默认 21）
+        self._scanfree_hint = bool(scan_free_first)
+
+        # 实验性免扫码优先：只在开关打开时尝试一次，失败不留痕、不改变后续流程。
+        # 空 lessonId 不试：scan_signin 允许先不给 lid（靠 verify 回包解析），
+        # 拿空 id 打 checkin 只会多一个必然失败的请求。
+        scan_free_ok = False
+        if scan_free_first and not signed and str(lesson_id or '').strip():
+            try:
+                r, cred = self._scanfree_checkin(lesson_id)
+                code = core.jcode(r.body)
+                msg = str(core.jstr(r.body, 'msg') or '')
+            except Exception as exc:                     # noqa: BLE001
+                log(f'[免扫码] 请求异常，回退正常流程：{exc}')
+                r, cred, code, msg = None, Cred(), None, ''
+            if code == 0:
+                scan_free_ok = True
+                result['channel'] = 'scanfree'
+                log(f'[免扫码] source={SCANFREE_SOURCE} 进班成功')
+            else:
+                log(f'[免扫码] source={SCANFREE_SOURCE} 未通过 code={code} msg={msg}，回退正常流程')
+                r, cred, code, msg = None, Cred(), None, ''
 
         # 只走 scan 模式却没给码：直接说清楚，别偷偷退回 App 头
-        if mode == 'scan' and not qr:
+        if not scan_free_ok and mode == 'scan' and not qr:
             result.update(status='need_scan', channel='scan',
                           detail='当前设置只走扫码通道，需要二维码')
             return result
 
         # 有二维码 URL 且模式允许：走扫码通道（1.3.7 verify 优先，旧流程兜底）
-        self._last_scan_meta = {}
-        if qr and mode in ('scan', 'both'):
+        if not scan_free_ok and qr and mode in ('scan', 'both'):
             r, cred = self.scan(qr, lesson_id=lesson_id,
                                 allow_lid_fetch=allow_lid_fetch)
             code = core.jcode(r.body)
@@ -1042,7 +1086,7 @@ class Ykt:
                 log(f'[签到] 扫码通道失败(code={code})，回退 App 头通道')
 
         # scan 没成（或没给码、或只走 app）：用伪装 App 头那条
-        if r is None or (mode in ('app', 'both') and code != 0):
+        if not scan_free_ok and (r is None or (mode in ('app', 'both') and code != 0)):
             # App 头通道（工小湖同款，能过动态码 50070）
             # user_id 从 cookie 的 JWT 里解，解不出就留空（app_checkin 内部会再兜一次）
             r, cred = self.app_checkin(lesson_id, user_id_from_cookie(self.cookie))
@@ -1058,7 +1102,7 @@ class Ykt:
                 result['channel'] = 'plain'
 
         # 动态二维码拒绝：换个 source 通道再试一次，多试无副作用
-        if code == 50070:
+        if not scan_free_ok and code == 50070:
             time.sleep(0.4)
             r2, cred2 = self.checkin(lesson_id, source=9)
             if core.jcode(r2.body) != 50070:
@@ -1068,6 +1112,11 @@ class Ykt:
         result.update(code=code, msg=msg, detail=f'活动{n_act}条 {detail}'.strip())
 
         def _ok(status: str, why: str):
+            if result.get('channel') == 'scanfree':
+                if status == 'checked':
+                    why = f'免扫码通道签到成功：{why}'
+                elif status == 'already':
+                    why = f'免扫码通道：{why}'
             result.update(ok=True, status=status, detail=why)
             if cred.ready:
                 result['cred'] = cred.as_dict()
@@ -1237,12 +1286,19 @@ class Ykt:
         if cred and cred.ready:
             return cred
         log('[课件] 没有凭据，静默签到一次')
+        # 与 signin_full 保持一致：最近一次开了免扫码就优先用 source=91，
+        # 否则维持原来的 21；91 没换到凭据时再回退 21 一次。
+        src = SCANFREE_SOURCE if getattr(self, '_scanfree_hint', False) else 21
         if self.app_identity:
             # App 身份下普通 checkin（带桌面 Referer）会被判自相矛盾，
             # 走 app_checkin：空 Referer + App 头才是同一种身份
-            _, cred = self.app_checkin(lesson_id, self._resolve_uid())
+            _, cred = self.app_checkin(lesson_id, self._resolve_uid(), source=src)
+            if not cred.ready and src != 21:
+                _, cred = self.app_checkin(lesson_id, self._resolve_uid())
         else:
-            _, cred = self.checkin(lesson_id, source=21)
+            _, cred = self.checkin(lesson_id, source=src)
+            if not cred.ready and src != 21:
+                _, cred = self.checkin(lesson_id, source=21)
         return cred
 
     def lesson_info(self, lesson_id: str) -> list[dict]:

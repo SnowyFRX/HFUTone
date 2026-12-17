@@ -137,6 +137,7 @@
     });
     if ($('setYktAutoSign')) { $('setYktAutoSign').checked = !!yktcfg.autoSign; }
     if ($('setYktQrAutoSign')) { $('setYktQrAutoSign').checked = yktcfg.qrAutoSign !== false; }
+    if ($('setYktScanFreeFirst')) { $('setYktScanFreeFirst').checked = !!yktcfg.scanFreeFirst; }
     if ($('setYktAiAuto')) { $('setYktAiAuto').checked = !!yktcfg.aiAutoAnswer; }
     if ($('setYktUnlimitedMode')) { $('setYktUnlimitedMode').value = yktcfg.unlimitedMode || 'notice'; }
     if ($('setYktUnlimitedDelay')) { $('setYktUnlimitedDelay').value = yktcfg.unlimitedDelayMin || 5; }
@@ -1128,6 +1129,13 @@
         saveSettings({ ykt: { qrAutoSign: this.checked } },
           this.checked ? '已开启动态码自动签到（截到码直接提交）'
                        : '已关闭动态码自动签到（只放大二维码给你扫）');
+      });
+    }
+    if ($('setYktScanFreeFirst')) {
+      $('setYktScanFreeFirst').addEventListener('change', function () {
+        saveSettings({ ykt: { scanFreeFirst: this.checked } },
+          this.checked ? '已开启免扫码签到（实验性）：签到时优先尝试免扫码通道'
+                       : '已关闭免扫码签到（实验性）');
       });
     }
     if ($('setYktAiAuto')) {

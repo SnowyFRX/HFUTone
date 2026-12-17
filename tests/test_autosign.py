@@ -124,10 +124,12 @@ class FakeYktApi:
     def __init__(self):
         self.store = FakeYktStore()
         self.calls = []
+        self.kwargs_calls = []
         self.responses = {}
 
     def signin_full(self, lid, cid, name, **kw):
         self.calls.append((lid, kw.get('sign_mode')))
+        self.kwargs_calls.append(dict(kw))
         return dict(self.responses[lid])
 
 
@@ -711,6 +713,33 @@ _no_jw_engine = autosign.AutoSignEngine(
 )
 check(_no_jw_engine.check_jw_reminders_once(_jw_ts) == 0, '外校空教务应安静返回 0 条提醒')
 check(_no_jw_engine.status_payload().get('remindersActive') is False, '无教务缓存时 remindersActive 应为 False')
+
+print('--- 15. 免扫码实验开关透传到自动签到 signin_full ---')
+sf_api = FakeYktApi()
+sf_state = FakeYktState(sf_api)
+sf_state.lessons = [{'lessonId': 'L_SF', 'classroomId': 'R_SF', 'name': '免扫码课',
+                     'checkedAt': '', 'signinStatus': 0}]
+sf_api.responses = {'L_SF': {'ok': True, 'status': 'checked', 'detail': '签到成功'}}
+settings_state['ykt']['scanFreeFirst'] = True
+sf_engine = autosign.AutoSignEngine(
+    get_settings=lambda: settings_state,
+    get_cx=lambda: cx_state,
+    get_ykt=lambda: sf_state,
+    webhook_sender=lambda *a, **k: True,
+    clock=lambda: now_box[0],
+    rng=lambda a, b: 1.0,
+)
+sf_engine.poll_ykt_once()
+check(len(sf_api.kwargs_calls) == 1
+      and sf_api.kwargs_calls[-1].get('scan_free_first') is True,
+      f'开启 scanFreeFirst 应透传给 signin_full（实际 {sf_api.kwargs_calls}）')
+settings_state['ykt']['scanFreeFirst'] = False
+sf_state.lessons = [{'lessonId': 'L_SF2', 'classroomId': 'R_SF2', 'name': '普通课',
+                     'checkedAt': '', 'signinStatus': 0}]
+sf_api.responses['L_SF2'] = {'ok': True, 'status': 'checked', 'detail': '签到成功'}
+sf_engine.poll_ykt_once()
+check(sf_api.kwargs_calls[-1].get('scan_free_first') is False,
+      f'关闭时应传 False（实际 {sf_api.kwargs_calls[-1]}）')
 
 if fails:
     print(f'\n共 {len(fails)} 项失败')
