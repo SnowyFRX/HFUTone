@@ -41,9 +41,50 @@
         window.HFUTCx.signById(ev.refId, ev.item || null);
       }
     } else if (ev.platform === 'ykt') {
-      var tabYkt = $('tabYkt');
-      if (tabYkt) { tabYkt.click(); }
+      if (window.HFUTMobileJump) {
+        window.HFUTMobileJump('classroom', 'ykt');
+      } else {
+        var clsNav = document.querySelector('#androidBottomNav .android-nav-btn[data-android-tab="classroom"]');
+        if (clsNav) { clsNav.click(); }
+        var tabYkt = $('tabYkt');
+        if (tabYkt) { tabYkt.click(); }
+      }
+      if (window.HFUTYkt && typeof window.HFUTYkt.refresh === 'function') {
+        try {
+          window.HFUTYkt.refresh(true);
+        } catch (err) {
+          if (window.console && console.warn) {
+            console.warn('[guard] 刷新雨课堂状态失败:', err);
+          }
+        }
+      }
     }
+  }
+
+  function openCxQuizNotice() {
+    if (window.HFUTMobileJump) {
+      window.HFUTMobileJump('classroom', 'cx');
+    } else {
+      var clsNav = document.querySelector('#androidBottomNav .android-nav-btn[data-android-tab="classroom"]');
+      if (clsNav) { clsNav.click(); }
+      var tabCx = $('tabCx');
+      if (tabCx) { tabCx.click(); }
+    }
+    if (window.CxInteract && typeof window.CxInteract.refresh === 'function') {
+      try {
+        window.CxInteract.refresh();
+      } catch (err) {
+        if (window.console && console.warn) {
+          console.warn('[guard] 刷新学习通互动失败:', err);
+        }
+      }
+    }
+    setTimeout(function () {
+      var bar = $('cxInteractBar');
+      if (bar && !bar.hidden && typeof bar.scrollIntoView === 'function') {
+        bar.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    }, 180);
   }
 
   function renderAutoSign(d) {
@@ -144,7 +185,7 @@
         d.imConnected
           ? ('后端IM在线' + (pollingOn ? (' · 兜底 ' + effSec + 's') : ' · 零轮询'))
           : ('IM重连中' + (pollingOn ? (' · 降级 ' + effSec + 's') : ' · 等重连')),
-        '已签 ' + (st.signed || 0)
+        '累计已签 ' + (st.signed || 0)
       ];
       if (d.scheduleLabel) { parts.push(d.scheduleLabel); }
       if (d.preLiveQrActive && d.preLiveQrActive.length) {
@@ -188,7 +229,9 @@
           toast('[' + latest.trigger + '] 已签到：' + latest.name, 'ok');
           if (window.HFUTFun && window.HFUTFun.playSignSound) { window.HFUTFun.playSignSound(); }
         } else if (latest.status === 'answered') {
-          toast('[AI作答] ' + latest.name + (latest.detail ? (' · ' + latest.detail) : ''), 'ok');
+          var isCxAi = (latest.platform === 'cx' && String(latest.trigger || '').indexOf('AI') >= 0);
+          var ansTag = (latest.platform === 'cx' && !isCxAi) ? '[自动交题] ' : '[AI作答] ';
+          toast(ansTag + latest.name + (latest.detail ? (' · ' + latest.detail) : ''), 'ok');
         } else if (latest.status === 'need_action') {
           toast('需人工处理：' + latest.name + '（' + latest.detail + '）');
         } else if (latest.status === 'notice') {
@@ -200,7 +243,7 @@
           else if (nTr.indexOf('考试') >= 0) { nHead = '考前提醒'; }
           else if (nTr.indexOf('测试') >= 0) { nHead = '通知测试'; }
           else if (nTr.indexOf('按课程') >= 0 || nDt.indexOf('手动签到') >= 0 || nDt.indexOf('仅提醒') >= 0) { nHead = '手动签到提醒'; }
-          else if (nTr.indexOf('AI') >= 0 || nNm.indexOf('新题') >= 0 || nDt.indexOf('新题') >= 0 || nDt.indexOf('主观题') >= 0 || nDt.indexOf('作答') >= 0) { nHead = '随堂题提醒'; }
+          else if (nTr.indexOf('AI') >= 0 || nTr.indexOf('随堂') >= 0 || nNm.indexOf('新题') >= 0 || nDt.indexOf('新题') >= 0 || nDt.indexOf('主观题') >= 0 || nDt.indexOf('简答') >= 0 || nDt.indexOf('作答') >= 0) { nHead = '随堂题提醒'; }
           toast('[' + nHead + '] ' + nNm + (nDt ? (' · ' + nDt) : ''));
         }
       }
@@ -242,7 +285,10 @@
       var row = document.createElement('div');
       row.className = 'autosign-row';
       var info = statusMap[ev.status] || ['记录', ''];
-      if (ev.status === 'notice') {
+      if (ev.status === 'answered' && ev.platform === 'cx') {
+        var cxUsedAi = String(ev.trigger || '').indexOf('AI') >= 0;
+        info = [cxUsedAi ? 'AI答' : '已交题', 'is-signed'];
+      } else if (ev.status === 'notice') {
         info = [catLabel[ev.category] || '提醒', 'is-notice'];
       } else if (ev.status === 'info') {
         info = ['签到记录', ''];
@@ -280,6 +326,14 @@
         actBtn.textContent = (ev.detail && ev.detail.indexOf('验证码') >= 0) ? '去验证' : '手动签到';
         actBtn.addEventListener('click', function () { openNeedAction(ev); });
         row.appendChild(actBtn);
+      } else if (ev.status === 'notice' && ev.platform === 'cx' && ev.refId &&
+          (ev.trigger === '随堂练习提醒' || ev.category === 'question')) {
+        var quizBtn = document.createElement('button');
+        quizBtn.type = 'button';
+        quizBtn.className = 'autosign-act-btn';
+        quizBtn.textContent = '去答题';
+        quizBtn.addEventListener('click', function () { openCxQuizNotice(); });
+        row.appendChild(quizBtn);
       }
       box.appendChild(row);
     }

@@ -350,7 +350,10 @@
     var submitBtn = $('cxInteractSubmit');
 
     if (bodyEl) bodyEl.innerHTML = '<p class="ykt-empty">正在加载题目…</p>';
-    if (autoBtn) autoBtn.hidden = true;
+    if (autoBtn) {
+      autoBtn.hidden = true;
+      autoBtn.textContent = '填入参考答案';
+    }
     if (submitBtn) {
       submitBtn.hidden = false;
       submitBtn.disabled = true;
@@ -449,6 +452,7 @@
       return;
     }
 
+    var typeNames = { 0: '单选', 1: '多选', 2: '填空', 4: '简答', 16: '判断' };
     for (var i = 0; i < qs.length; i++) {
       var q = qs[i];
       var block = doc.createElement('div');
@@ -460,12 +464,28 @@
       hd.className = 'cx-q-title';
       var idxSpan = doc.createElement('span');
       idxSpan.className = 'cx-q-idx';
-      idxSpan.textContent = (i + 1) + '. ' + (q.required ? '[必答] ' : '');
-      var stem = doc.createElement('span');
+      idxSpan.textContent = (i + 1) + '.';
+      var stemWrap = doc.createElement('div');
+      stemWrap.className = 'cx-q-stem-wrap';
+      var tags = doc.createElement('div');
+      tags.className = 'cx-q-tags';
+      var tBadge = doc.createElement('span');
+      tBadge.className = 'cx-q-type' + (q.type === 4 ? ' is-subj' : '');
+      tBadge.textContent = typeNames[q.type] || '题目';
+      tags.appendChild(tBadge);
+      if (q.required) {
+        var rBadge = doc.createElement('span');
+        rBadge.className = 'cx-q-req';
+        rBadge.textContent = '必答';
+        tags.appendChild(rBadge);
+      }
+      var stem = doc.createElement('div');
       stem.className = 'cx-q-stem';
       stem.innerHTML = q.contentHtml || '';
+      stemWrap.appendChild(tags);
+      stemWrap.appendChild(stem);
       hd.appendChild(idxSpan);
-      hd.appendChild(stem);
+      hd.appendChild(stemWrap);
       block.appendChild(hd);
 
       if (!q.supported) {
@@ -554,6 +574,21 @@
     }
   }
 
+  var SUBJ_PLACEHOLDER_RE = /^(?:答案略|略|无|无标准答案|见教材|参考教材|言之有理即可|酌情给分|开放题|开放性题目|自主作答)[。！!.\s]*$/;
+
+  function markAutofilledField(el) {
+    if (!el) return;
+    if (el.className.indexOf('is-autofilled') === -1) {
+      el.className += ' is-autofilled';
+    }
+    if (!el.getAttribute('data-af-wired')) {
+      el.setAttribute('data-af-wired', '1');
+      el.addEventListener('input', function () {
+        this.className = this.className.replace(/\s*is-autofilled\b/g, '');
+      });
+    }
+  }
+
   function autoFillCorrect() {
     if (!state.currentDetail || !state.currentDetail.questions || !state.currentItem) return;
     var endMs = (state.currentDetail.active && state.currentDetail.active.endTime) ? state.currentDetail.active.endTime : state.currentItem.endTime;
@@ -565,38 +600,50 @@
     var filled = 0;
     var hasUnsupportedReq = false;
     var missingReq = false;
+    var firstMissingEl = null;
     for (var i = 0; i < qs.length; i++) {
       var q = qs[i];
+      var qBlock = doc.querySelector('.cx-q-item[data-qid="' + q.id + '"]');
       if (!q.supported) {
-        if (q.required) hasUnsupportedReq = true;
+        if (q.required) {
+          hasUnsupportedReq = true;
+          if (!firstMissingEl) firstMissingEl = qBlock;
+        }
         continue;
       }
       if (q.type === 4) {
-        if (q.suggestedText) {
-          var ta = doc.querySelector('textarea[data-qid="' + q.id + '"]');
+        var stxt = String(q.suggestedText || '').trim();
+        var ta = doc.querySelector('textarea[data-qid="' + q.id + '"]');
+        if (stxt && !SUBJ_PLACEHOLDER_RE.test(stxt)) {
           if (ta) {
-            ta.value = q.suggestedText;
+            ta.value = stxt;
+            markAutofilledField(ta);
             filled++;
           }
         } else if (q.required) {
           missingReq = true;
+          if (!firstMissingEl) firstMissingEl = ta || qBlock;
         }
       } else if (q.type === 2) {
         var sblanks = q.suggestedBlanks || [];
         var binps = doc.querySelectorAll('input.cx-q-blank-input[data-qid="' + q.id + '"]');
         var allBlankOk = binps.length > 0;
+        var firstEmptyBlank = null;
         for (var bi = 0; bi < binps.length; bi++) {
           var bval = (bi < sblanks.length && sblanks[bi]) ? String(sblanks[bi]) : '';
           if (bval) {
             binps[bi].value = bval;
+            markAutofilledField(binps[bi]);
           } else {
             allBlankOk = false;
+            if (!firstEmptyBlank) firstEmptyBlank = binps[bi];
           }
         }
         if (allBlankOk) {
           filled++;
         } else if (q.required) {
           missingReq = true;
+          if (!firstMissingEl) firstMissingEl = firstEmptyBlank || qBlock;
         }
       } else if (q.suggested && q.suggested.length > 0) {
         var inputs = doc.querySelectorAll('input[data-qid="' + q.id + '"]');
@@ -609,18 +656,26 @@
         filled++;
       } else if (q.required) {
         missingReq = true;
+        if (!firstMissingEl) firstMissingEl = qBlock;
       }
     }
     if (filled === 0) {
-      toast('未检测到参考答案', true);
+      toast('未检测到有效参考答案', true);
       return;
     }
+    var autoBtn = $('cxInteractAutoFill');
+    if (autoBtn) { autoBtn.textContent = '已填入参考答案'; }
     if (hasUnsupportedReq || missingReq) {
-      toast('已填入 ' + filled + ' 题参考答案，其余必答题请补全后手动提交', false);
+      if (firstMissingEl && typeof firstMissingEl.scrollIntoView === 'function') {
+        firstMissingEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        if (typeof firstMissingEl.focus === 'function' && (firstMissingEl.tagName === 'TEXTAREA' || firstMissingEl.tagName === 'INPUT')) {
+          try { firstMissingEl.focus(); } catch (e) {}
+        }
+      }
+      toast('已填入 ' + filled + ' 题，已定位到待补全的必答题', false);
       return;
     }
-    toast('已填入全部参考答案，正在自动提交...', false);
-    submitCurrent();
+    toast('已填入 ' + filled + ' 题参考答案，请核对后点击提交', false);
   }
 
   function collectAnswers() {

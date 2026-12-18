@@ -1369,6 +1369,9 @@ body.is-android #settingsBackdrop .set-group .set-row.is-sub {
 body.is-android #settingsBackdrop .set-group .set-row.is-sub::before {
   left: 15px;
 }
+body.is-android #settingsBackdrop .set-group .set-row.set-row-stack {
+  align-items: stretch;
+}
 body.is-android #settingsBackdrop .set-row input[type="checkbox"].set-switch {
   width: 44px;
   height: 26px;
@@ -1668,10 +1671,17 @@ body.is-android #setYktPoolGroup .set-pool-add {
   border-color: var(--m-carbon) !important;
   color: var(--m-carbon-ink) !important;
 }
+body.is-android #setCxPoolGroup .acc-btns button,
 body.is-android #setYktPoolGroup .acc-btns button {
   min-height: 34px;
   padding: 0 11px;
   border-radius: 10px;
+}
+body.is-android #setCxPoolGroup .set-cx-fanout-row {
+  background: transparent !important;
+  border-radius: 0 !important;
+  padding: 12px 0 2px !important;
+  margin-top: 10px !important;
 }
 
 /* 顶部 Toast + 考试提醒卡 */
@@ -1818,7 +1828,8 @@ body.is-android #setYktPoolGroup .acc-btns button {
     padding: 10px 13px;
   }
   .cx-inter-ft button {
-    min-height: 40px;
-    padding: 0 16px;
+    flex: 1 1 0;
+    min-height: 44px;
+    padding: 0 14px;
   }
 }

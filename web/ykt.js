@@ -2484,9 +2484,11 @@
   function loadCxHelpers() {
     return api('/api/cx/accounts').then(function (r) {
       var list = (r && Array.isArray(r.accounts)) ? r.accounts : [];
-      var actUid = String((r && r.active_uid) || '');
+      var actUid = String((r && (r.activeUid || r.active_uid)) || '');
       liveCxAccCache = list.filter(function (a) {
-        return a && String(a.uid || '') !== actUid && String(a.status || 'ok') !== 'expired';
+        return a && String(a.uid || '') !== actUid
+          && a.loggedIn !== false
+          && String(a.status || 'ok') !== 'expired';
       });
       return liveCxAccCache;
     }).catch(function () {
@@ -2661,7 +2663,7 @@
         chipsBox.innerHTML = readyCx.map(function (a) {
           var on = liveSelectedCx[a.uid] !== false;
           if (on) { pickedCx += 1; }
-          var nm = a.label || a.name || a.uid;
+          var nm = a.remark || a.label || a.name || a.uid;
           return '<button type="button" class="scan-mode-chip' + (on ? ' is-on' : ' is-off') +
             '" data-helper-platform="cx" data-helper-id="' + esc(a.uid) + '">' +
             (on ? '✓ ' : '') + esc(nm) + '</button>';

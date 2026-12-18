@@ -127,7 +127,7 @@ def _event_category(status: str, trigger: str = '', name: str = '', detail: str 
         return 'class'
     if '考试' in tr or '考前' in nm:
         return 'exam'
-    if 'AI' in tr or '新题' in nm or '新题' in dt or '主观题' in dt or '作答' in dt:
+    if 'AI' in tr or '随堂' in tr or '新题' in nm or '新题' in dt or '主观题' in dt or '简答' in dt or '作答' in dt:
         return 'question'
     if '测试' in tr:
         return 'test'
@@ -149,7 +149,7 @@ def _resolve_notice_title(trigger: str, name: str = '', detail: str = '') -> str
         return '通知测试'
     if '按课程' in tr or '手动签到' in dt or '仅提醒' in dt:
         return '手动签到提醒'
-    if 'AI' in tr or '新题' in nm or '新题' in dt or '主观题' in dt or '作答' in dt:
+    if 'AI' in tr or '随堂' in tr or '新题' in nm or '新题' in dt or '主观题' in dt or '简答' in dt or '作答' in dt:
         return '随堂题提醒'
     return '课堂提醒'
 
@@ -1058,14 +1058,25 @@ class AutoSignEngine:
                     item['courseId'] = str(info.get('courseId'))
                 if not item.get('url') and info.get('url'):
                     item['url'] = str(info.get('url'))
-            except Exception:                            # noqa: BLE001
-                pass
+            except Exception as exc:                       # noqa: BLE001
+                core.log(f'[自动签到] IM 活动 {aid} 补齐 active_info 失败：{exc}')
+
+        if not self._cx_identity_ok(account_uid):
+            return None
+        if hasattr(signer, 'upsert_im_sign'):
+            signer.upsert_im_sign(item)
 
         trigger = 'IM秒签' if realtime else 'IM漫游'
         if realtime:
             with self.lock:
                 self._stats['imTriggered'] += 1
-        return self._handle_cx_item(item, trigger=trigger, allow_notify_need=realtime)
+        res = self._handle_cx_item(item, trigger=trigger, allow_notify_need=realtime)
+        if (isinstance(res, dict)
+                and res.get('status') in ('signed', 'already')
+                and self._cx_identity_ok(account_uid)
+                and hasattr(signer, 'mark_signed')):
+            signer.mark_signed(item)
+        return res
 
     # ------------------------------------------------------------ 学习通单条处理
 

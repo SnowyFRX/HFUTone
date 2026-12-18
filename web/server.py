@@ -728,6 +728,8 @@ DEFAULT_SETTINGS = {
             'autoLiveQr': True,
             # 随堂练习自带参考答案时后台自动填入并提交（默认关）
             'autoQuiz': False,
+            # 随堂练习简答题（主观题）处理策略：skip_notify / ref_direct / ai_answer
+            'autoQuizSubjective': 'skip_notify',
             # 主号/当前号签成功后，后台错峰串行帮签账号池中其他共有课副账号（默认关）
             'autoFanout': False},
     'autoSign': {
@@ -1143,6 +1145,8 @@ def read_settings() -> dict:
                 blob['cx']['autoLiveQr'] = cx['autoLiveQr']
             if isinstance(cx.get('autoQuiz'), bool):
                 blob['cx']['autoQuiz'] = cx['autoQuiz']
+            if cx.get('autoQuizSubjective') in ('skip_notify', 'ref_direct', 'ai_answer'):
+                blob['cx']['autoQuizSubjective'] = cx['autoQuizSubjective']
             if isinstance(cx.get('autoFanout'), bool):
                 blob['cx']['autoFanout'] = cx['autoFanout']
             blob['cx']['locations'] = _clean_locations(cx.get('locations'))
@@ -1378,6 +1382,8 @@ def write_settings(patch: dict, force_ai: bool = False) -> dict:
             cfg['cx']['scanInactive'] = cx['scanInactive']
         if isinstance(cx.get('autoQuiz'), bool):
             cfg['cx']['autoQuiz'] = cx['autoQuiz']
+        if cx.get('autoQuizSubjective') in ('skip_notify', 'ref_direct', 'ai_answer'):
+            cfg['cx']['autoQuizSubjective'] = cx['autoQuizSubjective']
         if isinstance(cx.get('autoFanout'), bool):
             cfg['cx']['autoFanout'] = cx['autoFanout']
         if cx.get('placeSwitchKm') is not None:
@@ -2398,8 +2404,7 @@ class CxState:
                 prof = self.signer.profile()
             except Exception:                        # noqa: BLE001
                 prof = {'ok': False}
-            snap = self.signer._snapshot() if self.signer._cache else {
-                'ok': True, 'courses': [], 'signs': []}
+            snap = self.signer._snapshot()
             return {
                 'ok': True,
                 'loggedIn': self.logged_in,
@@ -2445,6 +2450,13 @@ def _on_backend_im_activities(items: list[dict], realtime: bool,
                               account_uid: str = '') -> None:
     """后端环信长连接收到群聊签到后，直接并入列表并触发秒签（不依赖 WebView）。"""
     added = cxsign.set_chat_signs(items, account_uid=account_uid)
+    if realtime and items:
+        with CX.lock:
+            signer = CX.signer
+            cur_uid = str(getattr(signer.api, 'uid', '') or '')
+        if (not account_uid or account_uid == cur_uid) and hasattr(signer, 'upsert_im_sign'):
+            for raw in items:
+                signer.upsert_im_sign(raw)
     queued = AUTOSIGN.on_im_events(items, realtime=realtime, account_uid=account_uid)
     if added or queued:
         tag = '实时推送' if realtime else '漫游补录'
@@ -2511,13 +2523,34 @@ def _maybe_schedule_auto_quiz(api, items: list[dict]) -> None:
             import random
             key = (target_uid, target_aid)
             try:
+                cur_cfg = read_settings()
+                subj_mode = str((cur_cfg.get('cx') or {}).get('autoQuizSubjective') or 'skip_notify')
+                ai_cfg = cur_cfg.get('ai') or {}
                 jitter = random.uniform(-0.04, 0.04)
-                prep = CX_INTERACT.prepare_auto_quiz(target_api, target_item, found_at=t0, jitter=jitter)
+                prep = CX_INTERACT.prepare_auto_quiz(
+                    target_api, target_item, found_at=t0, jitter=jitter,
+                    subjective_mode=subj_mode, ai_cfg=ai_cfg,
+                )
+                course_lbl = str(target_item.get('courseName') or '').strip()
+                quiz_lbl = str(target_item.get('name') or '随堂练习').strip()
+                ev_name = (f'{course_lbl} · {quiz_lbl}'
+                           if (course_lbl and course_lbl not in quiz_lbl) else quiz_lbl)
                 if not prep.get('ready'):
                     if prep.get('retryable'):
                         CX_INTERACT.reset_auto_attempt(target_uid, target_aid)
                     yktcore.log(
                         f'[学习通][自动交题] activeId={target_aid} 跳过：{prep.get("msg")}')
+                    if prep.get('needNotify'):
+                        try:
+                            AUTOSIGN._record(
+                                'cx', 'notice', ev_name,
+                                str(prep.get('notifyReason') or prep.get('msg') or '含简答题，请手动处理'),
+                                trigger='随堂练习提醒',
+                                notify=True,
+                                ref_id=target_aid,
+                            )
+                        except Exception as nexc:        # noqa: BLE001
+                            yktcore.log(f'[学习通][自动交题] 推送主观题提醒失败：{nexc}')
                     return
                 submit_at = float(prep.get('submitAt') or time.time())
                 eta_str = time.strftime('%H:%M:%S', time.localtime(submit_at))
@@ -2532,12 +2565,20 @@ def _maybe_schedule_auto_quiz(api, items: list[dict]) -> None:
                     CX_INTERACT.clear_auto_schedule(target_uid, target_aid)
                     return
                 try:
-                    if not (read_settings().get('cx') or {}).get('autoQuiz'):
+                    latest_cx = (read_settings().get('cx') or {})
+                    if not latest_cx.get('autoQuiz'):
                         CX_INTERACT.reset_auto_attempt(target_uid, target_aid)
                         yktcore.log(f'[学习通][自动交题] activeId={target_aid} 已取消（开关已关闭）')
                         return
-                except Exception:                        # noqa: BLE001
-                    pass
+                    if prep.get('hasSubjective'):
+                        latest_subj = str(latest_cx.get('autoQuizSubjective') or 'skip_notify')
+                        if latest_subj != subj_mode:
+                            CX_INTERACT.reset_auto_attempt(target_uid, target_aid)
+                            yktcore.log(
+                                f'[学习通][自动交题] activeId={target_aid} 已取消（简答题策略已变更为 {latest_subj}）')
+                            return
+                except Exception as cexc:                # noqa: BLE001
+                    yktcore.log(f'[学习通][自动交题] 复检开关状态异常：{cexc}')
                 if ev.is_set():
                     CX_INTERACT.clear_auto_schedule(target_uid, target_aid)
                     return
@@ -2548,15 +2589,12 @@ def _maybe_schedule_auto_quiz(api, items: list[dict]) -> None:
                     f'[学习通][自动交题] activeId={target_aid} '
                     f'ok={res.get("ok")} msg={res.get("msg")}')
                 try:
-                    course_lbl = str(target_item.get('courseName') or '').strip()
-                    quiz_lbl = str(target_item.get('name') or '随堂练习').strip()
-                    ev_name = (f'{course_lbl} · {quiz_lbl}'
-                               if (course_lbl and course_lbl not in quiz_lbl) else quiz_lbl)
                     if res.get('ok'):
+                        used_ai = bool(prep.get('usedAi'))
                         AUTOSIGN._record(
                             'cx', 'answered', ev_name,
-                            f'已自动提交（共 {prep.get("filled") or 0} 题）',
-                            trigger='随堂练习自动交题',
+                            f'已自动提交（共 {prep.get("filled") or 0} 题' + ('，含 AI 简答）' if used_ai else '）'),
+                            trigger='AI 随堂练习作答' if used_ai else '随堂练习自动交题',
                             notify=True,
                             ref_id=target_aid,
                         )

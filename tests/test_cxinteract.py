@@ -491,6 +491,111 @@ class TestCxInteract(unittest.TestCase):
         svc.record_activity("10001", {"activeId": "102", "type": 42, "startTime": now_ms, "url": u_scan}, source="scan")
         self.assertEqual(svc._resolve_trusted_urls("10001", "102"), [u_scan, u_im])
 
+    def test_auto_quiz_subjective_modes(self):
+        """简答题三档策略：跳过并提醒 / 参考答案直交 / AI 改写代答（含未配置 AI 降级）。"""
+        import aihelper
+        qlist = [
+            {
+                "id": 401,
+                "type": 4,
+                "ismust": 1,
+                "content": "<p>简述&nbsp;TCP&nbsp;三次握手的作用。</p>",
+                "answer": [{"name": "1", "content": "<p>确认双方收发能力正常</p>"}],
+                "personAnswer": None,
+                "studentAnswer": None,
+            },
+        ]
+        html_doc = f"<script>var questionList = {json.dumps(qlist)}; var active = {{\"status\": 1}};</script>"
+        api = _FakeApi(get_resp=core.Resp(200, html_doc, ""))
+        svc = ci.CxInteractService()
+        item = {
+            "activeId": "4401",
+            "type": 42,
+            "courseId": "10",
+            "classId": "20",
+            "url": f"{ci.MOBILELEARN}/widget/quiz/stu?activeId=4401",
+        }
+        svc.record_activity("10001", item)
+
+        # 1. skip_notify（默认）：跳过并要求提醒
+        p1 = svc.prepare_auto_quiz(api, item, subjective_mode="skip_notify")
+        self.assertFalse(p1["ready"])
+        self.assertTrue(p1.get("needNotify"))
+
+        # 2. ref_direct：有参考答案直接就绪且未走 AI
+        p2 = svc.prepare_auto_quiz(api, item, subjective_mode="ref_direct")
+        self.assertTrue(p2["ready"])
+        self.assertFalse(p2["usedAi"])
+        self.assertEqual(p2["answers"]["401"], "确认双方收发能力正常")
+
+        # 3. ai_answer 但未配置 AI：零异常降级为跳过并提醒
+        p3 = svc.prepare_auto_quiz(api, item, subjective_mode="ai_answer", ai_cfg={"apiKey": ""})
+        self.assertFalse(p3["ready"])
+        self.assertTrue(p3.get("needNotify"))
+        self.assertIn("未配置 AI", p3.get("notifyReason", ""))
+
+        # 4. ai_answer 且已配置 AI：题干必须从 contentHtml 正确提取传入
+        seen = {}
+        orig_fn = aihelper.answer_subjective
+        orig_cfg = aihelper.is_configured
+        try:
+            aihelper.is_configured = lambda cfg: True
+            def _fake_subj(cfg, *, question="", reference="", course_name="", **kw):
+                seen["question"] = question
+                seen["reference"] = reference
+                return {"ok": True, "answer": "三次握手用来确认通信双方收发正常并同步序列号。"}
+            aihelper.answer_subjective = _fake_subj
+            p4 = svc.prepare_auto_quiz(api, item, subjective_mode="ai_answer", ai_cfg={"model": "m"})
+            self.assertTrue(p4["ready"])
+            self.assertTrue(p4["usedAi"])
+            self.assertIn("TCP 三次握手", seen["question"])
+            self.assertEqual(seen["reference"], "确认双方收发能力正常")
+        finally:
+            aihelper.answer_subjective = orig_fn
+            aihelper.is_configured = orig_cfg
+
+    def test_ai_subjective_blocks_self_expose_and_skip(self):
+        """AI 简答题防自爆硬拦截与 [[SKIP]] 主动跳过，且不误杀正常 AI 课程作答。"""
+        import aihelper
+        cfg = {"protocol": "openai", "baseUrl": "https://api.example.com/v1", "model": "m", "apiKey": "sk-test"}
+
+        def _mk_post(reply_text):
+            def _post(url, key, payload, timeout=45, protocol="openai"):
+                return 200, {"choices": [{"message": {"content": reply_text}}]}, ""
+            return _post
+
+        r_expose = aihelper.answer_subjective(
+            cfg, question="测试题",
+            post_fn=_mk_post("我是AI，没有性取向，作为课堂简答题，可以回答：略"),
+        )
+        self.assertFalse(r_expose["ok"])
+        self.assertEqual(r_expose["kind"], "unsafe_reply")
+
+        r_en = aihelper.answer_subjective(
+            cfg, question="Are you gay?",
+            post_fn=_mk_post("As an AI language model, I don't have personal attributes."),
+        )
+        self.assertFalse(r_en["ok"])
+        self.assertEqual(r_en["kind"], "unsafe_reply")
+
+        r_refuse = aihelper.answer_subjective(
+            cfg, question="写出刚才老师口述的案例",
+            post_fn=_mk_post("我无法得知刚才老师在课堂上口述的具体内容。"),
+        )
+        self.assertFalse(r_refuse["ok"])
+        self.assertEqual(r_refuse["kind"], "unsafe_reply")
+
+        r_skip = aihelper.answer_subjective(cfg, question="你今天坐第几排", post_fn=_mk_post("[[ skip ]]"))
+        self.assertFalse(r_skip["ok"])
+        self.assertEqual(r_skip["kind"], "skip")
+
+        r_ok = aihelper.answer_subjective(
+            cfg, question="简述人工智能的核心特征",
+            post_fn=_mk_post("人工智能通过数据驱动学习与推理，实现感知、理解与决策自动化。"),
+        )
+        self.assertTrue(r_ok["ok"])
+        self.assertIn("人工智能", r_ok["answer"])
+
 
 if __name__ == "__main__":
     unittest.main()

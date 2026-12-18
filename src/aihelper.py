@@ -998,3 +998,93 @@ def explain_question_stream(cfg: dict, *,
         'estMinutes': est_minutes,
         'confidence': confidence,
     }
+
+
+_PLACEHOLDER_REF_RE = re.compile(
+    r'^(?:答案略|略|无|无标准答案|见教材|参考教材|言之有理即可|酌情给分|开放题|开放性题目|自主作答)[。！!.\s]*$'
+)
+
+# 防 AI 自爆 / 拒答元话语拦截（精准匹配第一人称露馅、英文自爆与拒答，不误杀人工智能课程学术作答）
+_SKIP_TOKEN_RE = re.compile(r'\[\[\s*SKIP\s*\]\]|^\s*\[?\s*SKIP\s*\]?\s*$', re.IGNORECASE)
+_AI_SELF_EXPOSE_RE = re.compile(
+    r'(?:'
+    r'我(?:是|只是|并非|不是)\s*(?:一个|一名|一位)?\s*(?:AI|人工智能|大语言模型|语言模型|大模型|智能助手|聊天机器人|机器|程序)'
+    r'|我是由.{0,18}(?:开发|训练|构建)'
+    r'|作为\s*(?:一个|一名|一位)?\s*(?:AI|人工智能|大语言模型|语言模型|大模型|智能助手|聊天机器人)'
+    r'|作为课堂简答题'
+    r'|(?:AI|人工智能)\s*(?:不具备|没有性取向|没有性别)'
+    r'|这个问题不适用于我'
+    r'|我没有(?:个人|真实|自己的)?(?:感情|情感|隐私|生活|座位|经历|身体|性取向|性别)'
+    r'|(?:抱歉|对不起)[，,、\s]*(?:我)?(?:无法|不能|不便)'
+    r'|我(?:无法|不能|没办法)(?:得知|知道|获取|确认|查看|回答|代答|替你)'
+    r'|\b(?:as an ai|i am an ai|i\'m an ai|ai language model|large language model)\b'
+    r')',
+    re.IGNORECASE,
+)
+
+
+def answer_subjective(cfg: dict | None, *,
+                      question: str,
+                      reference: str = '',
+                      course_name: str = '',
+                      post_fn=_post_json) -> dict:
+    """学习通简答题专用：未配置 AI 直接返回 config 错误；有参考答案时自然改写，无参考答案时简明作答。"""
+    if not is_configured(cfg):
+        return error_result('config', '未配置 AI 接口或 API Key')
+    q_txt = str(question or '').strip()
+    ref_txt = str(reference or '').strip()
+    if ref_txt and _PLACEHOLDER_REF_RE.match(ref_txt):
+        ref_txt = ''
+    if not q_txt and not ref_txt:
+        return error_result('bad_request', '简答题题干为空')
+
+    proto = normalize_protocol((cfg or {}).get('protocol'))
+    effort = normalize_effort((cfg or {}).get('reasoningEffort'))
+    base = str((cfg or {}).get('baseUrl') or '').strip()
+    model = str((cfg or {}).get('model') or '').strip()
+    key = str((cfg or {}).get('apiKey') or '').strip()
+    url = _endpoint(base, proto, model)
+
+    sys_prompt = (
+        '你是正在上大学课程的普通学生，需要完成随堂简答题。'
+        '请直接输出作答正文：严禁自称AI、人工智能、大模型或助手，严禁输出任何开场白、免责声明、'
+        '“作为课堂简答题/可以回答”等元话语、Markdown 标题或代码块，'
+        '不要用“答：”开头，语言自然简洁，1 到 3 句话讲清要点即可。'
+        '如果题目询问学生个人情况/隐私、课堂现场实时信息（如座位、小组分工、刚才老师口述内容），'
+        '或无法以普通学生身份合理作答，请只输出 [[SKIP]]，不要编造或解释。'
+    )
+    parts = []
+    if course_name:
+        parts.append(f'【课程】{course_name}')
+    if q_txt:
+        parts.append(f'【简答题】{q_txt[:1500]}')
+    if ref_txt:
+        parts.append(f'【参考要点】{ref_txt[:1200]}')
+        parts.append('请保留核心要点，用自然的学生作答口吻适当换种表述写出答案。')
+    else:
+        parts.append('请直接给出简洁准确的作答正文；若无法以学生身份合理作答则只输出 [[SKIP]]。')
+
+    payload = _build_payload(
+        proto,
+        model=model,
+        system_prompt=sys_prompt,
+        prompt_text='\n'.join(parts),
+        image_bytes=None,
+        max_tokens=1024,
+        temperature=0.4,
+        reasoning_effort=effort,
+    )
+    code, resp, err = _call_post_retry(post_fn, url, key, payload, timeout=45, protocol=proto)
+    if err or code != 200:
+        msg = err or f'AI 接口返回 HTTP {code}'
+        return error_result(classify_error(code, msg), msg, model=model, protocol=proto)
+    ans = str(_extract_reply(proto, resp) or '').strip()
+    ans = re.sub(r'^```[a-zA-Z]*\s*|\s*```$', '', ans).strip()
+    ans = re.sub(r'^(?:答|参考答案|作答)[:：]\s*', '', ans).strip()
+    if not ans:
+        return error_result('empty', 'AI 返回内容为空', model=model, protocol=proto)
+    if _SKIP_TOKEN_RE.search(ans):
+        return error_result('skip', '题目涉及个人情况或现场信息，AI 已主动跳过', model=model, protocol=proto)
+    if _AI_SELF_EXPOSE_RE.search(ans):
+        return error_result('unsafe_reply', 'AI 回复疑似暴露身份或拒答，已拦截防误交', model=model, protocol=proto)
+    return {'ok': True, 'answer': ans[:1200], 'model': model, 'protocol': proto}

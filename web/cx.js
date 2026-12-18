@@ -285,10 +285,13 @@
       var btn;
       if (x.signed) {
         btn = '<button type="button" class="cx-sign-btn is-done" disabled>已签到 ✓</button>' + camBtn;
+      } else if (camBtn) {
+        // 安卓端二维码卡片只留唯一主按钮「扫码签到」，与雨课堂同款，不再叠「去签到 →」
+        btn = camBtn;
       } else if (x.missing && x.missing.length) {
-        btn = camBtn + '<button data-act="sign" data-i="' + i + '" type="button" class="cx-sign-btn is-need">去签到 →</button>';
+        btn = '<button data-act="sign" data-i="' + i + '" type="button" class="cx-sign-btn is-need">去签到 →</button>';
       } else {
-        btn = camBtn + '<button data-act="sign" data-i="' + i + '" type="button" class="cx-sign-btn is-ready">立即签到</button>';
+        btn = '<button data-act="sign" data-i="' + i + '" type="button" class="cx-sign-btn is-ready">立即签到</button>';
       }
 
       return ''
@@ -1294,7 +1297,38 @@
   }
 
   function faceSubmitImage(dataUrl, fromAuto) {
-    if (!dataUrl || FACE.busy || !FACE.item) { return; }
+    if (!dataUrl || FACE.busy) { return; }
+    if (FACE.mode === 'enroll') {
+      FACE.busy = true;
+      faceStopLoop();
+      faceSetRing(1, 'busy');
+      faceSetTip('正在保存本机底图…', '');
+      var doneCb = FACE.onSaved;
+      api('/api/cx/face', { image: dataUrl }).then(function (d) {
+        FACE.busy = false;
+        var bd = $('cxFaceBackdrop');
+        if (!bd || !bd.classList.contains('open')) { return; }
+        if (d && d.ok) {
+          S.hasLocalFace = true;
+          faceStopCamera();
+          faceSetRing(1, 'ok');
+          faceSetTip('底图已保存到本机', '');
+          toast('人脸底图已保存到本机', 'ok');
+          if (typeof loadCxAccounts === 'function') { loadCxAccounts(); }
+          if (typeof doneCb === 'function') { doneCb(); }
+          setTimeout(faceClose, 420);
+          return;
+        }
+        faceSetRing(0, 'warn');
+        faceSetTip((d && d.error) || '保存失败，请重试', '');
+      }).catch(function () {
+        FACE.busy = false;
+        faceSetRing(0, 'warn');
+        faceSetTip('网络异常，请重试', '');
+      });
+      return;
+    }
+    if (!FACE.item) { return; }
     FACE.busy = true;
     faceStopLoop();
     faceSetRing(1, 'busy');
@@ -1467,6 +1501,8 @@
   function faceClose() {
     faceStopCamera();
     FACE.dataUrl = '';
+    FACE.mode = 'checkin';
+    FACE.onSaved = null;
     FACE.item = null;
     FACE.ex = null;
     FACE.busy = false;
@@ -1492,10 +1528,15 @@
   function openFaceCapture(item, ex, reason) {
     var bd = $('cxFaceBackdrop');
     if (!bd) { return; }
+    FACE.mode = 'checkin';
+    FACE.onSaved = null;
     FACE.item = item;
     FACE.ex = ex || {};
     FACE.busy = false;
     FACE.autoTries = 0;
+    if ($('cxFaceTitle')) { $('cxFaceTitle').textContent = '刷脸核验'; }
+    var foot = bd.querySelector('.cx-face-foot');
+    if (foot) { foot.hidden = false; }
     if ($('cxFaceFile')) { $('cxFaceFile').value = ''; }
     faceSetPreview('', false);
     faceSetTip('请把正脸放入圆框中', reason || '');
@@ -1505,6 +1546,25 @@
       var clr = $('cxFaceClear');
       if (clr) { clr.hidden = !(d && d.saved); }
     }).catch(function () { /* ignore */ });
+  }
+
+  function openFaceEnroll(onSaved) {
+    var bd = $('cxFaceBackdrop');
+    if (!bd) { return; }
+    FACE.mode = 'enroll';
+    FACE.onSaved = (typeof onSaved === 'function') ? onSaved : null;
+    FACE.item = null;
+    FACE.ex = null;
+    FACE.busy = false;
+    FACE.autoTries = 0;
+    if ($('cxFaceTitle')) { $('cxFaceTitle').textContent = '录入人脸底图'; }
+    var foot = bd.querySelector('.cx-face-foot');
+    if (foot) { foot.hidden = true; }
+    if ($('cxFaceFile')) { $('cxFaceFile').value = ''; }
+    faceSetPreview('', false);
+    faceSetTip('请把正脸放入圆框中', '保持静止将自动抓拍并存为本机底图');
+    bd.classList.add('open');
+    faceStartCamera();
   }
 
   function openGesture(item, ex) {
@@ -1840,7 +1900,11 @@
       }
       if (needs.indexOf('二维码') >= 0) {
         paintState();
-        openQrPrompt(item, ex, (d && d.detail) || '');
+        if (isAndroid && window.HFUTScan && typeof window.HFUTScan.start === 'function') {
+          openCxCameraScan(item);
+        } else {
+          openQrPrompt(item, ex, (d && d.detail) || '');
+        }
         return;
       }
       if (needs.indexOf('照片') >= 0) {
@@ -2161,6 +2225,11 @@
       toast('未找到该签到活动，先点「刷新签到」试试', 'warn');
       return;
     }
+    var isAndroid = document.body && document.body.classList.contains('is-android');
+    if (isAndroid && target.signType === 'qrcode' && window.HFUTScan && typeof window.HFUTScan.start === 'function') {
+      openCxCameraScan(target);
+      return;
+    }
     // 人工从守护卡片点进来：走统一 signOne（若同时要手势/签到码+验证码，先填码再人工滑块）
     signOne(target, { _manualCap: true });
   }
@@ -2238,35 +2307,53 @@
     });
   }
 
-  /* 把后端「已签到」事件同步到本地列表：IM 秒签成功后不用重新全量扫，
-     只把对应那一行标成已签（零额外请求）。事件由 ppt-guard.js 的
-     refreshAutoSignState 每 12 秒带过来。 */
+  var lastCxEventId = 0;
+
+  /* 单一真相源同步：后端 CxSigner._last_signs 负责所有 IM 实时入列、去重与切号隔离；
+     前端保留对已签行的即刻乐观标记，并在检测到新的学习通事件游标推进时，发一次
+     本地 /api/cx/state（纯内存快照、零外网请求）同步最新列表。 */
   function applySignedEvents(events) {
-    if (!Array.isArray(events) || !S.signs.length) { return 0; }
+    if (!Array.isArray(events) || !events.length) { return 0; }
+    var maxCxId = lastCxEventId;
     var done = {};
     for (var i = 0; i < events.length; i++) {
       var ev = events[i];
       if (!ev || String(ev.platform || '') !== 'cx') { continue; }
+      var eid = Number(ev.id || 0);
+      if (eid > maxCxId) { maxCxId = eid; }
       var st = String(ev.status || '');
       if (st !== 'signed' && st !== 'already') { continue; }
       var ref = String(ev.refId || '').trim();
       if (ref) { done[ref] = true; }
     }
     var changed = 0;
-    S.signs.forEach(function (row) {
-      var aid = String(row.activeId || '');
-      if (!aid || row.signed || !done[aid]) { return; }
-      row.signed = true;
-      row.status = 1;
-      row.statusText = '已签到';
-      row.canAuto = false;
-      row.missing = [];
-      row.ended = false;
-      changed += 1;
-    });
-    if (changed) {
-      paintState();
-      paintList();
+    if (S.loggedIn && S.signs.length) {
+      S.signs.forEach(function (row) {
+        var aid = String(row.activeId || '');
+        if (!aid || row.signed || !done[aid]) { return; }
+        row.signed = true;
+        row.status = 1;
+        row.statusText = '已签到';
+        row.canAuto = false;
+        row.missing = [];
+        row.ended = false;
+        changed += 1;
+      });
+      if (changed) {
+        paintState();
+        paintList();
+      }
+    }
+    if (maxCxId > lastCxEventId) {
+      var isFirst = (lastCxEventId === 0);
+      lastCxEventId = maxCxId;
+      if (!isFirst || (S.loggedIn && !S.signs.length)) {
+        refresh().catch(function (err) {
+          if (window.console && console.warn) {
+            console.warn('[cx] 同步学习通快照失败:', err);
+          }
+        });
+      }
     }
     return changed;
   }
@@ -2445,6 +2532,8 @@ function renderCxAccounts() {
       pill.hidden = true;
     }
   }
+  var fanoutRow = $('setCxAutoFanoutRow');
+  if (fanoutRow) { fanoutRow.hidden = (cxAccCache.length < 2); }
   if (!listEl) return;
   if (!cxAccCache.length) {
     listEl.innerHTML = '<p class="ykt-empty" style="margin:6px 0 2px">暂无已保存账号。点击右上角「+ 添加账号」扫码或密码绑定。</p>';
@@ -2472,9 +2561,10 @@ function renderCxAccounts() {
         '<button type="button" data-cx-act="rename">改名</button>' +
         '<button type="button"' + (confirming ? ' class="is-danger"' : '') + ' data-cx-act="remove">' +
         (confirming ? '确认删除' : '删除') + '</button>';
-    var meta = (a.school ? a.school + ' · ' : '') + 'UID ' + a.uid + (a.hasFace ? ' · 已存底图' : '');
+    var metaHtml = esc((a.school ? a.school + ' · ' : '') + 'UID ' + a.uid) +
+      (a.hasFace ? ' · <span class="acc-meta-nowrap">已存底图</span>' : '');
     return '<div class="acc-row" data-uid="' + esc(a.uid) + '">' +
-      '<div class="acc-main">' + nameHtml + '<div class="acc-meta">' + esc(meta) + '</div></div>' +
+      '<div class="acc-main">' + nameHtml + '<div class="acc-meta">' + metaHtml + '</div></div>' +
       '<div class="acc-btns">' + btnsHtml + '</div></div>';
   }).join('');
 }
@@ -2690,6 +2780,7 @@ if (document.readyState === 'loading') {
     activate: activate,
     scan: doScan,
     signById: signById,
+    openFaceEnroll: openFaceEnroll,
     grabLiveNow: grabLiveNow,
     handleLiveQrDecoded: handleLiveQrDecoded,
     hasPendingQrSign: hasPendingQrSign,

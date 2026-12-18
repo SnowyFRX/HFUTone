@@ -51,14 +51,17 @@ public class OverlayAlert {
         final String time;
         final int level;
         final boolean vibrate;
+        final String targetPlatform;
 
-        AlertItem(Context app, String title, String detail, String time, int level, boolean vibrate) {
+        AlertItem(Context app, String title, String detail, String time, int level,
+                  boolean vibrate, String targetPlatform) {
             this.app = app;
             this.title = title;
             this.detail = detail;
             this.time = time;
             this.level = level;
             this.vibrate = vibrate;
+            this.targetPlatform = targetPlatform != null ? targetPlatform : "";
         }
     }
 
@@ -108,6 +111,16 @@ public class OverlayAlert {
      */
     public static boolean show(Context ctx, String titleText, String detailText,
                                String timeText, int level, boolean vibrate) {
+        return show(ctx, titleText, detailText, timeText, level, vibrate, "");
+    }
+
+    /**
+     * 弹一条顶部悬浮横幅（支持排队、震动与点击直达指定平台子标签）。
+     * targetPlatform 传 "cx" / "ykt" 时点击横幅直接切到课堂页对应子标签。
+     */
+    public static boolean show(Context ctx, String titleText, String detailText,
+                               String timeText, int level, boolean vibrate,
+                               String targetPlatform) {
         if (ctx == null || !canShow(ctx)) { return false; }
         final Context app = ctx.getApplicationContext();
         // 息屏时不白弹几秒悬浮窗（亮屏早就消失了），直接交由系统横幅与通知栏留痕
@@ -120,7 +133,8 @@ public class OverlayAlert {
             // 读取屏幕状态失败不阻断弹出
         }
 
-        final AlertItem item = new AlertItem(app, titleText, detailText, timeText, level, vibrate);
+        final AlertItem item = new AlertItem(
+                app, titleText, detailText, timeText, level, vibrate, targetPlatform);
         if (Looper.myLooper() == Looper.getMainLooper()) {
             return enqueueOrDisplay(item);
         }
@@ -254,9 +268,14 @@ public class OverlayAlert {
                             return true;
                         }
                         if (Math.abs(dx) < tapSlop && Math.abs(dy) < tapSlop) {
-                            QUEUE.clear();
-                            dismissCurrent(false);
-                            openApp(app);
+                            java.util.Iterator<AlertItem> it = QUEUE.iterator();
+                            while (it.hasNext()) {
+                                if (it.next().level != LEVEL_URGENT) {
+                                    it.remove();
+                                }
+                            }
+                            dismissCurrent(!QUEUE.isEmpty());
+                            openApp(app, item.targetPlatform);
                             return true;
                         }
                         card.animate().alpha(1f).translationY(0f).setDuration(160).start();
@@ -326,11 +345,14 @@ public class OverlayAlert {
         }
     }
 
-    private static void openApp(Context app) {
+    private static void openApp(Context app, String targetPlatform) {
         Intent open = new Intent(app, MainActivity.class);
         open.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
                 | Intent.FLAG_ACTIVITY_SINGLE_TOP
                 | Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (targetPlatform != null && !targetPlatform.isEmpty()) {
+            MainActivity.attachJumpExtras(app, open, "classroom", targetPlatform);
+        }
         try {
             int piFlag = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
                     ? PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE

@@ -647,7 +647,10 @@ class CxInteractService:
             if qtype == 4:
                 ans_arr = q.get("answer") or []
                 if isinstance(ans_arr, list) and ans_arr and isinstance(ans_arr[0], dict):
-                    plain = extract_plain_text(ans_arr[0].get("answer"))
+                    raw_ans = ans_arr[0].get("content")
+                    if raw_ans is None or str(raw_ans).strip() == "":
+                        raw_ans = ans_arr[0].get("answer")
+                    plain = extract_plain_text(raw_ans)
                     suggested_text = plain.split(";")[0].strip() if plain else ""
                     if suggested_text:
                         has_correct = True
@@ -1250,14 +1253,21 @@ class CxInteractService:
             self._auto_attempted[key] = time.time()
             return True
 
-    def prepare_auto_quiz(self, api, item: dict, found_at: float | None = None, jitter: float = 0.0) -> dict:
-        """拉题并校验全部必答题均有参考答案，计算定时提交时刻（不立即提交）。"""
+    def prepare_auto_quiz(self, api, item: dict, found_at: float | None = None,
+                          jitter: float = 0.0,
+                          subjective_mode: str = "skip_notify",
+                          ai_cfg: dict | None = None) -> dict:
+        """拉题并校验全部必答题均有答案，按简答题策略处理主观题，计算定时提交时刻（不立即提交）。"""
         uid = str(getattr(api, "uid", "") or "")
         aid = str(item.get("activeId") or "").strip()
         cid = str(item.get("courseId") or "").strip()
         clid = str(item.get("classId") or "").strip()
         if not aid:
             return {"ok": False, "ready": False, "msg": "缺少 activeId"}
+        mode = str(subjective_mode or "skip_notify").strip()
+        if mode not in ("skip_notify", "ref_direct", "ai_answer"):
+            mode = "skip_notify"
+
         detail = self.quiz_detail(api, aid)
         if not detail.get("ok"):
             return {
@@ -1279,41 +1289,138 @@ class CxInteractService:
 
         qs = detail.get("questions") or []
         answers: dict[str, Any] = {}
+        used_ai = False
+        has_subjective = False
+        course_name = str(item.get("courseName") or active.get("courseName") or "").strip()
         for q in qs:
             qid = str(q.get("id") or "")
             qtype = _safe_int(q.get("type"), -1)
             req = bool(q.get("required"))
             if not q.get("supported"):
                 if req:
-                    return {"ok": False, "ready": False, "msg": "含不支持的必答题型，已跳过自动提交"}
+                    return {
+                        "ok": False,
+                        "ready": False,
+                        "needNotify": True,
+                        "notifyReason": "含暂不支持的必答题型，已跳过自动提交，请手动处理",
+                        "msg": "含不支持的必答题型，已跳过自动提交",
+                    }
                 continue
             if qtype == 4:
+                has_subjective = True
                 val = str(q.get("suggestedText") or "").strip()
-                if val:
-                    answers[qid] = val
+                if mode == "skip_notify":
+                    if req:
+                        return {
+                            "ok": False,
+                            "ready": False,
+                            "needNotify": True,
+                            "notifyReason": "含简答题，已按设置跳过自动提交，请手动核对作答",
+                            "msg": "含简答题，已按设置跳过自动提交",
+                        }
+                    continue
+                if mode == "ref_direct":
+                    if val and not re.match(
+                        r"^(?:答案略|略|无|无标准答案|见教材|参考教材|言之有理即可|酌情给分|开放题|开放性题目|自主作答)[。！!.\s]*$",
+                        val,
+                    ):
+                        answers[qid] = val
+                    elif req:
+                        return {
+                            "ok": False,
+                            "ready": False,
+                            "needNotify": True,
+                            "notifyReason": "必答简答题无有效参考答案，已跳过自动提交，请手动填写",
+                            "msg": "必答简答题无有效参考答案，已跳过自动提交",
+                        }
+                    continue
+                # mode == "ai_answer"
+                import aihelper
+                if not aihelper.is_configured(ai_cfg):
+                    if req:
+                        return {
+                            "ok": False,
+                            "ready": False,
+                            "needNotify": True,
+                            "notifyReason": "未配置 AI 接口，简答题已降级跳过；请手动提交或在「设置 → 其他 → AI 随堂题辅助」配置",
+                            "msg": "未配置 AI 接口，简答题已降级跳过",
+                        }
+                    continue
+                raw_stem = str(q.get("contentHtml") or q.get("content") or q.get("title") or "")
+                q_stem = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", raw_stem))).strip()
+                ai_res = aihelper.answer_subjective(
+                    ai_cfg, question=q_stem, reference=val, course_name=course_name
+                )
+                if ai_res.get("ok") and str(ai_res.get("answer") or "").strip():
+                    answers[qid] = str(ai_res["answer"]).strip()
+                    used_ai = True
                 elif req:
-                    return {"ok": False, "ready": False, "msg": "必答简答题无参考答案，已跳过自动提交"}
+                    err_txt = str(ai_res.get("error") or "接口异常").strip()
+                    reason = (
+                        f"{err_txt}，已跳过自动提交，请手动处理"
+                        if ai_res.get("kind") in ("skip", "unsafe_reply")
+                        else f"AI 简答题作答失败（{err_txt}），已跳过自动提交，请手动处理"
+                    )
+                    return {
+                        "ok": False,
+                        "ready": False,
+                        "needNotify": True,
+                        "notifyReason": reason,
+                        "msg": reason,
+                    }
             elif qtype == 2:
                 sblanks = [str(x or "").strip() for x in (q.get("suggestedBlanks") or [])]
                 if sblanks and all(sblanks):
                     answers[qid] = sblanks
                 elif req:
-                    return {"ok": False, "ready": False, "msg": "必答填空题无完整参考答案，已跳过自动提交"}
+                    return {
+                        "ok": False,
+                        "ready": False,
+                        "needNotify": True,
+                        "notifyReason": "必答填空题无完整参考答案，已跳过自动提交，请手动填写",
+                        "msg": "必答填空题无完整参考答案，已跳过自动提交",
+                    }
             elif qtype == 1:
                 sug = [str(x).strip() for x in (q.get("suggested") or []) if str(x).strip()]
                 if sug:
                     answers[qid] = sug
                 elif req:
-                    return {"ok": False, "ready": False, "msg": "必答多选题无参考答案，已跳过自动提交"}
+                    return {
+                        "ok": False,
+                        "ready": False,
+                        "needNotify": True,
+                        "notifyReason": "必答多选题无参考答案，已跳过自动提交，请手动处理",
+                        "msg": "必答多选题无参考答案，已跳过自动提交",
+                    }
             else:
                 sug = [str(x).strip() for x in (q.get("suggested") or []) if str(x).strip()]
                 if sug:
                     answers[qid] = sug[0]
                 elif req:
-                    return {"ok": False, "ready": False, "msg": "必答题无参考答案，已跳过自动提交"}
+                    return {
+                        "ok": False,
+                        "ready": False,
+                        "needNotify": True,
+                        "notifyReason": "必答题无参考答案，已跳过自动提交，请手动处理",
+                        "msg": "必答题无参考答案，已跳过自动提交",
+                    }
 
         if not answers:
-            return {"ok": False, "ready": False, "msg": "未检测到参考答案，已跳过自动提交"}
+            if has_subjective:
+                return {
+                    "ok": False,
+                    "ready": False,
+                    "needNotify": True,
+                    "notifyReason": "含简答题且无可自动提交内容，已跳过并提醒手动处理",
+                    "msg": "含简答题且无可自动提交内容，已跳过自动提交",
+                }
+            return {
+                "ok": False,
+                "ready": False,
+                "needNotify": True,
+                "notifyReason": "随堂练习未检测到参考答案，已跳过自动提交，请手动处理",
+                "msg": "未检测到参考答案，已跳过自动提交",
+            }
 
         submit_at, reason = self.compute_auto_submit_at(
             start_ms, end_ms, found_at if found_at is not None else now_s, qs, jitter=jitter
@@ -1328,6 +1435,8 @@ class CxInteractService:
             "classId": clid,
             "answers": answers,
             "filled": len(answers),
+            "usedAi": used_ai,
+            "hasSubjective": has_subjective,
             "submitAt": submit_at,
             "reason": reason,
         }

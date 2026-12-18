@@ -2358,6 +2358,32 @@ body:not(.is-android) .workspace.all-open > #liveCard .live-foot {
 .set-row.is-sub.is-dim {
   opacity: 0.52;
 }
+.set-row em.is-warn {
+  color: #a9583e;
+  font-weight: 500;
+}
+.set-inline-jump {
+  display: inline-block;
+  margin-top: 5px;
+  padding: 2px 9px;
+  border-radius: var(--r-full);
+  border: 1px solid rgba(204, 120, 92, 0.38);
+  background: var(--accent-soft);
+  color: var(--accent-deep);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: background var(--fast) var(--ease), border-color var(--fast) var(--ease);
+}
+.set-inline-jump:hover {
+  background: rgba(204, 120, 92, 0.2);
+  border-color: rgba(204, 120, 92, 0.6);
+}
+.set-inline-jump[hidden] {
+  display: none;
+}
 
 /* radio 别被 .set-row input 的开关尺寸带偏 */
 .set-row input[type="radio"] {
@@ -2595,7 +2621,8 @@ body:not(.is-android) .workspace.all-open > #liveCard .live-foot {
   50% { opacity: 0.45; transform: scale(0.82); }
 }
 
-/* 圆形光学取景框 + 刻度 + 进度环 */
+/* 圆形光学取景框 + 刻度 + 进度环（层级高于设置弹层，桌面/安卓均可从设置页直接唤起） */
+#cxFaceBackdrop { z-index: 90; }
 .cx-face-ring-wrap {
   position: relative;
   width: 264px;
@@ -2642,10 +2669,17 @@ body:not(.is-android) .workspace.all-open > #liveCard .live-foot {
 
 .cx-face-circle video,
 .cx-face-circle img {
+  position: absolute;
+  top: 0; right: 0; bottom: 0; left: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
+}
+
+.cx-face-circle video[hidden],
+.cx-face-circle img[hidden] {
+  display: none !important;
 }
 
 .cx-face-circle video { transform: scaleX(-1); }
@@ -3783,6 +3817,16 @@ body:not(.is-android) .workspace.all-open > #liveCard .live-foot {
   cursor: not-allowed;
   box-shadow: none;
 }
+#cxInteractAutoFill {
+  background: var(--canvas);
+  color: var(--body-strong);
+  border: 1px solid rgba(28, 28, 28, 0.16);
+}
+#cxInteractAutoFill:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.96);
+  border-color: rgba(204, 120, 92, 0.48);
+  color: var(--accent-deep);
+}
 
 /* 题目卡片 */
 .cx-q-item {
@@ -3806,12 +3850,42 @@ body:not(.is-android) .workspace.all-open > #liveCard .live-foot {
 .cx-q-idx {
   flex: 0 0 auto;
   min-width: 20px;
-  font: 600 12.5px/1.55 var(--font-mono);
+  font: 600 13px/1.5 var(--font-mono);
   color: var(--accent-deep);
   padding-top: 1px;
 }
-.cx-q-stem {
+.cx-q-stem-wrap {
   flex: 1 1 auto;
+  min-width: 0;
+}
+.cx-q-tags {
+  margin-bottom: 5px;
+  line-height: 1;
+}
+.cx-q-type,
+.cx-q-req {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 6px;
+  padding: 2px 7px;
+  border-radius: var(--r-full);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.cx-q-type {
+  background: var(--tint-4);
+  color: var(--muted);
+}
+.cx-q-type.is-subj {
+  background: rgba(59, 108, 168, 0.11);
+  color: #2f5b8f;
+}
+.cx-q-req {
+  background: var(--accent-soft);
+  color: var(--accent-deep);
+}
+.cx-q-stem {
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -3993,6 +4067,11 @@ body:not(.is-android) .workspace.all-open > #liveCard .live-foot {
   border-color: var(--accent);
   box-shadow: var(--focus-shadow);
   background: #fff;
+}
+.cx-q-textarea.is-autofilled,
+.cx-q-blank-input.is-autofilled {
+  border-color: rgba(74, 124, 89, 0.45);
+  background: rgba(74, 124, 89, 0.05);
 }
 .cx-q-unsup {
   margin: 6px 0 0;

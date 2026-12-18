@@ -539,9 +539,22 @@ class CxSigner:
         signs.sort(key=lambda x: cx._int(x.get('startTime'), 0), reverse=True)
 
         with self._lock:
+            now_ms = int(time.time() * 1000)
+            have_ids = {str(s.get('activeId') or '') for s in signs}
+            preserved = []
+            for old in getattr(self, '_last_signs', []):
+                oid = str(old.get('activeId') or '')
+                if not oid or oid in have_ids or not old.get('fromChat'):
+                    continue
+                end_ts = cx._int(old.get('endTime'), 0)
+                if 0 < end_ts < 10**12:
+                    end_ts *= 1000
+                if not old.get('ended') and (not end_ts or end_ts > now_ms):
+                    preserved.append(old)
+                    have_ids.add(oid)
             self._cache = {c['courseId']: c for c in courses}
             self._last_scan = now
-            self._last_signs = signs
+            self._last_signs = (preserved + signs)[:80]
             self._last_interactions = interactions
 
         if pending_rest and not self._inactive_filling:
@@ -579,10 +592,74 @@ class CxSigner:
         return self._snapshot()
 
     def _snapshot(self) -> dict:
-        rows = list(self._cache.values())
+        with self._lock:
+            rows = list(self._cache.values())
+            signs = list(getattr(self, '_last_signs', []))
         return {'ok': True, 'courses': rows,
                 'inactive': sum(1 for c in rows if c.get('inactive')),
-                'signs': list(getattr(self, '_last_signs', [])), 'error': ''}
+                'signs': signs, 'error': ''}
+
+    def upsert_im_sign(self, item: dict) -> bool:
+        """零网络把 IM 实时推送或秒签补全的活动并入 _last_signs，课堂页无需手动刷新即可看到。"""
+        if not isinstance(item, dict):
+            return False
+        aid = str(item.get('activeId') or item.get('aid') or '').strip()
+        if not aid:
+            return False
+        row = dict(item)
+        row['activeId'] = aid
+        row['fromChat'] = True
+        row.setdefault('courseName', str(item.get('courseName') or '班级群签到'))
+        row.setdefault('name', str(item.get('name') or item.get('title')
+                                   or item.get('atypeName') or '签到'))
+        row.setdefault('typeName', str(item.get('typeName')
+                                       or item.get('atypeName') or '签到'))
+        row.setdefault('signed', bool(item.get('signed')))
+        row.setdefault('ended', bool(item.get('ended')))
+        if 'missing' not in row or not isinstance(row.get('missing'), list):
+            row['missing'] = list(item.get('missing') or [])
+        with self._lock:
+            signs = list(getattr(self, '_last_signs', []))
+            for idx, old in enumerate(signs):
+                if str(old.get('activeId') or '') != aid:
+                    continue
+                if old.get('signed') and not row.get('signed'):
+                    return False
+                merged = dict(old)
+                for k, v in row.items():
+                    if k == 'missing':
+                        if v or row.get('signed'):
+                            merged[k] = list(v)
+                    elif k == 'startTime':
+                        if cx._int(v, 0) > 0:
+                            merged[k] = v
+                    elif v not in ('', None):
+                        merged[k] = v
+                if not cx._int(merged.get('startTime'), 0):
+                    merged['startTime'] = int(time.time() * 1000)
+                signs[idx] = merged
+                self._last_signs = signs
+                return True
+            if not cx._int(row.get('startTime'), 0):
+                row['startTime'] = int(time.time() * 1000)
+            signs.insert(0, row)
+            self._last_signs = signs[:80]
+            return True
+
+    def mark_signed(self, item: dict) -> bool:
+        """单一真相源：把指定签到活动标记为已签并写入 _last_signs。"""
+        if not isinstance(item, dict):
+            return False
+        done_item = dict(item)
+        done_item.update({
+            'signed': True,
+            'status': 1,
+            'statusText': '已签到',
+            'canAuto': False,
+            'missing': [],
+            'ended': False,
+        })
+        return self.upsert_im_sign(done_item)
 
     def cached_courses(self) -> list[dict]:
         """最近一次 scan() 拿到的课程列表（只读副本）。"""

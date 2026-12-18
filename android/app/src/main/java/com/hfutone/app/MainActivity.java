@@ -64,6 +64,11 @@ import java.nio.charset.StandardCharsets;
  */
 public class MainActivity extends Activity {
     private static final String TAG = "HFUTone";
+    public static final String EXTRA_JUMP_TAB = "hfutone_jump_tab";
+    public static final String EXTRA_JUMP_PLATFORM = "hfutone_jump_platform";
+    private static final String EXTRA_JUMP_TOKEN = "hfutone_jump_token";
+    private static final String PREF_JUMP_TOKEN = "jump_token";
+    private static volatile String cachedJumpToken = null;
     private static volatile long lastRenderRecreateAt = 0L;
     private WebView web;
     private View splashView;
@@ -71,6 +76,8 @@ public class MainActivity extends Activity {
     private volatile boolean clearHistoryOnLoad = true;
     private volatile String loadedBootUrl = "";
     private volatile boolean booting = false;
+    private volatile String pendingJumpTab = "";
+    private volatile String pendingJumpPlatform = "";
 
     private static boolean isLocalAppUrl(String url) {
         return url != null
@@ -415,6 +422,7 @@ public class MainActivity extends Activity {
                     }
                     view.evaluateJavascript(
                             "window.HFUTRefreshPerms && window.HFUTRefreshPerms()", null);
+                    dispatchPendingJump();
                 }
             }
 
@@ -482,6 +490,7 @@ public class MainActivity extends Activity {
             startService(svc);
         }
 
+        captureJumpIntent(getIntent());
         startBootThread();
     }
 
@@ -698,6 +707,85 @@ public class MainActivity extends Activity {
             Log.w(TAG, "拉起系统安装器失败：" + e);
             Toast.makeText(this, "无法拉起系统安装器：" + e.getMessage(), Toast.LENGTH_LONG).show();
         }
+    }
+
+    private static String getOrCreateJumpToken(android.content.Context ctx) {
+        String cached = cachedJumpToken;
+        if (cached != null && !cached.isEmpty()) { return cached; }
+        synchronized (MainActivity.class) {
+            if (cachedJumpToken != null && !cachedJumpToken.isEmpty()) {
+                return cachedJumpToken;
+            }
+            SharedPreferences sp = ctx.getApplicationContext()
+                    .getSharedPreferences("hfutone", MODE_PRIVATE);
+            String tok = sp.getString(PREF_JUMP_TOKEN, "");
+            if (tok == null || tok.isEmpty()) {
+                tok = java.util.UUID.randomUUID().toString();
+                sp.edit().putString(PREF_JUMP_TOKEN, tok).apply();
+            }
+            cachedJumpToken = tok;
+            return tok;
+        }
+    }
+
+    /** 统一为内部通知/悬浮横幅构造带私有签名 token 的跳转 Extra，拒绝外部应用伪造。 */
+    public static void attachJumpExtras(android.content.Context ctx, Intent intent,
+                                        String tab, String platform) {
+        if (ctx == null || intent == null || tab == null || tab.isEmpty()) { return; }
+        intent.putExtra(EXTRA_JUMP_TAB, tab);
+        if (platform != null && !platform.isEmpty()) {
+            intent.putExtra(EXTRA_JUMP_PLATFORM, platform);
+        }
+        intent.putExtra(EXTRA_JUMP_TOKEN, getOrCreateJumpToken(ctx));
+    }
+
+    private void captureJumpIntent(Intent intent) {
+        if (intent == null) { return; }
+        String tab = intent.getStringExtra(EXTRA_JUMP_TAB);
+        String plat = intent.getStringExtra(EXTRA_JUMP_PLATFORM);
+        String tok = intent.getStringExtra(EXTRA_JUMP_TOKEN);
+        intent.removeExtra(EXTRA_JUMP_TAB);
+        intent.removeExtra(EXTRA_JUMP_PLATFORM);
+        intent.removeExtra(EXTRA_JUMP_TOKEN);
+        if (tab == null || tab.isEmpty()) { return; }
+        String expected = getOrCreateJumpToken(this);
+        if (!expected.equals(tok)) {
+            Log.w(TAG, "忽略未通过校验的外部跳转 Intent");
+            return;
+        }
+        pendingJumpTab = tab;
+        pendingJumpPlatform = plat != null ? plat : "";
+        dispatchPendingJump();
+    }
+
+    private void dispatchPendingJump() {
+        if (!pageLoaded || web == null) { return; }
+        final String rawTab = pendingJumpTab;
+        final String rawPlat = pendingJumpPlatform;
+        if (rawTab == null || rawTab.isEmpty()) { return; }
+        pendingJumpTab = "";
+        pendingJumpPlatform = "";
+        final String safeTab = ("classroom".equals(rawTab) || "jw".equals(rawTab)
+                || "guard".equals(rawTab) || "settings".equals(rawTab)) ? rawTab : "classroom";
+        final String safePlat = ("cx".equals(rawPlat) || "ykt".equals(rawPlat)) ? rawPlat : "";
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (web != null && pageLoaded) {
+                    web.evaluateJavascript(
+                            "window.HFUTMobileJump && window.HFUTMobileJump('"
+                                    + safeTab + "','" + safePlat + "')",
+                            null);
+                }
+            }
+        });
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        captureJumpIntent(intent);
     }
 
     @Override

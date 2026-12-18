@@ -53,12 +53,12 @@
   window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
 })();
 </script>
-<link rel="stylesheet" href="app.css?v=2026.12.18.0155">
-<link rel="stylesheet" href="ykt.css?v=2026.12.18.0155">
-<link rel="stylesheet" href="jw.css?v=2026.12.18.0155">
-<link rel="stylesheet" href="motion.css?v=2026.12.18.0155">
-<link rel="stylesheet" href="mobile.css?v=2026.12.18.0155">
-<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.18.0155" id="flexGapFallback" disabled>
+<link rel="stylesheet" href="app.css?v=2026.12.18.1200">
+<link rel="stylesheet" href="ykt.css?v=2026.12.18.1200">
+<link rel="stylesheet" href="jw.css?v=2026.12.18.1200">
+<link rel="stylesheet" href="motion.css?v=2026.12.18.1200">
+<link rel="stylesheet" href="mobile.css?v=2026.12.18.1200">
+<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.18.1200" id="flexGapFallback" disabled>
 <script>
 /* flex 布局的 gap 从 Chromium 84 才支持；桌面端 QtWebEngine 5.15.2 内核是
    Chromium 83.0.4103.122（从 Qt5WebEngineCore.dll 实测），170 处 flex+gap
@@ -864,7 +864,7 @@
     <div id="cxInteractBody" class="cx-inter-body"></div>
 
     <div class="sheet-actions cx-inter-ft">
-      <button id="cxInteractAutoFill" type="button" hidden onclick="CxInteract.autoFillCorrect()">一键填入并提交</button>
+      <button id="cxInteractAutoFill" type="button" hidden onclick="CxInteract.autoFillCorrect()">填入参考答案</button>
       <button id="cxInteractSubmit" type="button" class="primary" onclick="CxInteract.submitCurrent()">提交</button>
     </div>
   </div>
@@ -1006,9 +1006,17 @@
             <input type="checkbox" class="set-switch" id="setCxAutoLiveQr">
           </label>
           <label class="set-row">
-            <span><b>自动交随堂练习</b><em>题目自带参考答案时，尾声自动填入并提交</em></span>
+            <span><b>自动交随堂练习</b><em>客观题按参考答案尾声提交，简答题按下方策略处理</em></span>
             <input type="checkbox" class="set-switch" id="setCxAutoQuiz">
           </label>
+          <div class="set-row is-sub set-row-stack" id="setCxAutoQuizSubjRow">
+            <span><b>简答题处理策略</b><em id="setCxAutoQuizSubjHint">含简答题时跳过自动提交并推送提醒</em><button type="button" class="set-inline-jump" id="setCxAutoQuizSubjAiJump" hidden>去配置 AI →</button></span>
+            <select id="setCxAutoQuizSubj" aria-label="学习通简答题处理策略">
+              <option value="skip_notify">跳过并提醒</option>
+              <option value="ref_direct">参考答案直交</option>
+              <option value="ai_answer">AI 改写 / 代答</option>
+            </select>
+          </div>
           <label class="set-row">
             <span><b>扫描未激活课程</b><em>未激活课也能发签到，关掉刷新更快</em></span>
             <input type="checkbox" class="set-switch" id="setCxScanInactive" checked>
@@ -1151,10 +1159,10 @@
               </button>
               <div class="set-face-info">
                 <b id="setCxFaceStatus">未保存本机人脸底图</b>
-                <em id="setCxFaceMeta">刷脸时勾选保存，或点下方上传/拍照</em>
+                <em id="setCxFaceMeta">刷脸时勾选保存，或点下方「拍照录入」开启取景框</em>
                 <div class="set-face-btns">
                   <button type="button" id="setCxFaceZoom" hidden>查看大图</button>
-                  <label class="cx-qr-btn" for="setCxFaceInput">上传 / 拍照</label>
+                  <button type="button" id="setCxFaceCapture">拍照录入</button>
                   <input type="file" id="setCxFaceInput" accept="image/*" class="cx-qr-file">
                   <button type="button" id="setCxFaceClear" hidden>清除底图</button>
                 </div>
@@ -1175,7 +1183,7 @@
             </div>
             <div class="set-pool-primary" id="setCxPoolPrimary">当前账号：加载中…</div>
             <div id="cxAccList" class="acc-list"></div>
-            <div class="set-row" style="border-top:1px solid var(--hairline);padding-top:12px;margin-top:10px">
+            <div class="set-row set-cx-fanout-row" id="setCxAutoFanoutRow" hidden>
               <div class="set-row-text">
                 <b>动态二维码签完自动错峰帮签副账号</b>
                 <small>仅对学习通手动动态码签到（扫码 / 手动截帧识码）生效，后台自动拉流截码只签自己；间隔 0.8~1.4 秒串行帮签共有课副号，遇风控立即熔断且绝不复用主号人脸</small>
@@ -1864,21 +1872,21 @@
 
 <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 
-<script src="timer-hub.js?v=2026.12.18.0155"></script>
-<script src="select-enhance.js?v=2026.12.18.0155"></script>
-<script src="cloud.js?v=2026.12.18.0155"></script>
-<script src="scan.js?v=2026.12.18.0155"></script>
-<script src="ascii-sharks.bundle.js?v=2026.12.18.0155"></script>
-<script src="app.js?v=2026.12.18.0155"></script>
-<script src="ykt.js?v=2026.12.18.0155"></script>
-<script src="cxgap.js?v=2026.12.18.0155"></script>
-<script src="gesture.js?v=2026.12.18.0155"></script>
-<script src="location.js?v=2026.12.18.0155"></script>
-<script src="cxinteract.js?v=2026.12.18.0155"></script>
-<script src="cx.js?v=2026.12.18.0155"></script>
-<script src="im.js?v=2026.12.18.0155"></script>
-<script src="ppt.js?v=2026.12.18.0155"></script>
-<script src="ppt-guard.js?v=2026.12.18.0155"></script>
+<script src="timer-hub.js?v=2026.12.18.1200"></script>
+<script src="select-enhance.js?v=2026.12.18.1200"></script>
+<script src="cloud.js?v=2026.12.18.1200"></script>
+<script src="scan.js?v=2026.12.18.1200"></script>
+<script src="ascii-sharks.bundle.js?v=2026.12.18.1200"></script>
+<script src="app.js?v=2026.12.18.1200"></script>
+<script src="ykt.js?v=2026.12.18.1200"></script>
+<script src="cxgap.js?v=2026.12.18.1200"></script>
+<script src="gesture.js?v=2026.12.18.1200"></script>
+<script src="location.js?v=2026.12.18.1200"></script>
+<script src="cxinteract.js?v=2026.12.18.1200"></script>
+<script src="cx.js?v=2026.12.18.1200"></script>
+<script src="im.js?v=2026.12.18.1200"></script>
+<script src="ppt.js?v=2026.12.18.1200"></script>
+<script src="ppt-guard.js?v=2026.12.18.1200"></script>
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
@@ -1920,10 +1928,10 @@
   </div>
 </div>
 
-<script src="mobile.js?v=2026.12.18.0155"></script>
-<script src="update.js?v=2026.12.18.0155"></script>
-<script src="fun.js?v=2026.12.18.0155"></script>
-<script src="jw.js?v=2026.12.18.0155"></script>
-<script src="motion.js?v=2026.12.18.0155"></script>
+<script src="mobile.js?v=2026.12.18.1200"></script>
+<script src="update.js?v=2026.12.18.1200"></script>
+<script src="fun.js?v=2026.12.18.1200"></script>
+<script src="jw.js?v=2026.12.18.1200"></script>
+<script src="motion.js?v=2026.12.18.1200"></script>
 </body>
 </html>

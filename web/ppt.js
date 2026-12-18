@@ -110,20 +110,65 @@
   }
 
   /* 子开关视觉弱化：父开关关闭时，子开关保持可预配置但视觉弱化表达从属关系 */
+  function isAiReadyInForm() {
+    var base = ($('setAiBaseUrl') && $('setAiBaseUrl').value.trim()) || '';
+    var model = ($('setAiModel') && $('setAiModel').value.trim()) || '';
+    var key = ($('setAiKey') && $('setAiKey').value.trim()) || '';
+    if (!base || !model) { return false; }
+    if (!key && base.indexOf('localhost') < 0 && base.indexOf('127.0.0.1') < 0) { return false; }
+    return true;
+  }
+
+  function syncCxAutoQuizSubjHint() {
+    var sel = $('setCxAutoQuizSubj');
+    var hint = $('setCxAutoQuizSubjHint');
+    var jumpBtn = $('setCxAutoQuizSubjAiJump');
+    if (!sel || !hint) { return; }
+    var mode = sel.value || 'skip_notify';
+    var warn = false;
+    if (mode === 'ref_direct') {
+      hint.textContent = '简答题自带参考答案时直接提交，无答案则跳过并提醒';
+    } else if (mode === 'ai_answer') {
+      if (isAiReadyInForm()) {
+        var mdl = ($('setAiModel') && $('setAiModel').value.trim()) || '已配置模型';
+        hint.textContent = '已关联 AI（' + mdl + '），自动改写参考答案或直接作答';
+      } else {
+        warn = true;
+        hint.textContent = '尚未配置 AI，遇简答题将自动降级为「跳过并提醒」';
+      }
+    } else {
+      hint.textContent = '含简答题时跳过自动提交并推送提醒';
+    }
+    hint.classList.toggle('is-warn', warn);
+    if (jumpBtn) {
+      jumpBtn.hidden = !warn;
+      if (!jumpBtn.dataset.wired) {
+        jumpBtn.dataset.wired = '1';
+        jumpBtn.addEventListener('click', function () {
+          navigateSetting('ai', 'setAiGroup');
+        });
+      }
+    }
+  }
+
   function syncSubSwitches() {
     var cxOn = !!($('setCxAutoSign') && $('setCxAutoSign').checked);
+    var quizOn = !!($('setCxAutoQuiz') && $('setCxAutoQuiz').checked);
     var yktOn = !!($('setYktAutoSign') && $('setYktAutoSign').checked);
     var cxRow = $('setCxAutoLiveQrRow');
+    var quizSubjRow = $('setCxAutoQuizSubjRow');
     var yktRow = $('setYktQrAutoSignRow');
     if (cxRow) { cxRow.classList.toggle('is-dim', !cxOn); }
+    if (quizSubjRow) { quizSubjRow.classList.toggle('is-dim', !quizOn); }
     if (yktRow) { yktRow.classList.toggle('is-dim', !yktOn); }
+    syncCxAutoQuizSubjHint();
   }
 
   /* 刷新顶部全局状态速览条与各折叠卡片实时摘要 */
   function refreshSetOverview() {
     var cxOn = !!($('setCxAutoSign') && $('setCxAutoSign').checked);
     var yktOn = !!($('setYktAutoSign') && $('setYktAutoSign').checked);
-    var aiKey = ($('setAiKey') && $('setAiKey').value.trim()) || '';
+    var aiReady = isAiReadyInForm();
     var aiModel = ($('setAiModel') && $('setAiModel').value.trim()) || '';
     var webhook = ($('setAutoWebhook') && $('setAutoWebhook').value.trim()) || '';
     var mapKey = ($('setCxMapKey') && $('setCxMapKey').value.trim()) || '';
@@ -137,14 +182,15 @@
     if (vYkt) { vYkt.textContent = yktOn ? '已开启' : '未开启'; }
 
     var pAi = $('setStatAi'), vAi = $('setStatAiVal');
-    if (pAi) { pAi.classList.toggle('is-on', !!aiKey); }
-    if (vAi) { vAi.textContent = aiKey ? '已就绪' : '未配置'; }
+    if (pAi) { pAi.classList.toggle('is-on', aiReady); }
+    if (vAi) { vAi.textContent = aiReady ? '已就绪' : '未配置'; }
 
     var aiSub = $('setAiSub');
     if (aiSub) {
-      aiSub.textContent = aiKey ? ('已配置 · ' + (aiModel || '未选模型')) : '未配置 API Key';
-      aiSub.classList.toggle('is-ok', !!aiKey);
+      aiSub.textContent = aiReady ? ('已配置 · ' + (aiModel || '已选模型')) : '未配置完整';
+      aiSub.classList.toggle('is-ok', aiReady);
     }
+    syncCxAutoQuizSubjHint();
 
     var whSub = $('setWebhookSub');
     if (whSub) {
@@ -234,8 +280,25 @@
     if ($('setCxAutoQuiz') && !$('setCxAutoQuiz').dataset.wired) {
       $('setCxAutoQuiz').dataset.wired = '1';
       $('setCxAutoQuiz').addEventListener('change', function () {
+        syncSubSwitches();
         saveSettings({ cx: { autoQuiz: this.checked } },
-                     this.checked ? '已开启随堂练习自动交题（仅自带参考答案时）' : '已关闭随堂练习自动交题');
+                     this.checked ? '已开启随堂练习自动交题' : '已关闭随堂练习自动交题');
+      });
+    }
+    if ($('setCxAutoQuizSubj') && !$('setCxAutoQuizSubj').dataset.wired) {
+      $('setCxAutoQuizSubj').dataset.wired = '1';
+      $('setCxAutoQuizSubj').addEventListener('change', function () {
+        var mode = this.value || 'skip_notify';
+        syncCxAutoQuizSubjHint();
+        var msg = '已设为：简答题跳过并提醒';
+        if (mode === 'ref_direct') {
+          msg = '已设为：简答题有参考答案时直交';
+        } else if (mode === 'ai_answer') {
+          msg = isAiReadyInForm()
+            ? '已设为：简答题由 AI 改写 / 代答'
+            : '已预选 AI 改写/代答（当前未配置 AI，将自动降级为跳过并提醒）';
+        }
+        saveSettings({ cx: { autoQuizSubjective: mode } }, msg);
       });
     }
     if ($('setCxAutoFanout') && !$('setCxAutoFanout').dataset.wired) {
@@ -248,6 +311,7 @@
     if ($('setCxAutoSign')) { $('setCxAutoSign').checked = !!cxcfg.autoSign; }
     if ($('setCxAutoLiveQr')) { $('setCxAutoLiveQr').checked = cxcfg.autoLiveQr !== false; }
     if ($('setCxAutoQuiz')) { $('setCxAutoQuiz').checked = !!cxcfg.autoQuiz; }
+    if ($('setCxAutoQuizSubj')) { $('setCxAutoQuizSubj').value = cxcfg.autoQuizSubjective || 'skip_notify'; }
     if ($('setCxAutoFanout')) { $('setCxAutoFanout').checked = !!cxcfg.autoFanout; }
     if ($('setCxScanInactive')) { $('setCxScanInactive').checked = cxcfg.scanInactive !== false; }
     syncSubSwitches();
@@ -440,6 +504,7 @@
         saveSettings(patch, 'AI 配置已保存').then(function (d) {
           if (d && d.ok) {
             if (st) { st.className = 'set-hint is-ok'; st.textContent = '✓ AI 配置已保存'; }
+            syncCxAutoQuizSubjHint();
             return;
           }
           var errMsg = (d && d.error) || 'AI 配置未能保存';
@@ -453,6 +518,7 @@
                 if (st && d2 && d2.ok) {
                   st.className = 'set-hint is-ok';
                   st.textContent = '✓ AI 配置已保存（已跳过模型校验）';
+                  syncCxAutoQuizSubjHint();
                 }
               });
             });
@@ -1545,12 +1611,22 @@
 
     var faceView = $('setCxFaceView');
     var faceZoom = $('setCxFaceZoom');
+    var faceCapture = $('setCxFaceCapture');
     var faceClear = $('setCxFaceClear');
     var faceInput = $('setCxFaceInput');
     var zoomBd = $('cxFaceZoomBackdrop');
     var zoomClose = $('cxFaceZoomClose');
     if (faceView) { faceView.addEventListener('click', openFaceZoom); }
     if (faceZoom) { faceZoom.addEventListener('click', openFaceZoom); }
+    if (faceCapture) {
+      faceCapture.addEventListener('click', function () {
+        if (window.HFUTCx && typeof window.HFUTCx.openFaceEnroll === 'function') {
+          window.HFUTCx.openFaceEnroll(function () { refreshFaceSetting(); });
+        } else if (faceInput) {
+          faceInput.click();
+        }
+      });
+    }
     if (zoomClose && zoomBd) {
       zoomClose.addEventListener('click', function () { zoomBd.classList.remove('open'); });
       zoomBd.addEventListener('click', function (e) {

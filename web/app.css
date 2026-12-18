@@ -1609,7 +1609,33 @@ button.play {
 }
 .cx-loc-manage button { flex: 0 0 auto; white-space: nowrap; }
 
-/* 二维码弹层：拍照 / 选文件（手机端拿不到剪贴板图片，只能靠这条） */
+/* 输入弹层输入框暖纸样式（桌面端补充二维码 / 签到码共用） */
+#cxInputValue {
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  font-size: 14px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--hairline-strong);
+  background: var(--canvas);
+  color: var(--ink);
+  outline: none;
+}
+#cxInputValue:focus {
+  border-color: var(--accent);
+}
+.acc-meta-nowrap { white-space: nowrap; }
+.set-cx-fanout-row {
+  border-top: 1px solid var(--hairline);
+  padding-top: 12px;
+  margin-top: 10px;
+  background: transparent;
+}
+.set-cx-fanout-row[hidden] { display: none; }
+
+/* 二维码弹层：拍照 / 选文件（桌面端兜底） */
 .cx-qr-pick { display: flex; align-items: center; gap: 10px; padding: 0 0 var(--s3); }
 .cx-qr-pick[hidden] { display: none; }
 .cx-qr-btn {

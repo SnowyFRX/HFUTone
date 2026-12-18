@@ -607,7 +607,9 @@ public class KeepAliveService extends Service {
             if ("signed".equals(status)) {
                 alertEvent("已自动签到", e, OverlayAlert.LEVEL_OK);
             } else if ("answered".equals(status)) {
-                String ansTitle = "cx".equals(e.optString("platform")) ? "学习通已自动交题" : "AI 已自动作答";
+                String ansTitle = "cx".equals(e.optString("platform"))
+                        ? (e.optString("trigger", "").contains("AI") ? "学习通 AI 已作答" : "学习通已自动交题")
+                        : "AI 已自动作答";
                 alertEvent(ansTitle, e, OverlayAlert.LEVEL_OK);
             } else if ("need_action".equals(status)) {
                 // 验证码/手势/签到码/二维码/位置/人脸：明确用醒目标题提醒用户手动处理
@@ -629,8 +631,8 @@ public class KeepAliveService extends Service {
         if (tr.contains("按课程") || dt.contains("手动签到") || dt.contains("仅提醒")) {
             return "手动签到提醒";
         }
-        if (tr.contains("AI") || nm.contains("新题") || dt.contains("新题")
-                || dt.contains("主观题") || dt.contains("作答")) {
+        if (tr.contains("AI") || tr.contains("随堂") || nm.contains("新题") || dt.contains("新题")
+                || dt.contains("主观题") || dt.contains("简答") || dt.contains("作答")) {
             return "随堂题提醒";
         }
         return "课堂提醒";
@@ -648,11 +650,20 @@ public class KeepAliveService extends Service {
         String who = name + (detail.isEmpty() ? "" : " · " + detail);
         String notifyMode = e.optString("notifyMode", "all");
 
+        String jumpPlatform = "";
+        if (level == OverlayAlert.LEVEL_URGENT || "随堂题提醒".equals(title)) {
+            String plat = e.optString("platform", "");
+            if ("cx".equals(plat) || "ykt".equals(plat)) {
+                jumpPlatform = plat;
+            }
+        }
+
         boolean forceBanner = "banner".equals(notifyMode);
         boolean overlayShown = false;
         if (!forceBanner) {
             boolean vibrateOverlay = (level != OverlayAlert.LEVEL_OK);
-            overlayShown = OverlayAlert.show(this, title, who, timeStr, level, vibrateOverlay);
+            overlayShown = OverlayAlert.show(
+                    this, title, who, timeStr, level, vibrateOverlay, jumpPlatform);
         }
 
         Notification.Builder b;
@@ -667,6 +678,9 @@ public class KeepAliveService extends Service {
         // singleTask 已在 manifest 声明，这里只要把它带到前台；用 NEW_TASK 另起
         // 任务在部分 ROM 上点通知会直接崩。
         open.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        if (!jumpPlatform.isEmpty()) {
+            MainActivity.attachJumpExtras(this, open, "classroom", jumpPlatform);
+        }
         int piFlag = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
                 ? PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                 : PendingIntent.FLAG_UPDATE_CURRENT;

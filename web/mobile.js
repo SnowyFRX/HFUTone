@@ -922,6 +922,57 @@
     }
   }
 
+  /* 供原生通知/悬浮横幅点击与守护页「手动签到」跨 Tab 直达指定页面 */
+  window.HFUTMobileJump = function (tab, subTab) {
+    var exec = function () {
+      var scanBd = $('scanBackdrop');
+      if (scanBd && scanBd.classList.contains('open')) {
+        if (window.HFUTScan && typeof window.HFUTScan.stop === 'function') {
+          window.HFUTScan.stop();
+        } else {
+          scanBd.classList.remove('open');
+        }
+      }
+      var faceBd = $('cxFaceBackdrop');
+      if (faceBd && faceBd.classList.contains('open')) {
+        faceBd.click();
+      }
+      var yktAppBd = $('yktAppBackdrop');
+      if (yktAppBd && yktAppBd.classList.contains('open') && $('yktAppCancel')) {
+        $('yktAppCancel').click();
+      }
+      var openModals = document.querySelectorAll('.backdrop.open:not(.inline-subpage)');
+      Array.prototype.forEach.call(openModals, function (m) {
+        m.classList.remove('open');
+      });
+      var target = tab || 'classroom';
+      goAndroidTab(target);
+      if (target === 'classroom') {
+        if (subTab === 'cx') {
+          var tabCx = $('tabCx');
+          if (tabCx) { tabCx.click(); }
+        } else if (subTab === 'ykt') {
+          var tabYkt = $('tabYkt');
+          if (tabYkt) { tabYkt.click(); }
+        }
+        if (window.refreshAutoSignState) {
+          try {
+            window.refreshAutoSignState();
+          } catch (err) {
+            if (window.console && console.warn) {
+              console.warn('[mobile] 跳转后刷新守护态失败:', err);
+            }
+          }
+        }
+      }
+    };
+    if (document.readyState === 'loading') {
+      ready(exec);
+    } else {
+      exec();
+    }
+  };
+
   /* ---------- 登录/退出按钮原位替换（桌面端不受影响，安卓彻底消除底部冗余栏） ---------- */
   function wireInlineLogoutSwap() {
     var yktActs = document.querySelector('#panelYkt .ykt-actions');
