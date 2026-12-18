@@ -1,5 +1,7 @@
 """tests/test_autosign.py —— 方案三后端自动签到引擎与配置自检。"""
 import sys
+import atexit
+import shutil
 import tempfile
 import threading
 import time
@@ -10,6 +12,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'web'))
 
 import autosign
 import server
+
+
+def _mktmp(tag: str = 't') -> Path:
+    """建一个跑完自动删的临时目录。
+
+    以前直接 mkdtemp() 不清理，一次 check_all 留几个，
+    十天堆出 2000 多个目录（2026-12-15 清理）。
+    prefix 带 hfutone- 是为了让 .gitignore 的 hfutone-*/ 兜住漏网的情况。
+    """
+    p = Path(tempfile.mkdtemp(prefix='hfutone-%s-' % tag))
+    atexit.register(shutil.rmtree, p, True)
+    return p
 
 fails = []
 
@@ -24,7 +38,7 @@ def check(cond, msg):
 
 # ---- 1. 设置读写与边界校验 ------------------------------------------------
 print('--- 1. 自动签到设置读写与校验 ---')
-tmp = Path(tempfile.mkdtemp())
+tmp = _mktmp('autosign')
 autosign.core.CONFIG_DIR = tmp
 server.CRED_DIR = tmp
 server.SETTINGS_FILE = tmp / 'settings.json'
@@ -110,10 +124,12 @@ class FakeYktApi:
     def __init__(self):
         self.store = FakeYktStore()
         self.calls = []
+        self.kwargs_calls = []
         self.responses = {}
 
     def signin_full(self, lid, cid, name, **kw):
         self.calls.append((lid, kw.get('sign_mode')))
+        self.kwargs_calls.append(dict(kw))
         return dict(self.responses[lid])
 
 
@@ -314,7 +330,7 @@ check(all(not (str(c.get('name') or '').startswith('课堂 ')
                and str(c.get('name') or '')[3:].isdigit())
           for c in (rep2.get('topCourses') or [])), '高频课程列表不展示 lessonId 兜底名')
 
-print('--- 11. AI 自动作答（65% 时限） ---')
+print('--- 11. AI 自动作答（自适应提交点：限时 50%~85%） ---')
 
 
 class _FakeCred:
@@ -326,9 +342,11 @@ class AiYktApi(FakeYktApi):
         super().__init__()
         self.submitted = []
         self.questions_resp = {}
+        self.cur_si = {}          # lid -> 当前放映页 si（1-based）
 
     def questions(self, lid, wait=4.0):
-        return list(self.questions_resp.get(lid) or []), ''
+        # 第三个返回值是当前放映页 si（1-based，0=没拿到）
+        return list(self.questions_resp.get(lid) or []), '', self.cur_si.get(lid, 0)
 
     def submit_auto(self, pid, ptype, result, dt, bearer='', lesson_id=''):
         self.submitted.append((pid, ptype, result, dt, lesson_id))
@@ -374,7 +392,7 @@ try:
     n = ai_engine._run_due_questions(now_box[0])
     check(n == 1 and len(ai_api.submitted) == 1 and ai_api.submitted[0][0] == 'P1',
           '65% 到点直接提交（不重新拉题）')
-    check(ai_api.submitted[0][2] == 'C', '答案映射正确')
+    check(ai_api.submitted[0][2] == ['C'], '答案映射正确（单选的 result 也是数组）')
 
     now_box[0] = base + 80
     ai_engine.poll_ykt_questions_once()
@@ -456,7 +474,7 @@ try:
           '预生成答案发现后 2 秒提交')
     now_box[0] = base + 367
     ai_engine._run_due_questions(now_box[0])
-    check(ai_api.submitted[-1][0] == 'P4' and ai_api.submitted[-1][2] == 'B',
+    check(ai_api.submitted[-1][0] == 'P4' and ai_api.submitted[-1][2] == ['B'],
           '预生成答案直接提交')
 
     # 60 秒短题：提交点提前到 30 秒（50%），留 30 秒余量
@@ -477,6 +495,137 @@ try:
     now_box[0] = base + 528
     ai_engine._run_due_questions(now_box[0])
     check(any(s[0] == 'P5' for s in ai_api.submitted), '60 秒题到点提交')
+
+    # 截止后的容错缓冲期：服务端不在倒计时归零瞬间掐接口，只要老师没结束作答
+    # 就还能收。所以 due 之后、due + AI_ANSWER_GRACE_SEC 之内依然要提交。
+    ai_api.questions_resp['Q1'] = [{
+        'problemId': 'P6', 'problemType': 1, 'typeName': '单选',
+        'body': '缓冲期题', 'options': [{'key': 'A', 'value': '甲'}],
+        'dt': base + 1000, 'limitSec': 60, 'extendSec': 0,
+        'unlimited': False, 'closed': False, 'answered': False,
+    }]
+    # 截止 = base+1000+60 = base+1060。取 base+1100（超时 40 秒，仍在缓冲期）
+    now_box[0] = base + 1100
+    before_n = len(ai_api.submitted)
+    ai_engine.poll_ykt_questions_once()
+    check(any(s[0] == 'P6' for s in ai_api.submitted[before_n:]),
+          '超时 40 秒（缓冲期内）仍然提交')
+
+    # 已发布的题**不按页过滤**：老师翻到第 11 页之后，才发布挂在第 5 页的题，
+    # 这道题仍然是"当前要作答"的，不能当历史题丢掉。
+    ai_api.cur_si['Q1'] = 11          # 老师在第 11 页（1-based）
+    ai_api.questions_resp['Q1'] = [
+        {'problemId': 'OLD1', 'problemType': 1, 'typeName': '单选',
+         'body': '第 5 页的题（老师翻页后才发布）',
+         'options': [{'key': 'A', 'value': '甲'}],
+         'dt': base + 3000, 'limitSec': 600, 'extendSec': 0,
+         'index': 4, 'unlimited': False, 'closed': False, 'answered': False},
+        {'problemId': 'NEW1', 'problemType': 1, 'typeName': '单选',
+         'body': '当前页附近的题', 'options': [{'key': 'A', 'value': '甲'}],
+         'dt': base + 3000, 'limitSec': 600, 'extendSec': 0,
+         'index': 12, 'unlimited': False, 'closed': False, 'answered': False},
+    ]
+    # 先让它在 base+3010 被发现（记 found_at），再到提交点后触发
+    now_box[0] = base + 3010
+    ai_engine.poll_ykt_questions_once()
+    now_box[0] = base + 3550          # 已过自适应提交点（约 base+3500），未到截止
+    before_n = len(ai_api.submitted)
+    ai_engine.poll_ykt_questions_once()
+    submitted_now = [x[0] for x in ai_api.submitted[before_n:]]
+    check('OLD1' in submitted_now,
+          '已发布题即使页号早于当前页也要提交（页号不能当历史判据）')
+    check('NEW1' in submitted_now, '当前页附近的题正常提交')
+
+    # 不限时题：三种策略（notice / delay / ai）
+    ai_api.questions_resp['Q1'] = [{
+        'problemId': 'U1', 'problemType': 1, 'typeName': '单选',
+        'body': '不限时题', 'options': [{'key': 'A', 'value': '甲'}],
+        'dt': base + 4000, 'limitSec': 0, 'extendSec': 0,
+        'unlimited': True, 'closed': False, 'answered': False,
+    }]
+    settings_state['ykt']['unlimitedMode'] = 'notice'
+    now_box[0] = base + 4010
+    before_n = len(ai_api.submitted)
+    ai_engine.poll_ykt_questions_once()
+    check(not any(x[0] == 'U1' for x in ai_api.submitted[before_n:]),
+          '不限时题 notice 模式不提交')
+
+    settings_state['ykt']['unlimitedMode'] = 'delay'
+    settings_state['ykt']['unlimitedDelayMin'] = 5
+    now_box[0] = base + 4020
+    ai_engine.poll_ykt_questions_once()          # 未到点，存 pending
+    before_n = len(ai_api.submitted)
+    now_box[0] = base + 4310                      # dt+300s 之后
+    ai_engine._run_due_questions(now_box[0])
+    check(any(x[0] == 'U1' for x in ai_api.submitted[before_n:]),
+          '不限时题 delay 模式到点提交')
+
+    # 不限时题 ai 模式：异常大 estMinutes 应被钳制到 120 分钟，且 expire_at=0 不被提前清理
+    _prev_ai = autosign.aihelper.explain_question
+
+    def _huge_est_ai(*a, **k):
+        return {'ok': True, 'suggested': 'A', 'explanation': '估时异常大', 'estMinutes': 9999}
+    autosign.aihelper.explain_question = _huge_est_ai
+    settings_state['ykt']['unlimitedMode'] = 'ai'
+    ai_api.questions_resp['Q1'] = [{
+        'problemId': 'U_AI', 'problemType': 1, 'typeName': '单选',
+        'body': '不限时 AI 估时题', 'options': [{'key': 'A', 'value': '甲'}],
+        'dt': base + 5000, 'limitSec': 0, 'extendSec': 0,
+        'unlimited': True, 'closed': False, 'answered': False,
+    }]
+    now_box[0] = base + 5010
+    ai_engine.poll_ykt_questions_once()
+    snap_u = ai_engine._q_pending.get('U_AI')
+    check(bool(snap_u) and snap_u['submit_at'] == base + 5000 + 120 * 60,
+          '不限时题 AI 估时上限应钳制在 120 分钟')
+    # 即使超过 submit_at + 60 秒（未答），expire_at == 0 的快照仍应保留而非被误清
+    ai_api.questions_resp['Q1'] = []
+    now_box[0] = base + 5000 + 120 * 60 + 120
+    ai_engine.poll_ykt_questions_once()
+    check('U_AI' in ai_engine._q_pending,
+          '不限时题 expire_at=0 快照不得被截止清理逻辑误删')
+    ai_engine._q_pending.pop('U_AI', None)
+    autosign.aihelper.explain_question = _prev_ai
+
+    settings_state['ykt']['unlimitedMode'] = 'notice'
+    settings_state['ykt'].pop('unlimitedDelayMin', None)
+    ai_api.questions_resp['Q1'] = []
+
+    # 已收题 / 已作答才是真正的"历史题"：不处理
+    ai_api.questions_resp['Q1'] = [
+        {'problemId': 'DONE1', 'problemType': 1, 'typeName': '单选',
+         'body': '已收题', 'options': [{'key': 'A', 'value': '甲'}],
+         'dt': base + 3000, 'limitSec': 600, 'extendSec': 0,
+         'index': 4, 'unlimited': False, 'closed': True, 'answered': False},
+        {'problemId': 'DONE2', 'problemType': 1, 'typeName': '单选',
+         'body': '已作答', 'options': [{'key': 'A', 'value': '甲'}],
+         'dt': base + 3000, 'limitSec': 600, 'extendSec': 0,
+         'index': 12, 'unlimited': False, 'closed': False, 'answered': True},
+    ]
+    before_n = len(ai_api.submitted)
+    ai_engine.poll_ykt_questions_once()
+    now_box[0] = base + 3560
+    ai_engine.poll_ykt_questions_once()
+    ai_engine._run_due_questions(now_box[0])
+    done_ids = [x[0] for x in ai_api.submitted[before_n:]]
+    check('DONE1' not in done_ids, '已收题的题不处理')
+    check('DONE2' not in done_ids, '已作答的题不处理')
+    ai_api.cur_si['Q1'] = 0
+    ai_api.questions_resp['Q1'] = []
+
+    # 超过缓冲期（due + GRACE）就真放弃
+    ai_api.questions_resp['Q1'] = [{
+        'problemId': 'P7', 'problemType': 1, 'typeName': '单选',
+        'body': '过缓冲期题', 'options': [{'key': 'A', 'value': '甲'}],
+        'dt': base + 2000, 'limitSec': 60, 'extendSec': 0,
+        'unlimited': False, 'closed': False, 'answered': False,
+    }]
+    # 截止 = base+2060；缓冲期 = +120 → base+2180。取 base+2200 已超
+    now_box[0] = base + 2200
+    before_n = len(ai_api.submitted)
+    ai_engine.poll_ykt_questions_once()
+    check(not any(s[0] == 'P7' for s in ai_api.submitted[before_n:]),
+          '超过缓冲期不再提交')
 finally:
     autosign.aihelper.explain_question = _orig_ai
 
@@ -564,6 +713,33 @@ _no_jw_engine = autosign.AutoSignEngine(
 )
 check(_no_jw_engine.check_jw_reminders_once(_jw_ts) == 0, '外校空教务应安静返回 0 条提醒')
 check(_no_jw_engine.status_payload().get('remindersActive') is False, '无教务缓存时 remindersActive 应为 False')
+
+print('--- 15. 免扫码实验开关透传到自动签到 signin_full ---')
+sf_api = FakeYktApi()
+sf_state = FakeYktState(sf_api)
+sf_state.lessons = [{'lessonId': 'L_SF', 'classroomId': 'R_SF', 'name': '免扫码课',
+                     'checkedAt': '', 'signinStatus': 0}]
+sf_api.responses = {'L_SF': {'ok': True, 'status': 'checked', 'detail': '签到成功'}}
+settings_state['ykt']['scanFreeFirst'] = True
+sf_engine = autosign.AutoSignEngine(
+    get_settings=lambda: settings_state,
+    get_cx=lambda: cx_state,
+    get_ykt=lambda: sf_state,
+    webhook_sender=lambda *a, **k: True,
+    clock=lambda: now_box[0],
+    rng=lambda a, b: 1.0,
+)
+sf_engine.poll_ykt_once()
+check(len(sf_api.kwargs_calls) == 1
+      and sf_api.kwargs_calls[-1].get('scan_free_first') is True,
+      f'开启 scanFreeFirst 应透传给 signin_full（实际 {sf_api.kwargs_calls}）')
+settings_state['ykt']['scanFreeFirst'] = False
+sf_state.lessons = [{'lessonId': 'L_SF2', 'classroomId': 'R_SF2', 'name': '普通课',
+                     'checkedAt': '', 'signinStatus': 0}]
+sf_api.responses['L_SF2'] = {'ok': True, 'status': 'checked', 'detail': '签到成功'}
+sf_engine.poll_ykt_once()
+check(sf_api.kwargs_calls[-1].get('scan_free_first') is False,
+      f'关闭时应传 False（实际 {sf_api.kwargs_calls[-1]}）')
 
 if fails:
     print(f'\n共 {len(fails)} 项失败')

@@ -5,6 +5,8 @@ ThreadingHTTPServer，逐条验证核心 GET / POST 路由不会 500 或抛 Unbo
 """
 import json
 import sys
+import atexit
+import shutil
 import tempfile
 import threading
 import time
@@ -23,6 +25,18 @@ import cxgeo                                                 # noqa: E402
 import autosign                                              # noqa: E402
 import server as sv                                          # noqa: E402
 
+
+def _mktmp(tag: str = 't') -> Path:
+    """建一个跑完自动删的临时目录。
+
+    以前直接 mkdtemp() 不清理，一次 check_all 留几个，
+    十天堆出 2000 多个目录（2026-12-15 清理）。
+    prefix 带 hfutone- 是为了让 .gitignore 的 hfutone-*/ 兜住漏网的情况。
+    """
+    p = Path(tempfile.mkdtemp(prefix='hfutone-%s-' % tag))
+    atexit.register(shutil.rmtree, p, True)
+    return p
+
 fails = []
 
 
@@ -34,7 +48,7 @@ def check(cond, msg):
         print('  [FAIL]', msg)
 
 
-tmp = Path(tempfile.mkdtemp())
+tmp = _mktmp('routes')
 core.CONFIG_DIR = tmp
 sv.SETTINGS_FILE = tmp / 'settings.json'
 
@@ -151,6 +165,46 @@ check(rules_got.get('c_delay', {}).get('mode') == 'delay'
       'courseRules 正确落盘并读回')
 code, _ = req('POST', '/api/settings', {'autoSign': {'courseRulesDelete': ['c_man']}})
 check(code == 200, '删除单条 courseRule 成功')
+
+print('--- 2b. 雨课堂签到入口透传免扫码实验开关 ---')
+
+
+class _FakeScanYkt:
+    cookie = 'sessionid=fake'
+
+    def __init__(self):
+        self.kwargs = []
+
+    def signin_full(self, lid, cid, cname, **kw):
+        self.kwargs.append(dict(kw))
+        return {'ok': False, 'status': 'failed', 'detail': 'stub', 'code': 1, 'msg': ''}
+
+
+_old_primary = sv.YKT._primary
+_fake_scan = _FakeScanYkt()
+sv.YKT._primary = _fake_scan
+try:
+    sv.write_settings({'ykt': {'scanFreeFirst': True}})
+    code, _ = req('POST', '/api/ykt/checkin',
+                  {'lessonId': 'L1', 'classroomId': 'C1', 'name': '课'})
+    check(code == 200 and _fake_scan.kwargs
+          and _fake_scan.kwargs[-1].get('scan_free_first') is True,
+          f'/api/ykt/checkin 开启时应透传 scan_free_first=True（实际 {_fake_scan.kwargs}）')
+    code, _ = req('POST', '/api/ykt/checkin_all',
+                  {'items': [{'lessonId': 'L1', 'classroomId': 'C1', 'name': '课'}]})
+    check(code == 200 and _fake_scan.kwargs[-1].get('scan_free_first') is True,
+          f'/api/ykt/checkin_all 开启时应透传 scan_free_first=True（实际 {_fake_scan.kwargs[-1]}）')
+    code, _ = req('POST', '/api/ykt/scan_signin',
+                  {'qrContent': 'https://x/y?enc=1', 'lessonId': 'L1'})
+    check(code == 200 and _fake_scan.kwargs[-1].get('scan_free_first') is True,
+          f'/api/ykt/scan_signin 开启时应透传 scan_free_first=True（实际 {_fake_scan.kwargs[-1]}）')
+    sv.write_settings({'ykt': {'scanFreeFirst': False}})
+    code, _ = req('POST', '/api/ykt/scan_signin',
+                  {'qrContent': 'https://x/y?enc=1', 'lessonId': 'L1'})
+    check(code == 200 and _fake_scan.kwargs[-1].get('scan_free_first') is False,
+          f'/api/ykt/scan_signin 关闭时应传 False（实际 {_fake_scan.kwargs[-1]}）')
+finally:
+    sv.YKT._primary = _old_primary
 
 srv.shutdown()
 

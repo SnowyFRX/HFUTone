@@ -1,0 +1,491 @@
+/* ============================================================================
+   card.css —— 校园卡（一卡通）页面
+   风格与既有页面一致：暖纸面底、墨色正文、陶土色强调，卡片用细描边 + 柔和投影。
+   ========================================================================== */
+
+body.mode-card .bar,
+body.mode-card .notice,
+body.mode-card .split,
+body.mode-card .jw-home-today,
+body.mode-card .jw-home-exams,
+body.mode-card .foot {
+  display: none !important;
+}
+
+body.mode-card #btnCard {
+  background: var(--ink, #1c1c1c) !important;
+  color: #f7f4ed !important;
+  border-color: var(--ink, #1c1c1c) !important;
+}
+
+.card-view {
+  display: block;
+  padding: 4px 0 48px;
+}
+
+/* 手机上一律不许横向溢出：这张卡里的金额是等宽字体，最容易被挤出去 */
+body.mode-card {
+  overflow-x: hidden;
+}
+
+body.mode-card .card-view,
+body.mode-card .card-shell,
+body.mode-card .card-bills,
+body.mode-card .card-bill,
+body.mode-card .card-bill-main {
+  min-width: 0;
+}
+
+body.mode-card .card-bill-amount {
+  min-width: 78px;
+}
+
+.card-view[hidden] { display: none !important; }
+
+.card-shell {
+  max-width: 720px;
+  margin: 0 auto;
+  display: grid;
+  gap: 16px;
+  padding: 0 4px;
+}
+
+/* --------------------------------------------------------------- 主卡面 */
+.card-hero {
+  position: relative;
+  overflow: hidden;
+  border-radius: 20px;
+  padding: 20px 22px 18px;
+  color: #f7f4ed;
+  background:
+    radial-gradient(120% 140% at 12% 0%, rgba(204, 120, 92, 0.55) 0%, rgba(204, 120, 92, 0) 55%),
+    radial-gradient(120% 120% at 100% 100%, rgba(74, 124, 89, 0.55) 0%, rgba(74, 124, 89, 0) 60%),
+    linear-gradient(150deg, #23262a 0%, #17191c 60%, #101113 100%);
+  box-shadow: 0 18px 40px -24px rgba(16, 17, 19, 0.85), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.card-hero::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.16) 0.6px, transparent 0.6px);
+  background-size: 14px 14px;
+  opacity: 0.35;
+  pointer-events: none;
+}
+
+.card-hero[data-tone="warn"] {
+  background:
+    radial-gradient(120% 140% at 12% 0%, rgba(204, 120, 92, 0.7) 0%, rgba(204, 120, 92, 0) 55%),
+    linear-gradient(150deg, #3a2a24 0%, #24201d 60%, #171413 100%);
+}
+
+.card-hero-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  position: relative;
+  z-index: 1;
+}
+
+.card-hero-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.card-hero-badge {
+  font-size: 12px;
+  letter-spacing: 0.22em;
+  padding: 3px 9px 3px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(247, 244, 237, 0.35);
+  color: rgba(247, 244, 237, 0.92);
+}
+
+.card-hero-type {
+  font-size: 12px;
+  color: rgba(247, 244, 237, 0.62);
+}
+
+.card-hero-refresh {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: 1px solid rgba(247, 244, 237, 0.24);
+  background: rgba(247, 244, 237, 0.08);
+  color: #f7f4ed;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  transition: transform 160ms var(--ease, ease), background 160ms ease;
+}
+
+.card-hero-refresh:hover { background: rgba(247, 244, 237, 0.18); }
+.card-hero-refresh:active { transform: rotate(-90deg) scale(0.94); }
+.card-hero-refresh.spin { animation: card-spin 900ms linear infinite; }
+
+@keyframes card-spin { to { transform: rotate(360deg); } }
+
+.card-hero-label {
+  margin: 18px 0 2px;
+  font-size: 12px;
+  letter-spacing: 0.16em;
+  color: rgba(247, 244, 237, 0.55);
+  position: relative;
+  z-index: 1;
+}
+
+.card-hero-balance {
+  margin: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  position: relative;
+  z-index: 1;
+}
+
+.card-hero-unit { font-size: 20px; color: rgba(247, 244, 237, 0.66); }
+#cardBalance { font-size: 44px; line-height: 1.05; letter-spacing: -0.02em; }
+
+.card-hero-balance.is-loading #cardBalance { opacity: 0.45; }
+
+.card-hero-meta {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12.5px;
+  color: rgba(247, 244, 237, 0.72);
+  position: relative;
+  z-index: 1;
+}
+
+.card-hero-dot {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: rgba(247, 244, 237, 0.5);
+}
+
+.card-hero-accounts {
+  margin-top: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  position: relative;
+  z-index: 1;
+}
+
+.card-account-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(247, 244, 237, 0.1);
+  border: 1px solid rgba(247, 244, 237, 0.16);
+  font-size: 12px;
+  color: rgba(247, 244, 237, 0.86);
+}
+
+.card-account-chip b {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-weight: 600;
+  color: #f7f4ed;
+}
+
+/* --------------------------------------------------------------- 登录 */
+.card-login {
+  border: 1px solid var(--hairline, #eceae4);
+  border-radius: 16px;
+  background: #fffefb;
+  padding: 16px 18px 18px;
+  box-shadow: 0 12px 30px -26px rgba(28, 28, 28, 0.5);
+}
+
+.card-login-title { margin: 0 0 4px; font-weight: 650; color: var(--ink, #1c1c1c); }
+.card-login-tip { margin: 0 0 14px; font-size: 12.5px; line-height: 1.65; color: var(--body, #5f5f5d); }
+.card-login-tip b { color: var(--accent-deep, #a9583e); }
+
+.card-field {
+  display: grid;
+  grid-template-columns: 92px 1fr;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+  font-size: 13px;
+  color: var(--body-strong, #3d3d3a);
+}
+
+.card-field input {
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline, #eceae4);
+  background: #fbfaf6;
+  font-size: 13.5px;
+  color: var(--ink, #1c1c1c);
+  outline: none;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.card-field input:focus {
+  border-color: rgba(204, 120, 92, 0.6);
+  box-shadow: 0 0 0 3px rgba(204, 120, 92, 0.12);
+  background: #fff;
+}
+
+.card-login-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.card-login-actions .primary {
+  padding: 9px 18px;
+  border-radius: 999px;
+  border: 1px solid var(--ink, #1c1c1c);
+  background: var(--ink, #1c1c1c);
+  color: #f7f4ed;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.card-login-actions .primary:disabled { opacity: 0.55; cursor: progress; }
+.card-login-msg { font-size: 12.5px; color: var(--accent-deep, #a9583e); }
+.card-login-msg.ok { color: var(--live, #4a7c59); }
+
+/* --------------------------------------------------------------- 统计 */
+.card-stats {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+
+.card-stat {
+  border: 1px solid var(--hairline, #eceae4);
+  border-radius: 14px;
+  background: #fffefb;
+  padding: 12px 14px;
+  display: grid;
+  gap: 4px;
+}
+
+.card-stat-label { font-size: 11.5px; color: var(--muted, #8a8578); letter-spacing: 0.06em; }
+.card-stat-value {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 19px;
+  color: var(--ink, #1c1c1c);
+}
+.card-stat-value.expense { color: #b4543a; }
+.card-stat-value.income { color: #3f7a52; }
+
+/* --------------------------------------------------------------- 流水 */
+.card-bills {
+  border: 1px solid var(--hairline, #eceae4);
+  border-radius: 16px;
+  background: #fffefb;
+  padding: 14px 16px 8px;
+}
+
+.card-bills-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--hairline, #eceae4);
+}
+
+.card-bills-head h3 { margin: 0; font-size: 15px; font-weight: 650; color: var(--ink, #1c1c1c); }
+.card-bills-tools { display: flex; align-items: center; gap: 10px; }
+
+.card-seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 999px;
+  background: #f4f1e9;
+  border: 1px solid var(--hairline, #eceae4);
+}
+
+.card-seg button {
+  border: 0;
+  background: transparent;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--body, #5f5f5d);
+  cursor: pointer;
+  transition: background 150ms ease, color 150ms ease;
+}
+
+.card-seg button.on {
+  background: var(--ink, #1c1c1c);
+  color: #f7f4ed;
+}
+
+.card-month {
+  border: 1px solid var(--hairline, #eceae4);
+  border-radius: 9px;
+  padding: 5px 8px;
+  font-size: 12px;
+  color: var(--body-strong, #3d3d3a);
+  background: #fbfaf6;
+}
+
+.card-bills-list { padding-top: 4px; }
+
+.card-day {
+  margin: 12px 0 4px;
+  font-size: 11.5px;
+  letter-spacing: 0.08em;
+  color: var(--muted, #8a8578);
+  display: flex;
+  justify-content: space-between;
+}
+
+.card-bill {
+  display: grid;
+  grid-template-columns: 34px 1fr auto;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 2px;
+  border-bottom: 1px dashed rgba(28, 28, 28, 0.07);
+}
+
+.card-bill:last-child { border-bottom: 0; }
+
+.card-bill-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  font-size: 14px;
+  background: rgba(74, 106, 138, 0.09);
+  color: #46637f;
+}
+
+.card-bill[data-income="1"] .card-bill-icon {
+  background: rgba(74, 124, 89, 0.12);
+  color: #3f7a52;
+}
+
+.card-bill-main { min-width: 0; }
+.card-bill-place {
+  font-size: 13.5px;
+  color: var(--ink, #1c1c1c);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.card-bill-sub {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--muted, #8a8578);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.card-bill-amount {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 14px;
+  color: #b4543a;
+  text-align: right;
+}
+.card-bill[data-income="1"] .card-bill-amount { color: #3f7a52; }
+.card-bill-amount small {
+  display: block;
+  font-size: 10.5px;
+  color: var(--muted, #8a8578);
+  font-family: var(--font-sans, sans-serif);
+}
+
+.card-empty {
+  margin: 22px 0 26px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--muted, #8a8578);
+}
+
+.card-bills-more { display: flex; justify-content: center; padding: 10px 0 12px; }
+.card-bills-more button {
+  border: 1px solid var(--hairline, #eceae4);
+  background: #fbfaf6;
+  border-radius: 999px;
+  padding: 7px 18px;
+  font-size: 12.5px;
+  color: var(--body-strong, #3d3d3a);
+  cursor: pointer;
+}
+.card-bills-more button:hover { background: #f4f1e9; }
+
+/* --------------------------------------------------------------- 官方入口 */
+.card-links {
+  border: 1px dashed rgba(28, 28, 28, 0.14);
+  border-radius: 16px;
+  padding: 14px 16px 16px;
+  background: rgba(255, 254, 251, 0.6);
+}
+
+.card-links-title {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: var(--muted, #8a8578);
+}
+
+.card-links-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+
+.card-link {
+  display: grid;
+  gap: 3px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--hairline, #eceae4);
+  background: #fffefb;
+  text-decoration: none;
+  color: var(--ink, #1c1c1c);
+  transition: transform 150ms var(--ease, ease), border-color 150ms ease;
+}
+
+.card-link:hover { transform: translateY(-1px); border-color: rgba(204, 120, 92, 0.5); }
+.card-link b { font-size: 13px; font-weight: 650; }
+.card-link span { font-size: 11.5px; color: var(--muted, #8a8578); }
+
+@media (max-width: 560px) {
+  .card-shell { padding: 0 8px; gap: 12px; }
+  #cardBalance { font-size: 38px; }
+  .card-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .card-stat { padding: 10px 11px; }
+  .card-stat-value { font-size: 16px; }
+  .card-bills-head { align-items: flex-start; }
+  .card-field { grid-template-columns: 82px 1fr; }
+}
+
+/* 顶栏多了一个入口：安卓原来是一行不换行的等分按钮，六个按钮在 400px 屏上会顶出屏幕，
+   窄屏改成每行三个、图标按钮固定宽，文本跟着缩一号 */
+@media (max-width: 520px) {
+  body.is-android .head-actions {
+    flex-wrap: wrap !important;
+  }
+  body.is-android .head-actions button {
+    flex: 1 1 calc(33.333% - 6px) !important;
+    font-size: 12px !important;
+    padding: 0 6px !important;
+  }
+  body.is-android .head-actions button.head-icon-btn {
+    flex: 0 0 36px !important;
+    width: 36px !important;
+    min-width: 36px !important;
+  }
+}

@@ -19,6 +19,7 @@ import android.os.Environment;
 import android.os.PowerManager;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.util.Base64;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -41,6 +42,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -62,6 +64,11 @@ import java.nio.charset.StandardCharsets;
  */
 public class MainActivity extends Activity {
     private static final String TAG = "HFUTone";
+    public static final String EXTRA_JUMP_TAB = "hfutone_jump_tab";
+    public static final String EXTRA_JUMP_PLATFORM = "hfutone_jump_platform";
+    private static final String EXTRA_JUMP_TOKEN = "hfutone_jump_token";
+    private static final String PREF_JUMP_TOKEN = "jump_token";
+    private static volatile String cachedJumpToken = null;
     private static volatile long lastRenderRecreateAt = 0L;
     private WebView web;
     private View splashView;
@@ -69,6 +76,8 @@ public class MainActivity extends Activity {
     private volatile boolean clearHistoryOnLoad = true;
     private volatile String loadedBootUrl = "";
     private volatile boolean booting = false;
+    private volatile String pendingJumpTab = "";
+    private volatile String pendingJumpPlatform = "";
 
     private static boolean isLocalAppUrl(String url) {
         return url != null
@@ -258,14 +267,21 @@ public class MainActivity extends Activity {
 
         web = new WebView(this);
         // 防止 Android 15 / 国产 ROM 全面屏下 WebView 顶进状态栏把顶栏文字裁掉一半；
-        // 同时将状态栏设为与奶油纸面一致的 #F7F4ED 浅底深字，视觉浑然一体。
+        // 同时将状态栏与导航栏统一设为与暖纸底色一致的 @color/paper_bg 浅底深字。
+        int paperBg = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                ? getColor(R.color.paper_bg)
+                : getResources().getColor(R.color.paper_bg);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            getWindow().setStatusBarColor(Color.parseColor("#F7F4ED"));
+            getWindow().setStatusBarColor(paperBg);
+            getWindow().setNavigationBarColor(paperBg);
+            int flags = getWindow().getDecorView().getSystemUiVisibility();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                int flags = getWindow().getDecorView().getSystemUiVisibility();
-                getWindow().getDecorView().setSystemUiVisibility(
-                        flags | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            getWindow().getDecorView().setSystemUiVisibility(flags);
         }
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
@@ -275,8 +291,8 @@ public class MainActivity extends Activity {
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         // WebView 默认白底：Python 起服务的那几百毫秒会先闪一屏纯白。
-        // 设成页面自己的米色，冷启动看起来是一体的。
-        web.setBackgroundColor(Color.parseColor("#F7F4ED"));
+        // 设成页面自己的暖纸米色，冷启动看起来是一体的。
+        web.setBackgroundColor(paperBg);
         web.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
@@ -406,6 +422,7 @@ public class MainActivity extends Activity {
                     }
                     view.evaluateJavascript(
                             "window.HFUTRefreshPerms && window.HFUTRefreshPerms()", null);
+                    dispatchPendingJump();
                 }
             }
 
@@ -473,6 +490,7 @@ public class MainActivity extends Activity {
             startService(svc);
         }
 
+        captureJumpIntent(getIntent());
         startBootThread();
     }
 
@@ -691,6 +709,85 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static String getOrCreateJumpToken(android.content.Context ctx) {
+        String cached = cachedJumpToken;
+        if (cached != null && !cached.isEmpty()) { return cached; }
+        synchronized (MainActivity.class) {
+            if (cachedJumpToken != null && !cachedJumpToken.isEmpty()) {
+                return cachedJumpToken;
+            }
+            SharedPreferences sp = ctx.getApplicationContext()
+                    .getSharedPreferences("hfutone", MODE_PRIVATE);
+            String tok = sp.getString(PREF_JUMP_TOKEN, "");
+            if (tok == null || tok.isEmpty()) {
+                tok = java.util.UUID.randomUUID().toString();
+                sp.edit().putString(PREF_JUMP_TOKEN, tok).apply();
+            }
+            cachedJumpToken = tok;
+            return tok;
+        }
+    }
+
+    /** 统一为内部通知/悬浮横幅构造带私有签名 token 的跳转 Extra，拒绝外部应用伪造。 */
+    public static void attachJumpExtras(android.content.Context ctx, Intent intent,
+                                        String tab, String platform) {
+        if (ctx == null || intent == null || tab == null || tab.isEmpty()) { return; }
+        intent.putExtra(EXTRA_JUMP_TAB, tab);
+        if (platform != null && !platform.isEmpty()) {
+            intent.putExtra(EXTRA_JUMP_PLATFORM, platform);
+        }
+        intent.putExtra(EXTRA_JUMP_TOKEN, getOrCreateJumpToken(ctx));
+    }
+
+    private void captureJumpIntent(Intent intent) {
+        if (intent == null) { return; }
+        String tab = intent.getStringExtra(EXTRA_JUMP_TAB);
+        String plat = intent.getStringExtra(EXTRA_JUMP_PLATFORM);
+        String tok = intent.getStringExtra(EXTRA_JUMP_TOKEN);
+        intent.removeExtra(EXTRA_JUMP_TAB);
+        intent.removeExtra(EXTRA_JUMP_PLATFORM);
+        intent.removeExtra(EXTRA_JUMP_TOKEN);
+        if (tab == null || tab.isEmpty()) { return; }
+        String expected = getOrCreateJumpToken(this);
+        if (!expected.equals(tok)) {
+            Log.w(TAG, "忽略未通过校验的外部跳转 Intent");
+            return;
+        }
+        pendingJumpTab = tab;
+        pendingJumpPlatform = plat != null ? plat : "";
+        dispatchPendingJump();
+    }
+
+    private void dispatchPendingJump() {
+        if (!pageLoaded || web == null) { return; }
+        final String rawTab = pendingJumpTab;
+        final String rawPlat = pendingJumpPlatform;
+        if (rawTab == null || rawTab.isEmpty()) { return; }
+        pendingJumpTab = "";
+        pendingJumpPlatform = "";
+        final String safeTab = ("classroom".equals(rawTab) || "jw".equals(rawTab)
+                || "guard".equals(rawTab) || "settings".equals(rawTab)) ? rawTab : "classroom";
+        final String safePlat = ("cx".equals(rawPlat) || "ykt".equals(rawPlat)) ? rawPlat : "";
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (web != null && pageLoaded) {
+                    web.evaluateJavascript(
+                            "window.HFUTMobileJump && window.HFUTMobileJump('"
+                                    + safeTab + "','" + safePlat + "')",
+                            null);
+                }
+            }
+        });
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        captureJumpIntent(intent);
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
@@ -715,6 +812,31 @@ public class MainActivity extends Activity {
 
         NativeBridge(MainActivity act) {
             this.actRef = new WeakReference<>(act);
+        }
+
+        /**
+         * 把 WebView 抓的一帧（base64 JPEG）在本地解成二维码文本。
+         *
+         * 扫码面板每 200ms 调一次；解码全在本地（ZXing），不联网。
+         * 返回 JSON 数组字符串，解不出就是 "[]"。
+         */
+        @JavascriptInterface
+        public String decodeQrFrame(String base64Image) {
+            try {
+                if (base64Image == null || base64Image.isEmpty()) { return "[]"; }
+                byte[] bytes = Base64.decode(base64Image, Base64.DEFAULT);
+                String[] texts = QrDecode.decode(bytes);
+                JSONArray arr = new JSONArray();
+                if (texts != null) {
+                    for (String t : texts) {
+                        if (t != null && !t.isEmpty()) { arr.put(t); }
+                    }
+                }
+                return arr.toString();
+            } catch (Throwable t) {
+                Log.w("HFUTone", "decodeQrFrame failed", t);
+                return "[]";
+            }
         }
 
         @JavascriptInterface

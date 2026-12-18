@@ -31,37 +31,37 @@ PRESETS = {
         'label': 'DeepSeek',
         'protocol': 'openai',
         'baseUrl': 'https://api.deepseek.com/v1',
-        'model': 'deepseek-chat',
+        'model': 'deepseek-reasoner',
     },
     'qwen': {
         'label': '通义千问 (DashScope)',
         'protocol': 'openai',
         'baseUrl': 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-        'model': 'qwen-plus',
+        'model': 'qwq-plus',
     },
     'zhipu': {
         'label': '智谱 GLM',
         'protocol': 'openai',
         'baseUrl': 'https://open.bigmodel.cn/api/paas/v4',
-        'model': 'glm-4-flash',
+        'model': 'glm-z1-flash',
     },
     'siliconflow': {
         'label': '硅基流动 (SiliconFlow)',
         'protocol': 'openai',
         'baseUrl': 'https://api.siliconflow.cn/v1',
-        'model': 'Qwen/Qwen2.5-7B-Instruct',
+        'model': 'deepseek-ai/DeepSeek-R1',
     },
     'openai': {
         'label': 'OpenAI',
         'protocol': 'openai',
         'baseUrl': 'https://api.openai.com/v1',
-        'model': 'gpt-4o-mini',
+        'model': 'o4-mini',
     },
     'anthropic': {
         'label': 'Anthropic Claude',
         'protocol': 'anthropic',
         'baseUrl': 'https://api.anthropic.com/v1',
-        'model': 'claude-3-5-haiku-latest',
+        'model': 'claude-sonnet-4-20250514',
     },
     'gemini': {
         'label': 'Google Gemini',
@@ -82,7 +82,9 @@ SYSTEM_PROMPT = (
     '快速给出准确的参考答案和 2~4 句精炼解析。'
     '请严格按如下格式回复：\n'
     '推荐答案：<如 A、AB、正确，或简短填空/要点>\n'
-    '解析：<简洁明了的推理过程，不超过 120 字>'
+    '解析：<简洁明了的推理过程，不超过 120 字>\n'
+    '预计耗时：<普通中等水平学生独立完成本题大约需要几分钟，只写整数>\n'
+    '置信度：<高/中/低，仅写一个字；若题干残缺、公式图片模糊或依赖老师口述请写低>'
 )
 
 # 按题型补充约束：让同一套 SYSTEM_PROMPT 在不同题型下给出可用的答案形态。
@@ -93,6 +95,36 @@ TYPE_PROMPTS = {
     '填空': '这是填空题：多个空按顺序用逗号分隔给出，不要写无关解释。',
     '主观': '这是主观题：用 1~3 个核心要点作答，简明扼要。',
 }
+
+
+# 思考强度：低/中/高，对应各协议不同的预算
+EFFORT_LEVELS = ('low', 'medium', 'high')
+EFFORT_BUDGET = {'low': 1024, 'medium': 4096, 'high': 8192}
+DEFAULT_EFFORT = 'high'
+
+# 已知支持深度思考的模型（保存设置时校验用；不匹配就报错要求换模型）
+THINKING_MODEL_HINTS = (
+    'o1', 'o3', 'o4', 'gpt-5', 'deepseek-reasoner', 'deepseek-r1',
+    'claude-3-7', 'claude-4', 'claude-sonnet-4', 'claude-opus-4',
+    'gemini-2.5', 'qwq', 'qwen3', 'glm-z1', 'kimi-k2-thinking', 'magistral',
+)
+
+
+def model_supports_thinking(model: str) -> bool:
+    """按模型名粗判是否支持深度思考。宁严勿松：不支持就在保存设置时拦下。"""
+    m = str(model or '').lower()
+    return any(k in m for k in THINKING_MODEL_HINTS)
+
+
+def _is_openai_reasoning_model(model: str) -> bool:
+    """OpenAI o1/o3/o4/gpt-5 系列要求 max_completion_tokens 且拒绝非默认 temperature。"""
+    m = str(model or '').strip().lower()
+    return bool(re.search(r'(?:^|/)(?:o[134](?:[-.]|$)|gpt-5(?:[-.]|$))', m))
+
+
+def normalize_effort(value) -> str:
+    v = str(value or '').strip().lower()
+    return v if v in EFFORT_LEVELS else DEFAULT_EFFORT
 
 
 def build_system_prompt(type_name: str = '') -> str:
@@ -319,7 +351,11 @@ def _delta_from_event(protocol: str, data: str) -> str:
         cands = obj.get('candidates') or []
         if cands and isinstance(cands[0], dict):
             parts = ((cands[0].get('content') or {}).get('parts')) or []
-            return ''.join(str(p.get('text') or '') for p in parts if isinstance(p, dict))
+            return ''.join(
+                str(p.get('text') or '')
+                for p in parts
+                if isinstance(p, dict) and not p.get('thought')
+            )
         return ''
     if proto == 'openai-responses':
         if obj.get('type') == 'response.output_text.delta':
@@ -336,7 +372,7 @@ def _build_payload(protocol: str, *, model: str, system_prompt: str,
                    prompt_text: str, image_bytes: bytes | None = None,
                    image_mime: str = 'image/jpeg',
                    max_tokens: int = 360, temperature: float = 0.2,
-                   stream: bool = False) -> dict:
+                   stream: bool = False, reasoning_effort: str = '') -> dict:
     proto = normalize_protocol(protocol)
     b64 = base64.b64encode(image_bytes).decode('ascii') if image_bytes else ''
 
@@ -351,11 +387,20 @@ def _build_payload(protocol: str, *, model: str, system_prompt: str,
         payload: dict = {
             'model': model,
             'max_tokens': max_tokens,
-            'temperature': temperature,
             'messages': [{'role': 'user', 'content': content}],
         }
         if system_prompt:
             payload['system'] = system_prompt
+        if reasoning_effort:
+            budget = EFFORT_BUDGET.get(reasoning_effort, 4096)
+            # Anthropic 强制要求 max_tokens > budget_tokens，且开启 thinking 时禁止传非 1 的 temperature
+            payload['max_tokens'] = max(max_tokens, budget + max_tokens)
+            payload['thinking'] = {
+                'type': 'enabled',
+                'budget_tokens': budget,
+            }
+        else:
+            payload['temperature'] = temperature
         if stream:
             payload['stream'] = True
         return payload
@@ -364,12 +409,18 @@ def _build_payload(protocol: str, *, model: str, system_prompt: str,
         parts: list[dict] = [{'text': prompt_text}]
         if b64:
             parts.append({'inlineData': {'mimeType': image_mime, 'data': b64}})
+        gen_cfg: dict = {
+            'maxOutputTokens': max_tokens,
+            'temperature': temperature,
+        }
+        if reasoning_effort:
+            budget = EFFORT_BUDGET.get(reasoning_effort, 4096)
+            # Gemini 2.5 的 maxOutputTokens 计入思考 token，须大于等于思考预算 + 正文余量
+            gen_cfg['maxOutputTokens'] = max(max_tokens, budget + max_tokens)
+            gen_cfg['thinkingConfig'] = {'thinkingBudget': budget}
         payload = {
             'contents': [{'role': 'user', 'parts': parts}],
-            'generationConfig': {
-                'maxOutputTokens': max_tokens,
-                'temperature': temperature,
-            },
+            'generationConfig': gen_cfg,
         }
         if system_prompt:
             payload['systemInstruction'] = {'parts': [{'text': system_prompt}]}
@@ -386,13 +437,19 @@ def _build_payload(protocol: str, *, model: str, system_prompt: str,
             }]
         else:
             inp = prompt_text
+        out_tokens = max_tokens
+        if reasoning_effort:
+            budget = EFFORT_BUDGET.get(reasoning_effort, 4096)
+            out_tokens = max(max_tokens, budget + max_tokens)
         payload = {
             'model': model,
             'input': inp,
-            'max_output_tokens': max_tokens,
+            'max_output_tokens': out_tokens,
         }
         if system_prompt:
             payload['instructions'] = system_prompt
+        if reasoning_effort:
+            payload['reasoning'] = {'effort': reasoning_effort}
         if stream:
             payload['stream'] = True
         return payload
@@ -409,12 +466,25 @@ def _build_payload(protocol: str, *, model: str, system_prompt: str,
     if system_prompt:
         msgs.append({'role': 'system', 'content': system_prompt})
     msgs.append({'role': 'user', 'content': user_content})
+    oai_reasoning = _is_openai_reasoning_model(model)
+    token_limit = max_tokens
+    if reasoning_effort:
+        budget = EFFORT_BUDGET.get(reasoning_effort, 4096)
+        token_limit = max(max_tokens, budget + max_tokens)
+    elif oai_reasoning:
+        # 连通测试等轻量请求也需给推理模型留足内部思考余量
+        token_limit = max(max_tokens, 256)
     payload = {
         'model': model,
         'messages': msgs,
-        'max_tokens': max_tokens,
-        'temperature': temperature,
     }
+    if oai_reasoning:
+        payload['max_completion_tokens'] = token_limit
+    else:
+        payload['max_tokens'] = token_limit
+        payload['temperature'] = temperature
+    if reasoning_effort:
+        payload['reasoning_effort'] = reasoning_effort
     if stream:
         payload['stream'] = True
     return payload
@@ -437,7 +507,11 @@ def _extract_reply(protocol: str, resp: dict) -> str:
         cands = resp.get('candidates') or []
         if cands and isinstance(cands[0], dict):
             parts = ((cands[0].get('content') or {}).get('parts')) or []
-            texts = [str(p.get('text') or '') for p in parts if isinstance(p, dict) and p.get('text')]
+            texts = [
+                str(p.get('text') or '')
+                for p in parts
+                if isinstance(p, dict) and p.get('text') and not p.get('thought')
+            ]
             return '\n'.join(texts).strip()
         return ''
 
@@ -486,7 +560,19 @@ def _norm_letters(raw: str) -> str:
     return re.sub(r'[\s,，、]+', ',', m.group(0).upper())
 
 
-def extract_answer_and_reason(text: str) -> tuple[str, str]:
+def extract_confidence(text: str) -> str:
+    """从 AI 回复中解析置信度：返回 'high' / 'medium' / 'low' / ''。"""
+    s = (text or '').strip()
+    if not s:
+        return ''
+    m = re.search(r'置信度\s*[:：]\s*(高|中|低|high|medium|low)', s, re.I)
+    if not m:
+        return ''
+    raw = m.group(1).strip().lower()
+    return {'高': 'high', '中': 'medium', '低': 'low'}.get(raw, raw)
+
+
+def extract_answer_and_reason(text: str) -> tuple[str, str, float]:
     """从模型回复中提取「推荐答案」与「解析」。
 
     模型不严格按格式输出时做宽松兜底：单独一行的字母、应选/正确选项、
@@ -494,9 +580,17 @@ def extract_answer_and_reason(text: str) -> tuple[str, str]:
     """
     s = (text or '').strip()
     if not s:
-        return '', ''
+        return '', '', 0.0
     suggested = ''
     reason = s
+    # 「预计耗时」：只在不限时题的 AI 推测模式下用。先抠出来，再从解析正文里删掉。
+    est_minutes = 0.0
+    m_est = re.search(r'预计耗时\s*[:：]\s*(\d+(?:\.\d+)?)', s)
+    if m_est:
+        try:
+            est_minutes = max(0.0, float(m_est.group(1)))
+        except (TypeError, ValueError):
+            est_minutes = 0.0
     m = re.search(r'(?:推荐答案|参考答案|正确答案|答案)\s*[:：]?\s*([^\n\r]+)', s)
     if m:
         suggested = _norm_letters(m.group(1).strip().strip('*`[]()（） '))
@@ -522,13 +616,20 @@ def extract_answer_and_reason(text: str) -> tuple[str, str]:
     m_exp = re.search(r'(?:解析|理由|分析)\s*[:：]\s*([\s\S]+)', s)
     if m_exp:
         reason = m_exp.group(1).strip()
+        # 解析正文里可能粘着「预计耗时：N」和「置信度：高」，剔掉
+        reason = re.sub(r'\n?\s*预计耗时\s*[:：]\s*\d+(?:\.\d+)?\s*分钟?[^\n]*', '', reason)
+        reason = re.sub(r'\n?\s*置信度\s*[:：]\s*[^\n]*', '', reason).strip()
     elif suggested:
         cleaned = re.sub(
             r'^.*?(?:推荐答案|参考答案|正确答案|答案|应选|正确选项)\s*[:：]?[^\n\r]*[\r\n]*',
             '', s, count=1).strip()
         if cleaned:
-            reason = cleaned
-    return suggested, reason
+            reason = re.sub(r'\n?\s*置信度\s*[:：]\s*[^\n]*', '', cleaned).strip()
+    # 2026-12-17 用户反馈：模型不按「解析：」标签输出时（走上面的 elif 分支），
+    # 「预计耗时： 1」会残留在解析正文里被前端渲染出来——孤零零一个数字没人看得懂。
+    # 统一在 return 前再剥一次，覆盖所有分支。
+    reason = re.sub(r'\n?\s*预计耗时\s*[:：]\s*\d+(?:\.\d+)?\s*分钟?[^\n]*', '', reason).strip()
+    return suggested, reason, est_minutes
 
 
 def _models_endpoint(base_url: str, protocol: str = 'openai') -> str:
@@ -624,10 +725,10 @@ def test_connection(cfg: dict, post_fn=_post_json) -> dict:
         model=model,
         system_prompt='',
         prompt_text='只回复两个字：正常',
-        max_tokens=64,
+        max_tokens=128,
         temperature=0,
     )
-    code, body, err = _call_post_retry(post_fn, url, key, payload, timeout=15, protocol=proto)
+    code, body, err = _call_post_retry(post_fn, url, key, payload, timeout=20, protocol=proto)
     if err or code != 200:
         msg = err or f'接口返回 HTTP {code}'
         return error_result(classify_error(code, msg), msg, model=model, protocol=proto)
@@ -658,6 +759,20 @@ def _compose_prompt(type_name: str, body: str, options, context_text: str,
     return '\n'.join(lines).strip()
 
 
+def is_configured(cfg: dict | None) -> bool:
+    """快速判断 AI 接口是否已配齐 Base URL、模型和（非本地时的）API Key。"""
+    proto = normalize_protocol((cfg or {}).get('protocol'))
+    base = str((cfg or {}).get('baseUrl') or '').strip()
+    model = str((cfg or {}).get('model') or '').strip()
+    key = str((cfg or {}).get('apiKey') or '').strip()
+    url = _endpoint(base, proto, model)
+    if not url or not model:
+        return False
+    if not key and 'localhost' not in url and '127.0.0.1' not in url:
+        return False
+    return True
+
+
 def explain_question(cfg: dict, *,
                      type_name: str = '',
                      body: str = '',
@@ -670,6 +785,7 @@ def explain_question(cfg: dict, *,
                      post_fn=_post_json) -> dict:
     """调用已配置的 AI 接口生成随堂题参考答案与精炼解析。"""
     proto = normalize_protocol((cfg or {}).get('protocol'))
+    effort = normalize_effort((cfg or {}).get('reasoningEffort'))
     # 先查共享缓存：即使 API Key 被清空，也还能显示预生成/别处解析过的答案
     pid = str(problem_id or '')
     h = aicache.body_hash(body, options) if pid else ''
@@ -684,6 +800,8 @@ def explain_question(cfg: dict, *,
                 'model': str(cached.get('model') or ''),
                 'protocol': proto,
                 'cached': True,
+                'estMinutes': float(cached.get('estMinutes') or 0),
+                'confidence': str(cached.get('confidence') or ''),
             }
 
     base = str((cfg or {}).get('baseUrl') or '').strip()
@@ -708,9 +826,10 @@ def explain_question(cfg: dict, *,
         image_mime=image_mime,
         max_tokens=1024,
         temperature=0.2,
+        reasoning_effort=effort,
     )
     vision_fallback = False
-    code, resp, err = _call_post_retry(post_fn, url, key, payload, timeout=35, protocol=proto)
+    code, resp, err = _call_post_retry(post_fn, url, key, payload, timeout=60, protocol=proto)
     if err or code != 200:
         msg = err or f'AI 接口返回 HTTP {code}'
         kind = classify_error(code, msg)
@@ -719,8 +838,8 @@ def explain_question(cfg: dict, *,
             text_payload = _build_payload(
                 proto, model=model, system_prompt=build_system_prompt(type_name),
                 prompt_text=prompt_text, image_bytes=None,
-                max_tokens=1024, temperature=0.2)
-            code, resp, err = _call_post(post_fn, url, key, text_payload, timeout=35, protocol=proto)
+                max_tokens=1024, temperature=0.2, reasoning_effort=effort)
+            code, resp, err = _call_post(post_fn, url, key, text_payload, timeout=60, protocol=proto)
             msg = err or f'AI 接口返回 HTTP {code}'
             kind = classify_error(code, msg)
             if not err and code == 200:
@@ -732,8 +851,8 @@ def explain_question(cfg: dict, *,
                 payload = _build_payload(
                     proto, model=model, system_prompt=build_system_prompt(type_name),
                     prompt_text=short, image_bytes=image_bytes, image_mime=image_mime,
-                    max_tokens=1024, temperature=0.2)
-                code, resp, err = _call_post(post_fn, url, key, payload, timeout=35, protocol=proto)
+                    max_tokens=1024, temperature=0.2, reasoning_effort=effort)
+                code, resp, err = _call_post(post_fn, url, key, payload, timeout=60, protocol=proto)
                 msg = err or f'AI 接口返回 HTTP {code}'
                 kind = classify_error(code, msg)
         if err or code != 200:
@@ -741,12 +860,14 @@ def explain_question(cfg: dict, *,
     raw_reply = _extract_reply(proto, resp)
     if not raw_reply:
         return error_result('bad_request', 'AI 未返回有效解析内容', model=model, protocol=proto)
-    suggested, reason = extract_answer_and_reason(raw_reply)
+    suggested, reason, est_minutes = extract_answer_and_reason(raw_reply)
+    confidence = extract_confidence(raw_reply)
     if vision_fallback:
         reason = '（当前模型不支持识图，已按文字题干解析）\n' + (reason or '')
     if pid:
         aicache.put(pid, suggested=suggested, explanation=reason,
-                    model=model, h=h)
+                    model=model, h=h, est_minutes=est_minutes,
+                    confidence=confidence)
     return {
         'ok': True,
         'suggested': suggested,
@@ -755,6 +876,8 @@ def explain_question(cfg: dict, *,
         'model': model,
         'protocol': proto,
         'visionFallback': vision_fallback,
+        'estMinutes': est_minutes,
+        'confidence': confidence,
     }
 
 
@@ -777,6 +900,7 @@ def explain_question_stream(cfg: dict, *,
     共享缓存命中时不发任何流式请求，直接返回。
     """
     proto = normalize_protocol((cfg or {}).get('protocol'))
+    effort = normalize_effort((cfg or {}).get('reasoningEffort'))
     pid = str(problem_id or '')
     h = aicache.body_hash(body, options) if pid else ''
     if pid and use_cache:
@@ -790,6 +914,8 @@ def explain_question_stream(cfg: dict, *,
                 'model': str(cached.get('model') or ''),
                 'protocol': proto,
                 'cached': True,
+                'estMinutes': float(cached.get('estMinutes') or 0),
+                'confidence': str(cached.get('confidence') or ''),
             }
 
     base = str((cfg or {}).get('baseUrl') or '').strip()
@@ -807,7 +933,7 @@ def explain_question_stream(cfg: dict, *,
     payload = _build_payload(
         proto, model=model, system_prompt=build_system_prompt(type_name),
         prompt_text=prompt_text, image_bytes=image_bytes, image_mime=image_mime,
-        max_tokens=1024, temperature=0.2, stream=True)
+        max_tokens=1024, temperature=0.2, stream=True, reasoning_effort=effort)
 
     status, resp, err = stream_fn(url, key, payload, timeout=timeout, protocol=proto)
     if err or status != 200 or resp is None:
@@ -856,10 +982,12 @@ def explain_question_stream(cfg: dict, *,
             context_text=context_text, image_bytes=image_bytes,
             image_mime=image_mime, problem_id=problem_id,
             use_cache=use_cache, post_fn=post_fn)
-    suggested, reason = extract_answer_and_reason(raw_reply)
+    suggested, reason, est_minutes = extract_answer_and_reason(raw_reply)
+    confidence = extract_confidence(raw_reply)
     if problem_id:
         aicache.put(str(problem_id), suggested=suggested, explanation=reason,
-                    model=model, h=aicache.body_hash(body, options))
+                    model=model, h=aicache.body_hash(body, options),
+                    est_minutes=est_minutes, confidence=confidence)
     return {
         'ok': True,
         'suggested': suggested,
@@ -867,4 +995,96 @@ def explain_question_stream(cfg: dict, *,
         'raw': raw_reply,
         'model': model,
         'protocol': proto,
+        'estMinutes': est_minutes,
+        'confidence': confidence,
     }
+
+
+_PLACEHOLDER_REF_RE = re.compile(
+    r'^(?:答案略|略|无|无标准答案|见教材|参考教材|言之有理即可|酌情给分|开放题|开放性题目|自主作答)[。！!.\s]*$'
+)
+
+# 防 AI 自爆 / 拒答元话语拦截（精准匹配第一人称露馅、英文自爆与拒答，不误杀人工智能课程学术作答）
+_SKIP_TOKEN_RE = re.compile(r'\[\[\s*SKIP\s*\]\]|^\s*\[?\s*SKIP\s*\]?\s*$', re.IGNORECASE)
+_AI_SELF_EXPOSE_RE = re.compile(
+    r'(?:'
+    r'我(?:是|只是|并非|不是)\s*(?:一个|一名|一位)?\s*(?:AI|人工智能|大语言模型|语言模型|大模型|智能助手|聊天机器人|机器|程序)'
+    r'|我是由.{0,18}(?:开发|训练|构建)'
+    r'|作为\s*(?:一个|一名|一位)?\s*(?:AI|人工智能|大语言模型|语言模型|大模型|智能助手|聊天机器人)'
+    r'|作为课堂简答题'
+    r'|(?:AI|人工智能)\s*(?:不具备|没有性取向|没有性别)'
+    r'|这个问题不适用于我'
+    r'|我没有(?:个人|真实|自己的)?(?:感情|情感|隐私|生活|座位|经历|身体|性取向|性别)'
+    r'|(?:抱歉|对不起)[，,、\s]*(?:我)?(?:无法|不能|不便)'
+    r'|我(?:无法|不能|没办法)(?:得知|知道|获取|确认|查看|回答|代答|替你)'
+    r'|\b(?:as an ai|i am an ai|i\'m an ai|ai language model|large language model)\b'
+    r')',
+    re.IGNORECASE,
+)
+
+
+def answer_subjective(cfg: dict | None, *,
+                      question: str,
+                      reference: str = '',
+                      course_name: str = '',
+                      post_fn=_post_json) -> dict:
+    """学习通简答题专用：未配置 AI 直接返回 config 错误；有参考答案时自然改写，无参考答案时简明作答。"""
+    if not is_configured(cfg):
+        return error_result('config', '未配置 AI 接口或 API Key')
+    q_txt = str(question or '').strip()
+    ref_txt = str(reference or '').strip()
+    if ref_txt and _PLACEHOLDER_REF_RE.match(ref_txt):
+        ref_txt = ''
+    if not q_txt and not ref_txt:
+        return error_result('bad_request', '简答题题干为空')
+
+    proto = normalize_protocol((cfg or {}).get('protocol'))
+    effort = normalize_effort((cfg or {}).get('reasoningEffort'))
+    base = str((cfg or {}).get('baseUrl') or '').strip()
+    model = str((cfg or {}).get('model') or '').strip()
+    key = str((cfg or {}).get('apiKey') or '').strip()
+    url = _endpoint(base, proto, model)
+
+    sys_prompt = (
+        '你是正在上大学课程的普通学生，需要完成随堂简答题。'
+        '请直接输出作答正文：严禁自称AI、人工智能、大模型或助手，严禁输出任何开场白、免责声明、'
+        '“作为课堂简答题/可以回答”等元话语、Markdown 标题或代码块，'
+        '不要用“答：”开头，语言自然简洁，1 到 3 句话讲清要点即可。'
+        '如果题目询问学生个人情况/隐私、课堂现场实时信息（如座位、小组分工、刚才老师口述内容），'
+        '或无法以普通学生身份合理作答，请只输出 [[SKIP]]，不要编造或解释。'
+    )
+    parts = []
+    if course_name:
+        parts.append(f'【课程】{course_name}')
+    if q_txt:
+        parts.append(f'【简答题】{q_txt[:1500]}')
+    if ref_txt:
+        parts.append(f'【参考要点】{ref_txt[:1200]}')
+        parts.append('请保留核心要点，用自然的学生作答口吻适当换种表述写出答案。')
+    else:
+        parts.append('请直接给出简洁准确的作答正文；若无法以学生身份合理作答则只输出 [[SKIP]]。')
+
+    payload = _build_payload(
+        proto,
+        model=model,
+        system_prompt=sys_prompt,
+        prompt_text='\n'.join(parts),
+        image_bytes=None,
+        max_tokens=1024,
+        temperature=0.4,
+        reasoning_effort=effort,
+    )
+    code, resp, err = _call_post_retry(post_fn, url, key, payload, timeout=45, protocol=proto)
+    if err or code != 200:
+        msg = err or f'AI 接口返回 HTTP {code}'
+        return error_result(classify_error(code, msg), msg, model=model, protocol=proto)
+    ans = str(_extract_reply(proto, resp) or '').strip()
+    ans = re.sub(r'^```[a-zA-Z]*\s*|\s*```$', '', ans).strip()
+    ans = re.sub(r'^(?:答|参考答案|作答)[:：]\s*', '', ans).strip()
+    if not ans:
+        return error_result('empty', 'AI 返回内容为空', model=model, protocol=proto)
+    if _SKIP_TOKEN_RE.search(ans):
+        return error_result('skip', '题目涉及个人情况或现场信息，AI 已主动跳过', model=model, protocol=proto)
+    if _AI_SELF_EXPOSE_RE.search(ans):
+        return error_result('unsafe_reply', 'AI 回复疑似暴露身份或拒答，已拦截防误交', model=model, protocol=proto)
+    return {'ok': True, 'answer': ans[:1200], 'model': model, 'protocol': proto}

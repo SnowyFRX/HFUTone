@@ -8,7 +8,9 @@
 
   var $ = function (id) { return document.getElementById(id); };
 
-  var AUTO = { timer: 0, lastSign: 0, running: false, promptedCap: {} };
+  var AUTO = { running: false, promptedCap: {} };
+
+  var LOGIN_AT_KEY = 'hfutone.cx.loggedAt';
 
   var S = {
     loggedIn: false,
@@ -18,9 +20,23 @@
     loaded: false,
     busy: false,
     error: '',
+    // 账号被学习通风控限制：到 blockedUntil 前不发任何请求（2026-12-10 被封 24h）
+    blockedUntil: 0,
+    blockedText: '',
+    // 登录成功时刻（毫秒）：60 秒内不自动扫，先让 IM 连上
+    loggedAt: 0,
     timer: null,
     pollTimer: null
   };
+
+  /* 登录 60 秒冷静期要跨页面重载：用 localStorage 记一下登录时刻，
+     只有距现在不到 60 秒才恢复（更早的自然失效，不留后遗症）。 */
+  (function restoreLoggedAt() {
+    try {
+      var v = parseInt(localStorage.getItem(LOGIN_AT_KEY) || '0', 10);
+      if (v && (Date.now() - v) < 60000) { S.loggedAt = v; }
+    } catch (e) { /* 隐私模式忽略 */ }
+  })();
 
   /* ------------------------------------------------------------------ 工具 */
   function esc(s) {
@@ -44,17 +60,54 @@
     });
   }
 
-  function toast(msg, kind) {
+  /* toast(msg, kind, id)：带 id 时复用同一个元素原地更新。
+     截帧识码这类多步流程用同一个 id，屏幕不再一层叠一层。 */
+  function toast(msg, kind, id) {
     var wrap = $('toasts');
-    if (!wrap) { console.log('[cx]', msg); return; }
-    var el = document.createElement('div');
-    el.className = 'toast' + (kind ? ' ' + kind : '');
-    el.textContent = msg;
-    wrap.appendChild(el);
-    setTimeout(function () {
+    if (!wrap) { console.log('[cx]', msg); return null; }
+    var el = id ? wrap.querySelector('[data-toast-id="' + id + '"]') : null;
+    if (el) {
+      el.className = 'toast' + (kind ? ' ' + kind : '');
+      el.textContent = msg;
+      if (el._hideTimer) { clearTimeout(el._hideTimer); el._hideTimer = 0; }
+      if (el._rmTimer) { clearTimeout(el._rmTimer); el._rmTimer = 0; }
+    } else {
+      el = document.createElement('div');
+      el.className = 'toast' + (kind ? ' ' + kind : '');
+      el.textContent = msg;
+      if (id) { el.setAttribute('data-toast-id', id); }
+      wrap.appendChild(el);
+    }
+    el._hideTimer = setTimeout(function () {
+      el._hideTimer = 0;
       el.classList.add('out');
-      setTimeout(function () { el.remove(); }, 400);
+      el._rmTimer = setTimeout(function () {
+        el._rmTimer = 0;
+        el.remove();
+      }, 400);
     }, 2600);
+    return el;
+  }
+
+  /* 互动模块复用同一套 toast：它传的是布尔 isErr，这里映射成 app.css 的语义类。 */
+  window.cxToast = function (msg, isErr) {
+    toast(msg, isErr ? 'err' : 'ok');
+  };
+
+  function refreshCxInteractions() {
+    if (!S.loggedIn) {
+      resetCxInteractions();
+      return;
+    }
+    if (window.CxInteract && typeof window.CxInteract.refreshList === 'function') {
+      window.CxInteract.refreshList();
+    }
+  }
+
+  function resetCxInteractions() {
+    if (window.CxInteract && typeof window.CxInteract.reset === 'function') {
+      window.CxInteract.reset();
+    }
   }
 
   function when(ts) {
@@ -79,15 +132,29 @@
     var status = $('cxStatus');
     var count = $('cxCount');
 
+    var blocked = !!(S.blockedUntil && Date.now() < S.blockedUntil);
+    // 封禁横幅：状态点/文字太轻，单独一条暖色提示把解除时间说清楚
+    var bar = $('cxBlockBar');
+    if (bar) {
+      if (blocked) {
+        bar.hidden = false;
+        bar.textContent = (S.blockedText || '学习通账号受限')
+          + '。受限期间不会发起任何请求，到点自动恢复。';
+      } else {
+        bar.hidden = true;
+      }
+    }
     if (dot) {
       // 和雨课堂那边同一套类名：dot ok / dot err / dot（灰）
       // 之前这里写的是 is-on / is-warn，那是 .ykt-row-state 的状态类，
       // 挂在 dot 上没有任何样式，所以登录了也一直是灰点。
-      dot.className = 'dot' + (S.loggedIn && !S.error ? ' ok'
-        : (S.error ? ' err' : ''));
+      dot.className = 'dot' + (blocked ? ' err'
+        : (S.loggedIn && !S.error ? ' ok' : (S.error ? ' err' : '')));
     }
     if (status) {
-      if (!S.loggedIn) {
+      if (blocked) {
+        status.textContent = S.blockedText || '学习通账号受限，暂停请求';
+      } else if (!S.loggedIn) {
         status.textContent = '未登录';
       } else if (S.busy) {
         status.textContent = '正在处理…';
@@ -104,16 +171,55 @@
       count.textContent = pending
         ? (pending + ' 个待签')
         : (S.signs.length ? '全部已签或已截止' : '');
+      var cTab = $('cxTabCount');
+      if (cTab) {
+        cTab.textContent = String(pending);
+        cTab.hidden = pending <= 0;
+      }
+      if (window.HFUTSyncUnread) { window.HFUTSyncUnread('cx', pending); }
     }
 
     if ($('cxLoginBtn')) { $('cxLoginBtn').hidden = S.loggedIn; }
     if ($('cxLogout')) { $('cxLogout').hidden = !S.loggedIn; }
-    if ($('cxScanBtn')) { $('cxScanBtn').disabled = !S.loggedIn || S.busy; }
+    if ($('cxScanBtn')) { $('cxScanBtn').disabled = !S.loggedIn || S.busy || blocked; }
     if ($('cxSignAll')) {
       var auto = liveSigns().filter(function (x) { return x.canAuto; }).length;
-      $('cxSignAll').disabled = !S.loggedIn || S.busy || !auto;
+      $('cxSignAll').disabled = !S.loggedIn || S.busy || !auto || blocked;
       $('cxSignAll').textContent = auto ? '一键签到（' + auto + '）' : '一键签到';
     }
+    syncLiveGrabButtons();
+  }
+
+  var grabBusy = false;
+
+  function syncLiveGrabButtons() {
+    if (window.HFUTLivePlayer && typeof window.HFUTLivePlayer.syncGrabButtons === 'function') {
+      window.HFUTLivePlayer.syncGrabButtons(grabBusy);
+      return;
+    }
+    var qrCount = S.loggedIn
+      ? liveSigns().filter(function (x) { return x.signType === 'qrcode'; }).length
+      : 0;
+    var isHot = qrCount > 0;
+    var label = grabBusy ? '识别中…' : (isHot ? '截帧签到' : '截帧识码');
+    var tip = isHot
+      ? '检测到进行中的签到，点击立即截帧提交'
+      : '点击识别当前画面里的学习通或雨课堂签到二维码';
+    ['androidLiveGrabBtn', 'liveZoomGrab'].forEach(function (id) {
+      var btn = $(id);
+      if (!btn) { return; }
+      btn.classList.toggle('is-idle', !isHot && !grabBusy);
+      btn.classList.toggle('is-hot', isHot && !grabBusy);
+      btn.classList.toggle('is-busy', grabBusy);
+      btn.setAttribute('title', tip);
+      btn.setAttribute('aria-label', label);
+      var sp = btn.querySelector('span');
+      if (sp) { sp.textContent = label; }
+    });
+  }
+
+  function hasPendingQrSign() {
+    return !!(S.loggedIn && liveSigns().some(function (x) { return x.signType === 'qrcode'; }));
   }
 
   function liveSigns() {
@@ -144,6 +250,7 @@
       return;
     }
 
+    var hasCamScan = !!(window.HFUTAndroid && window.HFUTAndroid.decodeQrFrame);
     box.innerHTML = rows.map(function (x) {
       var i = S.signs.indexOf(x);
       var label = TYPE_TEXT[x.signType] || x.signType;
@@ -169,9 +276,18 @@
       if (x.fromChat) { metaParts.push('来自班级群'); }
       var metaHtml = metaParts.join(' · ');
 
+      var isQr = (x.signType === 'qrcode');
+      var camBtn = (hasCamScan && isQr && !x.ended)
+        ? ('<button data-act="camscan" data-i="' + i + '" type="button" class="'
+            + (x.signed ? 'is-qr-cta' : 'is-qr-primary') + '">'
+            + (x.signed ? '扫码帮签' : '扫码签到') + '</button>')
+        : '';
       var btn;
       if (x.signed) {
-        btn = '<button type="button" class="cx-sign-btn is-done" disabled>已签到 ✓</button>';
+        btn = '<button type="button" class="cx-sign-btn is-done" disabled>已签到 ✓</button>' + camBtn;
+      } else if (camBtn) {
+        // 安卓端二维码卡片只留唯一主按钮「扫码签到」，与雨课堂同款，不再叠「去签到 →」
+        btn = camBtn;
       } else if (x.missing && x.missing.length) {
         btn = '<button data-act="sign" data-i="' + i + '" type="button" class="cx-sign-btn is-need">去签到 →</button>';
       } else {
@@ -200,10 +316,17 @@
     S.signs = d.signs || [];
     S.courses = d.courses || [];
     S.error = d.error || '';
+    // 后端在签到/IM 等请求里发现的封禁，靠 12 秒一次的状态轮询同步到前端，
+    // 不必等一次扫描才显示横幅（登录后 60 秒静默期内尤其需要）。
+    if (typeof d.blockedUntil === 'number') {
+      S.blockedUntil = d.blockedUntil;
+      S.blockedText = d.blockedText || '';
+    }
     if (S.signs.length) { S.loaded = true; }
     paintState();
     paintList();
     promptCaptchaIfNeeded();
+    refreshCxInteractions();
   }
 
   function refresh() {
@@ -247,7 +370,14 @@
     if (msg) { msg.textContent = ''; }
     if (img) { img.hidden = true; }
     if (hint) { hint.textContent = '正在取二维码（超星那边要 3~5 秒）…'; }
-    api('/api/cx/qr').then(function (d) {
+    var qrUrl = '/api/cx/qr';
+    if (cxLoginMode === 'add') {
+      var addRemark = $('cxAddRemark');
+      qrUrl = '/api/cx/qr/new?mode=add'
+        + (addRemark && String(addRemark.value || '').trim()
+           ? '&remark=' + encodeURIComponent(String(addRemark.value).trim()) : '');
+    }
+    api(qrUrl).then(function (d) {
       if (!d || !d.ok || !d.uuid) {
         if (hint) { hint.textContent = '取二维码失败'; }
         if (msg) { msg.textContent = (d && d.error) || '请重试'; }
@@ -270,24 +400,38 @@
 
   function qrPoll() {
     if (!QR.uuid) { qrStop(); return; }
-    api('/api/cx/qr/poll').then(function (d) {
+    var pollMode = cxLoginMode;
+    api('/api/cx/qr/poll' + (pollMode === 'add' ? '?mode=add' : '')).then(function (d) {
       var msg = $('cxQrMsg');
       if (!d) { return; }
       if (d.state === 'ok') {
         qrStop();
         QR.uuid = '';
+        if (pollMode === 'add') {
+          toast('副账号已添加', 'ok');
+          resetCxLoginMode();
+          closeLogin();
+          loadCxAccounts();
+          return;
+        }
         // poll 的响应里已经带着登录态了，先用它把界面刷出来，
         // 别指望 refresh() 那一趟——它没回来之前界面还是「未登录」。
+        // P2-6（余项）：扫码登录成功后账号池多了一条，同步刷新列表
+        loadCxAccounts();
         if (d.loggedIn) {
           S.loggedIn = true;
           S.profile = d.profile || {};
           S.error = '';
+          S.loggedAt = Date.now();
+          try { localStorage.setItem(LOGIN_AT_KEY, String(S.loggedAt)); } catch (e) {}
         }
         closeLogin();
         paintState();
         toast('学习通登录成功', 'ok');
-        refresh();       // 再异步拉一次全量（课程/签到列表）
-        doScan();
+        // 登录成功不再立刻全量扫：新设备 + 刚登录 + 全量请求 = 风控最爱
+        // （2026-12-10 清数据重登就是这样被封 24 小时的）。
+        // 只拉一次轻量的状态，签到交给 IM 推送。
+        refresh();
         return;
       }
       if (d.state === 'scanned') {
@@ -311,19 +455,27 @@
     }).catch(function () { /* 轮询失败就等下一轮 */ });
   }
 
-  function openLogin() {
+  function openLogin(initialMode) {
     if ($('cxLoginMsg')) { $('cxLoginMsg').textContent = ''; }
     if ($('cxLoginBackdrop')) { $('cxLoginBackdrop').classList.add('open'); }
     QR.uuid = '';
-    qrMode('qr');
+    // P2-1（2026-12-17 审查）：原先固定 qrMode('qr')，即便紧接着要切到密码模式，
+    // 二维码请求也已经在路上，白打两次超星接口，还会在密码输入期间每 2 秒轮询。
+    // 现在允许调用方指定初始模式。
+    qrMode(initialMode || 'qr');
   }
 
   function closeLogin() {
     qrStop();
     if ($('cxLoginBackdrop')) { $('cxLoginBackdrop').classList.remove('open'); }
+    resetCxLoginMode();
   }
 
   function submitLogin() {
+    if (cxLoginMode === 'add') {
+      submitCxAddByPassword();
+      return;
+    }
     var phone = ($('cxPhone') && $('cxPhone').value || '').trim();
     var pwd = ($('cxPassword') && $('cxPassword').value || '');
     var msg = $('cxLoginMsg');
@@ -334,14 +486,21 @@
     S.busy = true;
     paintState();
     if (msg) { msg.textContent = '登录中…'; }
-    api('/api/cx/login', { phone: phone, password: pwd }).then(function (d) {
+    api('/api/cx/login', { phone: phone, password: pwd,
+    mode: (cxLoginMode === 'add' ? 'add' : 'normal') }).then(function (d) {
       S.busy = false;
       if (d && d.ok) {
         if ($('cxPassword')) { $('cxPassword').value = ''; }
         closeLogin();
+        S.loggedAt = Date.now();
+        try { localStorage.setItem(LOGIN_AT_KEY, String(S.loggedAt)); } catch (e) {}
         toast('学习通登录成功', 'ok');
         if (window.HFUToneIM) { try { window.HFUToneIM.connect(true); } catch (e) { /* 忽略 */ } }
-        refresh().then(function () { return doScan(); });
+        // P2-6（2026-12-17 审查）：登录成功后账号池里多了一条，
+        // 不刷新的话设置页仍显示「暂无已保存账号」，要整页重载才出现。
+        loadCxAccounts();
+        // 同上：刚登录不触发全量扫描，避免被当机器人
+        refresh();
       } else {
         if (msg) { msg.textContent = (d && d.error) || '登录失败'; }
         paintState();
@@ -350,12 +509,7 @@
   }
 
   /* --------------------------------------------------------------- 扫描 */
-  window.cxRefresh = function () {
-    // im.js 收到群消息后用它把列表刷一遍
-    if (typeof doScan === 'function') { doScan(); }
-  };
-
-  /* 自动刷新的两个开关存在 settings.json 里（cx.autoScan / cx.autoSign）。
+  /* 自动签到开关存在 settings.json 里（cx.autoSign）。
      设置面板改完会调 window.cxApplySettings 把新值同步过来。 */
   function loadAutoCfg() {
     api('/api/settings').then(function (d) {
@@ -365,15 +519,52 @@
 
   function applySettings(cfg) {
     var cx = (cfg || {}).cx || {};
-    S.cfg = { autoScan: cx.autoScan !== false, autoSign: !!cx.autoSign };
-    startAutoScan();
+    S.cfg = { autoSign: !!cx.autoSign };
     if (window.refreshAutoSignState) { window.refreshAutoSignState(); }
   }
 
   window.cxApplySettings = applySettings;
 
-  function doScan(useCache) {
+  // 手动刷新的最短间隔（毫秒）：连点也只有一轮真正发请求
+  var SCAN_THROTTLE_MS = 10000;
+  // 登录成功后多久内不自动扫（毫秒）：等 IM 连上，别让新设备立刻发请求
+  function activeGrabToastId() {
+    if (document.querySelector('#toasts [data-toast-id="live-grab-qr"]')) { return 'live-grab-qr'; }
+    if (document.querySelector('#toasts [data-toast-id="cx-grab-qr"]')) { return 'cx-grab-qr'; }
+    if (document.querySelector('#toasts [data-toast-id="cx-live-qr"]')) { return 'cx-live-qr'; }
+    return '';
+  }
+
+  var LOGIN_QUIET_MS = 60000;
+  var lastForceScanAt = 0;
+  var scanSeq = 0;
+
+  function doScan(useCache, opts) {
+    var o = opts || {};
+    var tid = o.toastId || '';
     if (!S.loggedIn) { return Promise.resolve(); }
+    if (S.blockedUntil && Date.now() < S.blockedUntil) {
+      // 只有手动刷新才提示；启动/切面板的自动扫描静默，信息已在横幅里
+      if (useCache === false) { toast(S.blockedText || '学习通账号受限中', 'warn', tid); }
+      return Promise.resolve({ skipped: 'blocked' });
+    }
+    var nowMs = Date.now();
+    // 刚登录 60 秒内不自动扫：让 IM 先连上，避免「新设备 + 登录后立刻暴走」
+    // 这个最像机器人的特征（2026-12-10 就是这样被封 24 小时）。
+    // 用户手动点刷新（useCache === false）允许绕过。
+    if (useCache !== false && S.loggedAt
+        && (nowMs - S.loggedAt) < LOGIN_QUIET_MS) {
+      return Promise.resolve({ skipped: 'quiet' });
+    }
+    // useCache=false 表示用户手动点了刷新：10 秒内重复点直接复用上一轮结果
+    if (!useCache && (nowMs - lastForceScanAt) < SCAN_THROTTLE_MS) {
+      // 静默返回会让用户以为按钮坏了，明确告诉他还要等几秒
+      var waitSec = Math.ceil((SCAN_THROTTLE_MS - (nowMs - lastForceScanAt)) / 1000);
+      if (!o.silentSkip) { toast('刚刷新过，' + waitSec + ' 秒后可再刷', 'warn', tid); }
+      return Promise.resolve({ skipped: 'throttle', waitSec: waitSec });
+    }
+    if (!useCache) { lastForceScanAt = nowMs; }
+    var seq = ++scanSeq;
     S.busy = true;
     S.error = '';
     paintState();
@@ -383,7 +574,13 @@
     var body = { force: !useCache };
     if (!S.loaded) { body.fast = 1; }
     return api('/api/cx/scan', body).then(function (d) {
+      // 并发保护：若期间已有更新一轮 doScan 发出，忽略旧快照，避免提前清 S.busy 或回写旧列表
+      if (seq !== scanSeq) { return; }
       S.busy = false;
+      if (d && typeof d.blockedUntil === 'number') {
+        S.blockedUntil = d.blockedUntil;
+        S.blockedText = d.blockedText || '';
+      }
       if (d && d.ok) {
         S.signs = d.signs || [];
         S.courses = d.courses || [];
@@ -394,11 +591,12 @@
       }
       paintState();
       paintList();
+      refreshCxInteractions();
       if (d && d.ok) { autoSignIfEnabled(); }
     });
   }
 
-  /* 自动签到已统一交由后端 AutoSignEngine（IM 事件秒签 + 低频轮询，桌面与安卓通用）。
+  /* 自动签到已统一交由后端 AutoSignEngine（IM 事件秒签 + 零轮询，桌面与安卓通用）。
      这里只在前端刷新发现尚有可自动项时唤醒后端处理一次，避免前后端并发重复提交；
      若遇到需要验证码（showVCode=1）的签到，则自动弹出可见的滑动验证框交由用户手动完成。 */
   function promptCaptchaIfNeeded() {
@@ -433,7 +631,6 @@
     AUTO.running = true;
     api('/api/autosign/trigger', { platform: 'cx' }).then(function (d) {
       AUTO.running = false;
-      AUTO.lastSign = Date.now();
       if (window.refreshAutoSignState) { window.refreshAutoSignState(); }
       if (d && d.cx && d.cx.signed) {
         toast('后端已自动签到 ' + d.cx.signed + ' 条', 'ok');
@@ -446,42 +643,13 @@
     });
   }
 
-  /* 自动刷新。
-     踩过的坑：原来用 setInterval(…, 10000)，但一次扫描要 15~17 秒
-     （27 门课串行请求），于是扫描永远排不上间隙 —— 界面一直「正在处理」，
-     按钮一直灰，用户点什么都要排队等扫描让路。
-     改成「上一轮跑完再等」，并且间隔放到 60 秒；用户正在操作时直接跳过。 */
-  var AUTO_GAP_MS = 60000;
-
-  function startAutoScan() {
-    if (AUTO.timer) { clearTimeout(AUTO.timer); AUTO.timer = 0; }
-    function tick() {
-      AUTO.timer = 0;
-      if (!S.loggedIn || S.busy || AUTO.running) { schedule(); return; }
-      if (document.hidden) { schedule(); return; }
-      if (!S.cfg || S.cfg.autoScan === false) { schedule(); return; }
-      doScan(true).then(schedule, schedule);
-    }
-    function schedule(delay) {
-      if (AUTO.timer) { return; }
-      var wait = (delay === undefined) ? AUTO_GAP_MS : delay;
-      AUTO.timer = setTimeout(tick, wait);
-    }
-    // 刚启动/刚登录：3 秒后先跑一轮，别让人对着旧列表干等满 60 秒
-    schedule(S.loaded ? undefined : 3000);
-  }
+  /* 自动刷新已移除：签到改由后端 IM 实时推送驱动，前端不再定时全量扫描。
+     保留的扫描入口只有：页面加载一次、切到学习通 tab（15 秒节流）、
+     手动点「刷新签到」（10 秒节流）、截帧识码后补扫。 */
 
   /* 用户正在手动操作（签到/取验证码）时，把自动扫描按住，
      免得抢同一条 HTTP 通道让人干等。 */
-  function pauseAuto() {
-    if (AUTO.timer) { clearTimeout(AUTO.timer); AUTO.timer = 0; }
-  }
 
-  function resumeAuto() {
-    if (!AUTO.timer && S.cfg && S.cfg.autoScan !== false) {
-      AUTO.timer = setTimeout(function () { startAutoScan(); }, 3000);
-    }
-  }
 
   /* --------------------------------------------------------- 签到与补输入 */
 
@@ -619,7 +787,6 @@
     CAP.onOk = onOk;
     CAP.autoSubmit = !manualOnly;
     CAP.autoTries = 0;
-    pauseAuto();          // 取图/验图期间别让自动刷新抢通道
     capShow();
     capLoad(manualOnly ? null : capAutoAfterLoad, !!manualOnly);
   }
@@ -782,10 +949,17 @@
     // 手机端 paste 事件通常只给文本，剪贴板里的图拿不到 —— 补一条拍照/选文件。
     var pickWrap = $('cxQrPickWrap');
     var fileInput = $('cxQrFile');
+    var liveQrBtn = $('cxQrLiveBtn');
     if (pickWrap) {
       pickWrap.hidden = !onImage;
       var qrLink = pickWrap.querySelector('.cx-qr-link');
       if (qrLink) { qrLink.hidden = kind !== '二维码'; }
+    }
+    if (liveQrBtn) {
+      liveQrBtn.hidden = !(kind === '二维码' && typeof window.HFUTLiveGrabFrame === 'function');
+      liveQrBtn.disabled = false;
+      liveQrBtn.textContent = '从直播截码';
+      liveQrBtn.onclick = null;
     }
     if (fileInput) {
       fileInput.onchange = function () {
@@ -1123,7 +1297,38 @@
   }
 
   function faceSubmitImage(dataUrl, fromAuto) {
-    if (!dataUrl || FACE.busy || !FACE.item) { return; }
+    if (!dataUrl || FACE.busy) { return; }
+    if (FACE.mode === 'enroll') {
+      FACE.busy = true;
+      faceStopLoop();
+      faceSetRing(1, 'busy');
+      faceSetTip('正在保存本机底图…', '');
+      var doneCb = FACE.onSaved;
+      api('/api/cx/face', { image: dataUrl }).then(function (d) {
+        FACE.busy = false;
+        var bd = $('cxFaceBackdrop');
+        if (!bd || !bd.classList.contains('open')) { return; }
+        if (d && d.ok) {
+          S.hasLocalFace = true;
+          faceStopCamera();
+          faceSetRing(1, 'ok');
+          faceSetTip('底图已保存到本机', '');
+          toast('人脸底图已保存到本机', 'ok');
+          if (typeof loadCxAccounts === 'function') { loadCxAccounts(); }
+          if (typeof doneCb === 'function') { doneCb(); }
+          setTimeout(faceClose, 420);
+          return;
+        }
+        faceSetRing(0, 'warn');
+        faceSetTip((d && d.error) || '保存失败，请重试', '');
+      }).catch(function () {
+        FACE.busy = false;
+        faceSetRing(0, 'warn');
+        faceSetTip('网络异常，请重试', '');
+      });
+      return;
+    }
+    if (!FACE.item) { return; }
     FACE.busy = true;
     faceStopLoop();
     faceSetRing(1, 'busy');
@@ -1296,6 +1501,8 @@
   function faceClose() {
     faceStopCamera();
     FACE.dataUrl = '';
+    FACE.mode = 'checkin';
+    FACE.onSaved = null;
     FACE.item = null;
     FACE.ex = null;
     FACE.busy = false;
@@ -1321,11 +1528,15 @@
   function openFaceCapture(item, ex, reason) {
     var bd = $('cxFaceBackdrop');
     if (!bd) { return; }
-    pauseAuto();
+    FACE.mode = 'checkin';
+    FACE.onSaved = null;
     FACE.item = item;
     FACE.ex = ex || {};
     FACE.busy = false;
     FACE.autoTries = 0;
+    if ($('cxFaceTitle')) { $('cxFaceTitle').textContent = '刷脸核验'; }
+    var foot = bd.querySelector('.cx-face-foot');
+    if (foot) { foot.hidden = false; }
     if ($('cxFaceFile')) { $('cxFaceFile').value = ''; }
     faceSetPreview('', false);
     faceSetTip('请把正脸放入圆框中', reason || '');
@@ -1335,6 +1546,25 @@
       var clr = $('cxFaceClear');
       if (clr) { clr.hidden = !(d && d.saved); }
     }).catch(function () { /* ignore */ });
+  }
+
+  function openFaceEnroll(onSaved) {
+    var bd = $('cxFaceBackdrop');
+    if (!bd) { return; }
+    FACE.mode = 'enroll';
+    FACE.onSaved = (typeof onSaved === 'function') ? onSaved : null;
+    FACE.item = null;
+    FACE.ex = null;
+    FACE.busy = false;
+    FACE.autoTries = 0;
+    if ($('cxFaceTitle')) { $('cxFaceTitle').textContent = '录入人脸底图'; }
+    var foot = bd.querySelector('.cx-face-foot');
+    if (foot) { foot.hidden = true; }
+    if ($('cxFaceFile')) { $('cxFaceFile').value = ''; }
+    faceSetPreview('', false);
+    faceSetTip('请把正脸放入圆框中', '保持静止将自动抓拍并存为本机底图');
+    bd.classList.add('open');
+    faceStartCamera();
   }
 
   function openGesture(item, ex) {
@@ -1358,23 +1588,88 @@
     }
   }
 
-  function openQrPrompt(item, ex) {
-    var pickQrTarget = function (qrAid) {
-      var qid = String(qrAid || '').trim();
-      var cur = String(item.activeId || '').trim();
-      if (!qid || qid === cur) { return item; }
-      var all = S.signs || [];
-      for (var k = 0; k < all.length; k++) {
-        if (String(all[k].activeId || '').trim() === qid) {
-          toast('已自动匹配到二维码对应的签到活动', 'ok');
-          return all[k];
-        }
+  function resolveQrTarget(item, qrAid, silent) {
+    var qid = String(qrAid || '').trim();
+    var cur = String((item && item.activeId) || '').trim();
+    if (!qid || qid === cur) { return item; }
+    var all = S.signs || [];
+    for (var k = 0; k < all.length; k++) {
+      if (String(all[k].activeId || '').trim() === qid) {
+        if (!silent) { toast('已自动匹配到二维码对应的签到活动', 'ok'); }
+        return all[k];
       }
-      toast('这张码属于另一场签到（' + qid + '），请先点「刷新签到」后再试', 'warn');
-      return null;
+    }
+    return null;
+  }
+
+  /**
+   * 直接从正在播放的 <video>/<canvas> 直播画面零延迟截帧，交由后端解码学习通签到码
+   * （安卓走原生 Java ZXing，桌面走 zxing-cpp/OpenCV），彻底避开 10 秒动态 enc 过期与单机无法扫码痛点。
+   */
+  function grabQrFromLiveFrames(item, maxTries, gapMs, onStatus, isCancelled) {
+    var left = Math.max(1, maxTries || 3);
+    var gap = Math.max(250, gapMs || 600);
+    var lastErr = '';
+    return new Promise(function (resolve) {
+      function step(attempt) {
+        if (isCancelled && isCancelled()) {
+          resolve({ ok: false, cancelled: true });
+          return;
+        }
+        var frame = typeof window.HFUTLiveGrabFrame === 'function' ? window.HFUTLiveGrabFrame() : '';
+        if (!frame) {
+          var liveErr = (window.HFUTLivePlayer && window.HFUTLivePlayer.getLastError)
+            ? window.HFUTLivePlayer.getLastError() : '';
+          if (liveErr) {
+            resolve({ ok: false, error: liveErr });
+            return;
+          }
+          if (attempt < left) {
+            if (onStatus) { onStatus('正在等待直播画面出帧…（' + attempt + '/' + left + '）'); }
+            setTimeout(function () { step(attempt + 1); }, gap);
+          } else {
+            resolve({ ok: false, error: lastErr || '直播画面尚未出帧' });
+          }
+          return;
+        }
+        if (onStatus) { onStatus('正在从直播 PPT 截帧识别二维码…（' + attempt + '/' + left + '）'); }
+        api('/api/cx/qr_image', { image: frame }).then(function (p) {
+          if (isCancelled && isCancelled()) {
+            resolve({ ok: false, cancelled: true });
+            return;
+          }
+          if (p && p.ok && p.data && p.data.enc) {
+            // 纯本地比对二维码 URL 里的 id 与当前活动 activeId（零网络请求，绝不触发 enc 轮换）
+            var target = resolveQrTarget(item, p.data.activeId);
+            if (target) {
+              resolve({ ok: true, target: target, enc: p.data.enc, code: p.data.code || '' });
+              return;
+            }
+            lastErr = '画面里的码属于另一场签到（' + (p.data.activeId || '') + '）';
+          } else if (p && p.error) {
+            lastErr = p.error;
+          }
+          if (attempt < left) {
+            setTimeout(function () { step(attempt + 1); }, gap);
+          } else {
+            resolve({ ok: false, error: lastErr || '直播画面里暂未识别到学习通二维码' });
+          }
+        });
+      }
+      step(1);
+    });
+  }
+
+  function openQrPrompt(item, ex, hintMsg) {
+    var pickQrTarget = function (qrAid) {
+      var t = resolveQrTarget(item, qrAid);
+      if (!t && qrAid) {
+        toast('这张码属于另一场签到（' + qrAid + '），请先点「刷新签到」后再试', 'warn');
+      }
+      return t;
     };
     askInput('二维码',
-      '拍老师屏幕上的码，或粘链接；纯本地解析不刷新原码。',
+      '点「从直播截码」可直接从教室 PPT 直播读码；也可拍图/粘链接。',
       '粘二维码链接…',
       function (v) {
         if (/^https?:\/\//i.test(v)) {
@@ -1403,6 +1698,75 @@
           }
         });
       });
+    if (hintMsg && $('cxInputMsg')) {
+      $('cxInputMsg').textContent = String(hintMsg);
+    }
+
+    var liveQrBtn = $('cxQrLiveBtn');
+    if (liveQrBtn && !liveQrBtn.hidden) {
+      liveQrBtn.onclick = function () {
+        var msgEl = $('cxInputMsg');
+        var bd = $('cxInputBackdrop');
+        // 校园网门控：截码走教室直播流，校外直接提示，不发无意义请求
+        liveQrBtn.disabled = true;
+        liveQrBtn.textContent = '检测校园网…';
+        fetch('/api/live/campus').then(function (r) { return r.json(); }).then(function (d) {
+          liveQrBtn.disabled = false;
+          liveQrBtn.textContent = '从直播截码';
+          if (d && !d.reachable) {
+            if (msgEl) { msgEl.textContent = '校外网络：截码需要校园网或 VPN'; }
+            return;
+          }
+          startLiveGrab();
+        }, function () {
+          // 探测失败按可达处理，拉流失败会有真实错误提示
+          liveQrBtn.disabled = false;
+          liveQrBtn.textContent = '从直播截码';
+          startLiveGrab();
+        });
+      };
+
+      var startLiveGrab = function () {
+        var msgEl = $('cxInputMsg');
+        var bd = $('cxInputBackdrop');
+        liveQrBtn.disabled = true;
+        liveQrBtn.textContent = '截码中…';
+        // 若直播还没展开，经安卓校园网门控拉起教室 PPT 直播流再轮询截帧
+        var hasFrame = typeof window.HFUTLiveGrabFrame === 'function' && !!window.HFUTLiveGrabFrame();
+        var campusBlockedMsg = '';
+        if (!hasFrame) {
+          if (window.HFUTMobileLive && typeof window.HFUTMobileLive.openAndPull === 'function') {
+            window.HFUTMobileLive.openAndPull(function (errTxt) {
+              campusBlockedMsg = errTxt || '校外网络：截码需要校园网或 EasyConnect VPN';
+            });
+          } else if (window.HFUTLivePlayer && window.HFUTLivePlayer.openMobile) {
+            window.HFUTLivePlayer.openMobile();
+          }
+        }
+        grabQrFromLiveFrames(
+          item,
+          hasFrame ? 4 : 16,
+          650,
+          function (txt) { if (msgEl) { msgEl.textContent = txt; } },
+          function () { return !bd || !bd.classList.contains('open') || !!campusBlockedMsg; }
+        ).then(function (res) {
+          liveQrBtn.disabled = false;
+          liveQrBtn.textContent = '从直播截码';
+          if (campusBlockedMsg) {
+            if (msgEl) { msgEl.textContent = campusBlockedMsg; }
+            return;
+          }
+          if (res && res.cancelled) { return; }
+          if (res && res.ok) {
+            if (bd) { bd.classList.remove('open'); }
+            toast('已从直播 PPT 截到签到码，正在提交…', 'ok');
+            signOne(res.target || item, mergeExtra(ex, { enc: res.enc, code: res.code || '' }));
+          } else if (msgEl) {
+            msgEl.textContent = (res && res.error) || '未识别到二维码，请确认 PPT 已切到二维码页后重试';
+          }
+        });
+      };
+    }
   }
 
   function openPhotoPrompt(item, ex) {
@@ -1418,7 +1782,6 @@
   }
 
   function signOne(item, extra) {
-    pauseAuto();
     var ex = extra || {};
     var isAndroid = document.body && document.body.classList.contains('is-android');
     // 多重条件堆叠的有序收集流水线（从长效静态 -> 短效实时）：
@@ -1437,12 +1800,12 @@
       });
       return Promise.resolve({ ok: false, status: 'need' });
     }
-    if (item && item.needFace && !ex.faceImage && !S.hasLocalFace) {
+    if (item && !item.signed && item.needFace && !ex.faceImage && !S.hasLocalFace) {
       paintState();
       openFaceCapture(item, ex, '');
       return Promise.resolve({ ok: false, status: 'need' });
     }
-    if (item && item.needPhoto && !ex.photoImage) {
+    if (item && !item.signed && item.needPhoto && !ex.photoImage) {
       paintState();
       openPhotoPrompt(item, ex);
       return Promise.resolve({ ok: false, status: 'need' });
@@ -1456,11 +1819,27 @@
       }, !!ex._manualCap);
       return Promise.resolve({ ok: false, status: 'need' });
     }
-    // 安卓端没有桌面课件直播流，缺二维码时直接弹选码框，省掉一趟空请求
-    if (item && item.signType === 'qrcode' && !ex.enc && isAndroid) {
+    // 二维码签到：若前端直播 <video>/<canvas> 正在播放，优先零延迟直接截帧识别（安卓 + 桌面通用）；
+    // 若未打开前端直播，直接放行到后端 /api/cx/sign 在校园网下自动拉取教室 PPT 流截码，
+    // 非校园网或暂未识别到码时，根据返回 needs: ['二维码'] 弹出人工选码框兜底。
+    if (item && item.signType === 'qrcode' && !ex.enc
+        && typeof window.HFUTLiveGrabFrame === 'function' && window.HFUTLiveGrabFrame()) {
+      S.busy = true;
       paintState();
-      openQrPrompt(item, ex);
-      return Promise.resolve({ ok: false, status: 'need' });
+      toast('正在从直播画面识别签到码…', 'ok', 'cx-live-qr');
+      return grabQrFromLiveFrames(item, 3, 550).then(function (res) {
+        S.busy = false;
+        if (res && res.ok) {
+          toast('已从直播截到签到码，正在提交…', 'ok', 'cx-live-qr');
+          return signOne(res.target || item, mergeExtra(ex, { enc: res.enc, code: res.code || '' }));
+        }
+        paintState();
+        openQrPrompt(item, ex, (res && res.error) || '');
+        return { ok: false, status: 'need' };
+      });
+    }
+    if (item && item.signType === 'qrcode' && !ex.enc) {
+      toast('正在尝试从教室 PPT 直播自动截码…', 'ok');
     }
     S.busy = true;
     paintState();
@@ -1484,7 +1863,7 @@
         });
         paintState();
         paintList();
-        toast((item.courseName || '') + ' ' + (item.name || '') + ' 签到成功', 'ok');
+        toast((item.courseName || '') + ' ' + (item.name || '') + ' 签到成功', 'ok', activeGrabToastId());
         if (window.HFUTFun && window.HFUTFun.playSignSound) { window.HFUTFun.playSignSound(); }
         // 这次用的坐标记到这门课名下：下次同一门课直接命中，不再问人
         if (d.usedLocation) {
@@ -1501,7 +1880,6 @@
         if (ex._inFaceModal) {
           // 留给 faceSubmitImage 播放 420ms 绿色对勾动画再收起
         }
-        resumeAuto();
         // 后端 _refresh_one 已同步更新快照，用轻量的 refresh() 代替耗时十几秒的 doScan()
         return refresh().then(function () { return d; });
       }
@@ -1522,7 +1900,11 @@
       }
       if (needs.indexOf('二维码') >= 0) {
         paintState();
-        openQrPrompt(item, ex);
+        if (isAndroid && window.HFUTScan && typeof window.HFUTScan.start === 'function') {
+          openCxCameraScan(item);
+        } else {
+          openQrPrompt(item, ex, (d && d.detail) || '');
+        }
         return;
       }
       if (needs.indexOf('照片') >= 0) {
@@ -1576,8 +1958,7 @@
         });
         paintState();
         paintList();
-        toast((d && d.detail) || '该签到已结束', 'warn');
-        resumeAuto();
+        toast((d && d.detail) || '该签到已结束', 'warn', activeGrabToastId());
         return d;
       }
       // 位置类失败：与其只弹一条 toast，不如把「改坐标 / 换地点 / 自动定位」
@@ -1598,7 +1979,7 @@
       if (/重新扫描|二维码过期/.test(why)) {
         why += '（这张图的 enc 已失效，拍现场屏幕上的码再试）';
       }
-      toast(why, 'warn');
+      toast(why, 'warn', activeGrabToastId());
     });
   }
 
@@ -1663,14 +2044,17 @@
       });
     }
 
-    if ((el = $('cxScanBtn'))) { el.addEventListener('click', doScan); }
+    if ((el = $('cxScanBtn'))) {
+      // 直接传 doScan 会把 MouseEvent 当成 useCache（truthy）→ 永远走缓存，
+      // 用户点了「刷新」却看不到变化。这里是手动刷新，明确要求强制扫。
+      el.addEventListener('click', function () { doScan(false); });
+    }
     if ((el = $('cxCapSubmit'))) { el.addEventListener('click', capSubmit); }
     if ((el = $('cxCapRetry'))) { el.addEventListener('click', capLoad); }
     if ((el = $('cxCapCancel'))) {
       el.addEventListener('click', function () {
         CAP.onOk = null;
         capHide();
-        resumeAuto();
       });
     }
     if ((el = $('cxCapSlice'))) {
@@ -1686,7 +2070,10 @@
         api('/api/cx/logout', {}).then(function () {
           S.signs = [];
           S.loaded = false;
+          resetCxInteractions();
           toast('已退出学习通', 'ok');
+          // P2-6：退出后账号池状态（哪条是活跃）也要刷新
+          loadCxAccounts();
           refresh();
         });
       });
@@ -1737,7 +2124,6 @@
     if ((el = $('cxFaceCancel'))) {
       el.addEventListener('click', function () {
         faceClose();
-        resumeAuto();
       });
     }
     if ((el = $('cxFaceSubmit'))) {
@@ -1748,7 +2134,7 @@
     }
     if ((el = $('cxFaceBackdrop'))) {
       el.addEventListener('click', function (e) {
-        if (e.target === el) { faceClose(); resumeAuto(); }
+        if (e.target === el) { faceClose(); }
       });
     }
     document.addEventListener('paste', function (e) {
@@ -1775,11 +2161,16 @@
     // 列表按钮用事件委托，行是动态渲染的
     if ((el = $('cxSigns'))) {
       el.addEventListener('click', function (e) {
-        var btn = e.target.closest('[data-act="sign"]');
+        var btn = e.target.closest('[data-act="camscan"], [data-act="sign"]');
         if (!btn) { return; }
         var i = Number(btn.dataset.i);
         var item = S.signs[i];
-        if (item) { signOne(item); }
+        if (!item) { return; }
+        if (btn.getAttribute('data-act') === 'camscan') {
+          openCxCameraScan(item);
+        } else {
+          signOne(item);
+        }
       });
     }
 
@@ -1809,16 +2200,12 @@
   function start() {
     wire();
     loadAutoCfg();
-    startAutoScan();
     refresh().then(function () {
-      // 登录了就先扫一次，省得用户还得手点
-      if (S.loggedIn) { doScan(); }
+      // 打开面板用缓存扫描（后端 90 秒 TTL）：反复开关面板不会反复请求
+      if (S.loggedIn) { doScan(true); }
     });
     // 和雨课堂一样，后台盯着——签到是有时间窗的
-    S.pollTimer = setInterval(function () {
-      if (document.hidden) { return; }
-      refresh();
-    }, 12000);
+    S.pollTimer = TimerHub.every('cx.poll', 12000, refresh);
   }
 
   if (document.readyState === 'loading') {
@@ -1838,6 +2225,11 @@
       toast('未找到该签到活动，先点「刷新签到」试试', 'warn');
       return;
     }
+    var isAndroid = document.body && document.body.classList.contains('is-android');
+    if (isAndroid && target.signType === 'qrcode' && window.HFUTScan && typeof window.HFUTScan.start === 'function') {
+      openCxCameraScan(target);
+      return;
+    }
     // 人工从守护卡片点进来：走统一 signOne（若同时要手势/签到码+验证码，先填码再人工滑块）
     signOne(target, { _manualCap: true });
   }
@@ -1854,11 +2246,546 @@
     doScan(true);
   }
 
+  function grabLiveNow() {
+    if (grabBusy) { return; }
+    if (!S.loggedIn) {
+      toast('请先登录学习通，再使用截帧识码', 'warn');
+      return;
+    }
+    var qrItems = liveSigns().filter(function (x) { return x.signType === 'qrcode'; });
+    if (qrItems.length) {
+      signOne(qrItems[0], {});
+      return;
+    }
+    var frame = typeof window.HFUTLiveGrabFrame === 'function' ? window.HFUTLiveGrabFrame() : '';
+    if (!frame) {
+      toast('直播画面尚未出帧，请稍候再试', 'warn');
+      return;
+    }
+    grabBusy = true;
+    syncLiveGrabButtons();
+    toast('正在识别当前画面里的学习通二维码…', 'ok', 'cx-grab-qr');
+    api('/api/cx/qr_image', { image: frame }).then(function (p) {
+      if (!(p && p.ok && p.data && p.data.enc)) {
+        grabBusy = false;
+        syncLiveGrabButtons();
+        var err = (p && p.error) || '';
+        if (!err || err.indexOf('没找到') >= 0) {
+          toast('当前画面暂未检测到学习通签到二维码', 'warn', 'cx-grab-qr');
+        } else {
+          toast(err, 'warn', 'cx-grab-qr');
+        }
+        return;
+      }
+      var aid = p.data.activeId || '';
+      var enc = p.data.enc;
+      var rawCode = p.data.code || '';
+      var target = resolveQrTarget(null, aid, true);
+      if (target) {
+        grabBusy = false;
+        syncLiveGrabButtons();
+        toast('已识别学习通签到码，正在提交…', 'ok', 'cx-grab-qr');
+        signOne(target, { enc: enc, code: rawCode });
+        return;
+      }
+      toast('已识别签到码，正在自动刷新学习通列表…', 'ok', 'cx-grab-qr');
+      return doScan(false).then(function () {
+        grabBusy = false;
+        syncLiveGrabButtons();
+        var target2 = resolveQrTarget(null, aid, true);
+        if (target2) {
+          toast('已匹配到学习通签到，正在自动提交…', 'ok', 'cx-grab-qr');
+          signOne(target2, { enc: enc, code: rawCode });
+        } else {
+          toast('已识别二维码' + (aid ? ('（活动 ' + aid + '）') : '') + '，当前账号暂无匹配的进行中签到', 'warn', 'cx-grab-qr');
+        }
+      });
+    }).catch(function () {
+      grabBusy = false;
+      syncLiveGrabButtons();
+      toast('截帧识码请求失败，请稍后重试', 'warn', 'cx-grab-qr');
+    });
+  }
+
+  var lastCxEventId = 0;
+
+  /* 单一真相源同步：后端 CxSigner._last_signs 负责所有 IM 实时入列、去重与切号隔离；
+     前端保留对已签行的即刻乐观标记，并在检测到新的学习通事件游标推进时，发一次
+     本地 /api/cx/state（纯内存快照、零外网请求）同步最新列表。 */
+  function applySignedEvents(events) {
+    if (!Array.isArray(events) || !events.length) { return 0; }
+    var maxCxId = lastCxEventId;
+    var done = {};
+    for (var i = 0; i < events.length; i++) {
+      var ev = events[i];
+      if (!ev || String(ev.platform || '') !== 'cx') { continue; }
+      var eid = Number(ev.id || 0);
+      if (eid > maxCxId) { maxCxId = eid; }
+      var st = String(ev.status || '');
+      if (st !== 'signed' && st !== 'already') { continue; }
+      var ref = String(ev.refId || '').trim();
+      if (ref) { done[ref] = true; }
+    }
+    var changed = 0;
+    if (S.loggedIn && S.signs.length) {
+      S.signs.forEach(function (row) {
+        var aid = String(row.activeId || '');
+        if (!aid || row.signed || !done[aid]) { return; }
+        row.signed = true;
+        row.status = 1;
+        row.statusText = '已签到';
+        row.canAuto = false;
+        row.missing = [];
+        row.ended = false;
+        changed += 1;
+      });
+      if (changed) {
+        paintState();
+        paintList();
+      }
+    }
+    if (maxCxId > lastCxEventId) {
+      var isFirst = (lastCxEventId === 0);
+      lastCxEventId = maxCxId;
+      if (!isFirst || (S.loggedIn && !S.signs.length)) {
+        refresh().catch(function (err) {
+          if (window.console && console.warn) {
+            console.warn('[cx] 同步学习通快照失败:', err);
+          }
+        });
+      }
+    }
+    return changed;
+  }
+
+  function handleLiveQrDecoded(qrData, opts) {
+    if (!S.loggedIn) {
+      toast('识别到学习通签到码，请先登录学习通', 'warn', 'live-grab-qr');
+      return Promise.resolve({ ok: false });
+    }
+    var aid = (qrData && qrData.activeId) || '';
+    var enc = (qrData && qrData.enc) || '';
+    // 只取二维码里的 c= 参数，绝不把整条 URL 塞进 code（会污染 sign_detail 的 msg= 参数）
+    var rawCode = (qrData && qrData.code) || '';
+    if (!enc) {
+      toast('学习通二维码缺少有效 enc 参数', 'warn', 'live-grab-qr');
+      return Promise.resolve({ ok: false });
+    }
+    var signExtra = { enc: enc, code: rawCode };
+    if (opts && opts.mode === 'solo') {
+      signExtra.fanout = false;
+    } else if (opts && opts.mode === 'multi') {
+      var hasCxTargets = Array.isArray(opts.fanoutUids) && opts.fanoutUids.length > 0;
+      signExtra.fanout = hasCxTargets;
+      if (hasCxTargets) { signExtra.fanoutUids = opts.fanoutUids; }
+    }
+    function submitIfActive(t) {
+      if (!t) { return null; }
+      if (t.signed && !(opts && opts.mode === 'multi' && Array.isArray(opts.fanoutUids) && opts.fanoutUids.length)) {
+        toast('该学习通签到已完成，无需重复提交', 'ok', 'live-grab-qr');
+        return Promise.resolve({ ok: true, already: true });
+      }
+      if (t.ended || (t.endTime && Date.now() > t.endTime)) {
+        toast('该学习通签到已截止', 'warn', 'live-grab-qr');
+        return Promise.resolve({ ok: false, ended: true });
+      }
+      toast('已识别学习通签到码，正在提交…', 'ok', 'live-grab-qr');
+      return signOne(t, signExtra);
+    }
+    var target = resolveQrTarget(null, aid, true);
+    var direct = submitIfActive(target);
+    if (direct) { return direct; }
+    if (S.blockedUntil && Date.now() < S.blockedUntil) {
+      toast(S.blockedText || '学习通账号受限中，暂无法刷新签到列表', 'warn', 'live-grab-qr');
+      return Promise.resolve({ ok: false, blocked: true });
+    }
+    toast('已识别学习通签到码，正在自动刷新列表…', 'ok', 'live-grab-qr');
+    return doScan(false, { toastId: 'live-grab-qr', silentSkip: true }).then(function (scanRes) {
+      var target2 = resolveQrTarget(null, aid, true);
+      var after = submitIfActive(target2);
+      if (after) { return after; }
+      if (scanRes && scanRes.skipped === 'throttle') {
+        toast('已识别学习通签到码，请 ' + (scanRes.waitSec || 5) + ' 秒后再点一次刷新匹配', 'warn', 'live-grab-qr');
+        return { ok: false, skipped: 'throttle' };
+      }
+      if (scanRes && scanRes.skipped === 'blocked') {
+        toast(S.blockedText || '学习通账号受限中，暂无法刷新签到列表', 'warn', 'live-grab-qr');
+        return { ok: false, skipped: 'blocked' };
+      }
+      toast('已识别学习通二维码' + (aid ? ('（活动 ' + aid + '）') : '') + '，当前账号暂无匹配的进行中签到', 'warn', 'live-grab-qr');
+      return { ok: false };
+    });
+  }
+
+  function submitCxCameraQr(item, qrText, opts) {
+    return api('/api/cx/qr_parse', { text: String(qrText || '') }).then(function (p) {
+      if (!p || !p.ok || !p.data || !p.data.enc) {
+        var parseErr = (p && p.error) || '未解析出有效学习通签到码，请重试';
+        if (window.HFUTScan && window.HFUTScan.markError) { window.HFUTScan.markError(parseErr); }
+        if (window.HFUTScan && window.HFUTScan.resetLast) { window.HFUTScan.resetLast(); }
+        return { ok: false };
+      }
+      var target = resolveQrTarget(item, p.data.activeId, true) || item;
+      var extra = { enc: p.data.enc, code: p.data.code || '' };
+      if (opts && opts.mode === 'multi' && Array.isArray(opts.cxUids) && opts.cxUids.length) {
+        extra.fanout = true;
+        extra.fanoutUids = opts.cxUids;
+      } else {
+        extra.fanout = false;
+      }
+      return signOne(target, extra).then(function (r) {
+        if (r && r.ok) {
+          var okMsg = extra.fanout ? '主号已签，副号后台错峰帮签中' : '签到成功';
+          if (window.HFUTScan && window.HFUTScan.markSuccess) {
+            window.HFUTScan.markSuccess(okMsg);
+          } else if (window.HFUTScan) {
+            window.HFUTScan.stop();
+          }
+        } else if (r && r.status === 'need') {
+          // 需要人脸/滑块等额外验证时先收起取景框，把焦点让给验证弹层
+          if (window.HFUTScan) { window.HFUTScan.stop(); }
+        } else {
+          var failMsg = (r && (r.detail || r.error)) || '未成功，请对准新二维码重试';
+          if (window.HFUTScan && window.HFUTScan.markError) { window.HFUTScan.markError(failMsg); }
+          if (window.HFUTScan && window.HFUTScan.resetLast) { window.HFUTScan.resetLast(); }
+        }
+        return r;
+      });
+    }, function () {
+      if (window.HFUTScan && window.HFUTScan.markError) { window.HFUTScan.markError('二维码解析失败，请重试'); }
+      if (window.HFUTScan && window.HFUTScan.resetLast) { window.HFUTScan.resetLast(); }
+      return { ok: false };
+    });
+  }
+
+  function openCxCameraScan(item) {
+    if (!window.HFUTScan) { toast('扫码模块未加载', 'warn'); return; }
+    if (!window.HFUTYkt || typeof window.HFUTYkt.openCxQrModeSheet !== 'function') {
+      toast('选号模块未就绪', 'warn');
+      return;
+    }
+    window.HFUTYkt.openCxQrModeSheet(item, function (opts) {
+      var meta = (opts && opts.mode === 'multi' && opts.cxUids && opts.cxUids.length)
+        ? ('多账号共有课模式 · 主账号 + ' + opts.cxUids.length + ' 位副号（0.8~1.4s 随机错峰，独立指纹）')
+        : '单人极速模式 · 对准学习通投屏二维码，自动识别提交';
+      window.HFUTScan.start(function (qrText) {
+        return submitCxCameraQr(item, qrText, opts);
+      }, meta, { platform: 'cx' }).catch(function () { /* start 内部已提示 */ });
+    });
+  }
+
+/* web/cx.js 追加：学习通多账号前端状态与交互（严格 ES5，与 ykt.js 交互完全一致） */
+var cxAccCache = [];
+var cxPrimaryUid = '';
+var cxActiveUid = '';
+var cxAccRenameUid = '';
+var cxAccConfirmDelUid = '';
+var cxLoginMode = 'normal'; /* 'normal' | 'add' */
+
+function loadCxAccounts() {
+  return fetch('/api/cx/accounts')
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (!d || !d.ok) return;
+      cxAccCache = d.accounts || [];
+      cxPrimaryUid = d.primaryUid || '';
+      cxActiveUid = d.activeUid || '';
+      renderCxAccounts();
+    })
+    .catch(function () {});
+}
+
+function renderCxAccounts() {
+  var primaryEl = $('setCxPoolPrimary');
+  var listEl = $('cxAccList');
+  var pill = $('cxAccPill');
+  var pillName = $('cxAccPillName');
+  var activeAcc = null;
+  for (var i = 0; i < cxAccCache.length; i++) {
+    if (cxAccCache[i].uid === cxActiveUid) { activeAcc = cxAccCache[i]; break; }
+  }
+  if (primaryEl) {
+    primaryEl.textContent = activeAcc
+      ? ('当前使用：' + (activeAcc.remark || activeAcc.name || activeAcc.uid) +
+         (activeAcc.school ? ' · ' + activeAcc.school : ''))
+      : '尚未登录学习通账号';
+  }
+  var subEl = $('setCxPoolSub');
+  if (subEl) {
+    var curName = activeAcc ? (activeAcc.remark || activeAcc.name || activeAcc.uid) : '';
+    if (cxAccCache.length >= 2 && curName) {
+      subEl.textContent = cxAccCache.length + ' 个账号 · 当前 ' + curName;
+      subEl.classList.add('is-ok');
+    } else if (curName) {
+      subEl.textContent = '已登录 · ' + curName;
+      subEl.classList.add('is-ok');
+    } else {
+      subEl.textContent = '未登录';
+      subEl.classList.remove('is-ok');
+    }
+  }
+  if (pill && pillName) {
+    if (cxAccCache.length >= 2 && activeAcc) {
+      pillName.textContent = (activeAcc.remark || activeAcc.name || activeAcc.uid) + ' · 切换';
+      pill.hidden = false;
+    } else {
+      pill.hidden = true;
+    }
+  }
+  var fanoutRow = $('setCxAutoFanoutRow');
+  if (fanoutRow) { fanoutRow.hidden = (cxAccCache.length < 2); }
+  if (!listEl) return;
+  if (!cxAccCache.length) {
+    listEl.innerHTML = '<p class="ykt-empty" style="margin:6px 0 2px">暂无已保存账号。点击右上角「+ 添加账号」扫码或密码绑定。</p>';
+    return;
+  }
+  listEl.innerHTML = cxAccCache.map(function (a) {
+    var isCur = (a.uid === cxActiveUid);
+    var isPri = (a.uid === cxPrimaryUid);
+    var tagHtml = isCur
+      ? '<span class="acc-tag">当前使用</span>'
+      : (a.loggedIn ? '<span class="acc-tag is-web">已就绪</span>'
+        : '<span class="acc-tag is-off">需重登</span>');
+    var priBadge = isPri ? '<span class="acc-tag is-off">主号</span>' : '';
+    var editing = (cxAccRenameUid === a.uid);
+    var confirming = (cxAccConfirmDelUid === a.uid);
+    var displayName = a.remark || a.name || a.uid;
+    var nameHtml = editing
+      ? '<input type="text" class="acc-rename-input" data-cx-rename="' + esc(a.uid) +
+        '" maxlength="24" value="' + esc(displayName) + '" placeholder="输入备注名">'
+      : '<div class="acc-name">' + esc(displayName) + priBadge + tagHtml + '</div>';
+    var btnsHtml = editing
+      ? '<button type="button" class="primary" data-cx-act="rename-save">保存</button>' +
+        '<button type="button" data-cx-act="rename-cancel">取消</button>'
+      : (isCur ? '' : '<button type="button" class="primary" data-cx-act="switch">切换</button>') +
+        '<button type="button" data-cx-act="rename">改名</button>' +
+        '<button type="button"' + (confirming ? ' class="is-danger"' : '') + ' data-cx-act="remove">' +
+        (confirming ? '确认删除' : '删除') + '</button>';
+    var metaHtml = esc((a.school ? a.school + ' · ' : '') + 'UID ' + a.uid) +
+      (a.hasFace ? ' · <span class="acc-meta-nowrap">已存底图</span>' : '');
+    return '<div class="acc-row" data-uid="' + esc(a.uid) + '">' +
+      '<div class="acc-main">' + nameHtml + '<div class="acc-meta">' + metaHtml + '</div></div>' +
+      '<div class="acc-btns">' + btnsHtml + '</div></div>';
+  }).join('');
+}
+
+function postCxAccountAction(payload, onOk) {
+  fetch('/api/cx/accounts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (!d || !d.ok) {
+        if (typeof window.cxToast === 'function') window.cxToast((d && d.error) || '操作失败', true);
+        return;
+      }
+      if (onOk) onOk(d);
+    })
+    .catch(function () {
+      if (typeof window.cxToast === 'function') window.cxToast('网络请求失败', true);
+    });
+}
+
+/* 切号后的全链路前端刷新：互动重置 → 人脸底图状态刷新 → 课程与签到刷新 → 账号列表刷新 */
+function afterCxAccountSwitch() {
+  if (window.CxInteract) window.CxInteract.reset();
+  // 人脸刷新在 ppt.js 的 IIFE 里（refreshFaceSetting），经由导出对象调用。
+  if (window.HFUTLivePpt && typeof window.HFUTLivePpt.refreshFaceSetting === 'function') {
+    window.HFUTLivePpt.refreshFaceSetting();
+  }
+  // P1-5R（2026-12-17 第二轮审查）：
+  //   · 清掉旧号残留的登录时间与数据标记 —— 否则 doScan() 在
+  //     「未登录 / 受限 / 登录后 60 秒静默期」会直接短路，新号数据一个都不拉；
+  //   · refresh() 与 doScan() 必须串行：并行时 refresh 的旧快照会覆盖扫描结果。
+  S.loggedAt = 0;
+  S.loaded = false;
+  if (typeof refresh === 'function') {
+    refresh().then(function () {
+      if (S.loggedIn && typeof doScan === 'function') { doScan(true); }
+    }, function () {});
+  }
+  loadCxAccounts();
+}
+
+/* ---------- 账号管理事件绑定与新增副账号流程（ES5） ---------- */
+function resetCxLoginMode() {
+  cxLoginMode = 'normal';
+  var field = $('cxAddRemarkField');
+  if (field) field.hidden = true;
+  var remark = $('cxAddRemark');
+  if (remark) remark.value = '';
+}
+
+function openCxAddAccount() {
+  cxLoginMode = 'add';
+  QR.uuid = '';
+  var field = $('cxAddRemarkField');
+  if (field) field.hidden = false;
+  // P2-1：直接以密码模式打开，避免先拉二维码再切走
+  if (typeof openLogin === 'function') {
+    openLogin('pwd');
+  } else {
+    var bd = $('cxLoginBackdrop');
+    if (bd) bd.classList.add('open');
+  }
+}
+
+function submitCxAddByPassword() {
+  var phoneEl = $('cxPhone');
+  var pwdEl = $('cxPassword');
+  var remarkEl = $('cxAddRemark');
+  var phone = phoneEl ? String(phoneEl.value || '').trim() : '';
+  var pwd = pwdEl ? String(pwdEl.value || '') : '';
+  if (!phone || !pwd) {
+    if (typeof window.cxToast === 'function') window.cxToast('请输入手机号和密码', true);
+    return;
+  }
+  var remark = remarkEl ? String(remarkEl.value || '').trim() : '';
+  fetch('/api/cx/accounts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'add', phone: phone, password: pwd, remark: remark })
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (!d || !d.ok) {
+      if (typeof window.cxToast === 'function') window.cxToast((d && d.error) || '添加失败', true);
+      return;
+    }
+    if (typeof window.cxToast === 'function') window.cxToast('副账号已添加', false);
+    resetCxLoginMode();
+    if (typeof closeLogin === 'function') closeLogin();
+    loadCxAccounts();
+  }).catch(function () {
+    if (typeof window.cxToast === 'function') window.cxToast('网络请求失败', true);
+  });
+}
+
+/* 现有 cx.js 的 qrFetch()/qrPoll()/submitLogin()/closeLogin() 需按 cxLoginMode 分流：
+   - qrFetch: 请求 '/api/cx/qr/new?mode=add'（普通模式保持原 /api/cx/qr）
+   - qrPoll : 请求 '/api/cx/qr/poll?mode=add'；成功后若 cxLoginMode === 'add'，resetCxLoginMode() + loadCxAccounts()
+   - submitLogin: 开头加 if (cxLoginMode === 'add') { submitCxAddByPassword(); return; }
+   - closeLogin : 末尾调用 resetCxLoginMode()，避免下次普通登录残留备注输入框 */
+function bindCxAccountEvents() {
+  var listEl = $('cxAccList');
+  if (listEl && !listEl._cxBound) {
+    listEl._cxBound = true;
+    listEl.addEventListener('click', function (ev) {
+      var node = ev.target;
+      var btn = null;
+      while (node && node !== listEl) {
+        if (node.getAttribute && node.getAttribute('data-cx-act')) { btn = node; break; }
+        node = node.parentNode;
+      }
+      if (!btn) return;
+      var act = btn.getAttribute('data-cx-act');
+      var row = btn;
+      while (row && row !== listEl) {
+        if (row.className && String(row.className).indexOf('acc-row') !== -1) break;
+        row = row.parentNode;
+      }
+      var uid = row ? (row.getAttribute('data-uid') || '') : '';
+      if (!uid) return;
+      if (act === 'switch') {
+        postCxAccountAction({ action: 'switch', uid: uid }, function () {
+          cxActiveUid = uid;
+          afterCxAccountSwitch();
+        });
+      } else if (act === 'rename') {
+        cxAccRenameUid = uid;
+        cxAccConfirmDelUid = '';
+        renderCxAccounts();
+      } else if (act === 'rename-cancel') {
+        cxAccRenameUid = '';
+        renderCxAccounts();
+      } else if (act === 'rename-save') {
+        var inp = row ? row.querySelector('.acc-rename-input') : null;
+        var label = inp ? String(inp.value || '').trim() : '';
+        postCxAccountAction({ action: 'rename', uid: uid, remark: label }, function () {
+          cxAccRenameUid = '';
+          loadCxAccounts();
+        });
+      } else if (act === 'remove') {
+        if (cxAccConfirmDelUid !== uid) {
+          cxAccConfirmDelUid = uid;
+          renderCxAccounts();
+          return;
+        }
+        cxAccConfirmDelUid = '';
+        postCxAccountAction({ action: 'remove', uid: uid }, function () {
+          loadCxAccounts();
+          if (uid === cxActiveUid) {
+            if (window.CxInteract) window.CxInteract.reset();
+            if (window.HFUTLivePpt && typeof window.HFUTLivePpt.refreshFaceSetting === 'function') {
+              window.HFUTLivePpt.refreshFaceSetting();
+            }
+            // P1-5R：删掉最后一个账号后 S.loggedIn 会变 false，
+            // 串行之后就不会再发一次注定失败的扫描去污染 S.error。
+            S.loggedAt = 0;
+            S.loaded = false;
+            if (typeof refresh === 'function') {
+              refresh().then(function () {
+                if (S.loggedIn && typeof doScan === 'function') { doScan(true); }
+              }, function () {});
+            }
+          }
+        });
+      }
+    });
+  }
+  var addBtn = $('cxPoolAddBtn');
+  if (addBtn && !addBtn._cxBound) {
+    addBtn._cxBound = true;
+    addBtn.addEventListener('click', openCxAddAccount);
+  }
+  var pill = $('cxAccPill');
+  if (pill && !pill._cxBound) {
+    pill._cxBound = true;
+    pill.addEventListener('click', function () {
+      // 安卓端底栏先切到「设置」，桌面端调用 openSettings 确保数据刷新
+      if (typeof window.HFUTMobileTab === 'function') {
+        try { window.HFUTMobileTab('settings'); } catch (e) { /* 桌面端没有这个 */ }
+      } else if (window.HFUTLivePpt && typeof window.HFUTLivePpt.openSettings === 'function') {
+        window.HFUTLivePpt.openSettings();
+      } else {
+        var sb = $('settingsBackdrop');
+        if (sb) sb.classList.add('open');
+      }
+      setTimeout(function () {
+        if (typeof window.HFUTSetNav === 'function') {
+          window.HFUTSetNav('loc', 'setCxPoolGroup');
+          return;
+        }
+        var tab = document.querySelector('.set-tab[data-pane="loc"]');
+        if (tab && !tab.classList.contains('is-on')) { tab.click(); }
+        var grp = $('setCxPoolGroup');
+        if (grp && grp.tagName === 'DETAILS') { grp.open = true; }
+        if (grp && grp.scrollIntoView) grp.scrollIntoView(true);
+      }, 60);
+    });
+  }
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', function () {
+    bindCxAccountEvents();
+    loadCxAccounts();
+  });
+} else {
+  bindCxAccountEvents();
+  loadCxAccounts();
+}
   window.HFUTCx = {
     refresh: refresh,
     activate: activate,
     scan: doScan,
     signById: signById,
+    openFaceEnroll: openFaceEnroll,
+    grabLiveNow: grabLiveNow,
+    handleLiveQrDecoded: handleLiveQrDecoded,
+    hasPendingQrSign: hasPendingQrSign,
+    isLoggedIn: function () { return !!S.loggedIn; },
+    applySignedEvents: applySignedEvents,
     setLocalFace: function (v) { S.hasLocalFace = !!v; },
     state: function () { return S; }
   };

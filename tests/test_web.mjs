@@ -99,6 +99,9 @@ function loadYktSandbox() {
   };
   windowObj.window = windowObj;
   sandbox.globalThis = sandbox;
+  const timerSrc = fs.readFileSync(path.join(WEB, 'timer-hub.js'), 'utf-8');
+  vm.runInNewContext(timerSrc, sandbox, { filename: 'timer-hub.js' });
+  sandbox.TimerHub = sandbox.window.TimerHub;
   const rawSrc = fs.readFileSync(path.join(WEB, 'ykt.js'), 'utf-8');
   const exportHook = '\n  window.__YKT_TEST = { esc: esc, qSig: qSig, diffQuestions: diffQuestions, markSeen: markSeen, Q_SEEN: Q_SEEN, Q_CACHE: Q_CACHE, AI_CACHE: AI_CACHE, aiBoxHtml: aiBoxHtml, renderQuestions: renderQuestions, setLesson: function (id) { qLesson = id; } };\n  window.HFUTYkt =';
   assert.ok(rawSrc.includes('window.HFUTYkt ='), 'ykt.js 应暴露 window.HFUTYkt');
@@ -230,17 +233,21 @@ test('motion.js 为标签栏挂载滑动胶囊并暴露 syncTracks 接口', () =
   assert.equal(pill.style.opacity, '1');
 });
 
-test('ppt.js 与 ykt.css 覆盖 notice/answered 通知展示及测试按钮且无 Chromium 83 禁用语法', () => {
+test('ppt.js / ppt-guard.js 与 ykt.css 覆盖 notice/answered 通知展示及测试按钮且无 Chromium 83 禁用语法', () => {
   const pptSrc = fs.readFileSync(path.join(WEB, 'ppt.js'), 'utf-8');
+  const guardSrc = fs.readFileSync(path.join(WEB, 'ppt-guard.js'), 'utf-8');
+  const timerSrc = fs.readFileSync(path.join(WEB, 'timer-hub.js'), 'utf-8');
   const cssSrc = fs.readFileSync(path.join(WEB, 'ykt.css'), 'utf-8');
   const motionCss = fs.readFileSync(path.join(WEB, 'motion.css'), 'utf-8').replace(/\/\*[\s\S]*?\*\//g, '');
-  assert.match(pptSrc, /notice:\s*\['提醒',\s*'is-notice'\]/);
-  assert.match(pptSrc, /answered:\s*\['AI答',\s*'is-signed'\]/);
+  assert.match(guardSrc, /notice:\s*\['提醒',\s*'is-notice'\]/);
+  assert.match(guardSrc, /answered:\s*\['AI答',\s*'is-signed'\]/);
   assert.match(pptSrc, /\/api\/autosign\/test_notify/);
   assert.match(pptSrc, /refreshAndroidPerms/);
   assert.match(cssSrc, /\.autosign-badge\.is-notice/);
-  assert.doesNotMatch(pptSrc, /\?\?/);
-  assert.doesNotMatch(pptSrc, /\?\./);
+  for (const src of [pptSrc, guardSrc, timerSrc]) {
+    assert.doesNotMatch(src, /\?\?/);
+    assert.doesNotMatch(src, /\?\./);
+  }
   assert.doesNotMatch(motionCss, /(?:^|[\s;{])inset:/m);
   assert.doesNotMatch(motionCss, /:has\(/);
 });
@@ -256,3 +263,191 @@ test('jw.js 教务探活状态分支正确处理断连红标与刚刚探活且�
   assert.doesNotMatch(jwSrc, /\?\./);
 });
 
+test('cx.js 封禁状态：状态轮询同步 blockedUntil、自动扫描静默、applySignedEvents 只标已签', () => {
+  const src = fs.readFileSync(path.join(WEB, 'cx.js'), 'utf8');
+  // apply() 必须读 /api/cx/state 里的 blockedUntil，横幅才不依赖一次扫描
+  const applyBody = src.slice(src.indexOf('function apply(d)'), src.indexOf('function refresh()'));
+  assert.match(applyBody, /blockedUntil/, 'apply() 应同步封禁状态');
+  // 封禁时只有手动刷新（useCache === false）才弹 toast
+  assert.match(src, /if \(useCache === false\) \{ toast\(S\.blockedText/);
+  // 横幅文案不再带误导性的换账号建议
+  assert.doesNotMatch(src, /换账号登录/);
+  // 已移除的自动刷新残留
+  assert.doesNotMatch(src, /startAutoScan|pauseAuto|resumeAuto/);
+  assert.ok(typeof src === 'string' && src.includes('applySignedEvents'));
+  // 只处理 signed / already，且按 platform === 'cx' 过滤
+  const fn = src.slice(src.indexOf('function applySignedEvents'), src.indexOf('window.HFUTCx = {'));
+  assert.match(fn, /platform \|\| ''\) !== 'cx'/);
+  assert.match(fn, /st !== 'signed' && st !== 'already'/);
+});
+
+test('cloud.js 安卓公告红点、回看列表与紧急公告中心弹窗（Chromium 83 兼容）', () => {
+  const src = fs.readFileSync(path.join(WEB, 'cloud.js'), 'utf8');
+  const codeOnly = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+  assert.doesNotMatch(codeOnly, /\?\?/);
+  assert.doesNotMatch(codeOnly, /\?\./);
+
+  const elements = {};
+  function makeEl(id) {
+    const cls = new Set();
+    const attrs = {};
+    const listeners = {};
+    const el = {
+      id,
+      hidden: false,
+      disabled: false,
+      title: '',
+      textContent: '',
+      innerHTML: '',
+      className: '',
+      classList: {
+        add(c) { cls.add(c); },
+        remove(c) { cls.delete(c); },
+        contains(c) { return cls.has(c); },
+        toggle(c, on) { if (on) { cls.add(c); } else { cls.delete(c); } },
+      },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k] || ''; },
+      removeAttribute(k) { delete attrs[k]; },
+      addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+      click() { (listeners.click || []).forEach((fn) => fn({ target: el })); },
+    };
+    elements[id] = el;
+    return el;
+  }
+
+  for (const id of [
+    'cloudBar', 'androidNoticeBtn', 'androidNoticeDot', 'cloudBackdrop', 'cloudList',
+    'cloudClose', 'cloudRefreshBtn', 'cloudUrgentBackdrop', 'cloudUrgentKicker',
+    'cloudUrgentBadge', 'cloudUrgentCount', 'cloudUrgentTitle', 'cloudUrgentMeta',
+    'cloudUrgentBody', 'cloudUrgentActBtn', 'cloudUrgentClose',
+  ]) {
+    makeEl(id);
+  }
+  elements.androidNoticeDot.hidden = true;
+  elements.cloudBar.hidden = true;
+
+  const readPosts = [];
+  const noticePosts = [];
+  const doc = {
+    readyState: 'complete',
+    hidden: false,
+    getElementById: (id) => elements[id] || null,
+    querySelector: () => null,
+    addEventListener: () => {},
+  };
+  const win = {
+    document: doc,
+    addEventListener: () => {},
+    fetch: (url, opts) => {
+      if (url === '/api/cloud/read') {
+        readPosts.push(JSON.parse(opts.body));
+        return Promise.resolve({ json: () => Promise.resolve({ ok: true }) });
+      }
+      if (url === '/api/cloud/notices') {
+        noticePosts.push(JSON.parse(opts.body));
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ ok: true, notices: [], allNotices: [], pollIntervalSec: 300 }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ ok: true }),
+      });
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    open: () => {},
+  };
+  win.window = win;
+
+  vm.runInNewContext(src, win, { filename: 'cloud.js' });
+  assert.ok(win.HFUTCloud && typeof win.HFUTCloud._apply === 'function');
+  assert.equal(noticePosts.length, 1, '冷启动必须立刻拉一次公告');
+  assert.deepEqual(noticePosts[0], { force: true }, '冷启动应传 force:true 走 ETag/304 实时检查，不被 300s 缓存闷住');
+
+  // 1. 普通未读公告：点亮红点，不弹紧急弹窗
+  win.HFUTCloud._apply({
+    allNotices: [
+      { id: 'n-info-1', title: '常规公告', level: 'info', content: '内容A', read: false },
+      { id: 'n-old-1', title: '历史公告', level: 'info', content: '内容B', read: true },
+    ],
+    pollIntervalSec: 300,
+  });
+  assert.equal(elements.androidNoticeDot.hidden, false, '有未读普通公告时红点应显示');
+  assert.equal(elements.cloudUrgentBackdrop.classList.contains('open'), false, '普通公告不应弹中心紧急弹窗');
+
+  // 点击安卓右上角公告按钮：打开列表且保留历史已读公告，并清除红点
+  elements.androidNoticeBtn.click();
+  assert.equal(elements.cloudBackdrop.classList.contains('open'), true);
+  assert.match(elements.cloudList.innerHTML, /常规公告/);
+  assert.match(elements.cloudList.innerHTML, /历史公告/);
+  assert.equal(elements.androidNoticeDot.hidden, true, '点开公告后红点应清除');
+  assert.equal(readPosts.length, 1);
+  assert.deepEqual(readPosts[0], { id: 'n-info-1' });
+
+  // 2. 服务端下发紧急公告：自动弹出中心弹窗，关闭后标已读
+  win.HFUTCloud._apply({
+    allNotices: [
+      { id: 'n-urg-1', title: '停服维护', level: 'urgent', content: '今晚 23:00 维护', read: false },
+      { id: 'n-info-1', title: '常规公告', level: 'info', content: '内容A', read: true },
+    ],
+    pollIntervalSec: 300,
+  });
+  assert.equal(elements.cloudUrgentBackdrop.classList.contains('open'), true, '紧急公告应自动居中弹窗');
+  assert.equal(elements.cloudUrgentTitle.textContent, '停服维护');
+  assert.equal(elements.cloudUrgentBody.textContent, '今晚 23:00 维护');
+  assert.equal(elements.cloudBackdrop.classList.contains('open'), false, '弹出紧急公告时应收起底部普通列表');
+  assert.equal(elements.androidNoticeDot.hidden, false, '紧急公告未确认前红点保持可见');
+
+  elements.cloudUrgentClose.click();
+  assert.equal(elements.cloudUrgentBackdrop.classList.contains('open'), false);
+  assert.equal(elements.cloudUrgentBadge.textContent !== undefined, true);
+  assert.equal(elements.androidNoticeDot.hidden, true, '确认紧急公告后红点应清除');
+  assert.deepEqual(readPosts[readPosts.length - 1], { id: 'n-urg-1' });
+});
+
+test('ppt-guard.js / mobile.js / ykt.css / mobile.css 后台直播截码雷达态势、锁屏省电与 Chromium 83 兼容', () => {
+  const guardSrc = fs.readFileSync(path.join(WEB, 'ppt-guard.js'), 'utf8');
+  const mobileSrc = fs.readFileSync(path.join(WEB, 'mobile.js'), 'utf8');
+  const pptSrc = fs.readFileSync(path.join(WEB, 'ppt.js'), 'utf8');
+  const yktCss = fs.readFileSync(path.join(WEB, 'ykt.css'), 'utf8');
+  const mobCss = fs.readFileSync(path.join(WEB, 'mobile.css'), 'utf8');
+
+  for (const [name, js] of [['ppt-guard.js', guardSrc], ['mobile.js', mobileSrc], ['ppt.js', pptSrc]]) {
+    const clean = js.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+    assert.doesNotMatch(clean, /\?\?/, `${name} 不得使用 ??`);
+    assert.doesNotMatch(clean, /\?\./, `${name} 不得使用 ?. `);
+  }
+  for (const [name, css] of [['ykt.css', yktCss], ['mobile.css', mobCss]]) {
+    assert.doesNotMatch(css, /\binset\s*:/, `${name} 不得使用 inset:`);
+    assert.doesNotMatch(css, /:has\s*\(/, `${name} 不得使用 :has()`);
+  }
+
+  assert.match(guardSrc, /autoSignLiveQr/, '守护条应渲染直播截码实时雷达横幅');
+  assert.match(guardSrc, /autosign-watch-pill/, '守护标题应显示直播截码中胶囊');
+  assert.match(mobileSrc, /is-watching/, '安卓顶栏与守护条应同步截码中呼吸态');
+  assert.match(mobileSrc, /已后台收起省电/, '安卓锁屏/退后台满 8s 应自动收起前台视频流省电');
+  assert.match(mobileSrc, /syncMode:\s*function/, 'HFUTMobileLive 应暴露 syncMode 与 ppt.js 实时同步播放模式');
+  assert.match(pptSrc, /getMode:\s*function/, 'HFUTLivePlayer 应暴露实际播放协议模式（flv/hls）');
+  assert.match(pptSrc, /NV\.canFlv\s*=/, 'requestStartLive 应持久化 d.hub/NV.canFlv，避免安卓切通道误判 canFlv=false');
+  assert.match(pptSrc, /notifyMobileLiveMode\(\)/, 'ppt.js 切换通道或降级 HLS 时应即时同步安卓顶条文案');
+  assert.match(pptSrc, /NV\.lastSyncedMode/, 'notifyMobileLiveMode 应对同模式去重，避免 timeupdate 高频抖动 DOM');
+  assert.match(pptSrc, /if\s*\(\s*NV\.active\s*&&\s*sameStreamHls\s*\)\s*\{\s*return true;\s*\}/, '已在播同流 HLS 时后台轮询不得因冷却到期打断画面');
+  const htmlSrc = fs.readFileSync(path.join(WEB, 'index.html'), 'utf8');
+  assert.match(htmlSrc, /data-sec="client"\s+checked/, '诊断面板应默认勾选前端错误（client）区段');
+  const yktSrc = fs.readFileSync(path.join(WEB, 'ykt.js'), 'utf8');
+  const cxSrc = fs.readFileSync(path.join(WEB, 'cx.js'), 'utf8');
+  assert.match(pptSrc, /grabQrNow:\s*grabQrNow/, 'HFUTLivePlayer 应暴露统一双平台截帧入口 grabQrNow');
+  assert.match(pptSrc, /\/api\/live\/qr_frame/, '截帧识码应走 /api/live/qr_frame 双平台自动识码');
+  assert.match(mobileSrc, /HFUTLivePlayer\.grabQrNow/, '安卓底部截帧按钮应走双平台统一入口');
+  assert.match(yktSrc, /signLiveQr:\s*signLiveQr/, 'HFUTYkt 应暴露 signLiveQr 承接雨课堂动态码提交');
+  assert.match(cxSrc, /handleLiveQrDecoded:\s*handleLiveQrDecoded/, 'HFUTCx 应暴露 handleLiveQrDecoded 承接学习通码提交');
+  assert.match(htmlSrc, /id="setCxAutoGroup"/, '设置页应独立分组学习通自动化卡片');
+  assert.match(htmlSrc, /id="setYktAutoGroup"/, '设置页应独立分组雨课堂自动化卡片');
+  assert.match(htmlSrc, /class="set-switch"/, '设置页开关应采用现代右置胶囊拨动开关');
+  assert.match(pptSrc, /syncSubSwitches\(\)/, '父开关切换时应联动更新子开关弱化态');
+});

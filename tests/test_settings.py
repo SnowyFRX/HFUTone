@@ -1,5 +1,7 @@
 import json
 import sys
+import atexit
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -7,7 +9,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src'))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'web'))
 import server
 
-tmp = Path(tempfile.mkdtemp())
+
+def _mktmp(tag: str = 't') -> Path:
+    """建一个跑完自动删的临时目录。
+
+    以前直接 mkdtemp() 不清理，一次 check_all 留几个，
+    十天堆出 2000 多个目录（2026-12-15 清理）。
+    prefix 带 hfutone- 是为了让 .gitignore 的 hfutone-*/ 兜住漏网的情况。
+    """
+    p = Path(tempfile.mkdtemp(prefix='hfutone-%s-' % tag))
+    atexit.register(shutil.rmtree, p, True)
+    return p
+
+tmp = _mktmp('settings')
 server.CRED_DIR = tmp
 server.SETTINGS_FILE = tmp / 'settings.json'
 
@@ -25,6 +39,7 @@ cfg = server.read_settings()
 print('ykt.signMode   :', cfg['ykt']['signMode'])
 print('cx.location    :', cfg['cx']['location'])
 check(cfg['ykt']['signMode'] == 'app', '默认应为 app（App 身份是唯一签到通道）')
+check(cfg['ykt'].get('scanFreeFirst') is False, 'scanFreeFirst 默认应为关')
 check(cfg['cx']['location'] == {'address': '', 'lat': 0.0, 'lng': 0.0},
       '坐标默认应为空')
 
@@ -38,6 +53,15 @@ print('三种模式都通')
 print('--- 非法模式应被忽略 ---')
 cfg = server.write_settings({'ykt': {'signMode': 'nonsense'}})
 check(cfg['ykt']['signMode'] == 'both', f'非法模式不该生效（应保持上一次的 both），实际 {cfg["ykt"]["signMode"]}')
+
+print('--- 免扫码实验开关 ---')
+cfg = server.write_settings({'ykt': {'scanFreeFirst': True}})
+check(cfg['ykt'].get('scanFreeFirst') is True, 'scanFreeFirst 写入 true 失败')
+check(server.read_settings()['ykt'].get('scanFreeFirst') is True, 'scanFreeFirst 读回失败')
+cfg = server.write_settings({'ykt': {'scanFreeFirst': 'yes'}})
+check(cfg['ykt'].get('scanFreeFirst') is True, '非 bool 不该改动 scanFreeFirst')
+cfg = server.write_settings({'ykt': {'scanFreeFirst': False}})
+check(cfg['ykt'].get('scanFreeFirst') is False, 'scanFreeFirst 关不回去')
 
 print('--- 位置坐标 ---')
 cfg = server.write_settings({'cx': {'location': {
@@ -62,7 +86,7 @@ check(abs(cfg['cx']['location']['lng'] - 2.5) < 1e-6, '经度被抹掉了')
 
 print('--- 导出与导入迁移 ---')
 server.write_settings({
-    'ai': {'provider': 'openai', 'protocol': 'openai', 'baseUrl': 'https://api.openai.com/v1', 'model': 'gpt-4o-mini', 'apiKey': 'sk-secret-1'},
+    'ai': {'provider': 'openai', 'protocol': 'openai', 'baseUrl': 'https://api.openai.com/v1', 'model': 'o3-mini', 'apiKey': 'sk-secret-1'},
     'cx': {'mapKey': 'tx-map-secret', 'mapCity': '合肥'},
     'autoSign': {'webhookUrl': 'https://example.com/hook', 'pollIntervalSec': 120},
 })

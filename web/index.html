@@ -2,12 +2,31 @@
 <html lang="zh-CN" data-type="software">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light">
-<title>HFUTone · 安大教务与雨课堂</title>
-<meta name="description" content="安徽大学教务 + 长江雨课堂的桌面控制台：拉课表、一键签到、看课件。">
+<title>AHUTone · 安大教务与签到</title>
+<meta name="description" content="安徽大学教务 + 雨课堂 / 学习通签到 + 校园卡：拉课表、一键签到、查余额。">
 <meta name="theme-color" content="#f7f4ed">
+<!-- iOS：Safari「添加到主屏幕」后以全屏 App 形态运行，图标与名字都用 AHUTone -->
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="AHUTone">
+<meta name="application-name" content="AHUTone">
+<link rel="apple-touch-icon" sizes="180x180" href="icon-180.png?v=2026.12.18.1500">
+<link rel="icon" type="image/png" sizes="192x192" href="icon-192.png?v=2026.12.18.1500">
+<link rel="icon" type="image/png" sizes="512x512" href="icon-512.png?v=2026.12.18.1500">
 <meta name="hfutlive-ui" content="2026.11.16.7">
+<script>
+/* Head 阶段即判定安卓端，消除先渲染桌面骨架再跳变成手机布局的 FOUC 闪烁。 */
+(function () {
+  var isAnd = !!(window.HFUTAndroid || /Android/i.test(navigator.userAgent || ''));
+  if (isAnd && document.documentElement) {
+    document.documentElement.classList.add('is-android');
+  }
+})();
+</script>
 <script>
 /* 在业务脚本之前捕获异常；即使 app.js 加载失败，也能留下诊断信息。 */
 (function () {
@@ -43,22 +62,46 @@
   window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
 })();
 </script>
-<link rel="stylesheet" href="app.css?v=2026.12.07.1922">
-<link rel="stylesheet" href="ykt.css?v=2026.12.07.1922">
-<link rel="stylesheet" href="mobile.css?v=2026.12.07.1922">
-<link rel="stylesheet" href="jw.css?v=2026.12.07.1922">
-<link rel="stylesheet" href="motion.css?v=2026.12.07.1922">
+<link rel="stylesheet" href="app.css?v=2026.12.18.1500">
+<link rel="stylesheet" href="ykt.css?v=2026.12.18.1500">
+<link rel="stylesheet" href="jw.css?v=2026.12.18.1500">
+<link rel="stylesheet" href="motion.css?v=2026.12.18.1500">
+<link rel="stylesheet" href="mobile.css?v=2026.12.18.1500">
+<link rel="stylesheet" href="card.css?v=2026.12.18.1500">
+<link rel="stylesheet" href="tabbar.css?v=2026.12.18.1500">
+<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.18.1500" id="flexGapFallback" disabled>
+<script>
+/* flex 布局的 gap 从 Chromium 84 才支持；桌面端 QtWebEngine 5.15.2 内核是
+   Chromium 83.0.4103.122（从 Qt5WebEngineCore.dll 实测），170 处 flex+gap
+   会全部失效。这里只给旧内核启用子元素 margin 兜底，现代 WebView 不启用。 */
+(function () {
+  var m = /Chrome\/(\d+)/.exec(navigator.userAgent || '');
+  if (!m || parseInt(m[1], 10) >= 84) { return; }
+  var el = document.getElementById('flexGapFallback');
+  if (el) { el.disabled = false; }
+})();
+</script>
 </head>
 <body>
 
 <canvas id="ocean" aria-hidden="true"></canvas>
 
+<!-- 联网公告横幅（未读时出现，点击展开） -->
+<button type="button" class="cloud-bar is-info" id="cloudBar" hidden aria-live="polite"></button>
+
 <div class="app">
 
   <header class="head" data-enter style="--d:0">
     <div class="brand">
-      <h1>HFUTone</h1>
-      <p class="sub" id="brandSub">直播课堂 · 雨课堂 · 学习通 · 教务</p>
+      <div class="brand-row">
+        <span class="android-brand-mark" aria-hidden="true"><img src="icon-192.png?v=2026.12.18.1500" alt=""></span>
+        <h1>AHUTone</h1>
+        <span class="android-guard-pill" id="androidGuardPill" role="status">
+          <span class="android-guard-dot" id="androidGuardDot" aria-hidden="true"></span>
+          <span id="androidGuardText">待命</span>
+        </span>
+      </div>
+      <p class="sub" id="brandSub">签到 · 教务 · 校园卡</p>
       <p class="fun-almanac" id="funAlmanac" title="点一下换一签"></p>
     </div>
     <div class="head-actions">
@@ -66,13 +109,16 @@
         <span aria-hidden="true">◫</span> 在线课堂<span class="badge" id="yktBadge" hidden></span>
       </button>
       <button id="btnTimetable" type="button" aria-pressed="false" aria-controls="viewJw">
-        <span aria-hidden="true">▦</span> 课表
+        <svg class="head-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg> 课表
       </button>
-      <button id="btnJw" type="button" aria-pressed="false" aria-controls="viewJw">
-        <span aria-hidden="true">⊞</span> 教务
+      <button id="btnJw" type="button" aria-pressed="false" aria-controls="viewJw" title="教务与课表">
+        <svg class="head-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg><span class="btn-label"> 教务</span>
       </button>
-      <button id="btnSettings" type="button" aria-haspopup="dialog" aria-controls="settingsBackdrop">
-        <span aria-hidden="true">☰</span> 设置<span class="badge" id="updateDot" hidden></span>
+      <button id="btnCard" type="button" aria-pressed="false" aria-controls="viewCard">
+        <span aria-hidden="true">▤</span> 校园卡
+      </button>
+      <button id="btnSettings" type="button" aria-haspopup="dialog" aria-controls="settingsBackdrop" title="设置">
+        <svg class="head-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="10" cy="18" r="2" fill="currentColor"/></svg><span class="btn-label"> 设置</span><span class="badge" id="updateDot" hidden></span>
       </button>
       <button id="btnAbout" type="button" class="head-icon-btn" aria-haspopup="dialog" aria-controls="aboutBackdrop" title="使用说明" aria-label="使用说明">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -95,6 +141,17 @@
           <path d="M7 6H4v2a3 3 0 0 0 3 3"/>
           <path d="M17 6h3v2a3 3 0 0 1-3 3"/>
         </svg>
+      </button>
+      <button type="button" class="android-notice-btn" id="androidNoticeBtn" title="系统公告" aria-label="系统公告" aria-haspopup="dialog" aria-controls="cloudBackdrop">
+        <svg class="head-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
+          <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+        </svg>
+        <span class="android-notice-dot" id="androidNoticeDot" hidden></span>
+      </button>
+      <button type="button" class="android-refresh-btn" id="androidRefreshBtn" title="立即巡检" aria-label="立即巡检">
+        <svg class="head-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+        <span class="android-pending-badge" id="androidPendingBadge" hidden>0</span>
       </button>
     </div>
   </header>
@@ -163,14 +220,64 @@
     <div class="side-grip" id="sideGrip" role="separator" aria-orientation="vertical"
          aria-label="拖动调整侧栏宽度，双击复位"></div>
 
+    <!-- 安卓「课堂」左侧列（竖屏置顶 / 横屏双栏左列；桌面端隐藏） -->
+    <div class="android-class-left" id="androidClassLeft">
+      <section class="android-hero-card" id="androidHeroCard" aria-label="当前优先事项">
+        <div class="android-hero-meta">
+          <span class="android-hero-chip" id="androidHeroChip">AHUTone</span>
+          <span id="androidHeroRight">今日概览</span>
+        </div>
+        <div class="android-hero-body">
+          <div class="android-hero-copy">
+            <div class="android-hero-title" id="androidHeroTitle">正在加载今日日程…</div>
+            <div class="android-hero-sub" id="androidHeroSub">同步课表、签到与黄历中</div>
+          </div>
+          <div class="android-hero-countdown" id="androidHeroCountdown" hidden aria-label="考试倒计时">
+            <span class="android-hero-cd-num" id="androidHeroCdNum">0</span>
+            <span class="android-hero-cd-unit" id="androidHeroCdUnit">天</span>
+          </div>
+        </div>
+        <div class="android-hero-btns">
+          <button type="button" class="android-hero-main" id="androidHeroMainBtn">查看周课表</button>
+          <button type="button" class="android-hero-subbtn" id="androidHeroSubBtn" hidden>战报</button>
+        </div>
+      </section>
+    </div>
+
+    <!-- 安卓「守护」Tab 顶部控制条 + 30 天战报 KPI 卡片（桌面端隐藏） -->
+    <section class="android-guard-strip" id="androidGuardStrip" aria-label="签到守护摘要">
+      <div class="android-guard-row1">
+        <div class="android-guard-row1-left">
+          <span class="android-guard-dot" id="androidStripDot" aria-hidden="true"></span>
+          <span id="androidStripTitle">签到守护 · 待命</span>
+        </div>
+        <span class="android-pill is-ok" id="androidStripPill">待命</span>
+      </div>
+      <div class="android-guard-row2">
+        <button type="button" class="android-btn-soft" id="androidManualPollBtn">手动巡检</button>
+        <button type="button" class="android-btn-soft" id="androidJumpSetSignBtn">签到设置</button>
+      </div>
+    </section>
+
+    <div class="android-guard-kpi" id="androidGuardKpi" aria-label="近30天签到统计">
+      <div class="android-kpi-card">
+        <div class="android-kpi-label">近 30 天已签</div>
+        <div class="android-kpi-val is-green" id="androidKpiSigned">0</div>
+      </div>
+      <div class="android-kpi-card">
+        <div class="android-kpi-label">IM 秒签 / 待办</div>
+        <div class="android-kpi-val is-accent" id="androidKpiIm">0 / 0</div>
+      </div>
+    </div>
+
     <!-- 雨课堂 / 学习通 合成一张卡片：切换条在卡片内部顶部，
          整张卡高度固定（--side-panel-h），所以切换时下面的直播画面纹丝不动 -->
     <div class="side-shell">
       <div class="side-tabs" role="tablist" aria-label="在线课堂">
         <button type="button" role="tab" id="tabYkt" aria-selected="true"
-                aria-controls="panelYkt" class="is-on">雨课堂</button>
+                aria-controls="panelYkt" class="is-on"><span>雨课堂</span><span class="tab-count" id="yktTabCount" hidden></span></button>
         <button type="button" role="tab" id="tabCx" aria-selected="false"
-                aria-controls="panelCx">学习通</button>
+                aria-controls="panelCx"><span>学习通</span><span class="tab-count" id="cxTabCount" hidden></span></button>
       </div>
 
       <div class="side-panels" id="sidePanels">
@@ -202,9 +309,22 @@
             <button class="primary" id="yktCheckAll" type="button" disabled>一键签到</button>
             <button id="yktLogout" type="button" hidden>退出登录</button>
           </div>
+
+          <div class="ykt-mates" id="yktMates" aria-label="室友帮签">
+            <div class="ykt-mates-head">
+              <span class="ykt-mates-title">室友帮签</span>
+              <span class="ykt-mates-hint" id="yktMatesHint">未添加</span>
+              <button type="button" class="ykt-mates-mgr" id="yktMatesGo" hidden>帮签</button>
+              <button type="button" class="ykt-mates-mgr" id="yktMatesMgr">管理</button>
+            </div>
+            <div class="ykt-mates-list" id="yktMatesList">
+              <!-- 勾选的帮签室友由 ykt.js 注入 -->
+            </div>
+          </div>
         </section>
 
         <section class="ykt-panel" id="panelCx" role="tabpanel" aria-labelledby="tabCx" hidden>
+          <p class="q-note is-hint" id="cxBlockBar" role="alert" hidden></p>
           <div class="ykt-head">
             <div class="ykt-titlerow">
               <div class="ykt-title">
@@ -223,7 +343,15 @@
             </div>
           </div>
 
+          <button type="button" class="cx-acc-pill" id="cxAccPill" hidden>
+            <span class="cx-acc-pill-dot" aria-hidden="true"></span>
+            <span id="cxAccPillName">切换账号</span>
+          </button>
+
           <p class="cx-im-state" id="cxImState" role="status">群聊通知：未连接</p>
+
+          <div id="cxInteractBarTip" class="cx-inter-tip" role="status" hidden></div>
+          <div id="cxInteractBar" class="cx-inter-bar" aria-label="进行中的课堂互动" hidden></div>
 
           <div class="ykt-list" id="cxSigns" aria-label="进行中的签到">
             <!-- 行由 cx.js 注入 -->
@@ -250,6 +378,7 @@
             <button type="button" id="autoSignToggleBtn" aria-expanded="false">记录 ▾</button>
           </div>
         </div>
+        <div class="autosign-liveqr" id="autoSignLiveQr" role="status" aria-live="polite" hidden></div>
         <div class="autosign-drawer" id="autoSignDrawer" hidden>
           <div class="autosign-drawer-head">
             <p class="autosign-meta" id="autoSignMeta">学习通：关 · 雨课堂：关</p>
@@ -265,6 +394,33 @@
       </section>
     </div>
 
+    <!-- 安卓端教室直播折叠条（置于「课堂」页最下方，带校园网门控 + 展开先确认 + 收起即停流，桌面端隐藏） -->
+    <section class="android-live-card" id="androidLiveCard" aria-label="教室 PPT 直播">
+      <button type="button" class="android-live-bar" id="androidLiveBtn" aria-expanded="false" aria-controls="androidLiveBody">
+        <span class="android-live-left">
+          <span class="android-live-dot" id="androidLiveDot" aria-hidden="true"></span>
+          <span class="android-live-label">教室 PPT 直播</span>
+          <span class="android-live-sub" id="androidLiveSub">已折叠 · 零流量</span>
+        </span>
+        <svg class="android-live-chevron" id="androidLiveChevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+      </button>
+      <div class="android-live-body" id="androidLiveBody" hidden>
+        <div class="android-live-confirm" id="androidLiveChecking" hidden>
+          <p>正在检测校园网连通状态…</p>
+        </div>
+        <div class="android-live-confirm" id="androidLiveOffCampus" hidden>
+          <span class="android-pill is-err">校外网络 · 零拉流请求</span>
+          <p>需要连接校园网 WiFi 或 EasyConnect VPN 后，再展开拉取教室直播画面。</p>
+          <button type="button" class="android-btn-soft" id="androidLiveRecheck">重新检测</button>
+        </div>
+        <div class="android-live-confirm" id="androidLiveConfirmBox" hidden>
+          <span class="android-pill is-ok">已连校园网 · 确认态</span>
+          <p>已就绪，点击下方按钮才开始拉流，收起折叠条自动停流。</p>
+          <button type="button" class="android-btn-carbon" id="androidLivePullBtn">手动拉取画面</button>
+        </div>
+      </div>
+    </section>
+
     <section class="live-card" id="liveCard" aria-label="直播画面">
       <div class="live-head">
         <div class="live-titles">
@@ -273,12 +429,24 @@
         </div>
         <span class="live-meta" id="liveMeta">未开始</span>
       </div>
+      <div class="live-channels" id="liveChannels" hidden></div>
       <div class="live-stage" id="liveStage">
         <canvas id="liveCanvas" width="1280" height="720"></canvas>
-        <div class="live-empty" id="liveEmpty">
+        <video id="liveVideo" playsinline autoplay muted hidden></video>
+        <div class="live-empty" id="liveEmpty" aria-live="polite">
           <p id="liveEmptyText">课程开始后画面会自动接上来。</p>
           <button type="button" id="liveStart">手动拉取</button>
         </div>
+      </div>
+      <div class="android-live-actions" id="androidLiveActions">
+        <button type="button" class="android-btn-accent is-idle" id="androidLiveGrabBtn">
+          <svg class="head-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><line x1="7" y1="12" x2="17" y2="12"/></svg>
+          <span>截帧识码</span>
+        </button>
+        <button type="button" class="android-btn-soft" id="androidLiveFullBtn">
+          <svg class="head-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+          <span>横屏全屏</span>
+        </button>
       </div>
       <div class="live-foot">
         <span class="live-stat" id="liveStat">—</span>
@@ -289,9 +457,11 @@
   </aside>
   </div>
 
-  <!-- 主界面下端：今日教务课程节奏 + 即将到来的考试提醒（仅当本地有教务缓存时展示） -->
-  <section class="jw-home-today" id="homeTodaySchedule" aria-label="今日课表" hidden></section>
-  <section class="jw-home-exams" id="homeUpcomingExams" aria-label="即将到来的考试" hidden></section>
+  <!-- 主界面下端：今日教务课程节奏 + 即将到来的考试提醒（桌面端并排一行释放主区高度，安卓端纵向） -->
+  <div class="jw-home-strip" id="jwHomeStrip" hidden>
+    <section class="jw-home-today" id="homeTodaySchedule" aria-label="今日课表" hidden></section>
+    <section class="jw-home-exams" id="homeUpcomingExams" aria-label="即将到来的考试" hidden></section>
+  </div>
 
   <!-- HFUT 教务全局大板块（与课堂工作区同级切换，非弹窗） -->
   <section class="jw-workspace" id="viewJw" aria-label="安大教务" hidden>
@@ -304,7 +474,7 @@
             <span class="jw-status-pill" id="jwStatusPill">未同步</span>
           </div>
         </div>
-        <button type="button" class="jw-back-btn" id="jwCloseBtn">← 返回课堂</button>
+        <button type="button" class="jw-back-btn" id="jwCloseBtn">← 返回</button>
       </div>
       <div class="jw-hero-actions">
         <button type="button" class="jw-acct-btn" id="jwAcctBtn">教务账号</button>
@@ -313,7 +483,7 @@
     </div>
 
     <nav class="jw-tabs" role="tablist" aria-label="教务功能切换">
-      <button type="button" class="jw-tab is-active" data-jw-tab="timetable" role="tab" aria-selected="true">周课表</button>
+      <button type="button" class="jw-tab is-active" data-jw-tab="timetable" role="tab" aria-selected="true">课表</button>
       <button type="button" class="jw-tab" data-jw-tab="exams" role="tab" aria-selected="false">考试</button>
       <button type="button" class="jw-tab" data-jw-tab="news" role="tab" aria-selected="false" hidden>通知</button>
       <button type="button" class="jw-tab" data-jw-tab="program" role="tab" aria-selected="false">培养方案</button>
@@ -424,6 +594,97 @@
     </div>
   </section>
 
+  <main class="card-view" id="viewCard" hidden aria-label="校园卡">
+    <div class="card-shell">
+      <section class="card-hero" id="cardHero" data-tone="ok">
+        <div class="card-hero-top">
+          <div class="card-hero-brand">
+            <span class="card-hero-badge">安徽大学</span>
+            <span class="card-hero-type" id="cardType">校园卡</span>
+          </div>
+          <button type="button" class="card-hero-refresh" id="cardRefresh" title="刷新余额与流水">↻</button>
+        </div>
+        <p class="card-hero-label">账户余额</p>
+        <p class="card-hero-balance"><span class="card-hero-unit">¥</span><span id="cardBalance">--</span></p>
+        <div class="card-hero-meta">
+          <span id="cardOwner">未登录</span>
+          <span class="card-hero-dot" aria-hidden="true"></span>
+          <span id="cardNo">—</span>
+          <span class="card-hero-dot" aria-hidden="true"></span>
+          <span id="cardStatus">—</span>
+        </div>
+        <div class="card-hero-accounts" id="cardAccounts" hidden></div>
+      </section>
+
+      <section class="card-login" id="cardLogin" hidden>
+        <p class="card-login-title">连接校园卡</p>
+        <p class="card-login-tip">校园卡走「智慧安大」统一身份认证。<b>这里的密码和教务密码不是同一个</b>，就是登录 one.ahu.edu.cn 那个。</p>
+        <label class="card-field">
+          <span>学号</span>
+          <input type="text" id="cardUser" autocomplete="username" placeholder="E125304010">
+        </label>
+        <label class="card-field">
+          <span>智慧安大密码</span>
+          <input type="password" id="cardPass" autocomplete="current-password" placeholder="只存在本机 .config 里">
+        </label>
+        <div class="card-login-actions">
+          <button type="button" class="primary" id="cardLoginBtn">登录并读取</button>
+          <span class="card-login-msg" id="cardLoginMsg"></span>
+        </div>
+      </section>
+
+      <section class="card-stats">
+        <div class="card-stat">
+          <span class="card-stat-label">本月支出</span>
+          <span class="card-stat-value expense" id="cardExpense">--</span>
+        </div>
+        <div class="card-stat">
+          <span class="card-stat-label">本月充值</span>
+          <span class="card-stat-value income" id="cardIncome">--</span>
+        </div>
+        <div class="card-stat">
+          <span class="card-stat-label">交易笔数</span>
+          <span class="card-stat-value" id="cardCount">--</span>
+        </div>
+      </section>
+
+      <section class="card-bills">
+        <header class="card-bills-head">
+          <h3>账单流水</h3>
+          <div class="card-bills-tools">
+            <div class="card-seg" id="cardTypeSeg" role="tablist" aria-label="流水类型">
+              <button type="button" data-type="" class="on" role="tab" aria-selected="true">全部</button>
+              <button type="button" data-type="2" role="tab" aria-selected="false">消费</button>
+              <button type="button" data-type="1" role="tab" aria-selected="false">充值</button>
+            </div>
+            <input type="month" id="cardMonth" class="card-month">
+          </div>
+        </header>
+        <div class="card-bills-list" id="cardBills">
+          <p class="card-empty">点右上角 ↻ 读取余额与流水</p>
+        </div>
+        <div class="card-bills-more">
+          <button type="button" id="cardMore" hidden>加载更多</button>
+        </div>
+      </section>
+
+      <section class="card-links">
+        <p class="card-links-title">官方入口（充值 / 挂失 / 电费网费都在里面）</p>
+        <div class="card-links-grid">
+          <a class="card-link" href="https://ycard.ahu.edu.cn/plat-pc/serviceclassification" target="_blank" rel="noopener">
+            <b>自助服务门户</b><span>充值 · 挂失 · 改密 · 查询</span>
+          </a>
+          <a class="card-link" href="https://ycard.ahu.edu.cn/charge-app/" target="_blank" rel="noopener">
+            <b>电费 / 网费</b><span>宿舍电费充值与用量</span>
+          </a>
+          <a class="card-link" href="https://one.ahu.edu.cn/" target="_blank" rel="noopener">
+            <b>智慧安大</b><span>统一身份认证与门户</span>
+          </a>
+        </div>
+      </section>
+    </div>
+  </main>
+
   <div class="foot" data-enter style="--d:3">
     <div class="fun-class-prog" id="funClassProg" hidden>
       <div class="fun-class-prog-track"><div class="fun-class-prog-bar" id="funClassProgBar"></div></div>
@@ -443,14 +704,19 @@
 <div class="backdrop" id="yktAppBackdrop" role="dialog" aria-modal="true" aria-labelledby="yktAppTitle">
   <div class="sheet sheet-app-login">
     <h2 id="yktAppTitle">雨课堂 App 登录</h2>
-    <p class="lead">App 身份登录一次，14 天内免重登。</p>
+    <p class="lead" id="yktAppLead">App 身份登录一次，14 天内免重登；也支持微信扫码快捷登录。</p>
 
     <div id="yktAppForm">
       <div class="seg" id="yktAppMode" role="tablist" aria-label="登录方式">
         <button type="button" data-kind="1" class="on" role="tab" aria-selected="true">密码登录</button>
         <button type="button" data-kind="3" role="tab" aria-selected="false">验证码登录</button>
+        <button type="button" data-kind="qr" role="tab" aria-selected="false">微信扫码</button>
       </div>
-      <div class="cx-form">
+      <label class="cx-field ykt-remark-field" id="yktAppRemarkField" hidden>
+        <span>室友备注名（可选，留空自动用真实姓名）</span>
+        <input type="text" id="yktAppRemark" maxlength="24" placeholder="如：室友A">
+      </label>
+      <div class="cx-form" id="yktAppCredFields">
         <label class="cx-field">
           <span id="yktAppAccountLabel">手机号 / 邮箱</span>
           <input type="text" id="yktAppAccount" autocomplete="username" spellcheck="false" placeholder="13800138000">
@@ -467,6 +733,15 @@
           </div>
         </label>
       </div>
+      <div class="ykt-qrlogin-box" id="yktAppQrBox" hidden>
+        <div class="ykt-qrlogin-stage">
+          <img id="yktAppQrImg" alt="雨课堂微信扫码登录二维码" hidden>
+          <span class="ykt-qrlogin-loading" id="yktAppQrLoading">正在获取二维码…</span>
+        </div>
+        <p class="ykt-qrlogin-status" id="yktAppQrStatus" role="status">请使用微信扫一扫登录长江雨课堂</p>
+        <button type="button" class="ykt-qrlogin-refresh" id="yktAppQrRefresh">刷新二维码</button>
+        <p class="set-hint ykt-qrlogin-tip">提示：微信扫码获取的是网页凭据（普通点名/看课可用）；若需参加 5 秒动态码签到，优先用「密码/验证码」拿 App 凭据。</p>
+      </div>
       <p class="err-line" id="yktAppMsg" role="status"></p>
       <div class="sheet-actions">
         <button type="button" id="yktAppCancel">取消</button>
@@ -480,6 +755,20 @@
       <div class="sheet-actions">
         <button type="button" id="yktAppBack">返回重填</button>
       </div>
+    </div>
+  </div>
+</div>
+
+<!-- 雨课堂 · 室友帮签账号管理 -->
+<div class="backdrop" id="yktMateBackdrop" role="dialog" aria-modal="true" aria-labelledby="yktMateTitle">
+  <div class="sheet sheet-mates">
+    <h2 id="yktMateTitle">室友帮签</h2>
+    <p class="lead">主账号永远是你自己。这里添加同班室友的雨课堂账号，签到时勾选他们就能一起帮签（只对你们共有的课生效）。</p>
+    <div class="mate-list" id="yktMateMgrList"></div>
+    <p class="err-line" id="yktMateMsg" role="status"></p>
+    <div class="sheet-actions">
+      <button type="button" id="yktMateClose">关闭</button>
+      <button type="button" class="primary" id="yktMateAdd">＋ 添加室友</button>
     </div>
   </div>
 </div>
@@ -532,10 +821,35 @@
     <header class="pres-head">
       <h2 id="yktQTitle">随堂题</h2>
       <span class="pres-count" id="yktQCount"></span>
+      <button type="button" class="ykt-q-export-btn" id="yktQExport" title="导出本节随堂题与 AI 题解（Markdown）">导出题解</button>
       <button type="button" id="yktQReload" aria-label="重新拉取">↻</button>
       <button type="button" id="yktQClose" aria-label="关闭">×</button>
     </header>
     <div class="pres-stage q-list" id="yktQStage"></div>
+  </div>
+</div>
+
+<!-- 雨课堂 · 动态码纯净放大弹窗（路线 ②：手机官方 App 对屏直扫 + 一键立即接管） -->
+<div class="backdrop" id="yktLiveQrBackdrop" role="dialog" aria-modal="true" aria-labelledby="yktLiveQrTitle">
+  <div class="sheet ykt-liveqr-sheet">
+    <div class="ykt-liveqr-head">
+      <div class="ykt-liveqr-titlewrap">
+        <h2 id="yktLiveQrTitle">动态码放大扫码</h2>
+        <span class="ykt-liveqr-badge" id="yktLiveQrBadge">随 PPT 画面实时更新</span>
+      </div>
+      <button type="button" class="rule-picker-close" id="yktLiveQrClose" aria-label="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+      </button>
+    </div>
+    <div class="ykt-liveqr-stage" id="yktLiveQrStage">
+      <img id="yktLiveQrImg" alt="雨课堂动态码" hidden>
+      <p class="ykt-liveqr-empty" id="yktLiveQrEmpty">正在从教室 PPT 直播提取二维码…</p>
+    </div>
+    <p class="q-note is-hint ykt-liveqr-note" id="yktLiveQrNote" role="status">打开手机「雨课堂」官方 App 扫一扫，扫完点下方按钮立即接管课件与 AI 随堂题。</p>
+    <div class="sheet-actions ykt-liveqr-actions">
+      <button type="button" class="ykt-liveqr-btn" id="yktLiveQrRefreshBtn">刷新画面</button>
+      <button type="button" class="primary ykt-liveqr-btn" id="yktLiveQrProbeBtn">我已扫码，立即接管</button>
+    </div>
   </div>
 </div>
 
@@ -562,6 +876,10 @@
     </div>
 
     <div class="cx-form" id="cxPwdPane" hidden>
+      <label class="cx-field" id="cxAddRemarkField" hidden>
+        <span>账号备注名（可选，留空用真实姓名）</span>
+        <input type="text" id="cxAddRemark" maxlength="24" placeholder="如：小号 / 室友A">
+      </label>
       <label class="cx-field">
         <span>手机号 / 账号</span>
         <input type="text" id="cxPhone" autocomplete="username" spellcheck="false" placeholder="13800138000">
@@ -588,6 +906,7 @@
     <div class="cx-qr-pick" id="cxQrPickWrap" hidden>
       <label class="cx-qr-btn" for="cxQrFile">选图片</label>
       <input type="file" id="cxQrFile" accept="image/*" class="cx-qr-file">
+      <button type="button" class="cx-qr-btn" id="cxQrLiveBtn" hidden>从直播截码</button>
       <a class="cx-qr-link" href="https://cli.im/deqr" target="_blank" rel="noopener">链接解析</a>
     </div>
     <p class="err-line" id="cxInputMsg" role="status"></p>
@@ -658,6 +977,35 @@
   </div>
 </div>
 
+<!-- 学习通 · 课堂互动（随堂练习 / 投票 / 问卷 / 点名） -->
+<div class="backdrop" id="cxInteractModal" role="dialog" aria-modal="true" aria-labelledby="cxInteractTitle">
+  <div class="sheet cx-inter-sheet">
+    <div class="cx-face-head cx-inter-hd">
+      <div class="cx-face-head-text">
+        <span class="cx-face-kicker" id="cxInteractKicker">INTERACTION</span>
+        <h2 id="cxInteractTitle">课堂互动</h2>
+      </div>
+      <div class="cx-inter-hd-right">
+        <span id="cxInteractCountdown" class="cx-inter-countdown" hidden></span>
+        <button id="cxInteractClose" type="button" class="cx-face-x" aria-label="关闭" onclick="CxInteract.closeModal()">×</button>
+      </div>
+    </div>
+
+    <div id="cxInteractTip" class="cx-inter-tip" role="status" hidden></div>
+    <div id="cxInteractBody" class="cx-inter-body"></div>
+
+    <div class="sheet-actions cx-inter-ft">
+      <button id="cxInteractAutoFill" type="button" hidden onclick="CxInteract.autoFillCorrect()">填入参考答案</button>
+      <button id="cxInteractSubmit" type="button" class="primary" onclick="CxInteract.submitCurrent()">提交</button>
+    </div>
+  </div>
+</div>
+
+<!-- 题干图片放大预览层 -->
+<div class="backdrop cx-img-zoom" id="cxInteractImgZoom" role="dialog" aria-modal="true" aria-label="图片预览" onclick="this.classList.remove('open')">
+  <img id="cxInteractImgZoomEl" alt="题目图片放大预览" referrerpolicy="no-referrer">
+</div>
+
 <!-- 学习通 · 手势签到（九宫格画板） -->
 <div class="backdrop" id="cxGestureBackdrop" role="dialog" aria-modal="true" aria-labelledby="cxGestureTitle">
   <div class="sheet">
@@ -686,7 +1034,7 @@
     <div id="cxLocPickWrap" hidden>
       <label class="cx-field">
         <span>已存地点</span>
-        <select id="cxLocPick"></select>
+        <select id="cxLocPick" class="no-enhance"></select>
       </label>
     </div>
 
@@ -744,139 +1092,320 @@
     <h2 id="settingsTitle">设置</h2>
     <p class="lead">改完即时生效，存在本机。</p>
 
+    <!-- 顶部全局状态速览条：一眼看清核心守护态，点击直达对应卡片 -->
+    <div class="set-overview" id="setOverview" aria-label="核心状态速览">
+      <button type="button" class="set-stat-pill" id="setStatCx" data-set-jump="sign" data-set-focus="setCxAutoGroup">
+        <span class="set-stat-dot" aria-hidden="true"></span>
+        <span class="set-stat-k">学习通</span>
+        <b class="set-stat-v" id="setStatCxVal">未开启</b>
+      </button>
+      <button type="button" class="set-stat-pill" id="setStatYkt" data-set-jump="sign" data-set-focus="setYktAutoGroup">
+        <span class="set-stat-dot" aria-hidden="true"></span>
+        <span class="set-stat-k">雨课堂</span>
+        <b class="set-stat-v" id="setStatYktVal">未开启</b>
+      </button>
+      <button type="button" class="set-stat-pill" id="setStatAi" data-set-jump="ai" data-set-focus="setAiGroup">
+        <span class="set-stat-dot" aria-hidden="true"></span>
+        <span class="set-stat-k">AI 辅助</span>
+        <b class="set-stat-v" id="setStatAiVal">未配置</b>
+      </button>
+      <button type="button" class="set-stat-pill set-android-only" id="setStatPerm" data-set-jump="ai" data-set-focus="setAndroidPermGroup">
+        <span class="set-stat-dot" aria-hidden="true"></span>
+        <span class="set-stat-k">后台权限</span>
+        <b class="set-stat-v" id="setStatPermVal">检查中</b>
+      </button>
+    </div>
+
     <div class="set-nav" role="tablist" aria-label="设置分类">
-      <button type="button" role="tab" class="set-tab" data-pane="live">直播</button>
-      <button type="button" role="tab" class="set-tab is-on" data-pane="sign">签到</button>
-      <button type="button" role="tab" class="set-tab" data-pane="loc">位置</button>
-      <button type="button" role="tab" class="set-tab" data-pane="misc">其他</button>
+      <button type="button" role="tab" class="set-tab is-on" data-pane="sign" aria-selected="true">自动化</button>
+      <button type="button" role="tab" class="set-tab" data-pane="loc" aria-selected="false">账号地点</button>
+      <button type="button" role="tab" class="set-tab" data-pane="ai" aria-selected="false">AI 与提醒</button>
+      <button type="button" role="tab" class="set-tab" data-pane="misc" aria-selected="false">通用</button>
     </div>
 
     <div class="set-grid">
-      <div class="set-pane" data-pane="live" hidden>
-      <div class="set-group set-live-only">
-        <p class="set-title">自动推流</p>
-        <label class="set-row">
-          <input type="checkbox" id="setAutoPlay" checked>
-          <span><b>课程开播时自动接画面</b><em>每 12 秒看一次有没有课开播</em></span>
-        </label>
-      </div>
-
-      <div class="set-group set-live-only">
-        <p class="set-title">拉取的流</p>
-        <label class="set-row">
-          <input type="checkbox" id="setPpt">
-          <span><b>PPT 独立窗口</b><em>侧栏嵌入照旧，另开一个窗口</em></span>
-        </label>
-        <label class="set-row">
-          <input type="checkbox" id="setTeacher" checked>
-          <span><b>老师流</b><em>单独开窗口，带声音</em></span>
-        </label>
-        <label class="set-row">
-          <input type="checkbox" id="setStudent">
-          <span><b>学生流</b><em>教室全景，无音频</em></span>
-        </label>
-      </div>
-      </div>
-
-      <div class="set-pane" data-pane="sign">
-      <div class="set-group set-card-list">
-        <p class="set-title">自动化开关</p>
-        <label class="set-row">
-          <input type="checkbox" id="setCxAutoSign">
-          <span><b>学习通自动签到</b><em>IM 秒签 + 低频兜底，遇人工环节提醒</em></span>
-        </label>
-        <label class="set-row">
-          <input type="checkbox" id="setYktAutoSign">
-          <span><b>雨课堂自动签到</b><em>App 身份后台监测，动态码免扫</em></span>
-        </label>
-        <label class="set-row">
-          <input type="checkbox" id="setYktAiAuto">
-          <span><b>雨课堂 AI 自动作答</b><em>限时客观题在时限尾声由 AI 作答并提交（短题提前、至少留 30 秒）；主观题只提醒</em></span>
-        </label>
-        <label class="set-row">
-          <input type="checkbox" id="setCxAutoScan" checked>
-          <span><b>前台自动刷新</b><em>页面打开时定时同步进行中的签到</em></span>
-        </label>
-        <label class="set-row">
-          <input type="checkbox" id="setCxScanInactive" checked>
-          <span><b>连未激活课程一起扫</b><em>未激活课也能发签到；关掉刷新更快</em></span>
-        </label>
-      </div>
-
-      <div class="set-group" id="setCxFaceGroup">
-        <p class="set-title">学习通人脸底图</p>
-        <p class="set-hint">仅存本机，不上传；下次刷脸免开摄像头。</p>
-        <div class="set-face-card">
-          <button type="button" class="set-face-thumb" id="setCxFaceView" title="点击查看原图" aria-label="查看本机人脸底图">
-            <img id="setCxFaceImg" alt="本机人脸底图" hidden>
-            <span class="set-face-none" id="setCxFaceNone">未存</span>
-          </button>
-          <div class="set-face-info">
-            <b id="setCxFaceStatus">未保存本机人脸底图</b>
-            <em id="setCxFaceMeta">刷脸时勾选保存，或点下方上传/拍照</em>
-            <div class="set-face-btns">
-              <button type="button" id="setCxFaceZoom" hidden>查看大图</button>
-              <label class="cx-qr-btn" for="setCxFaceInput">上传 / 拍照</label>
-              <input type="file" id="setCxFaceInput" accept="image/*" class="cx-qr-file">
-              <button type="button" id="setCxFaceClear" hidden>清除底图</button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <details class="set-group set-fold" id="setCourseRuleFold">
-        <summary class="set-fold-head">
-          <span>按课程定制签到策略</span>
-          <em class="set-fold-sub" id="setCourseRuleCount">默认全立即签</em>
-        </summary>
-        <div class="set-fold-body">
-          <p class="set-hint" style="margin-top:4px">未单独设置的课程默认立即自动签；延迟签到会自动在截止前 25 秒兜底提交。</p>
-          <div class="rule-editor">
-            <select id="setRuleCourse" aria-label="选择课程">
-              <option value="">加载课程列表中…</option>
+      <!-- ① 自动化（默认页：桌面端双列对称核心卡 + 通栏高级折叠） -->
+      <div class="set-pane set-pane-auto" data-pane="sign">
+        <div class="set-group set-card-list" id="setCxAutoGroup">
+          <p class="set-title">学习通自动化</p>
+          <label class="set-row">
+            <span><b>学习通自动签到</b><em>IM 秒签 + 低频兜底，人工环节提醒</em></span>
+            <input type="checkbox" class="set-switch" id="setCxAutoSign">
+          </label>
+          <label class="set-row is-sub" id="setCxAutoLiveQrRow">
+            <span><b>二维码自动截码</b><em>锁屏/后台按需截 PPT 直播码，签上即停流</em></span>
+            <input type="checkbox" class="set-switch" id="setCxAutoLiveQr">
+          </label>
+          <label class="set-row">
+            <span><b>自动交随堂练习</b><em>客观题按参考答案尾声提交，简答题按下方策略处理</em></span>
+            <input type="checkbox" class="set-switch" id="setCxAutoQuiz">
+          </label>
+          <div class="set-row is-sub set-row-stack" id="setCxAutoQuizSubjRow">
+            <span><b>简答题处理策略</b><em id="setCxAutoQuizSubjHint">含简答题时跳过自动提交并推送提醒</em><button type="button" class="set-inline-jump" id="setCxAutoQuizSubjAiJump" hidden>去配置 AI →</button></span>
+            <select id="setCxAutoQuizSubj" aria-label="学习通简答题处理策略">
+              <option value="skip_notify">跳过并提醒</option>
+              <option value="ref_direct">参考答案直交</option>
+              <option value="ai_answer">AI 改写 / 代答</option>
             </select>
-            <div class="rule-editor-row">
-              <select id="setRuleMode" aria-label="签到策略">
-                <option value="delay">延迟自动签</option>
-                <option value="manual">仅提醒（手动签）</option>
-                <option value="instant">立即自动签</option>
-              </select>
-              <select id="setRuleDelay" aria-label="延迟时间">
-                <option value="60">延迟 1 分钟</option>
-                <option value="180" selected>延迟 3 分钟</option>
-                <option value="300">延迟 5 分钟</option>
-                <option value="600">延迟 10 分钟</option>
-              </select>
-              <button type="button" id="setRuleSave">保存</button>
+          </div>
+          <label class="set-row">
+            <span><b>扫描未激活课程</b><em>未激活课也能发签到，关掉刷新更快</em></span>
+            <input type="checkbox" class="set-switch" id="setCxScanInactive" checked>
+          </label>
+        </div>
+
+        <div class="set-group set-card-list" id="setYktAutoGroup">
+          <p class="set-title">雨课堂自动化</p>
+          <label class="set-row">
+            <span><b>雨课堂自动签到</b><em>按课表智能监测进班态，开课自动签</em></span>
+            <input type="checkbox" class="set-switch" id="setYktAutoSign">
+          </label>
+          <label class="set-row is-sub" id="setYktQrAutoSignRow">
+            <span><b>动态码自动截码</b><em>单连接盯 PPT 关键帧，换码即签、签完断流</em></span>
+            <input type="checkbox" class="set-switch" id="setYktQrAutoSign" checked>
+          </label>
+          <label class="set-row">
+            <span><b>AI 自动作答</b><em>限时客观题尾声提交，主观题仅给解析</em></span>
+            <input type="checkbox" class="set-switch" id="setYktAiAuto">
+          </label>
+          <label class="set-row is-sub set-row-stack" id="setYktUnlimitedModeRow" hidden>
+            <span><b>不限时题的自动提交</b><em>雨课堂未设单题时限的题如何处理</em></span>
+            <select id="setYktUnlimitedMode">
+              <option value="notice">仅提醒，不自动提交</option>
+              <option value="delay">发题后 N 分钟提交</option>
+              <option value="ai">由 AI 估算完成时间后提交</option>
+            </select>
+          </label>
+          <label class="set-row is-sub set-row-stack" id="setYktUnlimitedDelayRow" hidden>
+            <span><b>等待分钟数</b><em>发题后等多久提交（1~180）</em></span>
+            <input type="number" id="setYktUnlimitedDelay" min="1" max="180" value="5">
+          </label>
+          <label class="set-row" id="setYktScanFreeFirstRow">
+            <span><b>免扫码签到 <span class="set-badge-exp">实验</span></b><em>签到时优先尝试免扫码通道，失败自动回退</em></span>
+            <input type="checkbox" class="set-switch" id="setYktScanFreeFirst">
+          </label>
+        </div>
+
+        <p class="set-liveqr-ready set-full" id="setLiveQrReadyHint" hidden></p>
+
+        <div class="set-cross-links set-full" aria-label="关联配置快捷入口">
+          <button type="button" class="set-cross-btn" data-set-jump="loc" data-set-focus="setCxFaceGroup">人脸底图与多账号 →</button>
+          <button type="button" class="set-cross-btn" data-set-jump="ai" data-set-focus="setAiGroup">配置 AI 模型 →</button>
+          <button type="button" class="set-cross-btn" data-set-jump="ai" data-set-focus="setNotifyGroup">提醒与音效 →</button>
+        </div>
+
+        <details class="set-group set-fold set-full" id="setCourseRuleFold">
+          <summary class="set-fold-head">
+            <span class="set-fold-title">按课程定制签到策略</span>
+            <em class="set-fold-sub" id="setCourseRuleCount">默认全立即签</em>
+          </summary>
+          <div class="set-fold-body">
+            <p class="set-hint set-hint-top">未单独设置的课程默认立即自动签；延迟签到会自动在截止前 25 秒兜底提交。</p>
+            <div class="rule-editor">
+              <button type="button" class="rule-course-pick" id="setRuleCourseBtn"
+                      aria-haspopup="dialog" aria-controls="ruleCourseBackdrop">
+                <span id="setRuleCourseLabel">选择要定制策略的课程…</span>
+                <svg class="rule-course-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+              </button>
+              <input type="hidden" id="setRuleCourse" value="" data-name="">
+              <div class="rule-editor-row">
+                <select id="setRuleMode" aria-label="签到策略">
+                  <option value="delay">延迟自动签</option>
+                  <option value="manual">仅提醒（手动签）</option>
+                  <option value="instant">立即自动签</option>
+                </select>
+                <select id="setRuleDelay" aria-label="延迟时间">
+                  <option value="60">延迟 1 分钟</option>
+                  <option value="180" selected>延迟 3 分钟</option>
+                  <option value="300">延迟 5 分钟</option>
+                  <option value="600">延迟 10 分钟</option>
+                </select>
+                <button type="button" id="setRuleSave">保存</button>
+              </div>
+            </div>
+            <div class="loc-mem-list" id="setRuleList"></div>
+          </div>
+        </details>
+
+        <details class="set-group set-fold set-full" id="setSchedFold">
+          <summary class="set-fold-head">
+            <span class="set-fold-title">省电休眠与截码调度</span>
+            <em class="set-fold-sub" id="setSchedSub">夜间休眠 · 智能轮询</em>
+          </summary>
+          <div class="set-fold-body">
+            <div class="set-card-list">
+              <label class="set-row">
+                <span><b>深夜自动休眠（23:30 ~ 07:00）</b><em>夜间息屏暂停心跳与轮询，早 7 点恢复</em></span>
+                <input type="checkbox" class="set-switch" id="setNightSleep" checked>
+              </label>
+              <label class="set-row">
+                <span><b>课表驱动智能轮询（安大教务）</b><em>导入课表后生效，外校保持标准轮询</em></span>
+                <input type="checkbox" class="set-switch" id="setScheduleSmartPoll" checked>
+              </label>
+              <label class="set-row">
+                <span><b>课前 1 分钟预盯流截码（安大教务）</b><em>导入课表且在校园网时，开课前 1 分钟静默起流，截到二维码即签；无码静默到截止</em></span>
+                <input type="checkbox" class="set-switch" id="setPreLiveQrWatch" checked>
+              </label>
+              <label class="set-row">
+                <span><b>课间条件补盯（安大教务）</b><em>仅连堂课且有未签未截止的二维码活动时，第一节下课才静默补盯；平时零拉流</em></span>
+                <input type="checkbox" class="set-switch" id="setBreakQrWatch" checked>
+              </label>
+            </div>
+            <label class="cx-field set-field-spaced">
+              <span>学习通低频兜底轮询间隔（秒，60 ~ 600）</span>
+              <input type="number" id="setAutoPollSec" min="60" max="600" step="10" value="180">
+            </label>
+          </div>
+        </details>
+      </div>
+
+      <!-- ② 账号与地点（单列通栏：主次地点常驻，其余 5 项带实时摘要折叠） -->
+      <div class="set-pane set-pane-loc set-pane-single" data-pane="loc" hidden>
+        <div class="set-group">
+          <p class="set-title">主次地点</p>
+          <p class="set-hint">搜一次设为主/次地点，两地建议相距 10 公里以上。</p>
+          <div class="cx-loc-manage">
+            <input type="text" id="setCxPlaceKw" placeholder="例如 合肥工业大学屯溪路校区">
+            <button type="button" id="setCxPlaceSearch">搜索</button>
+          </div>
+          <div class="cx-place-list" id="setCxPlaceResults" hidden></div>
+          <div class="cx-loc-manage">
+            <button type="button" id="setCxPlacePrimary" hidden>设为主地点</button>
+            <button type="button" id="setCxPlaceSecondary" hidden>设为次地点</button>
+          </div>
+          <p class="set-hint" id="setCxPlaceDist">主地点：— · 次地点：—</p>
+        </div>
+
+        <details class="set-group set-fold" id="setCxFaceGroup">
+          <summary class="set-fold-head">
+            <span class="set-fold-title">学习通人脸底图</span>
+            <em class="set-fold-sub" id="setCxFaceSub">未保存</em>
+          </summary>
+          <div class="set-fold-body">
+            <p class="set-hint set-hint-top">仅存本机，不上传；下次刷脸免开摄像头。</p>
+            <div class="set-face-card">
+              <button type="button" class="set-face-thumb" id="setCxFaceView" title="点击查看原图" aria-label="查看本机人脸底图">
+                <img id="setCxFaceImg" alt="本机人脸底图" hidden>
+                <span class="set-face-none" id="setCxFaceNone">未存</span>
+              </button>
+              <div class="set-face-info">
+                <b id="setCxFaceStatus">未保存本机人脸底图</b>
+                <em id="setCxFaceMeta">刷脸时勾选保存，或点下方「拍照录入」开启取景框</em>
+                <div class="set-face-btns">
+                  <button type="button" id="setCxFaceZoom" hidden>查看大图</button>
+                  <button type="button" id="setCxFaceCapture">拍照录入</button>
+                  <input type="file" id="setCxFaceInput" accept="image/*" class="cx-qr-file">
+                  <button type="button" id="setCxFaceClear" hidden>清除底图</button>
+                </div>
+              </div>
             </div>
           </div>
-          <div class="loc-mem-list" id="setRuleList"></div>
-        </div>
-      </details>
+        </details>
 
-      <details class="set-group set-fold">
-        <summary class="set-fold-head">
-          <span>提醒音效与高级调度</span>
-          <em class="set-fold-sub">省电休眠 · 音效 · 轮询 · Webhook</em>
-        </summary>
-        <div class="set-fold-body">
-          <label class="set-row">
-            <input type="checkbox" id="setNightSleep" checked>
-            <span><b>深夜自动休眠（23:30 ~ 07:00）</b><em>息屏夜间暂停公网心跳与轮询，早上 7 点自动恢复</em></span>
-          </label>
-          <label class="set-row">
-            <input type="checkbox" id="setScheduleSmartPoll" checked>
-            <span><b>课表驱动智能轮询（安大教务）</b><em>仅导入课表后生效；未登录教务的外校同学保持标准轮询</em></span>
-          </label>
-          <label class="set-row">
-            <input type="checkbox" id="setClassRemind" checked>
-            <span><b>课前 10 分钟教室提醒（安大教务）</b><em>导入课表后本地准时提醒，未登录教务时自动静默</em></span>
-          </label>
-          <label class="set-row">
-            <input type="checkbox" id="setExamRemind" checked>
-            <span><b>考前自动提醒（安大教务）</b><em>导入考试信息后于前一天与当天早上提醒，未登录自动静默</em></span>
-          </label>
-          <p class="set-hint" style="margin-top:8px">签到成功反馈音效（纯本地合成，默认关闭）</p>
+        <details class="set-group set-fold" id="setCxPoolGroup">
+          <summary class="set-fold-head">
+            <span class="set-fold-title">学习通多账号</span>
+            <em class="set-fold-sub" id="setCxPoolSub">加载中…</em>
+          </summary>
+          <div class="set-fold-body">
+            <div class="set-pool-bar">
+              <p class="set-hint" id="cxAccHint">各账号凭据、设备指纹、已签记录、风控冷却与人脸底图完全隔离；切号后自动重连群聊通知。</p>
+              <button type="button" class="set-pool-add" id="cxPoolAddBtn">+ 添加账号</button>
+            </div>
+            <div class="set-pool-primary" id="setCxPoolPrimary">当前账号：加载中…</div>
+            <div id="cxAccList" class="acc-list"></div>
+            <div class="set-row set-cx-fanout-row" id="setCxAutoFanoutRow" hidden>
+              <div class="set-row-text">
+                <b>动态二维码签完自动错峰帮签副账号</b>
+                <small>仅对学习通手动动态码签到（扫码 / 手动截帧识码）生效，后台自动拉流截码只签自己；间隔 0.8~1.4 秒串行帮签共有课副号，遇风控立即熔断且绝不复用主号人脸</small>
+              </div>
+              <input type="checkbox" class="set-switch" id="setCxAutoFanout">
+            </div>
+          </div>
+        </details>
+
+        <details class="set-group set-fold" id="setYktPoolGroup">
+          <summary class="set-fold-head">
+            <span class="set-fold-title">雨课堂帮签账号池</span>
+            <em class="set-fold-sub" id="setYktPoolSub">加载中…</em>
+          </summary>
+          <div class="set-fold-body">
+            <div class="set-pool-bar">
+              <p class="set-hint" id="yktAccHint">主账号始终保持为你自己；这里添加同班室友，仅在手动动态码扫码或手动「截帧识码」时以 0.2~0.4 秒随机错峰帮签共有课（后台自动拉流只签自己）。</p>
+              <button type="button" class="set-pool-add" id="yktPoolAddBtn">+ 添加室友</button>
+            </div>
+            <div class="set-pool-primary" id="setYktPoolPrimary">主账号：加载中…</div>
+            <div id="yktAccList" class="acc-list"></div>
+          </div>
+        </details>
+
+        <details class="set-group set-fold" id="setCxMemFold">
+          <summary class="set-fold-head">
+            <span class="set-fold-title">已记忆的课程位置</span>
+            <em class="set-fold-sub" id="setCxMemCount">暂无</em>
+          </summary>
+          <div class="set-fold-body">
+            <div class="loc-mem-head set-hint-top">
+              <p class="set-hint set-hint-flush" id="setCxMemHint">自动/手动签成功过的课程会记住坐标，记错可删除。</p>
+              <button type="button" class="cx-help" id="setCxMemClear" hidden>清空全部</button>
+            </div>
+            <div class="loc-mem-list" id="setCxMemList"></div>
+          </div>
+        </details>
+
+        <details class="set-group set-fold" id="setMapKeyFold">
+          <summary class="set-fold-head">
+            <span class="set-fold-title">自定义地图 Key（选填）</span>
+            <em class="set-fold-sub" id="setMapKeySub">内置腾讯 + 高德双路</em>
+          </summary>
+          <div class="set-fold-body">
+            <p class="set-hint cx-key-label set-hint-top">腾讯地图 key
+              <button type="button" class="cx-help" id="setCxKeyHelp">怎么获取</button>
+            </p>
+            <div class="cx-loc-manage">
+              <input type="text" id="setCxMapKey" spellcheck="false" placeholder="留空 = 用内置公共 key">
+              <button type="button" id="setCxKeySave">保存</button>
+            </div>
+            <div class="cx-help-box" id="setCxKeyHelpBox" hidden>
+              <p><b>不填也能用</b>：内置了公共 key，额度共用，用光了会提示。</p>
+              <p>想换成自己的（腾讯，额度更大）：</p>
+              <p>1. 登录 <a href="https://lbs.qq.com/dev/console/home" target="_blank" rel="noopener">lbs.qq.com/dev/console/home</a></p>
+              <p>2. 控制台 → 应用管理 → 我的应用：建应用、加 key</p>
+              <p>3. 配额管理 → 账号额度：把「地点搜索 / 关键词输入提示 / 逆地址解析」分配给这个应用</p>
+              <p>4. 把 key 填到上面，点保存</p>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <!-- ③ AI 与提醒（权限、课表提醒与音效、AI 模型、Webhook） -->
+      <div class="set-pane set-pane-single" data-pane="ai" hidden>
+        <div class="set-group set-android-only" id="setAndroidPermGroup">
+          <p class="set-title">安卓后台与提醒权限</p>
+          <p class="set-hint">常驻胶囊、顶部悬浮窗、系统横幅三层兜底，建议下面几项均保持绿色。</p>
+          <div class="set-perm-chips">
+            <a class="btn-link" id="permBattery" href="hfutone://battery">电池优化</a>
+            <a class="btn-link" id="permAutostart" href="hfutone://autostart">自启动管理</a>
+            <a class="btn-link" id="permOverlay" href="hfutone://overlay">悬浮提醒</a>
+            <a class="btn-link" id="permNotify" href="hfutone://notify">通知设置</a>
+          </div>
+          <p class="set-hint" id="setPermSummary"></p>
+        </div>
+
+        <div class="set-group" id="setNotifyGroup">
+          <p class="set-title">课表提醒与音效</p>
+          <div class="set-card-list">
+            <label class="set-row">
+              <span><b>课前 10 分钟教室提醒（安大教务）</b><em>导入课表后本地准时提醒，未登录静默</em></span>
+              <input type="checkbox" class="set-switch" id="setClassRemind" checked>
+            </label>
+            <label class="set-row">
+              <span><b>考前自动提醒（安大教务）</b><em>前一天与当天早上提醒，未登录静默</em></span>
+              <input type="checkbox" class="set-switch" id="setExamRemind" checked>
+            </label>
+          </div>
+          <div class="set-sub-divider"></div>
+          <p class="set-hint set-hint-top">签到成功反馈音效（纯本地合成，默认关闭）</p>
           <div class="cx-loc-manage">
             <select id="setSignSound" aria-label="签到成功提示音">
               <option value="off">关闭</option>
@@ -886,216 +1415,194 @@
             </select>
             <button type="button" id="setSignSoundTest">试听</button>
           </div>
-          <label class="cx-field">
-            <span>学习通低频兜底轮询间隔（秒，60 ~ 600）</span>
-            <input type="number" id="setAutoPollSec" min="60" max="600" step="10" value="180">
-          </label>
-          <label class="cx-field">
-            <span>Webhook 推送地址（选填）</span>
-            <input type="url" id="setAutoWebhook" spellcheck="false" placeholder="https://...（支持 Bark / 钉钉 / 飞书 / Server酱）">
-          </label>
-          <div class="autosign-test-row" style="padding:0 var(--s3) var(--s3)">
-            <button type="button" id="btnTestWebhook">发送测试推送</button>
-            <span class="autosign-test-msg" id="webhookTestMsg"></span>
+          <p class="set-hint">一键检验常驻守护、悬浮窗、系统横幅与桌面托盘。</p>
+          <div class="autosign-test-row set-btn-row">
+            <button type="button" id="btnTestNotifyAll">发送测试提醒</button>
+            <button type="button" class="set-android-only" id="btnTestNotifyBanner">测试系统横幅</button>
+            <span class="autosign-test-msg" id="notifyTestMsg"></span>
           </div>
         </div>
-      </details>
-      </div>
 
-      <div class="set-pane set-pane-loc" data-pane="loc" hidden>
-      <div class="set-group">
-        <p class="set-title">主次地点</p>
-        <p class="set-hint">搜一次设为主/次地点，两地建议相距 10 公里以上。</p>
-        <div class="cx-loc-manage">
-          <input type="text" id="setCxPlaceKw" placeholder="例如 安徽大学磬苑校区">
-          <button type="button" id="setCxPlaceSearch">搜索</button>
-        </div>
-        <div class="cx-place-list" id="setCxPlaceResults" hidden></div>
-        <div class="cx-loc-manage">
-          <button type="button" id="setCxPlacePrimary" hidden>设为主地点</button>
-          <button type="button" id="setCxPlaceSecondary" hidden>设为次地点</button>
-        </div>
-        <p class="set-hint" id="setCxPlaceDist">主地点：— · 次地点：—</p>
-      </div>
-
-      <details class="set-group set-fold" id="setCxMemFold">
-        <summary class="set-fold-head">
-          <span>已记忆的课程位置</span>
-          <em class="set-fold-sub" id="setCxMemCount">暂无</em>
-        </summary>
-        <div class="set-fold-body">
-          <div class="loc-mem-head" style="padding-top:4px">
-            <p class="set-hint" id="setCxMemHint" style="margin:0;padding:0">自动/手动签成功过的课程会记住坐标，记错可删除。</p>
-            <button type="button" class="cx-help" id="setCxMemClear" hidden>清空全部</button>
-          </div>
-          <div class="loc-mem-list" id="setCxMemList"></div>
-        </div>
-      </details>
-
-      <details class="set-group set-fold">
-        <summary class="set-fold-head">
-          <span>自定义地图 Key（选填）</span>
-          <em class="set-fold-sub">默认内置腾讯 + 高德双路</em>
-        </summary>
-        <div class="set-fold-body">
-          <p class="set-hint cx-key-label">腾讯地图 key
-            <button type="button" class="cx-help" id="setCxKeyHelp">怎么获取</button>
-          </p>
-          <div class="cx-loc-manage">
-            <input type="text" id="setCxMapKey" spellcheck="false" placeholder="留空 = 用内置公共 key">
-            <button type="button" id="setCxKeySave">保存</button>
-          </div>
-          <div class="cx-help-box" id="setCxKeyHelpBox" hidden>
-            <p><b>不填也能用</b>：内置了公共 key，额度共用，用光了会提示。</p>
-            <p>想换成自己的（腾讯，额度更大）：</p>
-            <p>1. 登录 <a href="https://lbs.qq.com/dev/console/home" target="_blank" rel="noopener">lbs.qq.com/dev/console/home</a></p>
-            <p>2. 控制台 → 应用管理 → 我的应用：建应用、加 key</p>
-            <p>3. 配额管理 → 账号额度：把「地点搜索 / 关键词输入提示 / 逆地址解析」分配给这个应用</p>
-            <p>4. 把 key 填到上面，点保存</p>
-          </div>
-        </div>
-      </details>
-      </div>
-
-      <div class="set-pane" data-pane="misc" hidden>
-      <div class="set-group set-android-only" id="setAndroidPermGroup">
-        <p class="set-title">安卓后台与提醒权限</p>
-        <p class="set-hint">常驻胶囊、顶部悬浮窗、系统横幅三层兜底，建议下面几项均保持绿色。</p>
-        <div class="set-perm-chips">
-          <a class="btn-link" id="permBattery" href="hfutone://battery">电池优化</a>
-          <a class="btn-link" id="permAutostart" href="hfutone://autostart">自启动管理</a>
-          <a class="btn-link" id="permOverlay" href="hfutone://overlay">悬浮提醒</a>
-          <a class="btn-link" id="permNotify" href="hfutone://notify">通知设置</a>
-        </div>
-        <p class="set-hint" id="setPermSummary"></p>
-      </div>
-
-      <div class="set-group">
-        <p class="set-title">通知提醒测试</p>
-        <p class="set-hint">无需等上课，一键检验常驻守护、悬浮窗、系统横幅与桌面托盘。</p>
-        <div class="autosign-test-row" style="padding:0 var(--s3) var(--s3);display:flex;flex-wrap:wrap;gap:8px;align-items:center">
-          <button type="button" id="btnTestNotifyAll">发送测试提醒</button>
-          <button type="button" class="set-android-only" id="btnTestNotifyBanner">测试系统横幅</button>
-          <span class="autosign-test-msg" id="notifyTestMsg"></span>
-        </div>
-      </div>
-
-      <div class="set-group">
-        <p class="set-title">关于与更新</p>
-        <div class="update-row">
-          <span class="update-ver" id="updateCurrent">HFUTone</span>
-          <button type="button" id="btnCheckUpdate">检查更新</button>
-        </div>
-        <p class="update-line" id="updateLine" role="status"></p>
-        <div class="update-inline" id="updateInline" hidden>
-          <div class="update-inline-head">
-            <span class="update-pulse" aria-hidden="true"></span>
-            <span class="update-inline-ver" id="updateInlineVer">新版本可用</span>
-          </div>
-          <p class="update-inline-notes" id="updateInlineNotes"></p>
-          <div class="update-inline-actions">
-            <button type="button" class="primary update-inline-btn" id="btnOpenUpdateModal">查看更新内容与下载</button>
-          </div>
-        </div>
-      </div>
-
-      <details class="set-group set-fold" id="setAiGroup">
-        <summary class="set-fold-head">
-          <span>✦ AI 随堂题辅助</span>
-          <em class="set-fold-sub" id="setAiSub">自带 Key · 仅提供解析</em>
-        </summary>
-        <div class="set-fold-body">
-          <p class="set-hint">支持 OpenAI 兼容、Anthropic Messages、Google Gemini、OpenAI Responses 四种协议，用于随堂题审题解析与推荐选项（是否自动作答请在上方「签到」页单独开关）。</p>
-          <div class="cx-field">
-            <label for="setAiProvider">服务商预设</label>
-            <select id="setAiProvider">
-              <option value="deepseek">DeepSeek（推荐，速度快）</option>
-              <option value="qwen">通义千问 (DashScope)</option>
-              <option value="zhipu">智谱 GLM（glm-4-flash）</option>
-              <option value="siliconflow">硅基流动 (SiliconFlow)</option>
-              <option value="openai">OpenAI（官方 / 中转）</option>
-              <option value="anthropic">Anthropic Claude</option>
-              <option value="gemini">Google Gemini</option>
-              <option value="custom">自定义接口（自由选协议）</option>
-            </select>
-          </div>
-          <div class="cx-field">
-            <label for="setAiProtocol">接口协议</label>
-            <select id="setAiProtocol">
-              <option value="openai">OpenAI Chat 兼容 (/chat/completions)</option>
-              <option value="anthropic">Anthropic Messages (/messages)</option>
-              <option value="gemini">Google Gemini (:generateContent)</option>
-              <option value="openai-responses">OpenAI Responses (/responses)</option>
-            </select>
-          </div>
-          <div class="cx-field">
-            <label for="setAiBaseUrl">API Base URL</label>
-            <input type="text" id="setAiBaseUrl" placeholder="https://api.deepseek.com/v1" autocomplete="off">
-          </div>
-          <div class="cx-field">
-            <label for="setAiModel">模型名称</label>
-            <div class="code-row">
-              <input type="text" id="setAiModel" placeholder="deepseek-chat" autocomplete="off">
-              <button type="button" id="setAiFetchModels">拉取模型</button>
+        <details class="set-group set-fold" id="setAiGroup">
+          <summary class="set-fold-head">
+            <span class="set-fold-title">✦ AI 随堂题辅助</span>
+            <em class="set-fold-sub" id="setAiSub">未配置 API Key</em>
+          </summary>
+          <div class="set-fold-body">
+            <p class="set-hint set-hint-top">支持 OpenAI 兼容、Anthropic Messages、Google Gemini、OpenAI Responses 四种协议，用于雨课堂随堂题审题解析与推荐选项（是否自动作答请在「自动化」页单独开关）。</p>
+            <div class="cx-field">
+              <label for="setAiProvider">服务商预设</label>
+              <select id="setAiProvider">
+                <option value="deepseek">DeepSeek（推荐，速度快）</option>
+                <option value="qwen">通义千问 (DashScope)</option>
+                <option value="zhipu">智谱 GLM（glm-4-flash）</option>
+                <option value="siliconflow">硅基流动 (SiliconFlow)</option>
+                <option value="openai">OpenAI（官方 / 中转）</option>
+                <option value="anthropic">Anthropic Claude</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="custom">自定义接口（自由选协议）</option>
+              </select>
             </div>
-            <select id="setAiModelPick" hidden aria-label="从拉取的模型列表中选择" style="margin-top:6px;"></select>
+            <div class="cx-field">
+              <label for="setAiProtocol">接口协议</label>
+              <select id="setAiProtocol">
+                <option value="openai">OpenAI Chat 兼容 (/chat/completions)</option>
+                <option value="anthropic">Anthropic Messages (/messages)</option>
+                <option value="gemini">Google Gemini (:generateContent)</option>
+                <option value="openai-responses">OpenAI Responses (/responses)</option>
+              </select>
+            </div>
+            <div class="cx-field">
+              <label for="setAiBaseUrl">API Base URL</label>
+              <input type="text" id="setAiBaseUrl" placeholder="https://api.deepseek.com/v1" autocomplete="off">
+            </div>
+            <div class="cx-field">
+              <label for="setAiModel">模型名称</label>
+              <div class="code-row">
+                <input type="text" id="setAiModel" placeholder="deepseek-reasoner" autocomplete="off">
+                <button type="button" id="setAiFetchModels">拉取模型</button>
+              </div>
+              <select id="setAiModelPick" hidden aria-label="从拉取的模型列表中选择" class="set-model-pick"></select>
+            </div>
+            <div class="cx-field">
+              <label for="setAiEffort">思考强度</label>
+              <select id="setAiEffort">
+                <option value="low">低（快，但推理浅）</option>
+                <option value="medium">中</option>
+                <option value="high">高（默认，推荐）</option>
+              </select>
+              <p class="set-hint">必须搭配支持深度思考的模型（deepseek-reasoner / o3 / claude-sonnet-4 / gemini-2.5 等）。选了不支持的模型会拒绝保存。</p>
+            </div>
+            <div class="cx-field">
+              <label for="setAiKey">API Key（仅存本机）</label>
+              <input type="password" id="setAiKey" placeholder="sk-..." autocomplete="off">
+              <p class="set-hint">Key 以明文存于本机 <code>.config/settings.json</code>，只会发往上面填写的接口地址，不会上传到其它地方。</p>
+            </div>
+            <div class="set-btn-row">
+              <button type="button" class="primary" id="setAiSave">保存 AI 配置</button>
+              <button type="button" id="setAiTest">测试连通</button>
+            </div>
+            <p class="set-hint" id="setAiStatus" role="status"></p>
           </div>
-          <div class="cx-field">
-            <label for="setAiKey">API Key（仅存本机）</label>
-            <input type="password" id="setAiKey" placeholder="sk-..." autocomplete="off">
-            <p class="set-hint">Key 以明文存于本机 <code>.config/settings.json</code>，只会发往上面填写的接口地址，不会上传到其它地方。</p>
-          </div>
-          <div class="cx-loc-manage" style="padding-top:4px;">
-            <button type="button" class="primary" id="setAiSave">保存 AI 配置</button>
-            <button type="button" id="setAiTest">测试连通</button>
-          </div>
-          <p class="set-hint" id="setAiStatus" role="status"></p>
-        </div>
-      </details>
+        </details>
 
-      <details class="set-group set-fold" id="setBackupGroup">
-        <summary class="set-fold-head">
-          <span>配置备份与迁移</span>
-          <em class="set-fold-sub">电脑 ⇄ 手机同步策略与地点</em>
-        </summary>
-        <div class="set-fold-body">
+        <details class="set-group set-fold" id="setWebhookFold">
+          <summary class="set-fold-head">
+            <span class="set-fold-title">Webhook 外部推送</span>
+            <em class="set-fold-sub" id="setWebhookSub">未配置</em>
+          </summary>
+          <div class="set-fold-body">
+            <label class="cx-field set-hint-top">
+              <span>Webhook 推送地址（选填）</span>
+              <input type="url" id="setAutoWebhook" spellcheck="false" placeholder="https://...（支持 Bark / 钉钉 / 飞书 / Server酱）">
+            </label>
+            <div class="autosign-test-row set-btn-row">
+              <button type="button" id="btnTestWebhook">发送测试推送</button>
+              <span class="autosign-test-msg" id="webhookTestMsg"></span>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <!-- ④ 通用（桌面端直播推流 + 关于更新 + 备份迁移 + 问题诊断） -->
+      <div class="set-pane set-pane-single" data-pane="misc" hidden>
+        <div class="set-group set-card-list set-live-only" id="setLiveGroup">
+          <p class="set-title">直播推流（桌面端）</p>
           <label class="set-row">
-            <input type="checkbox" id="setCfgIncludeSecrets">
-            <span><b>导出时包含 API Key / 地图 Key / Webhook</b><em>仅本人跨设备迁移时勾选；默认脱敏</em></span>
+            <span><b>课程开播时自动接画面</b><em>每 12 秒检查一次直播课开播状态</em></span>
+            <input type="checkbox" class="set-switch" id="setAutoPlay" checked>
           </label>
-          <div class="cx-loc-manage" style="padding-top:4px;flex-wrap:wrap;gap:6px;">
-            <button type="button" id="btnCfgExportCopy">复制配置 JSON</button>
-            <button type="button" id="btnCfgExportFile">下载 JSON</button>
-            <button type="button" id="btnCfgImportFile">从文件导入</button>
-            <input type="file" id="setCfgFile" accept=".json,application/json" hidden>
-          </div>
-          <div class="cx-field">
-            <label for="setCfgJson">配置 JSON 内容</label>
-            <textarea id="setCfgJson" rows="4" placeholder="粘贴另一台设备导出的配置 JSON…" spellcheck="false" style="width:100%;font-family:var(--font-mono);font-size:11.5px;padding:8px;border:1px solid var(--hairline);border-radius:var(--r-md);background:var(--canvas);color:var(--body-strong);resize:vertical;box-sizing:border-box;"></textarea>
-          </div>
-          <div class="cx-loc-manage">
-            <button type="button" class="primary" id="btnCfgImportPaste">导入上方 JSON</button>
-          </div>
-          <p class="set-hint" id="setCfgStatus" role="status"></p>
+          <label class="set-row">
+            <span><b>PPT 独立窗口</b><em>侧栏嵌入照旧，另开一个窗口</em></span>
+            <input type="checkbox" class="set-switch" id="setPpt">
+          </label>
+          <label class="set-row">
+            <span><b>老师流</b><em>单独开窗口，带声音</em></span>
+            <input type="checkbox" class="set-switch" id="setTeacher" checked>
+          </label>
+          <label class="set-row">
+            <span><b>学生流</b><em>教室全景，无音频</em></span>
+            <input type="checkbox" class="set-switch" id="setStudent">
+          </label>
         </div>
-      </details>
 
-      <details class="set-group set-fold">
-        <summary class="set-fold-head">
-          <span>问题诊断</span>
-          <em class="set-fold-sub">导出已脱敏状态与日志</em>
-        </summary>
-        <div class="set-fold-body">
-          <div class="diag-sections" id="diagSections">
-            <label><input type="checkbox" data-sec="status" checked>守护状态</label>
-            <label><input type="checkbox" data-sec="logs" checked>最近日志</label>
-            <label><input type="checkbox" data-sec="config" checked>配置摘要</label>
-            <label><input type="checkbox" data-sec="crash" checked>崩溃日志</label>
+        <div class="set-group" id="setAboutGroup">
+          <p class="set-title">关于与更新</p>
+          <div class="update-row">
+            <span class="update-ver" id="updateCurrent">AHUTone</span>
+            <button type="button" id="btnCheckUpdate">检查更新</button>
           </div>
-          <div style="padding:0 var(--s3) var(--s3)">
-            <button type="button" id="btnExportDiag">生成诊断</button>
-            <p class="update-line" id="diagLine" role="status"></p>
+          <p class="update-line" id="updateLine" role="status"></p>
+          <div class="update-inline" id="updateInline" hidden>
+            <div class="update-inline-head">
+              <span class="update-pulse" aria-hidden="true"></span>
+              <span class="update-inline-ver" id="updateInlineVer">新版本可用</span>
+            </div>
+            <p class="update-inline-notes" id="updateInlineNotes"></p>
+            <div class="update-inline-actions">
+              <button type="button" class="primary update-inline-btn" id="btnOpenUpdateModal">查看更新内容与下载</button>
+            </div>
           </div>
+          <div class="set-about-android set-android-only">
+            <button type="button" class="android-btn-soft set-full-btn" id="androidOpenAboutBtn">查看安卓使用说明与边界提示</button>
+          </div>
+        </div>
+
+        <details class="set-group set-fold" id="setBackupGroup">
+          <summary class="set-fold-head">
+            <span class="set-fold-title">配置备份与迁移</span>
+            <em class="set-fold-sub">电脑 ⇄ 手机同步策略与地点</em>
+          </summary>
+          <div class="set-fold-body">
+            <label class="set-row">
+              <span><b>导出包含 API Key / 地图 Key / Webhook</b><em>仅本人跨设备迁移时开启，默认脱敏</em></span>
+              <input type="checkbox" class="set-switch" id="setCfgIncludeSecrets">
+            </label>
+            <div class="set-btn-row">
+              <button type="button" id="btnCfgExportCopy">复制配置 JSON</button>
+              <button type="button" id="btnCfgExportFile">下载 JSON</button>
+              <button type="button" id="btnCfgImportFile">从文件导入</button>
+              <input type="file" id="setCfgFile" accept=".json,application/json" hidden>
+            </div>
+            <div class="cx-field">
+              <label for="setCfgJson">配置 JSON 内容</label>
+              <textarea id="setCfgJson" class="set-textarea" rows="4" placeholder="粘贴另一台设备导出的配置 JSON…" spellcheck="false"></textarea>
+            </div>
+            <div class="set-btn-row">
+              <button type="button" class="primary" id="btnCfgImportPaste">导入上方 JSON</button>
+            </div>
+            <p class="set-hint" id="setCfgStatus" role="status"></p>
+          </div>
+        </details>
+
+        <details class="set-group set-fold" id="setDiagFold">
+          <summary class="set-fold-head">
+            <span class="set-fold-title">问题诊断</span>
+            <em class="set-fold-sub">导出已脱敏状态与日志</em>
+          </summary>
+          <div class="set-fold-body">
+            <div class="diag-sections" id="diagSections">
+              <label><input type="checkbox" data-sec="status" checked>守护状态</label>
+              <label><input type="checkbox" data-sec="logs" checked>最近日志</label>
+              <label><input type="checkbox" data-sec="config" checked>配置摘要</label>
+              <label><input type="checkbox" data-sec="client" checked>前端错误</label>
+              <label><input type="checkbox" data-sec="crash" checked>崩溃日志</label>
+            </div>
+            <div class="set-btn-row">
+              <button type="button" id="btnExportDiag">生成诊断</button>
+            </div>
+            <p class="update-line set-diag-line" id="diagLine" role="status"></p>
+          <div class="log-bar">
+            <select id="logDate" aria-label="日志日期"></select>
+            <input type="text" id="logQ" placeholder="关键字，如 50070" aria-label="日志关键字" spellcheck="false">
+            <select id="logLimit" aria-label="显示条数">
+              <option value="200">200 行</option>
+              <option value="500" selected>500 行</option>
+              <option value="2000">2000 行</option>
+            </select>
+            <button type="button" id="btnViewLog">查看日志</button>
+          </div>
+          <p class="set-hint" id="logHint" role="status">想看两小时前那节课，选对日期、关键字留空、条数拉大就行。</p>
         </div>
       </details>
       </div>
@@ -1159,44 +1666,217 @@
   </div>
 </div>
 
-<!-- 说明弹层（安卓端顶栏入口） -->
+<!-- 扫码签到模式选择（自己单签 vs 多账号共有课批量签） -->
+<div class="backdrop" id="scanModeBackdrop" role="dialog" aria-modal="true" aria-labelledby="scanModeTitle">
+  <div class="sheet scan-mode-sheet">
+    <div class="acc-head">
+      <div>
+        <span class="acc-kicker">SCAN CHECK-IN</span>
+        <h2 id="scanModeTitle">选择扫码签到方式</h2>
+      </div>
+      <button type="button" class="cx-face-x" id="scanModeClose" aria-label="关闭">×</button>
+    </div>
+    <p class="lead" id="scanModeLead">仅对主账号当前进行中的共有课生效，避免无效请求浪费窗口。</p>
+
+    <button type="button" class="scan-mode-card" id="scanModeSoloBtn">
+      <span class="scan-mode-ico" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/></svg></span>
+      <span class="scan-mode-copy">
+        <b>自己一个人签到</b>
+        <em id="scanModeSoloSub">仅提交主账号，约 0.5 秒极速完成</em>
+      </span>
+      <span class="scan-mode-arrow" aria-hidden="true">→</span>
+    </button>
+
+    <div class="scan-mode-card scan-mode-multi" id="scanModeMultiCard">
+      <div class="scan-mode-multi-top">
+        <span class="scan-mode-ico is-accent" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
+        <span class="scan-mode-copy">
+          <b>多账号一起签到</b>
+          <em id="scanModeMultiSub">主账号 + 勾选的同班室友（仅对共有课生效）</em>
+        </span>
+      </div>
+      <div class="scan-mode-chips" id="scanModeChips"></div>
+      <div class="scan-mode-multi-foot">
+        <button type="button" class="primary scan-mode-go" id="scanModeMultiBtn">开始多账号扫码</button>
+        <button type="button" class="scan-mode-settings" id="scanModeGoSettings">管理帮签账号池</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 摄像头扫码层（暖纸质感 × 精密光学取景框，对齐学习通刷脸视觉体系） -->
+<div class="backdrop scan-backdrop" id="scanBackdrop" role="dialog" aria-modal="true" aria-labelledby="scanTitle">
+  <div class="sheet scan-shell">
+    <div class="scan-head">
+      <div class="scan-head-text">
+        <span class="scan-kicker">QR CHECK-IN</span>
+        <h2 id="scanTitle">动态码扫描</h2>
+      </div>
+      <button type="button" class="cx-face-x" id="scanCloseX" aria-label="关闭">×</button>
+    </div>
+
+    <div class="scan-pill" id="scanPill" role="status" aria-live="polite">
+      <span class="scan-dot" aria-hidden="true"></span>
+      <span id="scanStatus">正在打开摄像头…</span>
+    </div>
+
+    <div class="scan-stage-wrap" id="scanStageWrap">
+      <svg class="scan-ticks" viewBox="0 0 280 280" aria-hidden="true">
+        <rect x="6" y="6" width="268" height="268" rx="34" ry="34" stroke-dasharray="2 10"></rect>
+      </svg>
+      <div class="scan-stage" id="scanStage">
+        <video id="scanVideo" playsinline muted autoplay></video>
+        <div class="scan-vignette" aria-hidden="true"></div>
+        <div class="scan-frame" aria-hidden="true">
+          <svg class="scan-corners" viewBox="0 0 180 180">
+            <path d="M10 42 V18 Q10 10 18 10 H42"></path>
+            <path d="M138 10 H162 Q170 10 170 18 V42"></path>
+            <path d="M170 138 V162 Q170 170 162 170 H138"></path>
+            <path d="M42 170 H18 Q10 170 10 162 V138"></path>
+          </svg>
+          <div class="scan-beam"></div>
+        </div>
+        <div class="scan-focus-ring" id="scanFocusRing" aria-hidden="true"></div>
+        <span class="scan-zoom-badge" id="scanZoomBadge" aria-hidden="true">1.0×</span>
+        <div class="scan-flash" id="scanFlash" aria-hidden="true"></div>
+        <div class="scan-ok" id="scanOk" aria-hidden="true">
+          <svg viewBox="0 0 48 48"><path d="M13 25.5 L20.5 33 L35 16.5"></path></svg>
+        </div>
+      </div>
+    </div>
+
+    <div class="scan-controls" id="scanControls">
+      <div class="scan-zoom-row">
+        <div class="scan-zoom-pills" id="scanZoomPills" role="group" aria-label="快速变焦倍率">
+          <button type="button" class="scan-zoom-pill is-on" data-zoom="1">1×</button>
+          <button type="button" class="scan-zoom-pill" data-zoom="2">2×</button>
+          <button type="button" class="scan-zoom-pill" data-zoom="3">3×</button>
+          <button type="button" class="scan-zoom-pill" data-zoom="4">4×</button>
+        </div>
+        <button type="button" class="scan-torch-btn" id="scanTorchBtn" hidden aria-pressed="false" title="补光灯">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L4.5 13.5H11L10 22L19.5 10.5H13L13 2Z"></path></svg>
+          <span>补光</span>
+        </button>
+      </div>
+      <div class="scan-slider-row">
+        <span class="scan-slider-edge">1×</span>
+        <input type="range" class="scan-zoom-slider" id="scanZoomSlider" min="1" max="5" step="0.1" value="1" aria-label="变焦滑块">
+        <span class="scan-slider-edge" id="scanZoomMaxLabel">5×</span>
+      </div>
+    </div>
+
+    <p class="scan-meta" id="scanMeta">对准老师投屏二维码，双指捏合或双击取景框可快速变焦放大</p>
+
+    <div class="scan-foot">
+      <button type="button" class="scan-retry" id="scanRetry" hidden>重试开启摄像头</button>
+      <button type="button" class="scan-cancel" id="scanClose">取消</button>
+    </div>
+  </div>
+</div>
+
+<!-- 公告详情弹层 -->
+<div class="backdrop" id="cloudBackdrop" role="dialog" aria-modal="true" aria-labelledby="cloudTitle">
+  <div class="sheet sheet-wide cloud-list-sheet">
+    <div class="cloud-sheet-head">
+      <h2 id="cloudTitle">系统公告</h2>
+      <button type="button" class="cloud-refresh-btn" id="cloudRefreshBtn" title="刷新公告" aria-label="刷新公告">刷新</button>
+    </div>
+    <div id="cloudList"></div>
+    <div class="sheet-actions">
+      <button type="button" class="primary" id="cloudClose">知道了</button>
+    </div>
+  </div>
+</div>
+
+<!-- 紧急公告中心弹窗（服务端下发 urgent / critical 公告时全界面居中弹出） -->
+<div class="backdrop cloud-urgent-backdrop" id="cloudUrgentBackdrop" role="alertdialog" aria-modal="true" aria-labelledby="cloudUrgentTitle">
+  <div class="sheet cloud-urgent-sheet">
+    <div class="cloud-urgent-hero">
+      <div class="cloud-urgent-orb" id="cloudUrgentOrb" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+          <line x1="12" y1="9" x2="12" y2="13"/>
+          <line x1="12" y1="17" x2="12.01" y2="17"/>
+        </svg>
+      </div>
+      <div class="cloud-urgent-hero-text">
+        <div class="cloud-urgent-kicker-row">
+          <span class="cloud-urgent-kicker" id="cloudUrgentKicker">URGENT NOTICE</span>
+          <span class="cloud-urgent-badge" id="cloudUrgentBadge">紧急公告</span>
+          <span class="cloud-urgent-count" id="cloudUrgentCount" hidden></span>
+        </div>
+        <h2 id="cloudUrgentTitle">紧急公告</h2>
+        <span class="cloud-urgent-meta" id="cloudUrgentMeta" hidden></span>
+      </div>
+    </div>
+
+    <div class="cloud-urgent-body-wrap">
+      <div class="cloud-urgent-body" id="cloudUrgentBody"></div>
+    </div>
+
+    <div class="sheet-actions cloud-urgent-actions">
+      <button type="button" class="cloud-urgent-act-btn" id="cloudUrgentActBtn" hidden></button>
+      <button type="button" class="primary cloud-urgent-ok-btn" id="cloudUrgentClose">我知道了</button>
+    </div>
+  </div>
+</div>
+
+<!-- 说明弹层（软件内置使用说明与边界说明） -->
 <div class="backdrop" id="aboutBackdrop" role="dialog" aria-modal="true" aria-labelledby="aboutTitle">
   <div class="sheet sheet-wide">
     <h2 id="aboutTitle">说明</h2>
-    <p class="lead">安卓端和桌面版不是一回事，先把差异和限制说清楚。</p>
+    <p class="lead">AHUTone 把安大日常上课最常用的四件事收进同一个本机客户端——先了解它的能力边界，用起来会更顺手。</p>
 
     <div class="set-group">
-      <p class="set-title">和桌面版的差异</p>
+      <p class="set-title">四大核心板块</p>
       <ul class="about-list">
-        <li>没有 HFUT 直播画面和课表。这要 HFUT 校园网加统一身份认证，且只在桌面端有，因此没有设置内置播放器。桌面版带 mpv。</li>
-        <li>自动化跑在进程里，靠常驻通知维持；进程后台被杀，就做不到自动签到。</li>
+        <li><b>课堂</b>：聚合长江雨课堂与学习通，下方收纳校园网教室 PPT 直播。
+          <br>· <b>雨课堂</b>：支持普通签到与 5 秒动态二维码签到——校园网下后台可自动从教室 PPT 直播流持续截码（只签本人主账号，可选课前预盯流、课间补盯与实验性免扫码），也支持点「<b>扫码签到</b>」用光学取景框单人或以 0.2~0.4 秒随机错峰帮签共有课室友；若暂未截到码，也可点「<b>看码</b>」放大供官方 App 扫，扫完 15 秒内自动同步并接管课件预加载与 AI 随堂题。
+          <br>· <b>学习通</b>：五类签到（普通/位置/手势/签到码/二维码）与<b>课堂互动/随堂练习</b>（测验、问卷、投票、选人、抢答、讨论等实时识别与作答），支持班级群环信 IM 实时秒签、直播流自动截码（只签本人）、二维码卡片同款「<b>扫码签到 / 扫码帮签</b>」0.8~1.4 秒随机错峰帮签（独立设备指纹、绝不复用主号人脸、遇风控立即熔断），以及可选的限时随堂练习零 AI 收尾自动提交。</li>
+        <li><b>教务</b>：一站同步周课表、分校区真实作息时间表、考试倒计时、成绩、培养方案、教务通知与学籍档案；支持 CAS <code>TGC</code> 免验证码无感续签与 <code>UniApp</code> 移动端兜底，断网也可离线查阅缓存。</li>
+        <li><b>守护</b>：后台常驻自动签到与随堂题提醒状态总览，近 30 天签到事件持久化落盘，支持活动级精准去重战报与复古车票 PNG 导出。
+          <br>· 学习通已取消全量轮询（改纯 IM 推送），活跃收包时自动去重至 55 秒心跳降低功耗，并对服务端封禁做<b>熔断</b>：识别到「限制访问」后到解除时间前不发任何请求。
+          <br>· 后台直播截码雷达与雨课堂「等待扫码」状态会实时显示在守护页与课程行上。</li>
+        <li><b>设置</b>：收束为「<b>自动化 / 账号地点 / AI 与提醒 / 通用</b>」四栏，顶部带全局状态概览条可一键跳转定位；统一管理自动守护、位置记忆与多账号池、AI 随堂题辅助（四协议流式解析）、安卓后台保活、配置 JSON 跨设备迁移、应用内更新与脱敏诊断日志。</li>
       </ul>
     </div>
 
     <div class="set-group">
-      <p class="set-title">必须知道的事</p>
+      <p class="set-title">教室直播与「截帧识码」</p>
       <ul class="about-list">
-        <li><b>电池优化</b>：国产 ROM 的省电策略会连前台服务一起清掉。去「设置 → 其他 → 关闭电池优化」，或者在系统设置里给本应用「不限制耗电 / 允许后台活动」。</li>
-        <li><b>自动签到默认是关的</b>：要在「设置 → 签到」里手动打开。</li>
-        <li><b>人工环节不绕过</b>：学习通的人机验证码、手势、签到码、二维码记「需人工」。二维码签到（无论是否动态）提供二维码图片或链接即可提交；若教师端已轮换 enc 导致旧码失效，需重拍现场屏幕。</li>
+        <li><b>校园网门控与零流量折叠</b>：教室直播仅在校园网 WiFi 或 EasyConnect VPN 下可用；折叠态与校外网络均零拉流请求，收起即自动停流。</li>
+        <li><b>全屏预览与 90° 旋转</b>：点击直播画面或「横屏全屏」平滑展开，支持 90° 旋转铺满、适应/铺满切换、双击 1.65× 缩放拖拽查看小字，以及全屏内一键截帧。</li>
+        <li><b>光学取景框扫码（支持变焦与补光）</b>：雨课堂与学习通二维码卡片共用同一套后置摄像头取景框，支持 <code>1×/2×/3×/4×</code> 焦段预设、滑块无级变焦（硬件变焦 + 中心高分辨裁剪双轨融合）、双指捏合、双击 <code>1× ↔ 2.5×</code> 快切、点按对焦与补光灯，坐后排拍大屏小码也轻松识别；切后台自动释放摄像头。</li>
+        <li><b>手动「截帧识码」与多账号帮签</b>：普通态与全屏态点击「截帧识码」先本机极速识码自动匹配平台；该平台无可用副号时直接跳过弹窗一键提交，有副号时弹出纯单平台选人面板，确认后优先再抓最新帧保鲜（失败自动回退首帧码）。</li>
+        <li><b>双平台后台直播截码（仅签本人）</b>：遇到学习通或雨课堂动态二维码签到时，校内环境下自动通过单条长连接持续截帧识码（桌面端复用 <code>ffmpeg</code>，安卓端纯 Python RTMP + 原生硬解 <code>MediaCodec</code>，锁屏后台亦可用）；后台自动截码仅为本人主账号提交，无签到活动时零拉流、零唤醒锁。</li>
       </ul>
     </div>
 
     <div class="set-group">
-      <p class="set-title">位置签到的边界</p>
+      <p class="set-title">自动守护、随堂题与人工边界</p>
       <ul class="about-list">
-        <li><b>三角定位会在老师后台留记录</b>：坐标不对时会先用几个偏移点试探，每次试探都是一条真实的签到提交。自动签到对同一门课失败过一次后会冷却 30 分钟不再连试；你手动点「签到」不受这个限制。</li>
-        <li><b>地图 key 不用自己申请</b>：内置了公共 key（腾讯 + 高德双路），开箱能用；想更稳可以在设置里填自己的。两家额度都用光时，位置签到仍能签，只是地址文字会退回老师填的那行。</li>
-        <li><b>人脸自动检测看系统</b>：部分手机 WebView 没有原生人脸检测，会退回画面分析（只看像不像正脸），可能白拍一次；服务端最终会比对，签错人的情况不会发生。</li>
+        <li><b>自动化默认关闭</b>：学习通/雨课堂自动签到、学习通随堂练习零 AI 收尾自动提交均在「设置 → 自动化」按需开启，雨课堂 AI 自动作答在「设置 → AI 与提醒」开启；AI 与自动收尾仅处理限时客观题，主观题与填空题只发提醒不代答。</li>
+        <li><b>低功耗后台调度</b>：按教务课表智能调频、深夜自动休眠；随堂练习定时提交采用零唤醒等待，遥测同步采用事件驱动，离线与休眠期零磁盘与网络开销。</li>
+        <li><b>动态码兜底边界</b>：若教室未开启直播、网络在校外或暂未出现二维码，后台会在静默宽限后提醒；此时用「扫码签到」或官方 App 扫码均可，签上后自动同步并接管随堂题。</li>
+        <li><b>随堂题防丢失</b>：草稿实时本地保存、输入框聚焦时暂缓轮询重绘防打断、翻页后已出现的题目只增不删，并保留截止后的服务端缓冲期提交通道。</li>
+        <li><b>安卓后台保活</b>：自动化跑在本机前台服务中，国产系统省电策略可能将其回收——请前往「设置 → 通用」关闭电池优化并允许后台活动与悬浮/通知权限。</li>
+        <li><b>不绕过人工环节</b>：手势、签到码、需手动确认的人机验证或未截到码的动态二维码会记为「需人工」并第一时间提醒，绝不盲目重试。</li>
       </ul>
     </div>
 
     <div class="set-group">
-      <p class="set-title">其他</p>
+      <p class="set-title">位置签到与人脸核验</p>
       <ul class="about-list">
-        <li>群聊签到靠后端的环信长连接，无论页面在不在前台；掉线时轮询自动降到 45 秒。</li>
-        <li>雨课堂的动态码兜底在手机上没有课件画面可截，只能落到「需人工扫码」（这是在免扫码签到逻辑失败时才会用到，也只有桌面端才能享受）。</li>
-        <li>凭据只存在本机私有目录，不上传任何第三方服务器。</li>
+        <li><b>位置策略</b>：学习通位置签到按「课程记忆 → 主地点 → 次地点」依次命中，内置腾讯 + 高德双路公共地图 key（可在「设置 → 账号地点」替换为个人 key）；坐标偏差触发的三角定位会在老师后台留下真实试探记录，自动模式下单课失败后按退避冷却（60s → 180s → 600s），手动点击不受限。</li>
+        <li><b>人脸核验</b>：支持现场拍摄、选图或复用本机底图（<code>.config/cx-face.jpg</code>，可在「设置 → 账号地点」管理）；无原生人脸检测的 WebView 会回退为画面分析，最终以服务端比对为准，不会签错人。</li>
+      </ul>
+    </div>
+
+    <div class="set-group">
+      <p class="set-title">两端差异与数据隐私</p>
+      <ul class="about-list">
+        <li><b>Android vs Windows</b>：两端共用同一套核心代码。Windows 桌面端额外内置 <code>mpv</code> 支持多路独立播放窗口与下课进度条；Android 端底部四栏导航与分层物理返回键，拉流优先低延迟 FLV（无 ffmpeg 时走纯 Python RTMP 转发），失败才回落 HLS。</li>
+        <li><b>本机优先，凭据不出本机</b>：账号密码、Cookie、课表缓存、人脸底图与日志全部仅存于本机私有目录，仅直连学校/雨课堂/学习通官方接口与你自填的 AI/Webhook 地址；项目仅拉取远程公告并上报匿名设备 ID、不可逆哈希与每日计数统计，不含任何学号、姓名或登录凭据。</li>
       </ul>
     </div>
 
@@ -1225,7 +1905,7 @@
         <button type="button" id="btnCancel">取消</button>
         <button type="submit" class="primary" id="btnSave">保存并登录</button>
       </div>
-      <p class="build-info" id="uiVersion">HFUTone UI</p>
+      <p class="build-info" id="uiVersion">AHUTone UI</p>
     </form>
   </div>
 </div>
@@ -1247,22 +1927,108 @@
   </div>
 </div>
 
-<!-- 画面放大层：挂在 body 下，fixed 才真正相对视口（侧栏里的 .side 有 overflow/transform） -->
-<div class="live-zoom" id="liveZoom" hidden>
-  <canvas id="liveZoomCanvas" aria-label="直播画面（放大）"></canvas>
+<!-- 画面放大层：挂在 body 下，fixed 才真正相对视口（共享元素转场 + 90° 旋转 + 流体毛玻璃工具栏） -->
+<div class="live-zoom" id="liveZoom" hidden role="dialog" aria-modal="true" aria-label="直播画面全屏预览">
+  <div class="live-zoom-scrim" id="liveZoomScrim"></div>
+  <div class="live-zoom-viewport" id="liveZoomViewport">
+    <div class="live-zoom-stage" id="liveZoomStage">
+      <canvas id="liveZoomCanvas" aria-label="直播画面（放大）"></canvas>
+    </div>
+  </div>
+  <div class="live-zoom-hud live-zoom-top" id="liveZoomTop">
+    <div class="live-zoom-info">
+      <span class="live-zoom-badge" id="liveZoomAngle">0°</span>
+      <span class="live-zoom-title" id="liveZoomTitle">直播画面 · PPT</span>
+    </div>
+    <button type="button" class="live-zoom-icon-btn" id="liveZoomClose" aria-label="退出全屏">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+    </button>
+  </div>
+  <div class="live-zoom-hud live-zoom-bar" id="liveZoomBar">
+    <div class="live-zoom-bar-pill">
+      <button type="button" class="live-zoom-pill-btn" id="liveZoomRotate">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+        <span>旋转 90°</span>
+      </button>
+      <button type="button" class="live-zoom-pill-btn" id="liveZoomFit">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+        <span id="liveZoomFitLabel">铺满</span>
+      </button>
+      <button type="button" class="live-zoom-pill-btn" id="liveZoomScale">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+        <span id="liveZoomScaleLabel">放大</span>
+      </button>
+      <button type="button" class="live-zoom-pill-btn is-accent is-idle" id="liveZoomGrab">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><line x1="7" y1="12" x2="17" y2="12"/></svg>
+        <span>截帧识码</span>
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- 安卓常驻底部四栏导航（课堂 / 教务 / 守护 / 设置；桌面端隐藏） -->
+<nav class="android-bottom-nav" id="androidBottomNav" aria-label="底部主导航">
+  <button type="button" class="android-nav-btn is-active" data-android-tab="classroom">
+    <span class="android-nav-pill">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><polygon points="10 8 16 12 10 16 10 8"/></svg>
+    </span>
+    <span>课堂</span>
+  </button>
+  <button type="button" class="android-nav-btn" data-android-tab="jw">
+    <span class="android-nav-pill">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+    </span>
+    <span>教务</span>
+  </button>
+  <button type="button" class="android-nav-btn" data-android-tab="guard">
+    <span class="android-nav-pill">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+      <span class="android-nav-dot" id="androidNavGuardDot" hidden></span>
+    </span>
+    <span>守护</span>
+  </button>
+  <button type="button" class="android-nav-btn" data-android-tab="settings">
+    <span class="android-nav-pill">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="10" cy="18" r="2" fill="currentColor"/></svg>
+    </span>
+    <span>设置</span>
+  </button>
+</nav>
+
+<div class="backdrop" id="ruleCourseBackdrop" role="dialog" aria-modal="true" aria-labelledby="ruleCourseTitle">
+  <div class="sheet rule-picker-sheet">
+    <div class="rule-picker-head">
+      <h2 id="ruleCourseTitle">选择课程</h2>
+      <button type="button" class="rule-picker-close" id="ruleCourseClose" aria-label="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+      </button>
+    </div>
+    <div class="rule-picker-search-wrap">
+      <svg class="rule-picker-search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+      <input type="search" id="ruleCourseSearch" class="rule-picker-search"
+             placeholder="搜索课程名或授课教师…" autocomplete="off">
+    </div>
+    <div class="rule-picker-list" id="ruleCourseList" role="listbox" aria-label="课程列表"></div>
+  </div>
 </div>
 
 <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 
-<script src="ascii-sharks.bundle.js?v=2026.12.07.1922"></script>
-<script src="app.js?v=2026.12.07.1922"></script>
-<script src="ykt.js?v=2026.12.07.1922"></script>
-<script src="cxgap.js?v=2026.12.07.1922"></script>
-<script src="gesture.js?v=2026.12.07.1922"></script>
-<script src="location.js?v=2026.12.07.1922"></script>
-<script src="cx.js?v=2026.12.07.1922"></script>
-<script src="im.js?v=2026.12.07.1922"></script>
-<script src="ppt.js?v=2026.12.07.1922"></script>
+<script src="timer-hub.js?v=2026.12.18.1500"></script>
+<script src="select-enhance.js?v=2026.12.18.1500"></script>
+<script src="cloud.js?v=2026.12.18.1500"></script>
+<script src="scan.js?v=2026.12.18.1500"></script>
+<script src="ascii-sharks.bundle.js?v=2026.12.18.1500"></script>
+<script src="app.js?v=2026.12.18.1500"></script>
+<script src="ykt.js?v=2026.12.18.1500"></script>
+<script src="cxgap.js?v=2026.12.18.1500"></script>
+<script src="gesture.js?v=2026.12.18.1500"></script>
+<script src="location.js?v=2026.12.18.1500"></script>
+<script src="cxinteract.js?v=2026.12.18.1500"></script>
+<script src="cx.js?v=2026.12.18.1500"></script>
+<script src="im.js?v=2026.12.18.1500"></script>
+<script src="ppt.js?v=2026.12.18.1500"></script>
+<script src="ppt-guard.js?v=2026.12.18.1500"></script>
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
@@ -1304,10 +2070,12 @@
   </div>
 </div>
 
-<script src="mobile.js?v=2026.12.07.1922"></script>
-<script src="update.js?v=2026.12.07.1922"></script>
-<script src="fun.js?v=2026.12.07.1922"></script>
-<script src="jw.js?v=2026.12.07.1922"></script>
-<script src="motion.js?v=2026.12.07.1922"></script>
+<script src="mobile.js?v=2026.12.18.1500"></script>
+<script src="update.js?v=2026.12.18.1500"></script>
+<script src="fun.js?v=2026.12.18.1500"></script>
+<script src="jw.js?v=2026.12.18.1500"></script>
+<script src="card.js?v=2026.12.18.1500"></script>
+<script src="tabbar.js?v=2026.12.18.1500"></script>
+<script src="motion.js?v=2026.12.18.1500"></script>
 </body>
 </html>

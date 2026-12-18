@@ -28,7 +28,7 @@
   };
   var state = null;
   var activeTab = 'timetable';
-  var lastAcademicTab = 'exams';
+  var lastAcademicTab = 'timetable';
   var newsLoadedOnce = false;
   var pendingActionAfterCaptcha = '';
   var newsPage = 1;
@@ -55,10 +55,19 @@
       return [su0, Math.max(su0, Number(fallbackEu) || su0)];
     }
     var starts = [
-      [1, 480], [2, 540], [3, 600], [4, 660],
-      [5, 840], [6, 900], [7, 950], [8, 1020],
-      [9, 1140], [10, 1200], [11, 1260]
+      [1, 480], [2, 535], [3, 600], [4, 655],
+      [5, 840], [6, 895], [7, 950], [8, 1005],
+      [9, 1160], [10, 1215], [11, 1270]
     ];
+    if (state && state.layout && state.layout.length) {
+      var dyn = [];
+      for (var k = 0; k < state.layout.length; k++) {
+        var u = state.layout[k];
+        var um = toMin(u && u.startTime);
+        if (um >= 0 && u.index) { dyn.push([Number(u.index), um]); }
+      }
+      if (dyn.length >= 4) { starts = dyn; }
+    }
     var bestU = 1;
     var bestDiff = 9999;
     for (var i = 0; i < starts.length; i++) {
@@ -137,9 +146,18 @@
     });
   }
 
-  function renderLayoutFold(layout) {
+  function renderLayoutFold(layout, layoutName) {
     var box = $('jwLayoutList');
     if (!box) { return; }
+    var sum = box.parentNode ? box.parentNode.querySelector('summary') : null;
+    if (sum) {
+      var nm = String(layoutName || '').trim();
+      if (nm) {
+        sum.textContent = /时间表$/.test(nm) ? nm : (nm + '时间表');
+      } else {
+        sum.textContent = '校区作息时间表';
+      }
+    }
     while (box.firstChild) { box.removeChild(box.firstChild); }
     (layout || []).forEach(function (u) {
       var div = document.createElement('div');
@@ -314,7 +332,7 @@
     updateStatusPill(state);
     renderSemesters(state);
     var layout = (state.layout && state.layout.length) ? state.layout : [];
-    renderLayoutFold(layout);
+    renderLayoutFold(layout, state.layoutName || (state.profile && state.profile.campus ? (state.profile.campus + '作息') : ''));
 
     var wrap = $('jwGridWrap');
     var pillBar = $('jwWeekPillBar');
@@ -346,7 +364,7 @@
       var emp = document.createElement('div');
       emp.className = 'jw-empty';
       var p = document.createElement('p');
-      p.textContent = '教务课表与成绩依赖本校教务系统；未登录时可直接返回使用雨课堂、学习通签到与 AI 随堂题。安大同学点下方按钮即可拉取本学期课表。';
+      p.textContent = '还没有本学期课表。点下面的按钮同步一次（学号 + 教务密码，只存本机）。';
       emp.appendChild(p);
       var btn = document.createElement('button');
       btn.type = 'button';
@@ -465,18 +483,34 @@
     return m ? (Number(m[1]) * 60 + Number(m[2])) : -1;
   }
 
+  function syncHomeStrip() {
+    var strip = $('jwHomeStrip');
+    if (!strip) { return; }
+    var isAndroid = document.body.classList.contains('is-android');
+    var todayBox = $('homeTodaySchedule');
+    var examBox = $('homeUpcomingExams');
+    var hasToday = !!(todayBox && !todayBox.hidden && !isAndroid);
+    var hasExams = !!(examBox && !examBox.hidden);
+    strip.hidden = !(hasToday || hasExams);
+  }
+
   function renderHomeTodaySchedule(d) {
     var box = $('homeTodaySchedule');
     if (!box) { return; }
     var data = d || state || {};
-    var courses = data.courses || [];
+    // 课表页正在浏览历史/未来学期时，首页「今日课程」仍只使用当前学期的课表与 week1Monday
+    var courses = (data.browsingOtherSemester && Array.isArray(data.homeCourses))
+      ? data.homeCourses
+      : (data.courses || []);
+    var effW1Iso = data.browsingOtherSemester ? (data.homeWeek1Monday || '') : data.week1Monday;
+    var effSemId = data.browsingOtherSemester ? (data.homeSemesterId || data.semesterId) : data.semesterId;
     while (box.firstChild) { box.removeChild(box.firstChild); }
     box.classList.remove('is-live');
-    if (!courses.length) { box.hidden = true; return; }
+    if (!courses.length) { box.hidden = true; syncHomeStrip(); return; }
 
     var now = new Date();
     var todayDow = (now.getDay() === 0) ? 7 : now.getDay();
-    var curWeek = computeCurrentWeek(data.week1Monday, data.semesterId);
+    var curWeek = computeCurrentWeek(effW1Iso, effSemId);
     var layout = (data.layout && data.layout.length) ? data.layout : [];
     var curMin = now.getHours() * 60 + now.getMinutes();
 
@@ -502,7 +536,7 @@
       return a.sMin - b.sMin;
     });
 
-    if (!todays.length) { box.hidden = true; return; }
+    if (!todays.length) { box.hidden = true; syncHomeStrip(); return; }
 
     var ongoing = null, nextC = null;
     for (var i = 0; i < todays.length; i++) {
@@ -572,6 +606,7 @@
     });
     box.appendChild(chips);
     box.hidden = false;
+    syncHomeStrip();
   }
 
   function renderHomeUpcomingExams(list) {
@@ -583,6 +618,7 @@
     });
     if (!upcoming.length) {
       box.hidden = true;
+      syncHomeStrip();
       return;
     }
     var hd = document.createElement('div');
@@ -621,6 +657,7 @@
     });
     box.appendChild(wrap);
     box.hidden = false;
+    syncHomeStrip();
   }
 
   function renderExams(list) {
@@ -740,9 +777,39 @@
     box.appendChild(card);
   }
 
+  var savedCreds = { username: '', hasPassword: false, loaded: false };
+  var SAVED_PASS_MASK = '••••••••';
+
+  function updateSavedCredsFromState(d) {
+    if (!d) { return; }
+    savedCreds.loaded = true;
+    if (typeof d.savedUsername === 'string') {
+      savedCreds.username = d.savedUsername.trim();
+    } else if (d.profile && d.profile.studentNo && !savedCreds.username) {
+      savedCreds.username = String(d.profile.studentNo).trim();
+    }
+    if (typeof d.hasSavedPassword === 'boolean') {
+      savedCreds.hasPassword = d.hasSavedPassword;
+    }
+  }
+
+  function fillCredsInputs() {
+    var uInp = $('jwUserInput');
+    var pInp = $('jwPassInput');
+    if (uInp && savedCreds.username && !uInp.value.trim()) {
+      uInp.value = savedCreds.username;
+    }
+    if (pInp && savedCreds.hasPassword && !pInp.value) {
+      pInp.value = SAVED_PASS_MASK;
+      pInp.setAttribute('data-saved-mask', '1');
+      pInp.placeholder = '已保存密码（直接保存沿用，输入可修改）';
+    }
+  }
+
   function loadCachedState() {
     return jwApi('/api/jw/state').then(function (d) {
       if (d) {
+        updateSavedCredsFromState(d);
         renderTimetable(d);
         renderExams(d.exams);
         renderProfile(d.profile);
@@ -933,12 +1000,45 @@
     });
   }
 
+  var credsInputsWired = false;
+  function wireCredsInputHelpers() {
+    if (credsInputsWired) { return; }
+    credsInputsWired = true;
+    var pInp = $('jwPassInput');
+    if (pInp) {
+      pInp.addEventListener('focus', function () {
+        if (pInp.getAttribute('data-saved-mask') === '1') {
+          try { pInp.select(); } catch (_) {}
+        }
+      });
+      pInp.addEventListener('input', function () {
+        if (pInp.getAttribute('data-saved-mask') === '1' && pInp.value !== SAVED_PASS_MASK) {
+          pInp.removeAttribute('data-saved-mask');
+        }
+      });
+    }
+  }
+
   function showCredsBox(focusUser) {
     var box = $('jwCredsBox');
     if (!box) { return; }
+    wireCredsInputHelpers();
     box.hidden = false;
+    fillCredsInputs();
+    if (!savedCreds.loaded || (!savedCreds.username && !savedCreds.hasPassword)) {
+      jwApi('/api/jw/state').then(function (d) {
+        if (d) {
+          updateSavedCredsFromState(d);
+          fillCredsInputs();
+        }
+      });
+    }
     var u = $('jwUserInput');
-    if (focusUser && u) { u.focus(); }
+    var p = $('jwPassInput');
+    if (focusUser && u) {
+      if (u.value.trim() && p && !p.value) { p.focus(); }
+      else { u.focus(); }
+    }
   }
 
   function hideCredsBox() {
@@ -977,8 +1077,27 @@
     var saveBtn = $('jwCredsSave');
     var u = (uInp && uInp.value || '').trim();
     var p = (pInp && pInp.value || '');
-    if (!u || !p) {
+    var usingMask = !!(pInp && pInp.getAttribute('data-saved-mask') === '1' && p === SAVED_PASS_MASK);
+    if (!u) {
+      setMsg('请填写学号');
+      if (uInp) { uInp.focus(); }
+      return;
+    }
+    var canReuseSaved = savedCreds.hasPassword && savedCreds.username && u === savedCreds.username;
+    if (usingMask) {
+      if (!canReuseSaved) {
+        setMsg('切换新学号时请重新输入对应的教务密码');
+        if (pInp) {
+          pInp.value = '';
+          pInp.removeAttribute('data-saved-mask');
+          pInp.focus();
+        }
+        return;
+      }
+      p = '';
+    } else if (!p && !canReuseSaved) {
       setMsg('请同时填写学号和教务密码');
+      if (pInp) { pInp.focus(); }
       return;
     }
     var useVpn = getExplicitWebvpn();
@@ -990,6 +1109,11 @@
       useWebvpn: useVpn,
       force: true
     }).then(function (lr) {
+      if (lr && (lr.ok || lr.needCaptcha)) {
+        savedCreds.username = u;
+        savedCreds.hasPassword = true;
+        savedCreds.loaded = true;
+      }
       if (lr && lr.needCaptcha) {
         hideCredsBox();
         showCaptcha(lr.captchaImage);
@@ -1229,7 +1353,7 @@
     if (btnJw) { btnJw.setAttribute('aria-pressed', isTt ? 'false' : 'true'); }
     if (btnTt) { btnTt.setAttribute('aria-pressed', isTt ? 'true' : 'false'); }
     if (titleEl) { titleEl.textContent = isTt ? '我的课表' : '安大教务'; }
-    switchTab(isTt ? 'timetable' : (lastAcademicTab || 'exams'));
+    switchTab(isTt ? 'timetable' : (lastAcademicTab || 'timetable'));
     // 每次打开板块都重新拉 state：探活结果（sessionAlive）随时间变化，
     // 只在启动时读一次会把「已断连」状态卡死在旧值上。
     loadCachedState();
@@ -1270,26 +1394,55 @@
   function handleSystemBack() {
     var liveZoom = $('liveZoom');
     if (liveZoom && !liveZoom.hidden) {
-      liveZoom.click();
+      if (window.HFUTLivePlayer && typeof window.HFUTLivePlayer.closeZoom === 'function') {
+        window.HFUTLivePlayer.closeZoom();
+      } else {
+        var lzClose = $('liveZoomClose');
+        if (lzClose) { lzClose.click(); }
+      }
       return true;
     }
+    var presZoom = $('yktPresZoom');
+    if (presZoom && !presZoom.hidden) {
+      var pzClose = $('yktPzClose');
+      if (pzClose) { pzClose.click(); } else { presZoom.hidden = true; }
+      return true;
+    }
+    // 优先点击各弹层自身的关闭/取消按钮，确保定时器、摄像头流与安卓 mode-* 状态被干净回收
     var overlays = [
-      'cxFaceZoomBackdrop',
-      'yktPresZoom',
-      'yktQBackdrop',
-      'yktPresBackdrop',
-      'updateBackdrop',
-      'loginBackdrop',
-      'cxSignBackdrop',
-      'cxFaceBackdrop',
-      'settingsBackdrop',
-      'aboutBackdrop',
-      'funReportBackdrop'
+      ['ruleCourseBackdrop', 'ruleCourseClose'],
+      ['cxFaceZoomBackdrop', 'cxFaceZoomClose'],
+      ['cxCapBackdrop', 'cxCapCancel'],
+      ['cxGestureBackdrop', ''],
+      ['cxInputBackdrop', 'cxInputCancel'],
+      ['cxLocBackdrop', 'cxLocCancel'],
+      ['yktLiveQrBackdrop', 'yktLiveQrClose'],
+      ['yktQBackdrop', 'yktQClose'],
+      ['yktPresBackdrop', 'yktPresClose'],
+      ['diagBackdrop', 'diagClose'],
+      ['yktAppBackdrop', 'yktAppCancel'],
+      ['cloudUrgentBackdrop', 'cloudUrgentClose'],
+      ['updateBackdrop', 'updateLater'],
+      ['cloudBackdrop', 'cloudClose'],
+      ['loginBackdrop', 'btnCancel'],
+      ['cxLoginBackdrop', 'cxLoginCancel'],
+      ['cxFaceBackdrop', 'cxFaceCancel'],
+      ['settingsBackdrop', 'settingsDone'],
+      ['aboutBackdrop', 'aboutClose'],
+      ['funReportBackdrop', 'funRepClose']
     ];
     for (var i = 0; i < overlays.length; i++) {
-      var el = $(overlays[i]);
+      var id = overlays[i][0];
+      var closeId = overlays[i][1];
+      var el = $(id);
       if (el && el.classList.contains('open')) {
+        if (closeId) {
+          var cbtn = $(closeId);
+          if (cbtn && !cbtn.hidden) { cbtn.click(); return true; }
+        }
         el.classList.remove('open');
+        if (id === 'settingsBackdrop') { document.body.classList.remove('mode-settings'); }
+        if (id === 'aboutBackdrop') { document.body.classList.remove('mode-about'); }
         return true;
       }
     }
@@ -1450,11 +1603,9 @@
         if (d.exams) { renderHomeUpcomingExams(d.exams); }
       }
     });
-    setInterval(function () {
-      if (!document.hidden && state && state.courses) {
-        renderHomeTodaySchedule(state);
-      }
-    }, 60000);
+    TimerHub.every('jw.homeToday', 60000, function () {
+      if (state && state.courses) { renderHomeTodaySchedule(state); }
+    }, { pauseOffline: false });
 
     window.HFUTJw = { open: openJw, close: closeJw, toggle: toggleAcademic, openTimetable: toggleTimetable };
 

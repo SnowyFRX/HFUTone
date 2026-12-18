@@ -88,9 +88,20 @@ python tools/namecheck.py
   三路降级兜底；但发版流程仍必须遵守「先提交版本号，再打 tag」。发版后照常
   purge `@latest` 与 `@main` 两条 `version.json`。
 
-- `1.x`（x 升级）：**新建**一个 Release。
-- `1.x.y`（y 升级）：**替换**上一个 Release——沿用同一个页面，改它的 tag、标题和
-  说明，附件换成新版本，不要另开一页。
+- 每次新版本号发版均**新建**一个独立 Release 和 Tag（同版本号补传附件时沿用该页覆盖更新）。
+
+- **保留最近 5 个 Release 和 Tag**（2026-12-17 起调整，取代原先只留 1 个的规矩）。
+  发版成功、附件回读验证通过后，跑清理脚本保留最近 5 个版本、删掉更早的旧 Release 和 Tag：
+
+  ```bash
+  python tools/prune_releases.py --dry-run   # 先看保留清单与待删项
+  python tools/prune_releases.py             # 默认保留最近 5 个（可用 --keep-count N 调整）
+  ```
+
+  理由：
+  1. 保留最近 5 个历史版本方便用户在新版遇到兼容问题时回退。
+  2. 超出 5 个的更早版本继续清理，避免 Releases 页过长和早期历史包堆积。
+  3. 更新检查主路读 `@main`，兜底读 `@latest`；发版后照常 purge 两条 jsDelivr 路径即可。
 - 发版后**立刻 purge 两条 jsDelivr 路径**（`@latest` 是主路，`@main` 是兜底），
   否则「检查更新」会读到旧版本。实测 purge 后 12 秒即读到新版本号：
 

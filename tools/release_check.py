@@ -28,10 +28,13 @@ from pathlib import Path
 BAD_DIRS = {'.config', 'logs', '.qtcache', '__pycache__'}
 # 文件名命中即违规：这些是凭据/个人数据
 BAD_NAMES = {
-    'ykt.json', 'cx.json', 'session.json', 'settings.json',
+    'ykt.json', 'cx.json', 'cx.json.bak', 'cx-accounts.json', 'cx-device.json',
+    'session.json', 'settings.json',
     'ykt-cookie.txt', 'courses.json', 'client-errors.log',
     '.do-not-ship',
 }
+# 学习通多账号：每个账号一套凭据/已签/封禁/人脸底图，整组前缀都不许进发布物
+BAD_PREFIXES = ('cx-acc-', 'cx-signed-', 'cx-block-', 'cx-face-')
 BAD_SUFFIXES = {'.log', '.pyc', '.pyo'}
 
 # 文本里出现这些形态，说明凭据被内联进了某个文件（比如日志或打包残留）
@@ -59,6 +62,8 @@ def _check_name(parts: list[str], name: str) -> str | None:
             return f'目录 {p}/'
     if name in BAD_NAMES:
         return f'凭据文件 {name}'
+    if name.startswith(BAD_PREFIXES):
+        return f'账号凭据文件 {name}'
     if Path(name).suffix.lower() in BAD_SUFFIXES:
         return f'后缀 {Path(name).suffix}'
     return None

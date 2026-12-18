@@ -1,0 +1,96 @@
+/* ============================================================================
+   tabbar.css —— 手机端底部主导航（微信 / QQ 那种常驻底栏）
+   只在窄屏（或安卓 WebView）出现；宽屏继续用顶栏按钮，两套互斥不打架。
+   ========================================================================== */
+
+.tabbar {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  /* 顶栏里已经搬到底栏的四个入口收起来，避免重复 */
+  body:not(.tabbar-off) .head-actions #btnTimetable,
+  body:not(.tabbar-off) .head-actions #btnJw,
+  body:not(.tabbar-off) .head-actions #btnSettings,
+  body:not(.tabbar-off) .head-actions #btnCard {
+    display: none !important;
+  }
+
+  .tabbar {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 60;
+    padding: 6px 6px calc(6px + env(safe-area-inset-bottom, 0px));
+    background: rgba(247, 244, 237, 0.92);
+    -webkit-backdrop-filter: saturate(180%) blur(14px);
+    backdrop-filter: saturate(180%) blur(14px);
+    border-top: 1px solid rgba(28, 28, 28, 0.08);
+    box-shadow: 0 -8px 24px -18px rgba(28, 28, 28, 0.55);
+  }
+
+  /* 底栏占位：内容不被挡，滚动到底也留出呼吸空间 */
+  body:not(.tabbar-off) .app {
+    padding-bottom: calc(74px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .tabbar-item {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    padding: 6px 2px 4px;
+    display: grid;
+    justify-items: center;
+    gap: 3px;
+    font-size: 11px;
+    line-height: 1.1;
+    color: #8a8578;
+    border-radius: 12px;
+    cursor: pointer;
+    transition: color 160ms ease, transform 120ms var(--ease, ease);
+  }
+
+  .tabbar-item svg {
+    width: 23px;
+    height: 23px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .tabbar-item:active {
+    transform: scale(0.94);
+  }
+
+  .tabbar-item[aria-current="page"] {
+    color: #1c1c1c;
+    font-weight: 600;
+  }
+
+  .tabbar-item[aria-current="page"] svg {
+    stroke-width: 2.1;
+  }
+
+  .tabbar-item[aria-current="page"]::after {
+    content: "";
+    width: 16px;
+    height: 2.5px;
+    border-radius: 2px;
+    background: #cc785c;
+    margin-top: -1px;
+  }
+
+  /* 键盘弹出时（输入框聚焦）底栏让位，别压住输入区 */
+  body.kb-open .tabbar {
+    transform: translateY(110%);
+  }
+  .tabbar {
+    transition: transform 200ms var(--ease, ease);
+  }
+}

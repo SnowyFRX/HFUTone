@@ -22,8 +22,10 @@ Dart 的 null 语义在 Python 里用 '' 代替，接口对空串和缺字段的
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -83,6 +85,32 @@ def _config_file() -> Path:
     return core.CONFIG_FILE.parent / 'cx.json'
 
 
+def _enc_secret(plain: str) -> str:
+    """本机小加密：Windows 走 DPAPI（只有当前用户能解）；安卓没有 DPAPI，原样存。
+    和教务、校园卡两处用的是同一套取舍，别单独换算法。"""
+    if not plain:
+        return ''
+    try:
+        enc = core._dpapi(plain.encode('utf-8'), False)
+    except Exception:                                # noqa: BLE001
+        enc = None
+    if enc:
+        return 'enc:' + base64.b64encode(enc).decode('ascii')
+    return plain
+
+
+def _dec_secret(raw: str) -> str:
+    if not raw:
+        return ''
+    if raw.startswith('enc:'):
+        try:
+            plain = core._dpapi(base64.b64decode(raw[4:]), True)
+        except (ValueError, OSError):
+            return ''
+        return plain.decode('utf-8', 'replace') if plain else ''
+    return raw
+
+
 class CxStore:
     """学习通登录态。和雨课堂那份 config.json 分开存，互不干扰。
 
@@ -90,10 +118,20 @@ class CxStore:
     对当前用户，换个进程还是能解，收益有限。
     """
 
-    def __init__(self, path: Path | None = None):
+    def __init__(self, path: Path | None = None, unique_id: str = '',
+                 persist: bool = True):
         self.path = path or _config_file()
+        self.persist = bool(persist)
+        self._mem: dict = {}
+        # 外部注入的共享设备指纹：多账号必须共用同一个 uniqueId，
+        # 否则 schild / User-Agent 每次切号都变，服务端当异常设备。
+        self.unique_id = str(unique_id or '')
+        if not self.persist and self.unique_id:
+            self._mem['uniqueId'] = self.unique_id
 
     def read(self) -> dict:
+        if not self.persist:
+            return dict(self._mem)
         try:
             obj = json.loads(self.path.read_text('utf-8'))
             return obj if isinstance(obj, dict) else {}
@@ -101,6 +139,9 @@ class CxStore:
             return {}
 
     def write(self, obj: dict) -> bool:
+        if not self.persist:
+            self._mem = dict(obj)
+            return True
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix('.json.tmp')
@@ -109,6 +150,20 @@ class CxStore:
             return True
         except OSError as exc:
             core.log(f'[学习通] 配置写入失败 {exc}')
+            return False
+
+    def save_to(self, dest_path: Path) -> bool:
+        """把当前登录态落到指定账号文件（新增副账号时从临时 store 转正）。"""
+        dest = Path(dest_path)
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_suffix('.json.tmp')
+            tmp.write_text(json.dumps(self.read(), ensure_ascii=False, indent=1),
+                           'utf-8')
+            tmp.replace(dest)
+            return True
+        except OSError as exc:
+            core.log(f'[学习通] 账号写入失败 {exc}')
             return False
 
     def get_cookie(self) -> str:
@@ -121,6 +176,8 @@ class CxStore:
 
     def get_unique_id(self) -> str:
         """设备唯一标识。第一次生成后必须固定，它进了 schild 和 UA。"""
+        if self.unique_id:
+            return self.unique_id
         obj = self.read()
         uid = str(obj.get('uniqueId') or '')
         if not uid:
@@ -132,6 +189,25 @@ class CxStore:
     def get_user(self) -> dict:
         u = self.read().get('user')
         return u if isinstance(u, dict) else {}
+
+    # -- 记住密码：覆盖安装 / 重启后 cookie 过期时静默重登 ------------------
+    def get_creds(self) -> tuple[str, str]:
+        """返回 (手机号, 明文密码)；没存过就是两个空串。"""
+        c = self.read().get('creds')
+        if not isinstance(c, dict):
+            return '', ''
+        return str(c.get('phone') or ''), _dec_secret(str(c.get('password') or ''))
+
+    def save_creds(self, phone: str, password: str) -> bool:
+        obj = self.read()
+        obj['creds'] = {'phone': str(phone or ''),
+                        'password': _enc_secret(str(password or ''))}
+        return self.write(obj)
+
+    def clear_creds(self) -> bool:
+        obj = self.read()
+        obj.pop('creds', None)
+        return self.write(obj)
 
     def save_user(self, user: dict) -> bool:
         obj = self.read()
@@ -198,6 +274,115 @@ def parse_all_cookies(raw_headers: str) -> dict[str, str]:
     return jar
 
 
+# --------------------------------------------------------------- 封禁熔断
+# 学习通风控会回 {"code":"API_ACCESS_BLOCKED","errorMsg":"您已被限制访问，解除时间 ..."}。
+# 命中后到解除时间前**一个请求都不发**：否则每 45 秒撞一次墙，24 小时能撞上千次，
+# 既没用又可能延长封禁（2026-12-10 实测被封 24 小时）。
+# 封禁状态按「文件」隔离：多账号各有 cx-block-<uid>.json，
+# 单账号/旧数据仍用 cx-block.json。绝不能让 A 号的冷却挡住 B 号。
+_BLOCK_CACHE: dict[str, float] = {}
+_BLOCK_LOCK = threading.RLock()
+_BLOCK_RE = re.compile(r'解除时间\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})')
+_BLOCK_CODE = 'API_ACCESS_BLOCKED'
+
+
+def _parse_block_until(body: str) -> float:
+    """从「您已被限制访问，解除时间 YYYY-MM-DD HH:MM:SS」里取解除时间戳。"""
+    m = _BLOCK_RE.search(body or '')
+    if not m:
+        return 0.0
+    try:
+        from datetime import datetime as _dt
+        return _dt.strptime(m.group(1), '%Y-%m-%d %H:%M:%S').timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _resolve_block_path(path: str | Path | None = None) -> Path:
+    """未显式给路径时按 cx-accounts.json 的 active_uid 找当前账号的封禁文件。"""
+    if path is not None:
+        return Path(path)
+    try:
+        meta = json.loads((core.CONFIG_DIR / 'cx-accounts.json').read_text('utf-8'))
+        uid = str((meta or {}).get('active_uid') or '')
+        if uid:
+            return core.CONFIG_DIR / f'cx-block-{uid}.json'
+    except Exception:                                # noqa: BLE001
+        pass
+    return core.CONFIG_FILE.parent / 'cx-block.json'
+
+
+def _block_file(path: str | Path | None = None) -> Path:
+    """封禁状态单独存小文件，不与登录态（cookie）共用读改写。"""
+    return _resolve_block_path(path)
+
+
+def _load_block(p: Path) -> float:
+    try:
+        obj = json.loads(p.read_text('utf-8'))
+        v = float((obj or {}).get('blockedUntil') or 0)
+        return v if v > time.time() else 0.0
+    except Exception:                                # noqa: BLE001
+        return 0.0
+
+
+def _save_block(until: float, p: Path | None = None) -> None:
+    """整文件原子替换，只含 blockedUntil 一个字段。"""
+    try:
+        p = p or _resolve_block_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps({'blockedUntil': float(until)}), 'utf-8')
+        tmp.replace(p)
+    except Exception:                                # noqa: BLE001
+        pass
+
+
+def note_block(body: str, path: str | Path | None = None) -> float:
+    """检测封禁响应并记录解除时间。返回解除时间戳（0=未封禁）。"""
+    if _BLOCK_CODE not in (body or ''):
+        return 0.0
+    until = _parse_block_until(body)
+    if until <= 0:
+        return 0.0
+    p = _resolve_block_path(path)
+    key = str(p)
+    with _BLOCK_LOCK:
+        _BLOCK_CACHE[key] = max(_BLOCK_CACHE.get(key, 0.0), until)
+        _save_block(_BLOCK_CACHE[key], p)
+    core.log('[学习通] 账号被限制访问，解除时间 '
+             + time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(until)))
+    return until
+
+
+def blocked_until(path: str | Path | None = None) -> float:
+    """当前是否封禁中：返回解除时间戳；0 = 未封禁或已过期。"""
+    p = _resolve_block_path(path)
+    key = str(p)
+    with _BLOCK_LOCK:
+        if key not in _BLOCK_CACHE:
+            _BLOCK_CACHE[key] = _load_block(p)
+        v = _BLOCK_CACHE[key]
+        return v if v and time.time() < v else 0.0
+
+
+def clear_block(path: str | Path | None = None) -> None:
+    """登录/换号时清空对应账号的封禁状态。"""
+    p = _resolve_block_path(path)
+    with _BLOCK_LOCK:
+        _BLOCK_CACHE[str(p)] = 0.0
+        _save_block(0.0, p)
+
+
+def _blocked_resp(until: float) -> core.Resp:
+    """封禁期内的合成响应：形状与真实封禁一致，调用方无需特判。"""
+    msg = '您已被限制访问，解除时间 ' + time.strftime(
+        '%Y-%m-%d %H:%M:%S', time.localtime(until))
+    return core.Resp(200, json.dumps({'result': 0, 'code': _BLOCK_CODE,
+                                      'errorMsg': msg}, ensure_ascii=False),
+                     '', 0, 0)
+
+
 class Cx:
     """一个学习通账号的会话。
 
@@ -209,8 +394,9 @@ class Cx:
             cx.login_by_password(phone, pwd)  # 或 login_qr() 扫码
     """
 
-    def __init__(self, store: CxStore | None = None):
+    def __init__(self, store: CxStore | None = None, block_path: Path | None = None):
         self.store = store or CxStore()
+        self.block_path = block_path
         self.cookie = self.store.get_cookie()
         self.unique_id = self.store.get_unique_id()
         self.headers = build_headers(self.unique_id)
@@ -242,15 +428,79 @@ class Cx:
     def ready(self) -> bool:
         return bool(self.cookie and self.uid)
 
-    def _get(self, url: str, params: dict | None = None, **kw) -> core.Resp:
+    def _get(self, url: str, params: dict | None = None, *,
+             bypass_block: bool = False, **kw) -> core.Resp:
+        bpath = getattr(self, 'block_path', None)
+        until = blocked_until(bpath) if bpath else blocked_until()
+        if until and not bypass_block:
+            return _blocked_resp(until)          # 封禁期一个请求都不发
         if params:
             url = url + ('&' if '?' in url else '?') + urllib.parse.urlencode(params)
-        return core.request('GET', url, cookie=self.cookie,
-                            extra_headers=self.headers, tag='cx', **kw)
+        r = core.request('GET', url, cookie=self.cookie,
+                         extra_headers=self.headers, tag='cx', **kw)
+        if bpath:
+            note_block(r.body, path=bpath)
+        else:
+            note_block(r.body, path=getattr(self, 'block_path', None))
+        return r
 
-    def _post(self, url: str, form: dict | None = None, **kw) -> core.Resp:
-        return core.request('POST', url, cookie=self.cookie, form=form or {},
-                            extra_headers=self.headers, tag='cx', **kw)
+    def _post(self, url: str, form: dict | None = None, *,
+              bypass_block: bool = False, **kw) -> core.Resp:
+        bpath = getattr(self, 'block_path', None)
+        until = blocked_until(bpath) if bpath else blocked_until()
+        if until and not bypass_block:
+            return _blocked_resp(until)          # 封禁期一个请求都不发
+        r = core.request('POST', url, cookie=self.cookie, form=form or {},
+                         extra_headers=self.headers, tag='cx', **kw)
+        if bpath:
+            note_block(r.body, path=bpath)
+        else:
+            note_block(r.body, path=getattr(self, 'block_path', None))
+        return r
+
+    def _headers_without_ct(self, extra=None):
+        """复制 self.headers 并剔除大小写 content-type，防止与 data=/raw_body= 产生重复头。"""
+        base = {k: v for k, v in self.headers.items() if k.lower() != 'content-type'}
+        if extra:
+            for k, v in extra.items():
+                base[k] = v
+        return base
+
+    def _post_json(self, url: str, params: dict | None = None, body=None,
+                   extra_headers: dict | None = None, timeout: int = 12) -> core.Resp:
+        """query 参数 + JSON body，复用 core.request(data=body) 自动加 Content-Type。"""
+        bpath = getattr(self, 'block_path', None)
+        until = blocked_until(bpath) if bpath else blocked_until()
+        if until:
+            return _blocked_resp(until)
+        full_url = f'{url}?{urllib.parse.urlencode(params)}' if params else url
+        resp = core.request('POST', full_url, cookie=self.cookie,
+                            extra_headers=self._headers_without_ct(extra_headers),
+                            data=body, tag='cx', timeout=timeout)
+        if bpath:
+            note_block(resp.body, path=bpath)
+        else:
+            note_block(resp.body)
+        return resp
+
+    def _post_form_pairs(self, url: str, pairs: list[tuple[str, str]],
+                         extra_headers: dict | None = None,
+                         timeout: int = 12) -> core.Resp:
+        """支持重复同名键的表单 POST（问卷多选 answer{qid}），走 yktcore.request(raw_body=...)。"""
+        bpath = getattr(self, 'block_path', None)
+        until = blocked_until(bpath) if bpath else blocked_until()
+        if until:
+            return _blocked_resp(until)
+        raw = urllib.parse.urlencode(pairs).encode('utf-8')
+        hdrs = self._headers_without_ct(extra_headers)
+        hdrs['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8'
+        resp = core.request('POST', url, cookie=self.cookie, extra_headers=hdrs,
+                            raw_body=raw, tag='cx', timeout=timeout)
+        if bpath:
+            note_block(resp.body, path=bpath)
+        else:
+            note_block(resp.body)
+        return resp
 
     def _json(self, r: core.Resp) -> dict:
         try:
@@ -276,7 +526,12 @@ class Cx:
     # -- 登录 --------------------------------------------------------------
 
     def login_by_password(self, phone: str, password: str) -> tuple[bool, str]:
-        """账号密码登录。学习通 web 登录把账号密码都 AES-CBC 加密后提交。"""
+        """账号密码登录。学习通 web 登录把账号密码都 AES-CBC 加密后提交。
+
+        请求本身豁免熔断（fanyalogin 走 core.request 直连，不经过 _post），
+        所以**不预先清空封禁**：还被封就让服务端响应重新记上，
+        登录成功时才 clear_block。
+        """
         form = {
             'fid': '-1',
             'uname': cc.aes_cbc_encrypt(phone, KEY_WEB_LOGIN),
@@ -292,13 +547,24 @@ class Cx:
         d = self._json(r)
         # {"status":true,"msg2":"验证通过","mes":"...","url":"..."}
         if d.get('status') is True or str(d.get('result')) == '1':
+            clear_block(getattr(self, 'block_path', None))          # 新登录：清掉旧账号留下的封禁状态
             ok, msg = self.refresh_user()
             return (ok, msg if ok else '登录成功但取用户信息失败')
+        # 服务端若在登录响应里直接说「已限制访问」，把解除时间原样透出来，
+        # 否则用户只看到「登录失败」，不知道还要等 24 小时。
+        blocked_msg = str(d.get('errorMsg') or '')
+        if 'API_ACCESS_BLOCKED' in (r.body or '') or '限制访问' in blocked_msg:
+            note_block(r.body, path=getattr(self, 'block_path', None))
+            return False, blocked_msg or '账号被限制访问，请稍后再试'
         return False, str(d.get('msg2') or d.get('mes') or d.get('msg') or '登录失败')
 
     def login_qr_new(self) -> dict:
-        """取二维码登录用的 uuid/enc。前端自己把 uuid 画成二维码。"""
-        r = self._post(PASSPORT + '/refreshQRCode', {}, with_headers=True)
+        """取二维码登录用的 uuid/enc。前端自己把 uuid 画成二维码。
+
+        同 login_by_password：请求豁免熔断，但不预先清状态。
+        """
+        r = self._post(PASSPORT + '/refreshQRCode', {}, with_headers=True,
+                       bypass_block=True)
         self._absorb_cookies(r)
         d = self._json(r)
         return {'uuid': str(d.get('uuid') or ''), 'enc': str(d.get('enc') or '')}
@@ -308,22 +574,30 @@ class Cx:
 
         getauthstatus 的返回在不同版本里字段名变过，这里按语义兜住：
         status/type 为真且带 url 就是登录成功。
+
+        登录轮询同样豁免封禁熔断：扫码过程中任何一步被自己拦住，登录都会卡死。
         """
         r = self._post(PASSPORT + '/getauthstatus/v2', {
             'enc': enc, 'uuid': qr_uuid,
             'doubleFactorLogin': '0', 'forbidotherlogin': '0',
-        }, with_headers=True)
+        }, with_headers=True, bypass_block=True)
         # 只有确认登录成功才吸收 cookie。每次轮询都合并 Set-Cookie 会让会话
         # 一直漂移，服务端那边挂在 uuid 上的状态就跟着失效——日志里那些
         # 「二维码已失效 / 会话已失效」就是这么来的。
         d = self._json(r)
         core.log(f'[学习通] 扫码状态：{str(d)[:160]}')
+        # 封禁响应没有 status/type，别当成"等待扫码"——否则用户一直等一张
+        # 永远不会成功的码。这里直接把解除时间报出来。
+        if 'API_ACCESS_BLOCKED' in (r.body or ''):
+            return 'fail', str(d.get('errorMsg') or '账号被限制访问，请稍后再试')
         st = d.get('status')
         typ = str(d.get('type') or '')
         # 服务端这一版返回的 status 可能是 true、'true' 或 1，别只认布尔
         ok_flag = (st is True or str(st).strip().lower() in ('true', '1', 'ok')
                    or bool(d.get('url')))
         if ok_flag:
+            # 扫码登录同样要清封禁：旧账号留下的 blockedUntil 不能拦新会话
+            clear_block(getattr(self, 'block_path', None))
             self._absorb_cookies(r)
             ok, msg = self.refresh_user()
             return ('ok', '登录成功') if ok else ('fail', msg)
@@ -422,6 +696,8 @@ class Cx:
         return True, ''
 
     def logout(self) -> None:
+        # 登出只清会话，**不清封禁**：封禁按账号/设备算，登出再登会立刻撞回
+        # 风控墙；解除时间过了自然失效。
         self.store.clear()
         self.cookie = ''
         self.uid = self.name = self.school = self.avatar = ''
@@ -556,16 +832,12 @@ class Cx:
         extra['inf_enc'] = cc.md5(f'{qs}&DESKey={KEY_INF_ENC}')
         return extra
 
-    def activities(self, course_id: str, class_id: str, cpi: str) -> list[dict]:
-        """活动列表。两路接口合并：App 那份带 otherId（签到类型），
-        Web 那份带 nameFour（活动描述），缺一边都判不准签到类型。
+    def _raw_activities(self, course_id: str, class_id: str, cpi: str = "") -> list[dict]:
+        """两路活动列表合并后的全部「时间窗口内」活动（不按签到类型过滤、不调 attend_info）。
 
-        只返回「进行中且未签」的签到。两路的 activeList 都混着已结束的历史
-        （web 路 showNotStartedActive=0 只过滤未开始的），旧逻辑全量透传导致
-        面板堆一堆旧签到。过滤规则：
-          1. 窗口判进行中：startTime <= now <= endTime（endTime 缺失时 now >= start）
-          2. attend_info 判未签：status==1 的（已签/代签/请假/缺勤）直接丢
-        代价是每门课多打一次 attend_info 预检，但只打窗口内的活动，量很小。
+        App 路（taskactivelist）是主路，带 otherId/activeType/url；Web 路（student/activelist）
+        补 nameFour/endTime 并兜底。Web 路仍只在「第一路有进行中签到 / 第一路异常 / 第一路为空」
+        时请求，避免每门课因历史互动多打一次请求。
         """
         join_time = self.join_class_time(course_id, class_id, cpi)
 
@@ -578,13 +850,7 @@ class Cx:
         d1 = self._json(r1)
         now = time.time() * 1000
 
-        def _is_in_window(a: dict) -> bool:
-            t = _int(a.get('activeType'), 0)
-            if t not in (2, 74, 54):
-                # 有些版本签到活动不在 2/74/54 里，名称含「签到」的也认
-                nm = str(a.get('nameOne') or a.get('nameTwo') or '')
-                if '签到' not in nm:
-                    return False
+        def _in_time_window(a: dict) -> bool:
             start = _int(a.get('startTime'), 0)
             end = _int(a.get('endTime'), 0)
             st = _int(a.get('status'), 0)
@@ -596,14 +862,25 @@ class Cx:
                 return (st == 1) and (start <= now)
             return st == 1                  # 时间都缺时看 status
 
+        def _is_sign_active(a: dict) -> bool:
+            t = _int(a.get('activeType'), 0)
+            if t in (2, 74, 54):
+                return True
+            # 有些版本签到活动不在 2/74/54 里，名称含「签到」的也认
+            nm = str(a.get('nameOne') or a.get('nameTwo') or '')
+            return '签到' in nm
+
         d1_list = d1.get('activeList') or [] if isinstance(d1, dict) else []
         d1_valid = isinstance(d1, dict) and ('activeList' in d1 or 'groupList' in d1)
-        has_live_in_d1 = any(isinstance(a, dict) and _is_in_window(a) for a in d1_list)
+        has_live_sign = any(
+            isinstance(a, dict) and _in_time_window(a) and _is_sign_active(a)
+            for a in d1_list
+        )
 
         # 第一路查到进行中签到（需补 Web 路 nameFour/endTime）、第一路异常、
         # 或者第一路直接空（taskactivelist 强依赖 joinclasstime，偶尔拿不到就返回空列表，
         # 这时必须靠第二路 student/activelist 兜底）都要补打第二路。
-        if has_live_in_d1 or not d1_valid or not d1_list:
+        if has_live_sign or not d1_valid or not d1_list:
             r2 = self._get(MOBILE + '/v2/apis/active/student/activelist', {
                 'fid': '0', 'courseId': course_id, 'classId': class_id,
                 'showNotStartedActive': '0',
@@ -620,7 +897,7 @@ class Cx:
             aid = str(a.get('id') or '')
             if not aid:
                 continue
-            if not _is_in_window(a):
+            if not _in_time_window(a):
                 continue
             t = _int(a.get('activeType'), 0)
             start = _int(a.get('startTime'), 0)
@@ -638,6 +915,8 @@ class Cx:
                     'attendNum': _int(a.get('attendNum')),
                     'status': True,
                     'signType': None,
+                    'courseId': str(course_id),
+                    'classId': str(class_id),
                 }
             else:
                 if not row['name']:
@@ -646,6 +925,8 @@ class Cx:
                     row['desc'] = str(a.get('nameTwo') or a.get('nameFour') or '')
                 if not row['endTime']:
                     row['endTime'] = end
+                if not row['url']:
+                    row['url'] = str(a.get('url') or '')
             # otherId 判签到类型（0 普通/2 二维码/3 手势/4 位置/5 签到码）
             other = a.get('otherId')
             if other is not None:
@@ -655,9 +936,22 @@ class Cx:
                 if st and (not merged[aid]['signType'] or st == 'location'):
                     merged[aid]['signType'] = st
 
-        # 预检过滤：窗口内但已签的（status==1 已签/代签/请假/缺勤）丢。
+        return list(merged.values())
+
+    def activities(self, course_id: str, class_id: str, cpi: str) -> list[dict]:
+        """活动列表（只返回「进行中且未签」的签到）。
+
+        过滤规则：
+          1. 窗口判进行中：startTime <= now <= endTime（endTime 缺失时 now >= start）
+          2. 签到类型（2/74/54 或名称含「签到」）
+          3. attend_info 判未签：status==1 的（已签/代签/请假/缺勤）直接丢
+        """
         out = []
-        for row in merged.values():
+        for row in self._raw_activities(course_id, class_id, cpi):
+            t = _int(row.get('type'), 0)
+            nm = str(row.get('name') or row.get('desc') or '')
+            if t not in (2, 74, 54) and '签到' not in nm:
+                continue
             attend = {}
             try:
                 attend = self.attend_info(row['activeId'])
@@ -690,10 +984,20 @@ class Cx:
             aid = str(a.get('id') or '').strip()
             if not aid:
                 continue
-            st = _int(a.get('status'), 0)
+            start = _int(a.get('startTime'), 0)
             end = _int(a.get('endTime'), 0)
-            if st == 1 and (not end or now <= end):
-                live.add(aid)
+            if start or end:
+                # 有起止时间就按时间窗判断（showNotStartedActive=0 已过滤未开始），
+                # 不再强依赖 status==1：部分接口版本不回 status 或语义不同
+                if start and now < start:
+                    continue
+                if end and now > end:
+                    continue
+            else:
+                st_raw = a.get('status')
+                if st_raw is not None and str(st_raw) != '' and _int(st_raw, 0) != 1:
+                    continue
+            live.add(aid)
         return live
 
     # -- 签到详情 ----------------------------------------------------------
@@ -1101,30 +1405,45 @@ class CxCaptcha:
             return {}
 
 
-def local_face_path() -> str:
-    """本机保存的人脸底图路径（落在 .config/，绝不进发布包）。"""
+def local_face_path(uid: str = '') -> str:
+    """本机保存的人脸底图路径。
+
+    P1-3（2026-12-17 审查）：原先找不到账号级文件会回退全局 cx-face.jpg。
+    多账号下这意味着副账号 B 把主账号 A 的人脸传去校验（隐私问题），
+    而且 B 点「清除底图」删的是 cx-face-B.jpg（不存在），永远清不掉。
+
+    现在严格按账号：有 uid 就只看自己那份；只有 uid 为空（旧调用）才用全局。
+    旧版遗留的 cx-face.jpg 由 CxPool 在迁移 / 孤儿收养时归给 primary_uid。
+    """
+    uid = str(uid or '')
+    if uid:
+        return str(core.CONFIG_DIR / f'cx-face-{uid}.jpg')
     return str(core.CONFIG_DIR / 'cx-face.jpg')
 
 
-def has_local_face() -> bool:
-    p = local_face_path()
+def has_local_face(uid: str = '') -> bool:
+    p = local_face_path(uid)
     try:
         return os.path.isfile(p) and os.path.getsize(p) > 0
     except OSError:
         return False
 
 
-def save_local_face(data: bytes) -> str:
-    """保存现场捕获的人脸照片到本机 .config/cx-face.jpg，供后续复用。"""
-    p = local_face_path()
-    os.makedirs(os.path.dirname(p), exist_ok=True)
+def save_local_face(data: bytes, uid: str = '') -> str:
+    """保存现场捕获的人脸照片；写只写当前账号文件，绝不串写全局底图。"""
+    uid = str(uid or '')
+    name = f'cx-face-{uid}.jpg' if uid else 'cx-face.jpg'
+    p = core.CONFIG_DIR / name
+    os.makedirs(os.path.dirname(str(p)), exist_ok=True)
     with open(p, 'wb') as f:
         f.write(data)
-    return p
+    return str(p)
 
 
-def clear_local_face() -> bool:
-    p = local_face_path()
+def clear_local_face(uid: str = '') -> bool:
+    """只删当前账号的人脸底图；未传 uid 时保持旧行为清全局文件。"""
+    uid = str(uid or '')
+    p = core.CONFIG_DIR / (f'cx-face-{uid}.jpg' if uid else 'cx-face.jpg')
     try:
         if os.path.exists(p):
             os.remove(p)
@@ -1150,8 +1469,8 @@ class CxFace:
             return new_id, ('' if new_id else (err or '上传现场人脸失败'))
 
         # 2) 本机保存的人脸底图（上次现场捕获并勾选保存的）
-        saved = local_face_path()
-        if has_local_face():
+        saved = local_face_path(getattr(self.cx, 'uid', ''))
+        if has_local_face(getattr(self.cx, 'uid', '')):
             new_id, err = upload_image(self.cx, saved, tag='face', vary=True)
             if new_id:
                 return new_id, ''

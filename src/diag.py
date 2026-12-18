@@ -128,7 +128,7 @@ def _harvest_names() -> list[str]:
             names.append(home)
     except (OSError, RuntimeError):
         pass
-    for fname in ('ykt.json', 'cx.json', 'session.json', 'settings.json'):
+    for fname in ('ykt.json', 'cx.json', 'cx-accounts.json', 'session.json', 'settings.json'):
         data = _read_json(_config_dir() / fname)
         if data:
             _walk_personal(data, names)
@@ -342,7 +342,7 @@ def _ago(ts) -> str:
     return '%ds 前' % delta
 
 
-def _read_tail(path: Path, k: int) -> list[str]:
+def _read_tail(path: Path, k: int, *, line_max: int = LINE_MAX) -> list[str]:
     """读文件末尾 k 行：从后往前按块读，日志再大也不吃内存。"""
     if k <= 0:
         return []
@@ -365,7 +365,7 @@ def _read_tail(path: Path, k: int) -> list[str]:
     # signDetail / configJson 的字段名是判断「能否自动换新码」的唯一线索，
     # 这两行不截断（它们本身也不含值）
     keep = ('signDetail 字段', 'configJson 字段')
-    return [ln if any(t in ln for t in keep) else ln[:LINE_MAX]
+    return [ln if any(t in ln for t in keep) else ln[:line_max]
             for ln in lines[-k:]]
 
 
@@ -397,6 +397,59 @@ def _tail(n: int = LOG_TAIL):
 def tail_lines(n: int = LOG_TAIL) -> list[str]:
     """最近 n 行日志（自检与外部调用用）。"""
     return _tail(n)[1]
+
+
+# ------------------------------------------------------------ 按天 / 按关键字查日志
+# 为什么要有：诊断报告只带最近 30 行、每行截到 160 字，想看"两小时前那节课"
+# 就得能挑日期、按关键字筛、自己定条数。安卓上日志在应用私有目录里，用户
+# 翻不到文件，所以只能在页面里看 —— 这两个函数就是给页面用的。
+
+def log_dates(limit: int = 21) -> list[str]:
+    """有日志的日期，新的在前（文件名 ykt-YYYYMMDD.log 本身就带日期）。"""
+    try:
+        files = sorted((p for p in _log_dir().glob('ykt-*.log') if p.is_file()),
+                       key=lambda p: p.name, reverse=True)
+    except OSError:
+        return []
+    out = []
+    for p in files[:limit]:
+        day = p.stem.replace('ykt-', '')
+        if len(day) == 8 and day.isdigit():
+            out.append(day)
+    return out
+
+
+def read_log(date: str = '', keyword: str = '', limit: int = 500,
+             line_max: int = 500) -> dict:
+    """读某一天的日志，按关键字过滤，返回最后 limit 行。
+
+    返回 {dates, date, lines, total, shown}。date 传空就是最近一天；
+    传的日期不存在时自动退到最近一天，并在 date 里回真实用的那天。
+    """
+    dates = log_dates()
+    if not dates:
+        return {'dates': [], 'date': '', 'lines': [], 'total': 0, 'shown': 0}
+    day = str(date or '').replace('-', '').replace('/', '').strip()
+    if day not in dates:
+        day = dates[0]
+    path = _log_dir() / f'ykt-{day}.log'
+    kw = str(keyword or '').strip()
+    limit = max(1, min(int(limit or 500), 5000))
+    hits: list[str] = []
+    try:
+        with open(path, 'rb') as fh:
+            for raw in fh:
+                ln = raw.decode('utf-8', 'replace').rstrip('\r\n')
+                if not ln:
+                    continue
+                if kw and kw not in ln:
+                    continue
+                hits.append(ln[:line_max])
+    except OSError as exc:
+        return {'dates': dates, 'date': day, 'lines': [],
+                'total': 0, 'shown': 0, 'error': str(exc)[:120]}
+    return {'dates': dates, 'date': day, 'lines': hits[-limit:],
+            'total': len(hits), 'shown': min(len(hits), limit)}
 
 
 # --------------------------------------------------------------- 报告各段
@@ -552,7 +605,7 @@ def _shape(obj, depth: int = 0) -> str:
 _SAFE_SETTINGS = (
     ('autoPlay',), ('streams', 'teacher'), ('streams', 'student'),
     ('streams', 'ppt'), ('ppt', 'fps'), ('ppt', 'quality'),
-    ('ykt', 'signMode'), ('ykt', 'autoSign'), ('cx', 'autoScan'),
+    ('ykt', 'signMode'), ('ykt', 'autoSign'),
     ('cx', 'autoSign'), ('autoSign', 'pollIntervalSec'),
 )
 
@@ -592,8 +645,8 @@ def _configs() -> str:
         lines.append('文件      : (读不到这个目录)')
 
     detail: dict = {}
-    for name in ('ykt.json', 'cx.json', 'session.json', 'update.json',
-                 'courses.json'):
+    for name in ('ykt.json', 'cx.json', 'cx-accounts.json', 'cx-device.json',
+                 'session.json', 'update.json', 'courses.json'):
         raw = _read_json(cfg / name)
         if raw is not None:
             detail[name] = _shape(raw)
@@ -601,8 +654,9 @@ def _configs() -> str:
     if isinstance(settings, dict):
         detail['settings.json'] = _settings_bits(settings)
 
-    for name in ('ykt.json', 'cx.json', 'session.json', 'settings.json',
-                 'update.json', 'courses.json', 'client-errors.log',
+    for name in ('ykt.json', 'cx.json', 'cx-accounts.json', 'cx-device.json',
+                 'session.json', 'settings.json', 'update.json', 'courses.json',
+                 'client-errors.log',
                  'ykt-cookie.txt'):
         path = cfg / name
         try:
@@ -674,7 +728,7 @@ def _client_errors() -> str:
     if not exists:
         out.append('(没有这个文件)')
         return '\n'.join(out)
-    body = _read_tail(path, CLIENT_TAIL)
+    body = _read_tail(path, CLIENT_TAIL, line_max=300)
     out.extend(body if body else ['(空文件)'])
     return '\n'.join(out)
 

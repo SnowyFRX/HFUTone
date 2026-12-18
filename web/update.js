@@ -110,10 +110,8 @@
   }
 
   function stopPoll() {
-    if (pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = 0;
-    }
+    TimerHub.stop('update.poll');
+    pollTimer = 0;
   }
 
   function renderDownloadState(st) {
@@ -227,7 +225,7 @@
 
   function startPoll() {
     stopPoll();
-    pollTimer = setInterval(function () {
+    pollTimer = TimerHub.every('update.poll', 450, function () {
       fetch('/api/update/status', { cache: 'no-store' })
         .then(function (r) { return r.json(); })
         .then(function (d) {
@@ -236,18 +234,27 @@
           renderDownloadState(d);
         })
         .catch(function () {});
-    }, 450);
+    }, { pauseOffline: false });
+  }
+
+  /* 有进行中的人工流程（刷脸/滑块验证码/App 登录）时不要弹：
+     强行关掉会让摄像头流不释放（隐私绿灯一直亮）、验证码进度丢失。 */
+  var BLOCKING_FLOWS = '#cxFaceBackdrop.open, #cxCapBackdrop.open, #yktAppBackdrop.open';
+
+  function hasBlockingFlow() {
+    try { return !!document.querySelector(BLOCKING_FLOWS); } catch (e) { return false; }
   }
 
   function openModal() {
     if (!currentInfo || !currentInfo.hasNew) { return; }
+    if (hasBlockingFlow()) { return; }       // 让路给用户正在做的事
     var bd = $('updateBackdrop');
     if (!bd) { return; }
     var title = $('updateModalTitle');
     var oldPill = $('updateVerOld');
     var newPill = $('updateVerNew');
     var assetTag = $('updateAssetTag');
-    if (title) { title.textContent = 'HFUTone ' + currentInfo.latest + ' 已就绪'; }
+    if (title) { title.textContent = 'AHUTone ' + currentInfo.latest + ' 已就绪'; }
     if (oldPill) { oldPill.textContent = 'v' + (currentInfo.current || '?'); }
     if (newPill) { newPill.textContent = 'v' + currentInfo.latest; }
     if (assetTag) {
@@ -259,6 +266,15 @@
     renderDownloadState(currentInfo.download || {});
     if (currentInfo.download && currentInfo.download.state === 'downloading') {
       startPoll();
+    }
+    // 弹到最前：关掉静态弹层（设置/说明/战报…）。人工流程已在入口拦住，
+    // 这里再加一层白名单，防止将来新增的弹层被误关。
+    var KEEP = { cxFaceBackdrop: 1, cxCapBackdrop: 1, yktAppBackdrop: 1, cxInputBackdrop: 1, cloudUrgentBackdrop: 1 };
+    var others = document.querySelectorAll('.backdrop.open');
+    for (var i = 0; i < others.length; i++) {
+      if (others[i] === bd) { continue; }
+      if (KEEP[others[i].id]) { continue; }
+      others[i].classList.remove('open');
     }
     bd.classList.add('open');
   }
@@ -400,7 +416,8 @@
       .then(function (r) { return r.json(); })
       .then(function (d) {
         if (d && d.ok) {
-          applyResult(d, { openModal: !!openOnNew, autoPrompt: !force });
+          // 启动检测一律允许自动弹：同一版本只弹一次，靠 SEEN_KEY 去重
+          applyResult(d, { openModal: !!openOnNew, autoPrompt: true });
         }
         return d;
       });
@@ -412,11 +429,26 @@
     applyResult: applyResult
   };
 
+  /* 冷启动判定：navigate = 应用启动/首次加载；reload = 用户按 F5 刷新。
+     只有冷启动才强制绕缓存检查更新，页面刷新沿用 30 分钟缓存。 */
+  function isColdStart() {
+    try {
+      if (performance.getEntriesByType) {
+        var nav = performance.getEntriesByType('navigation');
+        if (nav && nav[0] && nav[0].type) { return nav[0].type === 'navigate'; }
+      }
+      if (performance.navigation) { return performance.navigation.type === 0; }
+    } catch (e) { /* 取不到就按冷启动处理，宁可多查一次 */ }
+    return true;
+  }
+
   function boot() {
     wireModal();
+    var cold = isColdStart();
     setTimeout(function () {
-      check(false, false).catch(function () { /* 静默失败，不打扰签到 */ });
-    }, 6000);
+      // 冷启动：force=1 绕开 30 分钟缓存；有新版本自动弹到最前
+      check(cold, false).catch(function () { /* 静默失败，不打扰签到 */ });
+    }, cold ? 3000 : 6000);
   }
 
   if (document.readyState === 'loading') {

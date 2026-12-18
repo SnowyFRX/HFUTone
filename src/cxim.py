@@ -54,8 +54,11 @@ APP_KEY = cxchat.APP_KEY          # 'cx-dev#cxstudy'
 SDK_VERSION = '3.6.3'
 OS_TYPE_OTHER = 16
 HEARTBEAT_INTERVAL = 25.0
+HEARTBEAT_ACTIVE_SYNC_INTERVAL = 55.0
+HEARTBEAT_ACK_TIMEOUT = 15.0
 RX_IDLE_TIMEOUT = 50.0
 SIGN_ATYPES = (2, 74, 54)
+INTERACTION_ATYPES = (42, 43, 14, 11, 5)
 WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
 
@@ -314,10 +317,28 @@ def decode_sync_dl(buf: bytes) -> dict[str, Any]:
     return out
 
 
-def decode_meta_to_activity(meta_bytes: bytes) -> dict[str, Any] | None:
-    """把一条 easemob.pb.Meta（ns=1 CHAT）解码为学习通签到活动，非签到返回 None。"""
+def _norm_msg_time(v: Any) -> int:
+    """环信消息时间统一成毫秒时间戳；秒级自动换算，异常值归 0。"""
+    try:
+        ms = int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+    if ms <= 0:
+        return 0
+    if ms < 10_000_000_000:
+        ms *= 1000
+    return ms
+
+
+def _decode_meta_course_att(meta_bytes: bytes) -> tuple[int, dict[str, Any] | None, int]:
+    """把 easemob.pb.Meta（ns=1 CHAT）解出 (msg_id, att_chat_course, msg_time_ms)。
+
+    easemob.pb.Meta 字段：1=id、5=ns、6=payload、7=服务器时间戳（毫秒）。
+    时间戳是区分「刚发的互动」和「漫游翻出来的上午历史」的唯一可靠依据。
+    """
     msg_id = 0
     ns = -1
+    msg_time = 0
     payload = b''
     for f, wt, v in _pb_parse(meta_bytes):
         if f == 1 and wt == 0:
@@ -326,8 +347,10 @@ def decode_meta_to_activity(meta_bytes: bytes) -> dict[str, Any] | None:
             ns = int(v)
         elif f == 6 and wt == 2:
             payload = v
+        elif f == 7 and wt == 0:
+            msg_time = _norm_msg_time(v)
     if ns != 1 or not payload:
-        return None
+        return 0, None, 0
 
     # MessageBody: field 5 = repeated KeyValue ext
     ext: dict[str, Any] = {}
@@ -366,9 +389,17 @@ def decode_meta_to_activity(meta_bytes: bytes) -> dict[str, Any] | None:
         except ValueError:
             att = None
     if not isinstance(att, dict):
-        return None
+        return 0, None, 0
     course_att = att.get('att_chat_course')
     if not isinstance(course_att, dict):
+        return 0, None, 0
+    return msg_id, course_att, msg_time
+
+
+def decode_meta_to_activity(meta_bytes: bytes) -> dict[str, Any] | None:
+    """把一条 easemob.pb.Meta（ns=1 CHAT）解码为学习通签到活动，非签到返回 None。"""
+    msg_id, course_att, msg_time = _decode_meta_course_att(meta_bytes)
+    if not course_att:
         return None
     aid = str(course_att.get('aid') or '').strip()
     if not aid:
@@ -396,6 +427,47 @@ def decode_meta_to_activity(meta_bytes: bytes) -> dict[str, Any] | None:
         'atypeName': atype_name,
         'url': str(course_att.get('url') or ''),
         'msgId': str(msg_id) if msg_id else '',
+        'msgTime': msg_time,
+    }
+
+
+def decode_meta_to_interaction(meta_bytes: bytes, ts_hint: Any = 0) -> dict[str, Any] | None:
+    """把一条 easemob.pb.Meta 解码为课堂互动活动（42/43/14/11），非互动返回 None。
+
+    ts_hint：漫游接口条目上的 time 字段，Meta 里没有时间戳时兜底。
+    """
+    msg_id, course_att, msg_time = _decode_meta_course_att(meta_bytes)
+    if not course_att:
+        return None
+    if not msg_time:
+        msg_time = _norm_msg_time(ts_hint)
+    aid = str(course_att.get('aid') or '').strip()
+    if not aid:
+        return None
+    atype_raw = course_att.get('atype')
+    try:
+        atype_int = int(atype_raw) if atype_raw is not None else -1
+    except (TypeError, ValueError):
+        atype_int = -1
+    if atype_int not in INTERACTION_ATYPES:
+        return None
+    atype_name = str(course_att.get('atypeName') or '')
+    title = str(course_att.get('title') or atype_name or '课堂互动')
+    ci = course_att.get('courseInfo')
+    ci = ci if isinstance(ci, dict) else {}
+    return {
+        'activeId': aid,
+        'courseId': str(ci.get('courseid') or ''),
+        'classId': str(ci.get('classid') or ''),
+        'courseName': str(ci.get('coursename') or ''),
+        'type': atype_int,
+        'name': title,
+        'url': str(course_att.get('url') or ''),
+        'startTime': 0,
+        'endTime': 0,
+        'status': 1,
+        'msgId': str(msg_id) if msg_id else '',
+        'msgTime': msg_time,
     }
 
 
@@ -553,8 +625,12 @@ class SimpleWebSocket:
 # ============================================================================
 
 def fetch_roaming_activities(token: str, uid: str, groups: list[dict],
-                             max_groups: int = 20) -> list[dict]:
-    """用环信 messageroaming 接口拉取各班级群最近历史消息并解出签到活动。"""
+                             max_groups: int = 10, on_interaction=None) -> list[dict]:
+    """用环信 messageroaming 接口拉取各班级群最近历史消息并解出签到活动。
+
+    顺带发现课堂互动（42/43/14/11）时通过 on_interaction(inter) 回调交给调用方，
+    不混入返回的签到列表。
+    """
     if not token or not uid or not groups:
         return []
 
@@ -585,11 +661,25 @@ def fetch_roaming_activities(token: str, uid: str, groups: list[dict],
             if not raw_b64:
                 continue
             try:
-                act = decode_meta_to_activity(base64.b64decode(raw_b64))
+                raw_meta = base64.b64decode(raw_b64)
+                act = decode_meta_to_activity(raw_meta)
             except Exception:                            # noqa: BLE001
+                raw_meta = b''
                 act = None
             if act:
                 found.append(act)
+                continue
+            if raw_meta and on_interaction:
+                try:
+                    inter = decode_meta_to_interaction(
+                        raw_meta, ts_hint=(entry.get('time') or 0))
+                except Exception:                        # noqa: BLE001
+                    inter = None
+                if inter and inter.get('msgTime'):
+                    try:
+                        on_interaction(inter)
+                    except Exception:                    # noqa: BLE001
+                        pass
         return found
 
     out: list[dict] = []
@@ -628,10 +718,15 @@ class BackendIMClient:
         get_cx_state: Callable[[], Any],
         on_activities: Callable[[list[dict], bool], None],
         should_connect: Callable[[], tuple[bool, str]] | None = None,
+        priority_courses_fn: Callable[[], list[str]] | None = None,
+        on_interaction: Callable[[dict, str], None] | None = None,
     ):
         self._get_cx = get_cx_state
         self._on_activities = on_activities
         self._should_connect = should_connect
+        self._priority_courses_fn = priority_courses_fn
+        self._on_interaction = on_interaction
+        self._account_uid = ''
 
         self.lock = threading.RLock()
         self._stop = threading.Event()
@@ -649,6 +744,13 @@ class BackendIMClient:
         self._last_message = 0.0
         self._seen_msg_ids: OrderedDict[str, None] = OrderedDict()
         self._roaming_done_uid = ''
+        # 漫游补录节流（秒）：每次重连都拉太贵（20 个群 × 1 请求），
+        # 5 分钟内只拉一次；断线期间漏的群消息靠这次补回来。
+        self._last_roaming_at = 0.0
+        # groupId -> 最近一次收到该群消息的时间戳。
+        # 环信 joined_chatgroups 不返回「群最近消息时间」，只能自己记：
+        # 漫游时按这个排序，只拉最活跃的 10 个群（20 个太多，且多数是死群）。
+        self._group_last_active: dict[str, float] = {}
 
     @property
     def connected(self) -> bool:
@@ -675,9 +777,28 @@ class BackendIMClient:
         """学习通登录或退出时唤醒守护线程，立刻建连或断开。"""
         with self.lock:
             self._roaming_done_uid = ''
+            # 换账号要重置漫游节流：否则新账号会继承上一个账号的 5 分钟冷却，
+            # 断线期间的群消息补不回来。
+            self._last_roaming_at = 0.0
         ws = self._ws
         if ws is not None:
             ws.close()
+        self._wake.set()
+
+    def reset_for_account_switch(self) -> None:
+        """切号：清空旧账号的消息去重与漫游游标，并断开旧连接。"""
+        with self.lock:
+            self._roaming_done_uid = ''
+            self._last_roaming_at = 0.0
+            self._seen_msg_ids.clear()
+            self._group_last_active.clear()
+            self._account_uid = ''
+        ws = self._ws
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:                            # noqa: BLE001
+                pass
         self._wake.set()
 
     def notify_policy_changed(self) -> None:
@@ -711,6 +832,10 @@ class BackendIMClient:
     def _credentials(self) -> tuple[str, str, str]:
         """从学习通登录态取出 (im_uid, im_pwd, err)。缺 imAccount 时现场补拉一次。"""
         cx_state = self._get_cx()
+        try:
+            self._account_uid = str(getattr(getattr(cx_state, 'signer', None), 'api', None).uid or '')
+        except Exception:                                # noqa: BLE001
+            self._account_uid = ''
         if not getattr(cx_state, 'logged_in', False):
             return '', '', '学习通未登录'
         store = cx_state.signer.api.store
@@ -825,6 +950,9 @@ class BackendIMClient:
         first_unread_done = False
         last_hb = time.time()
         last_rx = time.time()
+        # 发完心跳包后开始计等待回执时间：15 秒无任何下行帧即判定假活，
+        # 主动断连走指数退避重连，比等 50 秒 RX_IDLE_TIMEOUT 快 3 倍以上。
+        hb_waiting_since = 0.0
         # 非阻塞按队列防抖与分页计数：避免旧串行 pending_queues 因单条回包未匹配而永久死锁
         last_sync_at: dict[tuple[str, str], float] = {}
         page_hops: dict[tuple[str, str], int] = {}
@@ -858,17 +986,35 @@ class BackendIMClient:
             frame = ws.recv_text()
             now = time.time()
             if frame is None:
-                if provisioned and now - last_hb >= HEARTBEAT_INTERVAL:
+                # 协议层去冗余：持续收到服务端 'h'/业务帧时拉长上行探活到 55s（保活 NAT + 防漏推），
+                # 一旦连续 25s 无任何下行立即主动探活，保持 15s 假活快检不退化。
+                need_hb = (
+                    provisioned
+                    and (now - last_hb) >= HEARTBEAT_INTERVAL
+                    and (
+                        (now - last_rx) >= HEARTBEAT_INTERVAL
+                        or (now - last_hb) >= HEARTBEAT_ACTIVE_SYNC_INTERVAL
+                    )
+                )
+                if need_hb:
                     self._send_pb(ws, encode_unread())
                     last_hb = now
+                    if not hb_waiting_since:
+                        hb_waiting_since = now
                     with self.lock:
                         self._last_heartbeat = now
+                # 发心跳后 15s 内无任何下行回执，立即判定连接假活并重连
+                if hb_waiting_since and (now - hb_waiting_since) >= HEARTBEAT_ACK_TIMEOUT:
+                    raise ConnectionError(
+                        f'心跳回执超时（{int(HEARTBEAT_ACK_TIMEOUT)}s 无响应，判定假活重连）'
+                    )
                 # 超过 RX_IDLE_TIMEOUT（50s）无任何下行帧则判定断流并快速重连
                 if now - last_rx > RX_IDLE_TIMEOUT:
                     raise ConnectionError(f'心跳超时（{int(RX_IDLE_TIMEOUT)}s 无下行）')
                 continue
 
             last_rx = now
+            hb_waiting_since = 0.0
             if frame == 'h':
                 with self.lock:
                     self._last_heartbeat = now
@@ -908,17 +1054,27 @@ class BackendIMClient:
                         self._last_heartbeat = now
                     self._set_state(
                         True, 'connected',
-                        f'后端实时在线（{self._groups_count} 个群 · 后台秒签）',
+                        f'实时在线（{self._groups_count} 群 · 秒签）',
                     )
                     core.log(f'[后端IM] 环信长连接已就绪（{self._groups_count} 个群）')
                     # 鉴权成功后立刻拉未读 + 发统计重建 + 后台补一次漫游历史
                     self._send_pb(ws, encode_unread())
+                    hb_waiting_since = now
                     self._send_pb(ws, encode_rebuild())
-                    if groups and self._roaming_done_uid != uid:
+                    now_roam = time.time()
+                    if groups and (now_roam - self._last_roaming_at) >= 300:
+                        self._last_roaming_at = now_roam
                         self._roaming_done_uid = uid
+                        # 课表优先 + 活跃度排序：今天有课的班级群强制置顶进前 10，
+                        # 其余按最近收到消息时间排序（新学期零历史消息的课也不会漏补）。
+                        ranked = self._rank_groups(groups)
+                        # P2-7（2026-12-17 第二轮审查）：把 account_uid 作为参数
+                        # 在启动线程时冻结，而不是让子线程自己读 self._account_uid。
+                        # 否则切号恰好发生在 start() 与子线程入口之间时，
+                        # 回调会带空 uid → _cx_identity_ok('') 放行 → 串进新号。
                         threading.Thread(
                             target=self._pull_roaming_bg,
-                            args=(token, uid, groups),
+                            args=(token, uid, ranked, str(self._account_uid or '')),
                             name='cx-im-roam',
                             daemon=True,
                         ).start()
@@ -946,12 +1102,23 @@ class BackendIMClient:
                     acts: list[dict] = []
                     for mbytes in sdl['metas']:
                         act = decode_meta_to_activity(mbytes)
-                        if not act:
+                        if act:
+                            mid = act.get('msgId') or ''
+                            if not self._remember_msg_id(mid):
+                                continue
+                            acts.append(act)
                             continue
-                        mid = act.get('msgId') or ''
+                        inter = decode_meta_to_interaction(mbytes)
+                        if not inter:
+                            continue
+                        mid = inter.get('msgId') or ''
                         if not self._remember_msg_id(mid):
                             continue
-                        acts.append(act)
+                        if self._on_interaction:
+                            try:
+                                self._on_interaction(inter, self._account_uid)
+                            except Exception as exc:     # noqa: BLE001
+                                core.log(f'[后端IM] 分发互动事件异常：{exc}')
 
                     if acts:
                         with self.lock:
@@ -959,7 +1126,7 @@ class BackendIMClient:
                             self._last_message = now
                         core.log(f'[后端IM] 实时收到 {len(acts)} 条群聊签到通知')
                         try:
-                            self._on_activities(acts, True)
+                            self._on_activities(acts, True, self._account_uid)
                         except Exception as exc:         # noqa: BLE001
                             core.log(f'[后端IM] 分发签到事件异常：{exc}')
 
@@ -969,6 +1136,7 @@ class BackendIMClient:
                     # 否则未读永远滞留、后续实时 CommNotice 也会被漏推。
                     q_done = sdl.get('queue')
                     if q_done and q_done.get('name'):
+                        self._group_last_active[str(q_done['name'])] = now
                         qkey = (str(q_done.get('name') or ''), str(q_done.get('domain') or ''))
                         nkey = int(sdl.get('nextKey') or 0)
                         if sdl.get('isLast'):
@@ -981,13 +1149,55 @@ class BackendIMClient:
                                 page_hops[qkey] = hops
                                 _sync_queue_now(q_done, key=nkey, force=True)
 
-            if provisioned and now - last_hb >= HEARTBEAT_INTERVAL:
+            if provisioned and (now - last_hb) >= HEARTBEAT_ACTIVE_SYNC_INTERVAL:
                 self._send_pb(ws, encode_unread())
                 last_hb = now
+                if not hb_waiting_since:
+                    hb_waiting_since = now
                 with self.lock:
                     self._last_heartbeat = now
 
         return provisioned
+
+    def _rank_groups(self, groups: list[dict]) -> list[dict]:
+        """漫游群排序：命中今日教务课表的班级群强制置顶，其余按最近活跃时间降序。"""
+        priority_names: list[str] = []
+        if self._priority_courses_fn is not None:
+            try:
+                raw_names = self._priority_courses_fn() or []
+                priority_names = [str(n or '').strip() for n in raw_names if str(n or '').strip()]
+            except Exception:                            # noqa: BLE001
+                priority_names = []
+
+        match_fn = None
+        if priority_names:
+            try:
+                import jwschedule
+                match_fn = jwschedule.course_names_match
+            except Exception:                            # noqa: BLE001
+                match_fn = lambda a, b: (a.lower() in b.lower()) or (b.lower() in a.lower())
+
+        def _is_today(g: dict) -> int:
+            if not priority_names or match_fn is None:
+                return 1
+            gname = str(g.get('groupName') or g.get('name') or '').strip()
+            if not gname:
+                return 1
+            for cname in priority_names:
+                try:
+                    if match_fn(cname, gname):
+                        return 0
+                except Exception:                        # noqa: BLE001
+                    continue
+            return 1
+
+        return sorted(
+            groups,
+            key=lambda g: (
+                _is_today(g),
+                -self._group_last_active.get(str(g.get('groupId') or ''), 0.0),
+            ),
+        )
 
     def _remember_msg_id(self, mid: str, limit: int = 500) -> bool:
         """FIFO 去重：已见过返回 False；新消息记入并按先进先出淘汰最老记录。"""
@@ -1001,14 +1211,31 @@ class BackendIMClient:
                 self._seen_msg_ids.popitem(last=False)
             return True
 
-    def _pull_roaming_bg(self, token: str, uid: str, groups: list[dict]) -> None:
+    def _pull_roaming_bg(self, token: str, uid: str, groups: list[dict],
+                         account_uid: str = '') -> None:
+        # P1-4 / P2-7（2026-12-17 审查）：
+        # 优先用调用方在启动线程时冻结的 account_uid；没有才退回现读。
+        # 拉取期间用户可能切号，若回调里读 self._account_uid，
+        # 旧号的漫游结果会被打上新号的 uid，绕过 _cx_identity_ok 的身份过滤。
+        if not account_uid:
+            account_uid = str(self._account_uid or '')
         try:
-            acts = fetch_roaming_activities(token, uid, groups)
+            cb = None
+            if self._on_interaction:
+                def cb(inter):
+                    # 漫游每次重连都会把各群最近历史整段重放一遍：不按 msgId 去重，
+                    # 上午的互动会在缓存过期后被重新灌回来（_first_seen 重新计时），
+                    # 于是一直挂在列表上。
+                    mid = str(inter.get('msgId') or '')
+                    if mid and not self._remember_msg_id(mid):
+                        return
+                    self._on_interaction(inter, account_uid)
+            acts = fetch_roaming_activities(token, uid, groups, on_interaction=cb)
             if acts:
                 with self.lock:
                     self._received += len(acts)
                 core.log(f'[后端IM] 漫游补录 {len(acts)} 条群聊签到历史')
-                self._on_activities(acts, False)
+                self._on_activities(acts, False, account_uid)
         except Exception as exc:                         # noqa: BLE001
             core.log(f'[后端IM] 漫游补录异常：{exc}')
 

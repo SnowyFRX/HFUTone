@@ -23,6 +23,12 @@ jobs:
         with:
           python-version: '3.12'
 
+      # setup-node 必须在 check_all.py 之前：test_ykt_draft / test_ykt_qcache
+      # 会通过 subprocess 调 `node -e`，依赖 Node 已就位（不能只靠 runner 自带）。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
       - name: 逐个跑 tests/test_*.py
         env:
           PYTHONIOENCODING: utf-8
@@ -43,9 +49,10 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: python tools/check_web.py
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
+      - name: flex-gap 兜底样式别过期
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tools/gen_flex_gap_fallback.py --check
 
       - name: 前端 Node 单元测试
         run: node --test tests/test_web.mjs

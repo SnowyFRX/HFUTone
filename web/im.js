@@ -2,7 +2,7 @@
  *
  * 架构演进：
  *   之前环信 Web SDK 跑在 WebView 里，Android 切后台/锁屏或 KeepAliveService
- *   后台重建时没有 WebView 或 JS 定时器被节流，导致 IM 秒签失效并退化为 180s 轮询。
+ *   后台重建时没有 WebView 或 JS 定时器被节流，导致 IM 秒签失效。
  *   现在纯 Python 后端（src/cxim.py）直接维护环信 SockJS/WebSocket 长连接与漫游
  *   补录，不依赖页面存活；前端只负责轮询 /api/cx/im/status 展示状态，并在后端
  *   收到新消息时同步刷新界面列表。
@@ -39,8 +39,8 @@
         CORE.groups = d.groups || 0;
         CORE.error = d.error || '';
 
-        var text = d.detail || (d.connected ? '后端实时在线' : '未连接');
-        if (d.received) { text += ' · 已收 ' + d.received + ' 条'; }
+        var text = d.detail || (d.connected ? '实时在线' : '未连接');
+        if (d.received) { text += ' · 收 ' + d.received + ' 条'; }
         var isBad = (d.state === 'backoff' && !!d.error);
         paint(text, isBad);
 
@@ -71,9 +71,7 @@
 
   document.addEventListener('DOMContentLoaded', function () {
     pollStatus();
-    setInterval(function () {
-      if (!document.hidden) { pollStatus(); }
-    }, 10000);
+    TimerHub.every('im.status', 10000, pollStatus);
 
     // 切后台时心跳会被系统掐掉，回来时后端的退避计时器可能正卡在 60 秒。
     // 只在确实断开时才踢重连，别把好的连接也掐了。

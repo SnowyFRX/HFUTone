@@ -38,7 +38,7 @@ class FakeApi:
         return [{'courseId': 'C1', 'classId': 'K1', 'cpi': 'P1',
                  'name': '高等数学', 'teacher': '李老师'}]
 
-    def activities(self, course_id, class_id, cpi):
+    def _raw_activities(self, course_id, class_id, cpi):
         return [
             {'activeId': 'A-normal', 'type': 2, 'name': '签到', 'desc': '普通',
              'startTime': 0, 'url': 'http://x/a', 'attendNum': 0,

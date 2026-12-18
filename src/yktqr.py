@@ -10,20 +10,30 @@ App 客户端"。工小湖能签，是因为它用相机扫了码；而我们在
     鉴权过不了码校验。所以别再往"伪装 App 头"上使力。
   * 二维码里就是一个 URL，服务器（/api/v3/app/scan）负责解析出 lessonId。
 
-解码有两条路，谁在用谁：
-  * 桌面：OpenCV（cv2 >= 4.5 自带 QRCodeDetector），识别率最高。不引
-    pyzbar/zbar 原生库，打包时少一个 dll 依赖。小码/低对比度用放大 + 灰度 +
-    自适应阈值再试一轮。
+解码有三条路，谁在用谁（按序回退）：
+  * zxing-cpp：纯原生 wheel（约 2MB），配合 Pillow 解 JPEG/PNG。桌面瘦身
+    （WebView2 壳去掉 126M 的 cv2）的主力解码器，识别率不低于 cv2。
+  * OpenCV（cv2 >= 4.5 自带 QRCodeDetector）：旧桌面包的解码路，保留兜底。
   * 安卓：APK 里既没有 cv2 也没有 numpy（Chaquopy 只装标准库），所以走
     app 自带的 Java 解码器 android/app/src/main/java/.../QrDecode.java
     （ZXing core）。Python 与 Java 同进程，jclass(...).decode(buf) 即可。
-    两条都失败才返回空，由上层给"没有解码器"的提示。
+    三条都失败才返回空，由上层给"没有解码器"的提示。
 """
 from __future__ import annotations
 
+import io
 import os
 import sys
 from typing import Iterable
+
+# yktqr 顶层不 import yktcore（避免模块循环与安卓端多余依赖）。
+# 日志在函数内惰性 import，拿不到就退回 print——绝不让日志把识别流程打断。
+def _log(msg: str) -> None:
+    try:
+        import yktcore
+        yktcore.log(msg)
+    except Exception:                                # noqa: BLE001
+        print(msg)
 
 # 只认雨课堂自己的域，避免把画面里无关的二维码（公众号、支付码）当成动态码
 YKT_HOSTS = ('yuketang.cn', 'yuketang.com', 'changjiang.yuketang')
@@ -37,8 +47,47 @@ CX_HOSTS = ('mobilelearn.chaoxing.com',)
 _JAVA_QR_CLASS = 'com.hfutone.app.QrDecode'
 
 _cv2_ok = None                 # 三态：None 没探测过，True/False 探过了
+_zxing_ok = None               # 三态：None 没探测过，True/False 探过了
 _java_cls = None               # 取到的 Java 解码器类；取不到就一直 None
 _java_probed = False           # 只探测一次，别每个请求都 jclass
+
+
+def _zxing_available() -> bool:
+    """zxing-cpp + Pillow 是否可用（桌面瘦身的主力解码组合，约 12MB）。"""
+    global _zxing_ok
+    if _zxing_ok is None:
+        try:
+            import PIL.Image          # noqa: F401
+            import zxingcpp           # noqa: F401
+            _zxing_ok = True
+        except Exception:
+            _zxing_ok = False
+    return _zxing_ok
+
+
+def _decode_zxing(buf: bytes) -> list[str]:
+    """zxing-cpp 解码：PIL 解 JPEG/PNG，zxingcpp 读二维码。
+
+    未安装 zxingcpp/Pillow 时返回 []，由上层落回 cv2 / 安卓 Java——
+    与 _cv2_available() 同一套优雅降级约定，绝不让取码打断签到。
+    """
+    if not buf or not _zxing_available():
+        return []
+    try:
+        import PIL.Image
+        import zxingcpp
+        img = PIL.Image.open(io.BytesIO(buf))
+        img.load()
+        results = zxingcpp.read_barcodes(img)
+        texts = [str(r.text) for r in results if getattr(r, 'text', '')]
+        if not texts:
+            import PIL.ImageOps
+            padded = PIL.ImageOps.expand(img.convert('RGB'), border=24, fill='white')
+            results2 = zxingcpp.read_barcodes(padded)
+            texts = [str(r.text) for r in results2 if getattr(r, 'text', '')]
+        return texts
+    except Exception:                          # noqa: BLE001  兜底：绝不许往上抛
+        return []
 
 
 def _looks_android() -> bool:
@@ -134,8 +183,8 @@ def _decode_android(buf: bytes) -> list[str]:
 
 
 def decoder_available() -> bool:
-    """本机是否具备二维码图片解码能力：桌面 OpenCV，或安卓 Java/ZXing。"""
-    return _cv2_available() or _java_decoder() is not None
+    """本机是否具备二维码图片解码能力：zxing-cpp、桌面 OpenCV，或安卓 Java/ZXing。"""
+    return _zxing_available() or _cv2_available() or _java_decoder() is not None
 
 
 def _decode(img) -> list[str]:
@@ -218,12 +267,15 @@ def _decode_cv2(buf: bytes, scale: float = 1.0) -> list[str]:
 def decode_bytes(buf: bytes, scale: float = 1.0) -> list[str]:
     """从一张 JPEG/PNG 字节流里解出所有二维码文本。
 
-    先走 OpenCV（桌面，识别率最高）；没有 cv2 或者 cv2 解不出，再交给安卓端
-    的 Java/ZXing。两条都不行返回空，由上层给"没有解码器"的提示 —— 绝不能让
+    三级回退：zxing-cpp（瘦身高优先）→ OpenCV（识别率兜底）→ 安卓端
+    Java/ZXing。三条都不行返回空，由上层给"没有解码器"的提示 —— 绝不能让
     取码这一步把签到流程整个打断。
     """
     if not buf:
         return []
+    found = _decode_zxing(buf)
+    if found:
+        return found
     found = _decode_cv2(buf, scale)
     if found:
         return found
@@ -256,6 +308,70 @@ def pick_cx(codes: Iterable[str]) -> list[str]:
     return _pick(codes, CX_HOSTS)
 
 
+def release_android_h264_session() -> None:
+    """盯流会话结束时立即释放安卓端热复用的 MediaCodec 实例，确保后台 0 常驻硬件占用。"""
+    try:
+        cls = _java_decoder()
+        if cls is not None and hasattr(cls, 'releaseH264Session'):
+            cls.releaseH264Session()
+    except Exception:                                  # noqa: BLE001
+        pass
+
+
+def decode_h264_keyframe(sps: bytes, pps: bytes, idr: bytes,
+                         width: int = 0, height: int = 0,
+                         hosts: tuple = CX_HOSTS, label: str = '学习通') -> dict:
+    """安卓端专用：调用系统原生 MediaCodec 硬件解 H.264 IDR 关键帧 + Java ZXing 识码。
+
+    Java 返回 null 时置 codecError=True，上层立即无缝回退 HLS .ts 通路。
+    """
+    if not sps or not pps or not idr:
+        return {'ok': False, 'urls': [], 'all': [], 'codecError': True,
+                'note': '关键帧数据不完整'}
+    cls = _java_decoder()
+    if cls is None or not hasattr(cls, 'decodeH264Keyframe'):
+        return {'ok': False, 'urls': [], 'all': [], 'codecError': True,
+                'note': '当前环境不支持硬件关键帧解码'}
+    try:
+        raw_java = cls.decodeH264Keyframe(sps, pps, idr, int(width or 0), int(height or 0))
+    except Exception:                                  # noqa: BLE001
+        raw_java = None
+    if raw_java is None:
+        return {'ok': False, 'urls': [], 'all': [], 'codecError': True,
+                'note': '硬件关键帧解码未出帧'}
+    raw = _java_texts(raw_java)
+    urls = _pick(raw, hosts)
+    if urls:
+        return {'ok': True, 'urls': urls, 'all': raw, 'note': ''}
+    if raw:
+        return {'ok': False, 'urls': [], 'all': raw,
+                'note': f'画面里有二维码，但不是{label}的码'}
+    return {'ok': False, 'urls': [], 'all': [],
+            'note': '这一帧里没识别到二维码'}
+
+
+def decode_video_file(file_path: str, hosts: tuple = CX_HOSTS,
+                      label: str = '学习通') -> dict:
+    """安卓端专用：直接调用系统 MediaMetadataRetriever + Java ZXing 从本地 .ts 分片解二维码。"""
+    if not file_path:
+        return {'ok': False, 'urls': [], 'all': [], 'note': '分片路径为空'}
+    raw: list[str] = []
+    try:
+        cls = _java_decoder()
+        if cls is not None:
+            raw = _java_texts(cls.decodeVideoFile(str(file_path)))
+    except Exception:                                  # noqa: BLE001
+        raw = []
+    urls = _pick(raw, hosts)
+    if urls:
+        return {'ok': True, 'urls': urls, 'all': raw, 'note': ''}
+    if raw:
+        return {'ok': False, 'urls': [], 'all': raw,
+                'note': f'画面里有二维码，但不是{label}的码'}
+    return {'ok': False, 'urls': [], 'all': [],
+            'note': '这一分片里没识别到二维码'}
+
+
 def decode_frame(buf: bytes, hosts: tuple = YKT_HOSTS,
                  label: str = '雨课堂') -> dict:
     """给界面/服务端用的统一入口：返回 {ok, urls, all, note}。
@@ -268,7 +384,172 @@ def decode_frame(buf: bytes, hosts: tuple = YKT_HOSTS,
     if urls:
         return {'ok': True, 'urls': urls, 'all': raw, 'note': ''}
     if raw:
+        # 解出了码但被白名单滤掉：把原文前缀记下来。
+        # 万一 1.3.7 的动态码换了域名格式，第一堂课日志里就能看到，
+        # 秒级补进白名单，不用盲猜。
+        try:
+            _log(f'[截码] 解出非{label}白名单码({len(raw)}个): {str(raw[0])[:80]}')
+        except Exception:                            # noqa: BLE001
+            pass
         return {'ok': False, 'urls': [], 'all': raw,
                 'note': f'画面里有二维码，但不是{label}的码'}
     return {'ok': False, 'urls': [], 'all': [],
             'note': '这一帧里没识别到二维码'}
+
+
+def _crop_box_pil(buf: bytes, pts: list[tuple[float, float]]) -> tuple[bytes, str] | None:
+    """用 Pillow 把二维码区域裁成带白边静区的清晰正方形 PNG（适合手机正版 App 对屏直扫）。"""
+    try:
+        import PIL.Image
+        import PIL.ImageOps
+        img = PIL.Image.open(io.BytesIO(buf)).convert('RGB')
+        w, h = img.size
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        x0, x1 = max(0, int(min(xs))), min(w, int(max(xs)))
+        y0, y1 = max(0, int(min(ys))), min(h, int(max(ys)))
+        bw, bh = x1 - x0, y1 - y0
+        if bw < 20 or bh < 20:
+            return None
+        side = max(bw, bh)
+        cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+        margin = max(12, int(side * 0.10))
+        half = side // 2 + margin
+        left, top = max(0, cx - half), max(0, cy - half)
+        right, bottom = min(w, cx + half), min(h, cy + half)
+        crop = img.crop((left, top, right, bottom))
+        cw, ch = crop.size
+        if cw < 360 or ch < 360:
+            scale = max(1, int(round(360 / max(1, min(cw, ch)))))
+            crop = crop.resize((cw * scale, ch * scale), PIL.Image.NEAREST)
+        padded = PIL.ImageOps.expand(crop, border=24, fill='white')
+        out = io.BytesIO()
+        padded.save(out, format='PNG', optimize=True)
+        return out.getvalue(), 'image/png'
+    except Exception:                                  # noqa: BLE001
+        return None
+
+
+def _crop_box_cv2(buf: bytes, pts: list[tuple[float, float]]) -> tuple[bytes, str] | None:
+    """OpenCV 兜底裁剪：与 _crop_box_pil 同语义，无 Pillow 时生效。"""
+    try:
+        import cv2
+        import numpy as np
+        arr = np.frombuffer(buf, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return None
+        h, w = img.shape[:2]
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        x0, x1 = max(0, int(min(xs))), min(w, int(max(xs)))
+        y0, y1 = max(0, int(min(ys))), min(h, int(max(ys)))
+        bw, bh = x1 - x0, y1 - y0
+        if bw < 20 or bh < 20:
+            return None
+        side = max(bw, bh)
+        cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+        margin = max(12, int(side * 0.10))
+        half = side // 2 + margin
+        crop = img[max(0, cy - half):min(h, cy + half),
+                   max(0, cx - half):min(w, cx + half)]
+        if crop.size == 0:
+            return None
+        ch, cw = crop.shape[:2]
+        if min(cw, ch) < 360:
+            scale = max(1, int(round(360 / max(1, min(cw, ch)))))
+            crop = cv2.resize(crop, (cw * scale, ch * scale), interpolation=cv2.INTER_NEAREST)
+        padded = cv2.copyMakeBorder(crop, 24, 24, 24, 24,
+                                    cv2.BORDER_CONSTANT, value=(255, 255, 255))
+        ok, enc = cv2.imencode('.png', padded)
+        if ok:
+            return bytes(enc), 'image/png'
+    except Exception:                                  # noqa: BLE001
+        pass
+    return None
+
+
+def _locate_qr_points(buf: bytes, hosts: tuple) -> tuple[str, list[tuple[float, float]] | None]:
+    """定位画面里首个命中白名单的二维码，返回 (url, [(x, y), ...])。"""
+    if _zxing_available():
+        try:
+            import PIL.Image
+            import zxingcpp
+            img = PIL.Image.open(io.BytesIO(buf))
+            img.load()
+            for r in zxingcpp.read_barcodes(img):
+                txt = str(getattr(r, 'text', '') or '').strip()
+                if not txt or not _pick([txt], hosts):
+                    continue
+                pos = getattr(r, 'position', None)
+                if pos is not None:
+                    pts = []
+                    for attr in ('top_left', 'top_right', 'bottom_right', 'bottom_left'):
+                        pt = getattr(pos, attr, None)
+                        if pt is not None:
+                            pts.append((float(pt.x), float(pt.y)))
+                    if len(pts) == 4:
+                        return txt, pts
+                return txt, None
+        except Exception:                              # noqa: BLE001
+            pass
+
+    if _cv2_available():
+        try:
+            import cv2
+            import numpy as np
+            arr = np.frombuffer(buf, dtype=np.uint8)
+            img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if img is not None:
+                det = cv2.QRCodeDetector()
+                try:
+                    ok, texts, pts_list, _ = det.detectAndDecodeMulti(img)
+                    if ok and texts is not None:
+                        for i, txt in enumerate(texts):
+                            txt = str(txt or '').strip()
+                            if txt and _pick([txt], hosts):
+                                poly = None
+                                if pts_list is not None and i < len(pts_list):
+                                    poly = [(float(p[0]), float(p[1])) for p in pts_list[i]]
+                                return txt, poly
+                except Exception:                      # noqa: BLE001
+                    pass
+                txt, pts, _ = det.detectAndDecode(img)
+                txt = str(txt or '').strip()
+                if txt and _pick([txt], hosts):
+                    poly = [(float(p[0]), float(p[1])) for p in pts[0]] if pts is not None and len(pts) else None
+                    return txt, poly
+        except Exception:                              # noqa: BLE001
+            pass
+
+    # 安卓 Java / 兜底解码（无坐标）
+    urls = _pick(decode_bytes(buf), hosts)
+    return (urls[0], None) if urls else ('', None)
+
+
+def crop_qr_from_frame(buf: bytes, hosts: tuple = YKT_HOSTS,
+                       label: str = '雨课堂') -> dict:
+    """定位并裁剪 PPT 帧里的动态码区域（补白边静区放大），供手机官方 App 对屏直扫。
+
+    绝不把解出的码拿去提交任何校验接口，纯粹放大原画面里的二维码改善扫码体验。
+    返回 {ok, found, url, image, mime, cropped, note}。
+    """
+    if not buf:
+        return {'ok': False, 'found': False, 'url': '', 'image': b'',
+                'mime': 'image/jpeg', 'cropped': False, 'note': '暂无 PPT 画面'}
+    raw_mime = 'image/png' if buf.startswith(b'\x89PNG\r\n\x1a\n') else 'image/jpeg'
+    url, pts = _locate_qr_points(buf, hosts)
+    if url:
+        cropped = None
+        if pts:
+            cropped = _crop_box_pil(buf, pts) or _crop_box_cv2(buf, pts)
+        if cropped:
+            return {'ok': True, 'found': True, 'url': url,
+                    'image': cropped[0], 'mime': cropped[1],
+                    'cropped': True, 'note': f'已定位{label}动态码，请用手机官方 App 对准扫码'}
+        return {'ok': True, 'found': True, 'url': url,
+                'image': buf, 'mime': raw_mime,
+                'cropped': False, 'note': f'画面中已检测到{label}动态码，请用手机官方 App 扫码'}
+    return {'ok': True, 'found': False, 'url': '',
+            'image': buf, 'mime': raw_mime,
+            'cropped': False, 'note': f'当前 PPT 画面暂未出现{label}二维码，等待老师投出…'}

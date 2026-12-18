@@ -1,0 +1,32 @@
+{
+  "mirrors": [
+    {
+      "name": "gh-proxy",
+      "template": "https://gh-proxy.com/{url}"
+    },
+    {
+      "name": "ghfast",
+      "template": "https://ghfast.top/{url}"
+    },
+    {
+      "name": "ghproxy-net",
+      "template": "https://ghproxy.net/{url}"
+    },
+    {
+      "name": "llkk",
+      "template": "https://gh.llkk.cc/{url}"
+    },
+    {
+      "name": "moeyy",
+      "template": "https://github.moeyy.xyz/{url}"
+    },
+    {
+      "name": "ghproxy",
+      "template": "https://mirror.ghproxy.com/{url}"
+    },
+    {
+      "name": "github",
+      "template": "{url}"
+    }
+  ]
+}

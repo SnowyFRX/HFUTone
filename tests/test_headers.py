@@ -81,7 +81,7 @@ print('  UA:', ua)
 check(ua == 'Android', f'显式 App UA 应为 Android，实际 {ua!r}')
 check(h.get('x-client') == 'app', 'x-client 应为 app')
 check(h.get('xtua', '').startswith('client=app'), 'xtua 不对')
-check(h.get('buildnumber') == '1610', 'buildnumber 不对')
+check(h.get('buildnumber') == '2000', 'buildnumber 应对齐 1.3.7 的 versionCode 2000')
 check('referer' not in h, 'App 身份不该带 Referer')
 
 print('--- 3. 学习通请求不能被污染 ---')

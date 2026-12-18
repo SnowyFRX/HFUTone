@@ -94,7 +94,7 @@
     }),
   };
   const versionEl = $('uiVersion');
-  if (versionEl) versionEl.textContent = `HFUTone UI · ${UI_VERSION}`;
+  if (versionEl) versionEl.textContent = `AHUTone UI · ${UI_VERSION}`;
 
   // 全局异常仍由 index.html 采集并写日志；这里只给用户一个克制的提示。
   if (window.HFUTLiveBoot) {
@@ -833,7 +833,7 @@
       rowsEl.innerHTML = '<div class="empty"><strong>连不上本地服务</strong>' +
         '请确认启动器还在运行，然后重试。</div>';
       deckEl.innerHTML = '<div class="empty-deck"><strong>暂时连不上本地服务</strong>' +
-        '<p>请确认启动器仍在运行，然后重新打开 HFUTone。</p></div>';
+        '<p>请确认启动器仍在运行，然后重新打开 AHUTone。</p></div>';
       deckPager.innerHTML = '';
       deckCounter.textContent = '—';
       prevBtn.disabled = true;

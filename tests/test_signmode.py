@@ -38,17 +38,18 @@ class FakeYkt(yktapi.Ykt):
         self._creds = {}
         self.calls = []
 
-    def app_checkin(self, lesson_id, user_id=None):
+    def app_checkin(self, lesson_id, user_id=None, ticket='', source=21):
         self.calls.append('app')
         return resp(0, '签到成功'), yktapi.Cred(lesson_id, 'bearer', 'tok')
 
-    def scan(self, qr_url):
+    def scan(self, qr_url, lesson_id='', allow_lid_fetch=True):
+        # 2026-12-12 起 scan() 多一个 lesson_id 参数（verify 用）
         self.calls.append('scan:' + qr_url)
         if 'bad' in qr_url:
             return resp(40001, '二维码无效'), yktapi.Cred()
         return resp(0, 'ok', 'tok'), yktapi.Cred('L1', 'bearer', 'tok')
 
-    def checkin(self, lesson_id, source=21, extra_headers=None):
+    def checkin(self, lesson_id, source=21, extra_headers=None, ticket=''):
         self.calls.append('plain')
         return resp(0, '签到成功'), yktapi.Cred(lesson_id, 'b', 't')
 

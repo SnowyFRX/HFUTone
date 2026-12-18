@@ -41,7 +41,7 @@
             android:letterSpacing="0.01"
             android:maxLines="1"
             android:text="签到守护"
-            android:textColor="#FCFBF8"
+            android:textColor="@color/island_title"
             android:textSize="14sp"
             android:textStyle="bold" />
 
@@ -53,8 +53,8 @@
             android:ellipsize="end"
             android:maxLines="1"
             android:text="正在连接…"
-            android:textColor="#A8A5A0"
-            android:textSize="11sp" />
+            android:textColor="@color/island_detail"
+            android:textSize="12sp" />
     </LinearLayout>
 
     <TextView
@@ -65,6 +65,6 @@
         android:fontFamily="monospace"
         android:maxLines="1"
         android:text=""
-        android:textColor="#7A7873"
-        android:textSize="11sp" />
+        android:textColor="@color/island_tail"
+        android:textSize="12sp" />
 </LinearLayout>

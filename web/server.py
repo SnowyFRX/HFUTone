@@ -8,14 +8,17 @@ from __future__ import annotations
 import base64
 import json
 import os
+import secrets
 import socket
 import sys
 import subprocess
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 import traceback
 import urllib.parse
+import shutil
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -35,51 +38,675 @@ import yktapi                                                       # noqa: E402
 import yktcore                                                      # noqa: E402
 import cxapi                                                        # noqa: E402
 import cxsign                                                       # noqa: E402
+import cxinteract                                                   # noqa: E402
+import cxpool                                                       # noqa: E402
 import cxchat                                                       # noqa: E402
 import cxim                                                         # noqa: E402
 import yktapplogin                                                  # noqa: E402
+import yktpool                                                      # noqa: E402
 import yktqr                                                        # noqa: E402
 import autosign                                                     # noqa: E402
 import updater                                                      # noqa: E402
+import cloud                                                        # noqa: E402
+import yktpool                                                      # noqa: E402
 import diag                                                         # noqa: E402
 import webvpn                                                       # noqa: E402
 import jwapi                                                        # noqa: E402
+import ycard                                                        # noqa: E402
 import jwnews                                                       # noqa: E402
 import jwschedule                                                   # noqa: E402
 import aihelper                                                     # noqa: E402
 import aicache                                                      # noqa: E402
+import streamhub                                                    # noqa: E402
+import liveqr                                                       # noqa: E402
 
 aicache.configure(yktcore.CONFIG_DIR / 'ai-answers.json')
 
-PPT_RELAY = hfutplay.RELAY                       # PPT 抽帧转发（一路）
+PPT_RELAY = hfutplay.RELAY                       # PPT 抽帧转发（旧版 QtWebEngine 兜底）
+STREAM_HUB = streamhub.HUB                       # 低延迟 HTTP-FLV 无损转封装转发器
+_LIVE_QR_GRAB_LOCK = threading.Lock()
+_LIVE_QR_GRAB_CACHE: dict = {'src': '', 'frame': b'', 'at': 0.0, 'seq': 0}
 
+
+def _serialize_live_streams(streams: list[dict] | None) -> list[dict]:
+    """把 live_detail.itemList 整理成前端 <video> 播放器可直接消费的通道列表。"""
+    out: list[dict] = []
+    seen_keys: set[str] = set()
+    for idx, s in enumerate(streams or []):
+        name = str(s.get('name') or '').strip()
+        low = name.lower()
+        if 'ppt' in low or '课件' in name or '板书' in name or 'pgm' in low:
+            key = 'ppt'
+        elif '老师' in name:
+            key = 'teacher'
+        elif '学生' in name:
+            key = 'student'
+        else:
+            key = f'ch{idx}'
+        if key in seen_keys:
+            key = f'{key}_{idx}'
+        seen_keys.add(key)
+        out.append({
+            'key': key,
+            'name': name or key.upper(),
+            'rtmp': str(s.get('rtmp') or ''),
+            'hls': str(s.get('hls') or ''),
+            'withAudio': bool(HfutLive.wants_audio(name)),
+        })
+    return out
+
+
+def _allowed_stream_hosts() -> set[str]:
+    hosts: set[str] = set()
+    try:
+        with STATE.lock:
+            st_streams = list(STATE.auto.get('streams') or [])
+        for s in st_streams:
+            for field in ('rtmp', 'hls'):
+                u = str(s.get(field) or '')
+                if u:
+                    h = (urllib.parse.urlsplit(u).hostname or '').lower()
+                    if h:
+                        hosts.add(h)
+    except Exception:                                                # noqa: BLE001
+        pass
+    return hosts
+
+
+_CAMPUS_NET_CACHE: tuple[float, bool] = (0.0, False)
+
+
+def _is_campus_live_reachable(force: bool = False) -> bool:
+    """快速探测校内直播网（172.31.241.28:8443）是否可达，带 8 秒短缓存防重复探针。
+
+    完全独立于教务会话（绝不触发 JW.login），校外环境下 ≤1.2 秒快速失败，
+    避免直播/自动截码卡顿或干扰教务登录态。
+    """
+    global _CAMPUS_NET_CACHE
+    now = time.time()
+    ts, ok = _CAMPUS_NET_CACHE
+    if not force and (now - ts) < 8.0:
+        return ok
+    reachable = bool(check_intranet(timeout=1.2).get('api'))
+    _CAMPUS_NET_CACHE = (now, reachable)
+    return reachable
+
+
+def _fetch_hls_bytes(url: str, timeout: float = 6.0) -> tuple[bytes, str, str]:
+    """直连校园网拉取上游 HLS（.m3u8 或 .ts），不经过系统代理也不触碰教务会话。"""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 HFUTone'})
+    with opener.open(req, timeout=timeout) as r:
+        raw = r.read(16 * 1024 * 1024)
+        ctype = (r.headers.get('Content-Type') or '').lower()
+        final_url = r.geturl() or url
+        if not streamhub.is_allowed_stream_url(final_url, extra_hosts=_allowed_stream_hosts()):
+            raise ValueError('上游重定向到非白名单地址')
+        return raw, ctype, final_url
+
+
+def _course_name_prefix_score(a: str, b: str) -> int:
+    sa = str(a or '').strip()
+    sb = str(b or '').strip()
+    if not sa or not sb:
+        return 0
+    n = 0
+    for ca, cb in zip(sa, sb):
+        if ca == cb:
+            n += 1
+        else:
+            break
+    if sa == sb:
+        n += 10
+    elif sa in sb or sb in sa:
+        n += 4
+    return n
+
+
+def _rank_live_courses(lives: list[dict], course_name: str = '') -> list[dict]:
+    """按「指定课名精准匹配 > 教务当前正在上的课 > 其余在播课」排序，供候选教室依次遍历。"""
+    if not lives:
+        return []
+    active_names: list[str] = []
+    try:
+        ctx = jwschedule.schedule_context(JW.cached_payload(cached=True))
+        active_names = [str(x or '').strip() for x in (ctx.get('activeNames') or []) if str(x or '').strip()]
+    except Exception:                                                # noqa: BLE001
+        active_names = []
+
+    scored: list[tuple[int, int, int, dict]] = []
+    for idx, c in enumerate(lives):
+        cname = str(c.get('name') or '')
+        tier = 0
+        sim = 0
+        if course_name and jwschedule.course_names_match(course_name, cname):
+            tier = 3
+            sim = _course_name_prefix_score(course_name, cname)
+        elif active_names and any(jwschedule.course_names_match(an, cname) for an in active_names):
+            tier = 2
+            sim = max((_course_name_prefix_score(an, cname) for an in active_names), default=0)
+        else:
+            tier = 1
+            sim = _course_name_prefix_score(course_name, cname) if course_name else 0
+        scored.append((tier, sim, -idx, c))
+    scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+    return [x[3] for x in scored]
+
+
+def _pick_best_live_course(lives: list[dict], course_name: str = '') -> dict | None:
+    """按指定课程名或当前教务课表正在上的课，优先匹配最精准的在播教室。"""
+    ranked = _rank_live_courses(lives, course_name=course_name)
+    return ranked[0] if ranked else None
+
+
+def _fresh_live_courses(api, *, course_name: str = '', max_age: float = 60.0) -> list[dict]:
+    """获取当前在播课程列表：缓存超过 max_age、为空或未命中目标课名时自动刷新，防跨节课抓旧死流。"""
+    now = time.time()
+    with STATE.lock:
+        rows = list(STATE.courses or [])
+        age = now - float(getattr(STATE, 'courses_at', 0.0) or 0.0)
+    lives = live_courses(rows)
+    need_refresh = (not lives) or (age > max_age)
+    if not need_refresh and course_name:
+        if not any(jwschedule.course_names_match(course_name, str(c.get('name') or '')) for c in lives):
+            need_refresh = True
+    if need_refresh:
+        rows = api.list_lives()
+        with STATE.lock:
+            STATE.courses = rows
+            STATE.courses_at = time.time()
+            STATE.loaded = True
+            STATE.no_account = False
+            STATE.offline = False
+            STATE.error = ''
+            STATE.status = f'就绪 · {len(rows)} 场直播'
+        lives = live_courses(rows)
+    return lives
+
+
+def _resolve_ppt_for_course(course_name: str = '', *, strict: bool = False) -> tuple[str, str]:
+    """按课程名定位当前正在直播的教室 PPT 流（仅校园网/EasyConnect 直连），返回 (rtmp_url, hls_url)。"""
+    if not _is_campus_live_reachable():
+        return '', ''
+    # 1) 若已有未过期的在播缓存流（90 秒内）且无特定课名要求（或与当前在播课名匹配），直接复用
+    try:
+        now = time.time()
+        with STATE.lock:
+            st_phase = str(STATE.auto.get('phase') or '')
+            st_at = float(STATE.auto.get('at') or 0.0)
+            st_title = str(STATE.auto.get('title') or '')
+            st_streams = list(STATE.auto.get('streams') or [])
+        if (st_phase == 'playing' and (now - st_at) < 90.0 and st_streams
+                and (not course_name or jwschedule.course_names_match(course_name, st_title))):
+            for s in st_streams:
+                if s.get('key') == 'ppt' and (s.get('rtmp') or s.get('hls')):
+                    return str(s.get('rtmp') or ''), str(s.get('hls') or '')
+    except Exception:                                                # noqa: BLE001
+        pass
+
+    # 2) 按课名查实时直播课列表（带 60s TTL），按优先级遍历前 4 个候选教室，找第一个带有效 PPT 流的通道
+    try:
+        api = STATE.ensure_api()
+        lives = _fresh_live_courses(api, course_name=course_name, max_age=60.0)
+        candidates = _rank_live_courses(lives, course_name=course_name)
+        if strict and course_name:
+            candidates = [c for c in candidates
+                          if jwschedule.course_names_match(course_name, str(c.get('name') or ''))]
+        candidates = candidates[:4]
+        for picked in candidates:
+            lid = str(picked.get('id') or '')
+            if not lid:
+                continue
+            try:
+                streams = get_streams(api, lid)
+                ppt = ppt_stream(streams)
+                if ppt and (ppt.get('rtmp') or ppt.get('hls')):
+                    return str(ppt.get('rtmp') or ''), str(ppt.get('hls') or '')
+            except Exception:                                        # noqa: BLE001
+                continue
+    except Exception:                                                # noqa: BLE001
+        pass
+    return '', ''
+
+
+def grab_qr_from_ppt(course_name: str = '', tries: int = 3,
+                    hosts: tuple = yktqr.CX_HOSTS, label: str = '学习通') -> dict:
+    """全自动 PPT 直播截码（雨课堂/学习通共用通道）（安卓走 .ts 原生硬解，桌面走 ffmpeg/relay）。
+
+    校园网门控：校内直播网不可达（校外/断网）时直接短路返回，
+    不发起任何无意义的拉流与截帧。
+    """
+    if not _is_campus_live_reachable():
+        return {'ok': False, 'urls': [], 'all': [],
+                'note': '校外网络：截码需要校园网或 VPN',
+                'retryable': False, 'campus': False}
+    # 1) 旧桌面 MJPEG 正在跑：直接复用
+    if PPT_RELAY.running:
+        seq = int(PPT_RELAY.snapshot().get('seq') or 0)
+        last = ''
+        for _ in range(max(1, tries)):
+            seq, frame, _at = PPT_RELAY.wait_frame(seq, timeout=0.7)
+            if not frame:
+                continue
+            got = yktqr.decode_frame(frame, hosts=hosts, label=label)
+            if got.get('ok'):
+                return got
+            last = got.get('note') or last
+        return {'ok': False, 'urls': [], 'retryable': True,
+                'note': last or f'画面里没找到{label}二维码'}
+
+    rtmp_url, hls_url = _resolve_ppt_for_course(course_name)
+    if not rtmp_url and not hls_url:
+        return {'ok': False, 'urls': [], 'retryable': False,
+                'note': '当前没有找到正在直播的教室 PPT 流'}
+
+    # 2) 桌面端有 ffmpeg：按需抓单帧（低延迟 RTMP 优先）
+    if STREAM_HUB.has_ffmpeg():
+        src = rtmp_url or hls_url
+        last = ''
+        for i in range(max(1, tries)):
+            if i > 0:
+                # 动态码实测约 5 秒一换（2026-12-14 确认）。帧间隔必须远小于窗口，
+                # 否则一次 grab 就把整张码等过期了。
+                time.sleep(0.35 if hosts == yktqr.YKT_HOSTS else 0.6)
+            frame = STREAM_HUB.grab_frame(src, timeout=4.5)
+            if not frame:
+                continue
+            got = yktqr.decode_frame(frame, hosts=hosts, label=label)
+            if got.get('ok'):
+                return got
+            last = got.get('note') or last
+        return {'ok': False, 'urls': [], 'retryable': True,
+                'note': last or f'画面里没找到{label}二维码'}
+
+    # 3) 安卓端（无 ffmpeg）优先走低延迟 RTMP 实时关键帧 → 原生 MediaCodec 硬解 + Java ZXing
+    if rtmp_url and yktqr._java_decoder() is not None:
+        try:
+            import rtmp2flv
+            rtmp_last = ''
+            rtmp_worked = False
+            for i in range(max(1, tries)):
+                if i > 0:
+                    time.sleep(0.35 if hosts == yktqr.YKT_HOSTS else 0.6)
+                kf = rtmp2flv.grab_h264_keyframe(rtmp_url, timeout=3.8)
+                if not kf:
+                    break
+                got = yktqr.decode_h264_keyframe(
+                    kf['sps'], kf['pps'], kf['idr'],
+                    width=int(kf.get('width') or 0),
+                    height=int(kf.get('height') or 0),
+                    hosts=hosts, label=label,
+                )
+                if got.get('ok'):
+                    return got
+                if got.get('codecError'):
+                    break
+                rtmp_worked = True
+                rtmp_last = got.get('note') or rtmp_last
+            if rtmp_worked:
+                return {'ok': False, 'urls': [], 'retryable': True,
+                        'note': rtmp_last or f'画面里没找到{label}二维码'}
+        except Exception:                                            # noqa: BLE001
+            pass
+
+    # 4) 安卓端兜底：拉取 PPT HLS 最新 .ts 分片 -> 系统原生 MediaMetadataRetriever + Java ZXing
+    if hls_url and yktqr._java_decoder() is not None:
+        seen_segs: set[str] = set()
+        last = ''
+        decoded = 0
+        skips = 0
+        max_tries = max(1, tries)
+        max_skips = 2 if max_tries <= 2 else 3
+        wait_sec = (1.5 if hosts == yktqr.YKT_HOSTS
+                    else (2.5 if max_tries <= 2 else 3.5))
+        while decoded < max_tries and skips < max_skips:
+            if decoded > 0 or skips > 0:
+                time.sleep(wait_sec)
+            try:
+                raw_m3u8, _, final_m3u8 = _fetch_hls_bytes(hls_url, timeout=6.0)
+            except Exception as e:                                   # noqa: BLE001
+                last = f'拉取 PPT 直播流失败：{e}'
+                decoded += 1
+                continue
+            segs = [
+                ln.strip() for ln in raw_m3u8.decode('utf-8', 'replace').splitlines()
+                if ln.strip() and not ln.strip().startswith('#')
+            ]
+            if not segs:
+                last = 'PPT 直播流暂无分片'
+                decoded += 1
+                continue
+            seg_url = urllib.parse.urljoin(final_m3u8, segs[-1])
+            if seg_url in seen_segs:
+                skips += 1
+                continue
+            seen_segs.add(seg_url)
+            decoded += 1
+            tmp_path = ''
+            try:
+                seg_bytes, _, _ = _fetch_hls_bytes(seg_url, timeout=6.0)
+                if not seg_bytes:
+                    continue
+                fd, tmp_path = tempfile.mkstemp(prefix='cx-hls-', suffix='.ts')
+                os.close(fd)
+                with open(tmp_path, 'wb') as tf:
+                    tf.write(seg_bytes)
+                got = yktqr.decode_video_file(tmp_path, hosts=hosts, label=label)
+                if got.get('ok'):
+                    return got
+                last = got.get('note') or last
+            except Exception as e:                                   # noqa: BLE001
+                last = f'解析 PPT 分片失败：{e}'
+            finally:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+        return {'ok': False, 'urls': [], 'retryable': True,
+                'note': last or f'PPT 直播画面里暂未识别到{label}二维码'}
+
+    return {'ok': False, 'urls': [], 'retryable': False,
+            'note': '课件画面没在播，先打开课件再看二维码'}
+
+
+
+def grab_cx_qr_from_ppt(course_name: str = '', tries: int = 3) -> dict:
+    """学习通专用薄封装，保留给旧调用点与测试。"""
+    return grab_qr_from_ppt(course_name=course_name, tries=tries,
+                            hosts=yktqr.CX_HOSTS, label='学习通')
 
 def qr_from_relay(tries: int = 4, gap: float = 0.6,
-                  hosts=None, label: str = '雨课堂') -> dict:
+                  hosts=None, label: str = '雨课堂',
+                  course_name: str = '') -> dict:
     """从正在播的课件画面里读二维码。
 
-    动态码签到（50070）要的是"把码交给服务器"，不是"伪装成 App 客户端"。
-    手机扫码 = 相机读屏幕；我们本来就在拉老师的画面，截帧解码等价，还不用掏手机。
-
-    学习通的签到码同样长在老师屏幕/课件上，机制一模一样，所以 hosts 可切到
-    yktqr.CX_HOSTS —— 解码器不区分平台，之前只是被雨课堂白名单挡在外面。
-
-    返回 {ok, urls, note}。PPT_RELAY 没在跑就直接说清楚，别让用户以为码不存在。
+    2026-12-12 起统一走 grab_qr_from_ppt：雨课堂的动态码窗口只有 10~30 秒，
+    需要桌面 ffmpeg / 安卓 RTMP+HLS 两条通道都能截帧，并支持按课程名找对应教室流。
     """
-    if not PPT_RELAY.running:
-        return {'ok': False, 'urls': [],
-                'note': '课件画面没在播，先打开课件再看二维码'}
-    seq = int(PPT_RELAY.snapshot().get('seq') or 0)
-    last = ''
-    for _ in range(max(1, tries)):
-        seq, frame, _at = PPT_RELAY.wait_frame(seq, timeout=max(0.2, gap))
-        if not frame:
+    return grab_qr_from_ppt(course_name=course_name,
+                            tries=max(1, min(int(tries or 1), 8)),
+                            hosts=hosts or yktqr.YKT_HOSTS,
+                            label=label)
+
+
+def _is_campus_reachable_for_watch() -> bool:
+    """后台盯流专用校园网复核：缓存为 True 直接放行；缓存为 False 时强制实时复探一次，防止锁屏 Wi-Fi 刚唤醒时被 8s 旧负缓存误杀。"""
+    if _is_campus_live_reachable(force=False):
+        return True
+    return _is_campus_live_reachable(force=True)
+
+
+_PRELIVE_HOSTS = tuple(yktqr.CX_HOSTS) + tuple(yktqr.YKT_HOSTS)
+
+
+def _iter_live_qr_codes(
+    course_name: str,
+    hosts: tuple,
+    label: str,
+    stop_event: threading.Event,
+    on_frame,
+):
+    """给 LiveQrWatcher 提供的统一长连接识码源（桌面单 ffmpeg 长连接 + 安卓 RTMP 持续关键帧 / HLS 兜底）。"""
+    _prelive = tuple(hosts) == _PRELIVE_HOSTS      # 只有预盯流传合并 hosts
+    _ykt_like = any(h in hosts for h in yktqr.YKT_HOSTS)
+    if not _is_campus_reachable_for_watch():
+        yield {
+            'fatal': True, 'permanent': True, 'status': 'offline',
+            'note': '校外网络：截码需要校园网或 VPN',
+        }
+        return
+
+    # 1) 旧桌面 MJPEG 正在跑：零额外连接直接复用
+    if PPT_RELAY.running:
+        _reuse = True
+        if _prelive and course_name:
+            try:
+                _reuse = jwschedule.course_names_match(
+                    course_name, str(PPT_RELAY.snapshot().get('title') or ''))
+            except Exception:                            # noqa: BLE001
+                _reuse = True
+        if _reuse:
+            seq = int(PPT_RELAY.snapshot().get('seq') or 0)
+            while not stop_event.is_set() and PPT_RELAY.running:
+                seq, frame, _at = PPT_RELAY.wait_frame(seq, timeout=1.0)
+                if not frame:
+                    continue
+                on_frame(frame)
+                yield yktqr.decode_frame(frame, hosts=hosts, label=label)
+            return
+
+    # 尚未配置统一认证凭据且无现成缓存流时直接快速短路，避免后台白跑 5 分钟重试
+    u_cred, p_cred = read_creds()
+    if not u_cred or not p_cred:
+        rtmp_cached, hls_cached = _resolve_ppt_for_course(course_name, strict=_prelive)
+        if not rtmp_cached and not hls_cached:
+            yield {
+                'fatal': True, 'permanent': True, 'status': 'no_creds',
+                'note': '未配置统一认证账号，请在「教务」页保存一次学号密码以启用后台直播截码',
+            }
+            return
+        rtmp_url, hls_url = rtmp_cached, hls_cached
+    else:
+        rtmp_url, hls_url = _resolve_ppt_for_course(course_name, strict=_prelive)
+
+    if not rtmp_url and not hls_url:
+        yield {'fatal': True, 'no_stream': True, 'note': '当前没有找到正在直播的教室 PPT 流'}
+        return
+
+    # 2) 桌面端有 ffmpeg：单条 ffmpeg 长连接持续吐 JPEG 帧（按平台码刷新窗口自适应帧率省 CPU）
+    if STREAM_HUB.has_ffmpeg():
+        src = rtmp_url or hls_url
+        fps = 1.2 if _ykt_like else 0.75
+        for frame in STREAM_HUB.iter_frames(src, fps=fps, stop_event=stop_event):
+            if stop_event.is_set():
+                return
+            on_frame(frame)
+            yield yktqr.decode_frame(frame, hosts=hosts, label=label)
+        return
+
+    # 3) 安卓端（无 ffmpeg）优先单条 RTMP 长连接持续取 H.264 IDR 关键帧 → 原生热复用 MediaCodec 硬解
+    if rtmp_url and yktqr._java_decoder() is not None:
+        try:
+            import rtmp2flv
+            codec_failed = False
+            got_any_kf = False
+            interval = 0.9 if _ykt_like else 2.0
+            for kf in rtmp2flv.iter_h264_keyframes(
+                rtmp_url, stop_event=stop_event, min_interval=interval,
+            ):
+                if stop_event.is_set():
+                    return
+                got_any_kf = True
+                got = yktqr.decode_h264_keyframe(
+                    kf['sps'], kf['pps'], kf['idr'],
+                    width=int(kf.get('width') or 0),
+                    height=int(kf.get('height') or 0),
+                    hosts=hosts, label=label,
+                )
+                if got.get('codecError'):
+                    codec_failed = True
+                    break
+                yield got
+            if got_any_kf and not codec_failed:
+                return
+        except Exception:                                            # noqa: BLE001
+            pass
+
+    # 4) 安卓端兜底：持续轮询 HLS 最新 .ts 分片（seen_segs 去重 + 长分片中点抽帧）
+    if hls_url and yktqr._java_decoder() is not None:
+        seen_segs: set[str] = set()
+        wait_sec = 1.2 if _ykt_like else 2.0
+        while not stop_event.is_set():
+            try:
+                raw_m3u8, _, final_m3u8 = _fetch_hls_bytes(hls_url, timeout=6.0)
+            except Exception as e:                                   # noqa: BLE001
+                yield {'ok': False, 'urls': [], 'note': f'拉取 PPT 直播流失败：{e}'}
+                if stop_event.wait(wait_sec):
+                    return
+                continue
+            segs = [
+                ln.strip() for ln in raw_m3u8.decode('utf-8', 'replace').splitlines()
+                if ln.strip() and not ln.strip().startswith('#')
+            ]
+            if not segs:
+                if stop_event.wait(wait_sec):
+                    return
+                continue
+            seg_url = urllib.parse.urljoin(final_m3u8, segs[-1])
+            if seg_url in seen_segs:
+                if stop_event.wait(wait_sec):
+                    return
+                continue
+            seen_segs.add(seg_url)
+            if len(seen_segs) > 64:
+                seen_segs.clear()
+                seen_segs.add(seg_url)
+            tmp_path = ''
+            try:
+                seg_bytes, _, _ = _fetch_hls_bytes(seg_url, timeout=6.0)
+                if not seg_bytes:
+                    continue
+                fd, tmp_path = tempfile.mkstemp(prefix='liveqr-hls-', suffix='.ts')
+                os.close(fd)
+                with open(tmp_path, 'wb') as tf:
+                    tf.write(seg_bytes)
+                yield yktqr.decode_video_file(tmp_path, hosts=hosts, label=label)
+            except Exception as e:                                   # noqa: BLE001
+                yield {'ok': False, 'urls': [], 'note': f'解析 PPT 分片失败：{e}'}
+            finally:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+            if stop_event.wait(wait_sec):
+                return
+        return
+
+    yield {'fatal': True, 'permanent': True, 'note': '当前环境缺少可用的直播截帧解码器'}
+
+
+_ANDROID_SVC_CLS = None
+_ANDROID_SVC_PROBED = False
+
+
+def _android_service_cls():
+    """安卓端懒加载 KeepAliveService Java 类；桌面端 0 开销直接返回 None。"""
+    global _ANDROID_SVC_CLS, _ANDROID_SVC_PROBED
+    if _ANDROID_SVC_PROBED:
+        return _ANDROID_SVC_CLS
+    _ANDROID_SVC_PROBED = True
+    if not yktqr._looks_android():
+        return None
+    try:
+        from java import jclass
+        _ANDROID_SVC_CLS = jclass('com.hfutone.app.KeepAliveService')
+    except Exception:                                            # noqa: BLE001
+        _ANDROID_SVC_CLS = None
+    return _ANDROID_SVC_CLS
+
+
+def _notify_android_poll() -> None:
+    """事件驱动唤醒安卓通知栏胶囊与锁屏横幅，省去平时高频轮询耗电。"""
+    cls = _android_service_cls()
+    if cls is not None:
+        try:
+            cls.pollNow()
+        except Exception:                                        # noqa: BLE001
+            pass
+
+
+def _on_live_qr_watch_state(active: bool, max_duration_sec: float) -> None:
+    """盯流状态切换回调：
+    - active=True：申请按需突发 WakeLock + 低延迟 WifiLock（带超时上限），保证息屏锁屏不掉流；
+    - active=False：签完或结束瞬间立即释放硬解 MediaCodec 与全部唤醒锁，退回 0 功耗待机。
+    """
+    if not active:
+        yktqr.release_android_h264_session()
+    cls = _android_service_cls()
+    if cls is not None:
+        try:
+            cls.setBurstWork(bool(active), int(max(10.0, float(max_duration_sec or 0.0)) * 1000))
+        except Exception:                                        # noqa: BLE001
+            pass
+
+
+def _live_qr_ready_payload() -> dict:
+    u, p = read_creds()
+    ts, campus_ok = _CAMPUS_NET_CACHE
+    has_campus_sample = (time.time() - ts) < 120.0
+    return {
+        'credsConfigured': bool(u and p),
+        'campusKnown': has_campus_sample,
+        'campusReachable': bool(campus_ok) if has_campus_sample else None,
+    }
+
+
+LIVE_QR_WATCHER = liveqr.LiveQrWatcher(
+    _iter_live_qr_codes,
+    campus_check=_is_campus_reachable_for_watch,
+    on_state_change=_on_live_qr_watch_state,
+    max_concurrent=3,          # 预盯流 + 正式学习通 + 正式雨课堂
+)
+
+
+
+# 这些返回码的意思是"这一帧的码不对/过期"，换一帧重来才有意义；
+# 其它失败（课堂结束、权限不足）再抓十帧也一样，别浪费窗口时间。
+_QR_RETRY_CODES = (50033, 40001, 50070)
+
+
+def _best_qr(urls) -> str:
+    """同一帧里可能贴着好几张码（公告、课件链接），挑最像签到码的那张。
+
+    动态码的 URL 里带 signin / sign / scan / checkin 这类路径段；都不带时取
+    最短的一条——误检的课程/公告链接通常更长，签到短链更短。
+    """
+    items = [str(u or '').strip() for u in (urls or []) if str(u or '').strip()]
+    if not items:
+        return ''
+    for u in items:
+        low = u.lower()
+        if any(k in low for k in ('signin', 'sign-in', 'checkin', 'check-in', 'scan')):
+            return u
+    return min(items, key=len)
+
+
+def auto_scan_sign(lid: str, classroom_id: str = '', name: str = '',
+                   signin_status: int | bool = 0,
+                   rounds: int = 3, tries: int = 2) -> tuple[dict, str]:
+    """动态码课堂：从画面连取几帧码，逐帧提交，过期码自动换帧。
+
+    1.3.7 之后二维码刷新明显变快（拆包看到码有 mini/large 两档尺寸 + 老师端
+    可按学生请求放大），一帧抓晚了就是 50033。所以"取一帧 → 交了失败 →
+    再取下一帧"这个循环必须在服务端做，不能指望一次成功。
+
+    返回 (签到结果, 提示)。结果是 signin_full 的字典，可能为 None（一帧都没取到）。
+    """
+    res = None
+    note = ''
+    for _ in range(max(1, rounds)):
+        grab = qr_from_relay(tries=tries)
+        if not grab.get('ok'):
+            note = grab.get('note') or '画面里没找到二维码'
+            break
+        qr = _best_qr(grab.get('urls'))
+        if not qr:
+            note = '画面里有码，但不是雨课堂的'
             continue
-        got = yktqr.decode_frame(frame, hosts=hosts or yktqr.YKT_HOSTS, label=label)
-        if got.get('ok'):
-            return got
-        last = got.get('note') or last
-    return {'ok': False, 'urls': [], 'note': last or '画面里没找到二维码'}
+        r = YKT.ykt.signin_full(lid, classroom_id, name, allow_wait=False,
+                                signin_status=signin_status,
+                                sign_mode='scan', qr_url=qr)
+        r['autoQr'] = True
+        r['qrUsed'] = qr              # 给「室友帮签」复用同一张码
+        res = r
+        if r.get('status') in ('checked', 'already', 'joined', 'need_location'):
+            return res, ''
+        if r.get('code') not in _QR_RETRY_CODES:
+            return res, ''
+        yktcore.log(f'[取码] 这一帧的码已失效(code={r.get("code")})，换帧重试')
+    return res, note
 
 if getattr(sys, 'frozen', False):                # PyInstaller 打包后
     HERE = Path(sys._MEIPASS) / 'web'
@@ -95,8 +722,9 @@ try:
     from hfutlive import CONFIG_DIR as _CFG
 except Exception:                                     # noqa: BLE001
     _CFG = Path(__file__).resolve().parent.parent / '.config'
-CRED_DIR = _CFG
-CRED_FILE = CRED_DIR / 'creds.json'
+CRED_DIR = yktcore.CONFIG_DIR
+CRED_FILE = CRED_DIR / 'jw-creds.json'
+LEGACY_CRED_FILE = _CFG / 'creds.json'
 COURSES_CACHE = CRED_DIR / 'courses.json'
 CLIENT_LOG = CRED_DIR / 'client-errors.log'
 CLIENT_LOG_LOCK = threading.Lock()
@@ -121,7 +749,15 @@ DEFAULT_SETTINGS = {
     # signMode 默认 app：实测（2026-11-23）App 登录拿到的凭据配 App 头，
     # on-lesson 直接 200，动态码考勤不再要求交码；而且同一套凭据连 web 头也能通。
     # 所以 App 身份就是主形态，"先扫码再 App 头对照"除了多一次失败请求没意义。
-    'ykt': {'signMode': 'app', 'autoSign': False, 'aiAutoAnswer': False},
+    'ykt': {'signMode': 'app', 'autoSign': False, 'aiAutoAnswer': False,
+            # 动态码截到就自动 verify+checkin。默认开=保持旧行为（原来截到码就会试签）；
+            # 关掉则只把二维码放大给人用官方 App 扫。
+            'qrAutoSign': True,
+            # 实验性：签到时优先尝试免扫码通道（source=91），失败自动回退原有流程。
+            # 默认关；手动签到与自动签到都生效。
+            'scanFreeFirst': False,
+            # 不限时题目的提交策略：notice=仅提醒 / delay=发题后 N 分钟 / ai=AI 估时
+            'unlimitedMode': 'notice', 'unlimitedDelayMin': 5},
     'cx': {'location': {'address': '', 'lat': 0.0, 'lng': 0.0},
             # 多地点：每条形如 {id, name, address, lat, lng}。location 是「当前默认」
             # 的镜像，保留它是为了旧版前端与 cxsign 只认一组坐标的读取路径不炸。
@@ -145,9 +781,16 @@ DEFAULT_SETTINGS = {
             'scanInactive': True,
             'extraCourses': [],
             # 自动刷新签到信息：程序开着时定时扫一遍（两端都支持）
-            'autoScan': True,
             # 自动提交签到：由后端守护线程执行（桌面 + 安卓两端均支持，默认关）
-            'autoSign': False},
+            'autoSign': False,
+            # 二维码签到自动从教室 PPT 直播截帧识码（仅校园网下生效）
+            'autoLiveQr': True,
+            # 随堂练习自带参考答案时后台自动填入并提交（默认关）
+            'autoQuiz': False,
+            # 随堂练习简答题（主观题）处理策略：skip_notify / ref_direct / ai_answer
+            'autoQuizSubjective': 'skip_notify',
+            # 主号/当前号签成功后，后台错峰串行帮签账号池中其他共有课副账号（默认关）
+            'autoFanout': False},
     'autoSign': {
         'pollIntervalSec': autosign.DEFAULT_POLL_INTERVAL,
         'webhookUrl': '',
@@ -155,6 +798,10 @@ DEFAULT_SETTINGS = {
         'scheduleSmartPoll': True,
         'classRemind': True,
         'examRemind': True,
+        'preLiveQrWatch': True,     # 总闸；默认开启（仅在导入课表+校园网+开启自动截码时生效）
+        'preLiveQrLeadSec': 60,     # 提前启动秒数 0~300，默认 60 => 07:59:00
+        'preLiveQrHoldSec': 180,    # 开课后持续秒数 60~600，默认 180 => 08:03:00
+        'breakQrWatch': True,       # 课间条件补盯：仅连堂课且有未签未截止二维码活动时，课间静默补盯
         'courseRules': {},
     },
     'jw': {
@@ -164,8 +811,10 @@ DEFAULT_SETTINGS = {
         'provider': 'deepseek',
         'protocol': 'openai',
         'baseUrl': 'https://api.deepseek.com/v1',
-        'model': 'deepseek-chat',
+        'model': 'deepseek-reasoner',
         'apiKey': '',
+        # 思考强度：low / medium / high；默认 high（拒绝无深度思考的快速模式）
+        'reasoningEffort': 'high',
     },
 }
 
@@ -236,7 +885,9 @@ def _ai_request_params(body) -> tuple[dict, dict, str]:
     q_ctx = str(body.get('context') or '').strip()
     img_data = str(body.get('imageData') or '').strip()
     img_url = str(body.get('imageUrl') or '').strip()
-    use_vis = bool(body.get('useVision'))
+    # 默认启用识图：带公式/电路/图表的 PPT 题只看文字极易误判；
+    # 若用户的模型不支持识图，aihelper.explain_question 会自动无缝降级纯文本重试。
+    use_vis = body.get('useVision') is not False
     force = bool(body.get('force'))
     img_bytes = None
     img_mime = 'image/jpeg'
@@ -262,9 +913,12 @@ def _ai_request_params(body) -> tuple[dict, dict, str]:
     elif img_url and (use_vis or not q_body):
         try:
             if img_url.startswith(('http://', 'https://')):
-                r_img = yktcore.request('GET', img_url, timeout=12)
-                if r_img.status == 200 and r_img.raw:
-                    img_bytes, img_mime, err = _prepare_ai_image(r_img.raw)
+                # 注意：yktcore.Resp 无 .raw 属性（__slots__ 仅含文本 body），
+                # 下载二进制 PPT 课件图必须走 fetch_bytes，且附带雨课堂 Referer 防七牛 CDN 403。
+                raw_img = yktcore.fetch_bytes(
+                    img_url, referer=yktcore.SERVER + '/', timeout=12)
+                if raw_img:
+                    img_bytes, img_mime, err = _prepare_ai_image(raw_img)
         except Exception:                            # noqa: BLE001
             img_bytes = None
     kwargs = dict(type_name=q_type, body=q_body, options=q_opts, context_text=q_ctx,
@@ -465,8 +1119,20 @@ def read_settings() -> dict:
                 blob['ykt']['signMode'] = mode
             if isinstance(ykt.get('autoSign'), bool):
                 blob['ykt']['autoSign'] = ykt['autoSign']
+            if isinstance(ykt.get('qrAutoSign'), bool):
+                blob['ykt']['qrAutoSign'] = ykt['qrAutoSign']
+            if isinstance(ykt.get('scanFreeFirst'), bool):
+                blob['ykt']['scanFreeFirst'] = ykt['scanFreeFirst']
             if isinstance(ykt.get('aiAutoAnswer'), bool):
                 blob['ykt']['aiAutoAnswer'] = ykt['aiAutoAnswer']
+            um = str(ykt.get('unlimitedMode') or '').strip().lower()
+            if um in ('notice', 'delay', 'ai'):
+                blob['ykt']['unlimitedMode'] = um
+            if ykt.get('unlimitedDelayMin') is not None:
+                try:
+                    blob['ykt']['unlimitedDelayMin'] = max(1, min(180, int(ykt['unlimitedDelayMin'])))
+                except (TypeError, ValueError):
+                    pass
         auto_cfg = raw.get('autoSign')
         if isinstance(auto_cfg, dict):
             if auto_cfg.get('pollIntervalSec') is not None:
@@ -487,6 +1153,16 @@ def read_settings() -> dict:
             for ak in ('scheduleSmartPoll', 'classRemind', 'examRemind'):
                 if isinstance(auto_cfg.get(ak), bool):
                     blob['autoSign'][ak] = auto_cfg[ak]
+            if isinstance(auto_cfg.get('preLiveQrWatch'), bool):
+                blob['autoSign']['preLiveQrWatch'] = auto_cfg['preLiveQrWatch']
+            if isinstance(auto_cfg.get('breakQrWatch'), bool):
+                blob['autoSign']['breakQrWatch'] = auto_cfg['breakQrWatch']
+            for _lk, _lo, _hi in (('preLiveQrLeadSec', 0, 300), ('preLiveQrHoldSec', 60, 600)):
+                if auto_cfg.get(_lk) is not None:
+                    try:
+                        blob['autoSign'][_lk] = max(_lo, min(_hi, int(auto_cfg[_lk])))
+                    except (TypeError, ValueError):
+                        pass
             if isinstance(auto_cfg.get('courseRules'), dict):
                 blob['autoSign']['courseRules'] = _clean_course_rules(auto_cfg['courseRules'])
         jw_cfg = raw.get('jw')
@@ -506,6 +1182,8 @@ def read_settings() -> dict:
             for k, lim in (('baseUrl', 240), ('model', 120), ('apiKey', 240)):
                 if isinstance(ai_cfg.get(k), str):
                     blob['ai'][k] = ai_cfg[k].strip()[:lim]
+            if str(ai_cfg.get('reasoningEffort') or '').strip().lower() in aihelper.EFFORT_LEVELS:
+                blob['ai']['reasoningEffort'] = str(ai_cfg['reasoningEffort']).strip().lower()
         cx = raw.get('cx')
         if isinstance(cx, dict):
             loc = cx.get('location')
@@ -520,10 +1198,16 @@ def read_settings() -> dict:
                 blob['cx']['extraCourses'] = _clean_extra_courses(ec)
             # 这两个开关必须也读回来，否则保存进去的 false 在下次读取时
             # 被忽略、退回默认的 true —— 表现就是「取消勾选后又被自动勾上」。
-            if isinstance(cx.get('autoScan'), bool):
-                blob['cx']['autoScan'] = cx['autoScan']
             if isinstance(cx.get('autoSign'), bool):
                 blob['cx']['autoSign'] = cx['autoSign']
+            if isinstance(cx.get('autoLiveQr'), bool):
+                blob['cx']['autoLiveQr'] = cx['autoLiveQr']
+            if isinstance(cx.get('autoQuiz'), bool):
+                blob['cx']['autoQuiz'] = cx['autoQuiz']
+            if cx.get('autoQuizSubjective') in ('skip_notify', 'ref_direct', 'ai_answer'):
+                blob['cx']['autoQuizSubjective'] = cx['autoQuizSubjective']
+            if isinstance(cx.get('autoFanout'), bool):
+                blob['cx']['autoFanout'] = cx['autoFanout']
             blob['cx']['locations'] = _clean_locations(cx.get('locations'))
             blob['cx']['locationMemory'] = _clean_location_memory(cx.get('locationMemory'))
             lid = str(cx.get('locationId') or '').strip()
@@ -608,7 +1292,7 @@ def im_session() -> dict:
             'groups': [{'groupId': g.get('groupId'), 'name': g.get('name')} for g in groups]}
 
 
-def write_settings(patch: dict) -> dict:
+def write_settings(patch: dict, force_ai: bool = False) -> dict:
     cfg = read_settings()
     if isinstance(patch.get('autoPlay'), bool):
         cfg['autoPlay'] = patch['autoPlay']
@@ -632,8 +1316,20 @@ def write_settings(patch: dict) -> dict:
             cfg['ykt']['signMode'] = mode
         if isinstance(ykt.get('autoSign'), bool):
             cfg['ykt']['autoSign'] = ykt['autoSign']
+        if isinstance(ykt.get('qrAutoSign'), bool):
+            cfg['ykt']['qrAutoSign'] = ykt['qrAutoSign']
+        if isinstance(ykt.get('scanFreeFirst'), bool):
+            cfg['ykt']['scanFreeFirst'] = ykt['scanFreeFirst']
         if isinstance(ykt.get('aiAutoAnswer'), bool):
             cfg['ykt']['aiAutoAnswer'] = ykt['aiAutoAnswer']
+        um = str(ykt.get('unlimitedMode') or '').strip().lower()
+        if um in ('notice', 'delay', 'ai'):
+            cfg['ykt']['unlimitedMode'] = um
+        if ykt.get('unlimitedDelayMin') is not None:
+            try:
+                cfg['ykt']['unlimitedDelayMin'] = max(1, min(180, int(ykt['unlimitedDelayMin'])))
+            except (TypeError, ValueError):
+                pass
     auto_cfg = patch.get('autoSign') or {}
     if isinstance(auto_cfg, dict):
         if auto_cfg.get('pollIntervalSec') is not None:
@@ -654,6 +1350,16 @@ def write_settings(patch: dict) -> dict:
         for ak in ('scheduleSmartPoll', 'classRemind', 'examRemind'):
             if isinstance(auto_cfg.get(ak), bool):
                 cfg['autoSign'][ak] = auto_cfg[ak]
+        if isinstance(auto_cfg.get('preLiveQrWatch'), bool):
+            cfg['autoSign']['preLiveQrWatch'] = auto_cfg['preLiveQrWatch']
+        if isinstance(auto_cfg.get('breakQrWatch'), bool):
+            cfg['autoSign']['breakQrWatch'] = auto_cfg['breakQrWatch']
+        for _lk, _lo, _hi in (('preLiveQrLeadSec', 0, 300), ('preLiveQrHoldSec', 60, 600)):
+            if auto_cfg.get(_lk) is not None:
+                try:
+                    cfg['autoSign'][_lk] = max(_lo, min(_hi, int(auto_cfg[_lk])))
+                except (TypeError, ValueError):
+                    pass
         if isinstance(auto_cfg.get('courseRules'), dict):
             cur_rules = cfg['autoSign'].setdefault('courseRules', {})
             cur_rules.update(_clean_course_rules(auto_cfg['courseRules']))
@@ -686,6 +1392,18 @@ def write_settings(patch: dict) -> dict:
                 if k == 'baseUrl' and val and not val.startswith(('http://', 'https://')):
                     continue
                 cfg['ai'][k] = val
+        effort = str(ai_cfg.get('reasoningEffort') or '').strip().lower()
+        if effort in aihelper.EFFORT_LEVELS:
+            cfg['ai']['reasoningEffort'] = effort
+        # 保存时校验：模型必须支持深度思考（用户要求「拒绝快速模式」）。
+        # 只在新配的模型非空且确实换了模型时校验，避免旧配置被误拦。
+        touched_model = ('model' in ai_cfg) or ('reasoningEffort' in ai_cfg)
+        new_model = str(cfg['ai'].get('model') or '').strip()
+        if (touched_model and new_model and not force_ai
+                and not aihelper.model_supports_thinking(new_model)):
+            raise ValueError(
+                f'当前模型 {new_model} 不支持深度思考，请换用支持思考的模型'
+                f'（如 deepseek-reasoner / o3 / claude-sonnet-4 / gemini-2.5 等）')
     cx = patch.get('cx') or {}
     if isinstance(cx, dict):
         loc = cx.get('location')
@@ -703,10 +1421,10 @@ def write_settings(patch: dict) -> dict:
         ec = cx.get('extraCourses')
         if isinstance(ec, list):
             cfg['cx']['extraCourses'] = _clean_extra_courses(ec)
-        if isinstance(cx.get('autoScan'), bool):
-            cfg['cx']['autoScan'] = cx['autoScan']
         if isinstance(cx.get('autoSign'), bool):
             cfg['cx']['autoSign'] = cx['autoSign']
+        if isinstance(cx.get('autoLiveQr'), bool):
+            cfg['cx']['autoLiveQr'] = cx['autoLiveQr']
         if isinstance(cx.get('locations'), list):
             cfg['cx']['locations'] = _clean_locations(cx['locations'])
         lid = str(cx.get('locationId') or '').strip()
@@ -721,6 +1439,12 @@ def write_settings(patch: dict) -> dict:
                 cfg['cx'][k] = cx[k].strip()[:120]
         if isinstance(cx.get('scanInactive'), bool):
             cfg['cx']['scanInactive'] = cx['scanInactive']
+        if isinstance(cx.get('autoQuiz'), bool):
+            cfg['cx']['autoQuiz'] = cx['autoQuiz']
+        if cx.get('autoQuizSubjective') in ('skip_notify', 'ref_direct', 'ai_answer'):
+            cfg['cx']['autoQuizSubjective'] = cx['autoQuizSubjective']
+        if isinstance(cx.get('autoFanout'), bool):
+            cfg['cx']['autoFanout'] = cx['autoFanout']
         if cx.get('placeSwitchKm') is not None:
             cfg['cx']['placeSwitchKm'] = _clamp(cx.get('placeSwitchKm'), 1, 200)
         mem = cx.get('locationMemory')
@@ -761,6 +1485,8 @@ def write_settings(patch: dict) -> dict:
         os.replace(tmp, SETTINGS_FILE)
     except OSError:
         pass
+    if not (cfg.get('cx') or {}).get('autoQuiz'):
+        _cancel_all_auto_quiz()
     if 'AUTOSIGN' in globals():
         AUTOSIGN.notify_config_changed()
     return cfg
@@ -805,7 +1531,10 @@ def import_settings(payload: dict) -> tuple[bool, dict | str]:
         patch['cx'].pop('mapKey', None)
     if isinstance(patch.get('autoSign'), dict) and not str(patch['autoSign'].get('webhookUrl') or '').strip():
         patch['autoSign'].pop('webhookUrl', None)
-    return True, write_settings(patch)
+    try:
+        return True, write_settings(patch)
+    except ValueError as exc:
+        return False, str(exc)
 
 
 LIVE_WORDS = ('正在直播', '直播中', '直播', '进行中')
@@ -962,7 +1691,12 @@ def autopilot_tick(now: float | None = None) -> None:
                 rows = fresh_rows
                 with STATE.lock:
                     STATE.courses = rows
+                    STATE.courses_at = time.time()
                     STATE.loaded = True
+                    STATE.no_account = False
+                    STATE.offline = False
+                    STATE.error = ''
+                    STATE.status = f'就绪 · {len(rows)} 场直播'
         lives = live_courses(rows)
         if not lives:
             # 手动拉的画面不归自动推流管，别把用户刚接上的画面关掉
@@ -976,10 +1710,10 @@ def autopilot_tick(now: float | None = None) -> None:
                                       lessonId=str(STATE.auto.get('lessonId') or ''))
                 else:
                     STATE.auto.update(phase='waiting', lessonId='', title='',
-                                      message='等待课程开播', players=0,
+                                      streams=[], message='等待课程开播', players=0,
                                       playerNames=[])
             return
-        cur = lives[0]
+        cur = _pick_best_live_course(lives) or lives[0]
         lid = str(cur.get('id') or '')
         with STATE.lock:
             auto = dict(STATE.auto)
@@ -1038,6 +1772,7 @@ def autopilot_tick(now: float | None = None) -> None:
             STATE.auto.update(phase=phase,
                               lessonId=lid, title=str(cur.get('name') or ''),
                               message=('' if res.get('ok') else res.get('error', '')),
+                              streams=_serialize_live_streams(streams),
                               players=len(done) + opened,
                               playerNames=done + names, at=time.time())
     except Exception as e:                            # noqa: BLE001
@@ -1067,8 +1802,30 @@ def _dec_secret(raw: str) -> str:
     return str(raw)
 
 
+def _migrate_legacy_creds() -> None:
+    """旧凭据迁移：web 相邻 .config/creds.json → 持久配置目录 jw-creds.json。
+
+    安卓每次升级解压 assets 时旧位置不可靠（凭据丢失 → 教务失活后被迫重输
+    账号密码）；yktcore.CONFIG_DIR 与 ykt.json 同目录，跨版本持久。
+    只迁移一次：新文件存在即跳过，不覆盖。
+    """
+    try:
+        if CRED_FILE.exists() or not LEGACY_CRED_FILE.exists():
+            return
+        CRED_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(LEGACY_CRED_FILE, CRED_FILE)
+        yktcore.log('[教务] 旧凭据已迁移到持久配置目录')
+    except OSError:
+        pass
+
+
 def read_creds() -> tuple[str, str]:
-    """读取凭据：先看自己的配置文件（兼容 enc: 密文与旧版明文），再回落到原程序的注册表项。"""
+    """读取凭据：先看自己的配置文件（兼容 enc: 密文与旧版明文），再回落到原程序的注册表项。
+
+    首次调用时把旧位置（web 相邻 .config/creds.json，安卓升级解压不可靠）
+    的凭据迁移到持久配置目录，之后教务失活就能用保存的凭据自动重登。
+    """
+    _migrate_legacy_creds()
     try:
         if CRED_FILE.exists():
             blob = json.loads(CRED_FILE.read_text('utf-8'))
@@ -1113,12 +1870,41 @@ def write_creds(username: str, password: str) -> str:
         return 'none'
 
 
+# ----------------------------------------------------------------- 校园卡凭据
+def read_card_creds() -> tuple[str, str]:
+    """校园卡凭据：学号默认沿用教务账号，密码是「智慧安大」那套（与教务密码不同）。"""
+    user, pwd = '', ''
+    try:
+        blob = json.loads(CARD_CRED_FILE.read_text('utf-8'))
+        user = str(blob.get('username') or '')
+        pwd = _dec_secret(blob.get('password') or '')
+    except (OSError, ValueError):
+        pass
+    if not user:
+        try:
+            user = read_creds()[0]
+        except Exception:                                     # noqa: BLE001
+            user = ''
+    return user, pwd
+
+
+def write_card_creds(username: str, password: str) -> None:
+    try:
+        CARD_CRED_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CARD_CRED_FILE.write_text(json.dumps({
+            'username': username, 'password': _enc_secret(password),
+        }, ensure_ascii=False), 'utf-8')
+    except OSError as exc:
+        yktcore.log(f'[校园卡] 凭据保存失败：{exc}')
+
+
 # --------------------------------------------------------------------- 状态
 class State:
     def __init__(self):
         self.lock = threading.Lock()
         self.api: HfutLive | None = None
         self.courses: list[dict] = []
+        self.courses_at: float = 0.0
         self.loaded = False
         self.loading = False
         self.no_account = False
@@ -1145,8 +1931,7 @@ class State:
             self.username = u
             if not u or not p:
                 raise HfutLiveError(
-                    '还没有保存学号和密码。安卓端没有直播课表，这个功能不用配；'
-                    '桌面端点右上角「账号」填一下。')
+                    '还没有保存统一认证学号和密码，请先在「安大教务」登录（桌面端也可点右上角「账号」）。')
             self.api = HfutLive(u, p)
         return self.api
 
@@ -1164,77 +1949,96 @@ class State:
             pending.wait(timeout=30)          # 已经有一轮在跑，等它结束再返回
             return
 
-        # 未登录合工大账号（外校同学或暂不用工大直播）时，若有本地缓存可离线读，
-        # 否则直接进入「免工大账号模式」，不花 4 秒探校内网、不报错也不轮询 30 次。
-        u, p = read_creds()
-        cached_early = _read_courses_cache() if (not u or not p) else None
-        if (not u or not p) and not cached_early:
-            with self.lock:
-                self.username = u or ''
-                self.courses = []
-                self.no_account = True
-                self.loaded = True
-                self.offline = False
-                self.error = ''
-                self.status = '免登录模式 · 可直接使用雨课堂 / 学习通'
-                self.loading = False
-                self._done.set()
-            return
-
-        # 先花 ~4 秒探测校内可达性。校外宽带下 CAS 能过、内网必超时，
-        # 直接走离线缓存，省掉 30 秒的登录等待。
-        net = check_intranet()
-        with self.lock:
-            self.net = net
-        if not net.get('api'):
-            cached = _read_courses_cache()
-            if cached:
+        # 统一用外层 try/finally 兜底：无论哪个分支提前返回或抛异常，
+        # self.loading / self._done 都绝不能泄漏，否则后续 load() 永久卡死。
+        try:
+            # 未登录合工大账号（外校同学或暂不用工大直播）时，若有本地缓存可离线读，
+            # 否则直接进入「免工大账号模式」，不花 4 秒探校内网、不报错也不轮询 30 次。
+            u, p = read_creds()
+            cached_early = _read_courses_cache() if (not u or not p) else None
+            if (not u or not p) and not cached_early:
                 with self.lock:
-                    self.courses = cached['courses']
-                    self.cached_at = cached['ts']
-                    self.no_account = not bool(u and p)
-                    self.offline = True
+                    self.username = u or ''
+                    self.courses = []
+                    self.no_account = True
                     self.loaded = True
+                    self.offline = False
                     self.error = ''
-                    self.status = f'离线数据 · {cached["ts"]} 缓存'
-                    self.loading = False
-                    self._done.set()
+                    self.status = '免登录模式 · 可直接使用雨课堂 / 学习通'
                 return
 
-        try:
-            api = self.ensure_api(fresh=force)
-            if force:
-                api.login(force=True)
-            else:
-                api.login()
-            courses = api.list_lives()
-            with self.lock:
-                self.courses = courses
-                self.loaded = True
-                self.no_account = False
-                self.offline = False
-                self.status = f'就绪 · {len(courses)} 场直播'
-            try:
-                COURSES_CACHE.write_text(json.dumps({
-                    'ts': time.strftime('%m-%d %H:%M'), 'courses': courses,
-                }, ensure_ascii=False), 'utf-8')
-            except OSError:
-                pass
-        except Exception as e:                       # noqa: BLE001
+            # 先花 ~4 秒探测校内可达性。校外宽带下 CAS 能过、内网必超时，
+            # 直接走离线缓存，省掉 30 秒的登录等待。
             net = check_intranet()
-            cached = _read_courses_cache()
             with self.lock:
                 self.net = net
-                self.no_account = False
-                self.loaded = True
-                self.error = friendly_error(e)
-                if cached and not self.courses:
-                    self.courses = cached['courses']
-                    self.cached_at = cached['ts']
-                    self.offline = True
-                    self.status = f'离线数据 · {cached["ts"]} 缓存'
+            if not net.get('api'):
+                cached = _read_courses_cache()
+                if cached:
+                    try:
+                        with self.lock:
+                            self.courses = cached['courses']
+                            _ts = str(cached.get('ts') or '未知时间')
+                            self.cached_at = _ts
+                            self.no_account = not bool(u and p)
+                            self.offline = True
+                            self.loaded = True
+                            self.error = ''
+                            self.status = f'离线数据 · {_ts} 缓存'
+                        return
+                    except Exception as exc:                 # noqa: BLE001
+                        yktcore.log(f'[直播] 离线缓存不可用，改走在线加载：{exc}')
+                        try:
+                            COURSES_CACHE.unlink()           # 删掉坏缓存，别下次再踩
+                        except OSError:
+                            pass
+                if not u or not p:
+                    with self.lock:
+                        self.username = u or ''
+                        self.courses = []
+                        self.no_account = True
+                        self.loaded = True
+                        self.offline = False
+                        self.error = ''
+                        self.status = '免登录模式 · 可直接使用雨课堂 / 学习通'
+                    return
+
+            try:
+                api = self.ensure_api(fresh=force)
+                if force:
+                    api.login(force=True)
                 else:
-                    self.status = '加载失败'
+                    api.login()
+                courses = api.list_lives()
+                with self.lock:
+                    self.courses = courses
+                    self.courses_at = time.time()
+                    self.loaded = True
+                    self.no_account = False
+                    self.offline = False
+                    self.status = f'就绪 · {len(courses)} 场直播'
+                try:
+                    COURSES_CACHE.write_text(json.dumps({
+                        'ts': time.strftime('%m-%d %H:%M'), 'courses': courses,
+                    }, ensure_ascii=False), 'utf-8')
+                except OSError:
+                    pass
+            except Exception as e:                       # noqa: BLE001
+                net = check_intranet()
+                cached = _read_courses_cache()
+                with self.lock:
+                    self.net = net
+                    self.no_account = not bool(u and p)
+                    self.loaded = True
+                    self.error = friendly_error(e)
+                    if cached and not self.courses:
+                        self.courses = cached['courses']
+                        _ts2 = str(cached.get('ts') or '未知时间')
+                        self.cached_at = _ts2
+                        self.offline = True
+                        self.status = f'离线数据 · {_ts2} 缓存'
+                    else:
+                        self.status = '加载失败'
         finally:
             with self.lock:
                 self.loading = False
@@ -1260,9 +2064,9 @@ def get_streams(api, live_id: str) -> list:
 def _read_courses_cache() -> dict | None:
     try:
         blob = json.loads(COURSES_CACHE.read_text('utf-8'))
-        if blob.get('courses'):
+        if isinstance(blob, dict) and isinstance(blob.get('courses'), list) and blob['courses']:
             return blob
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError):
         pass
     return None
 
@@ -1302,13 +2106,38 @@ class YktState:
 
     def __init__(self):
         self.lock = threading.RLock()
-        self.ykt = yktapi.Ykt()
+        # 主账号始终保持为用户本人（.config/config.json），绝不因多账号操作切走；
+        # self.pool 仅作为「帮签副账号池」（室友池）独立存放。
+        self._primary = yktapi.Ykt()
+        self.pool = yktpool.YktPool()
         self.lessons: list[dict] = []
         self.loaded = False
         self.loading = False
         self.no_account = False
         self.error = ''
         self.busy = False
+
+    @property
+    def ykt(self):
+        """始终返回主账号（自己）的 Ykt 实例。"""
+        return self._primary
+
+    def primary_summary(self) -> dict:
+        logged = self.logged_in
+        u = dict(self._primary.user) if (logged and self._primary.user) else {}
+        uid = str(u.get('userId') or '').strip() if logged else ''
+        if logged and not uid:
+            try:
+                uid = str(yktapi.user_id_from_cookie(self._primary.cookie) or '').strip()
+            except Exception:                        # noqa: BLE001
+                uid = ''
+        return {
+            'name': (str(u.get('name') or '').strip() or '主账号') if logged else '未登录',
+            'userId': uid,
+            'hasApp': bool(logged and self._primary.store.get_app_cookie()),
+            'hasWeb': bool(logged and self._primary.store.get_cookie()),
+            'loggedIn': logged,
+        }
 
     @property
     def logged_in(self) -> bool:
@@ -1333,6 +2162,7 @@ class YktState:
             with self.lock:
                 self.lessons = rows
                 self.loaded = True
+                self.last_refresh_at = time.time()
                 self.status_text = f'就绪 · {len(rows)} 节在播'
         except yktapi.AuthExpired as e:
             self.ykt.clear_cookie()              # 凭据死透了，清掉，让用户重扫
@@ -1361,7 +2191,6 @@ class YktState:
         self._monitor_on = True
 
         def loop():
-            last_bg_refresh = 0.0
             while True:
                 time.sleep(interval)
                 try:
@@ -1371,15 +2200,12 @@ class YktState:
                         continue
                     if 'AUTOSIGN' in globals() and AUTOSIGN.is_sleeping():
                         continue
-                    fg = bool(_POWER_STATE.get('foreground', True))
-                    if not fg:
-                        cfg = read_settings()
-                        if not bool((cfg.get('ykt') or {}).get('autoSign')):
-                            continue
-                        # 后台且开了雨课堂自动签到：放宽到 50s 一刷，砍半 5G 射频唤醒
-                        if time.time() - last_bg_refresh < 50.0:
-                            continue
-                        last_bg_refresh = time.time()
+                    # 后台态完全交给具备教务课表感知的 AUTOSIGN._poll_loop 统一调度：
+                    # 既砍掉全天每 50s 的无差别射频唤醒，又彻底消除与 AUTOSIGN 抢 YKT.busy 导致跳过签到的隐患。
+                    if not _POWER_STATE.get('foreground', True):
+                        continue
+                    if time.time() - float(getattr(self, 'last_refresh_at', 0.0) or 0.0) < 12.0:
+                        continue
                     self.refresh()
                 except Exception:            # noqa: BLE001  后台线程不能因为一次失败就死
                     pass
@@ -1396,11 +2222,31 @@ class YktState:
                 'busy': self.busy,
                 'lessons': self.lessons,
                 'user': dict(self.ykt.user) if self.ykt.user else {},
-                'identity': 'app' if yktcore.APP_IDENTITY else 'web',
+                'identity': 'app' if self.ykt.app_identity else 'web',
             }
+
+    def primary_summary(self) -> dict:
+        """主账号摘要。帮签池按它的 userId 过滤重复条目、按 hasApp 判登录态。"""
+        logged = self.logged_in
+        u = dict(self.ykt.user) if (logged and self.ykt.user) else {}
+        uid = str(u.get('userId') or '').strip() if logged else ''
+        if logged and not uid:
+            try:
+                uid = str(yktapi.user_id_from_cookie(self.ykt.cookie) or '').strip()
+            except Exception:                        # noqa: BLE001
+                uid = ''
+        return {
+            'name': (str(u.get('name') or '').strip() or '主账号') if logged else '未登录',
+            'userId': uid,
+            'hasApp': bool(logged and self.ykt.store.get_app_cookie()),
+            'hasWeb': bool(logged and self.ykt.store.get_cookie()),
+            'loggedIn': logged,
+        }
 
 
 YKT = YktState()
+
+
 
 # 身份恢复必须放在模块导入这一层：打包入口是 app_qt.pyw，Qt 自己起服务，
 # 根本不走 main()。放 main() 里等于永不执行，App 登录重启后就白做（identity
@@ -1435,10 +2281,19 @@ class AppLoginState:
         self.message = ''
         self.user = {}
         self.verify = {}             # verify_identity() 的结果
+        self.target_account_id = ''  # 非空 = 给指定帮签副账号重登
+        self.create_helper = False   # True = 登录成功后新建帮签副账号，不碰主账号
+        self.target_remark = ''      # 新增帮签副账号的备注名
         self.at = 0.0
+        # 帮签副账号登录：target_account_id 非空 = 给指定室友槽位重登；
+        # create_helper=True = 登录成功后新建一个室友槽位，全程不碰主账号。
+        self.target_account_id = ''
+        self.create_helper = False
+        self.target_remark = ''
 
     def begin(self, account: str, password: str, kind: int = 1,
-              stage: str = 'login') -> None:
+              stage: str = 'login', target_account_id: str = '',
+              create_helper: bool = False, target_remark: str = '') -> None:
         with self.lock:
             self.account = account
             self.password = password
@@ -1448,7 +2303,13 @@ class AppLoginState:
             self.message = '等待人机验证'
             self.user = {}
             self.verify = {}
+            self.target_account_id = str(target_account_id or '').strip()
+            self.create_helper = bool(create_helper)
+            self.target_remark = str(target_remark or '').strip()[:24]
             self.at = time.time()
+            self.target_account_id = str(target_account_id or '')
+            self.create_helper = bool(create_helper)
+            self.target_remark = str(target_remark or '')
 
     def mark_sent(self) -> None:
         with self.lock:
@@ -1458,12 +2319,6 @@ class AppLoginState:
             self.message = '验证码已发送'
 
     def mark_sending(self, message: str = '正在发送验证码…') -> None:
-        """发码请求已发出、还在等服务端回执。
-
-        没有这个中间态时 state 一直停在 waiting，前端只能显示「请在下面完成
-        人机验证」——人早滑完了，看着像什么都没发生。send_sms 的 timeout 是
-        25 秒，这段静默足够让人以为卡死。
-        """
         with self.lock:
             self.state = 'sending'
             self.message = message
@@ -1475,29 +2330,163 @@ class AppLoginState:
             self.stage = ''
             self.state = 'idle'
             self.message = ''
+            self.target_account_id = ''
+            self.create_helper = False
+            self.target_remark = ''
 
     def payload(self) -> dict:
         with self.lock:
             return {'ok': True, 'state': self.state, 'message': self.message,
                     'account': self.account, 'stage': self.stage,
                     'kind': self.kind, 'user': dict(self.user),
-                    'verify': dict(self.verify), 'at': self.at}
+                    'verify': dict(self.verify),
+                    'targetAccountId': self.target_account_id,
+                    'isHelper': bool(self.create_helper or self.target_account_id),
+                    'at': self.at}
 
 
 APPLOGIN = AppLoginState()
 
 
-# ------------------------------------------------------------- 学习通签到
-class CxState:
-    """学习通签到状态。协议在 src/cxapi.py + cxsign.py，这里只管并发和缓存。
-
-    跟雨课堂分开一个对象，因为它是另一套账号体系（学习通 cookie vs
-    雨课堂 sessionid），两边可以同时登录、互不影响。
-    """
+class QrLoginState:
+    """雨课堂微信扫码登录会话状态（同时支持主账号与帮签副账号）。"""
 
     def __init__(self):
         self.lock = threading.RLock()
-        self.signer = cxsign.CxSigner()
+        self.token = ''
+        self.target_account_id = ''
+        self.create_helper = False
+        self.target_remark = ''
+        self.at = 0.0
+
+    def begin(self, token: str, target_account_id: str = '',
+              create_helper: bool = False, target_remark: str = '') -> None:
+        with self.lock:
+            self.token = str(token or '').strip()
+            self.target_account_id = str(target_account_id or '').strip()
+            self.create_helper = bool(create_helper)
+            self.target_remark = str(target_remark or '').strip()[:24]
+            self.at = time.time()
+
+    def clear(self) -> None:
+        with self.lock:
+            self.token = ''
+            self.target_account_id = ''
+            self.create_helper = False
+            self.target_remark = ''
+
+
+QRLOGIN = QrLoginState()
+
+
+def _commit_helper_store(tmp_store: yktcore.Store, user: dict,
+                         target_aid: str = '', remark: str = '') -> tuple[str, str]:
+    """把临时登录凭据落盘为帮签副账号（自动去重主账号与已有室友槽位）。
+
+    返回 (account_id, note)。若登录的是主账号本人或账号池已满，返回 ('', 提示文案)。
+    若目标室友槽位已存在，合并写入新凭据而不覆盖原有另一套凭据与 device_uuid。
+    """
+    uid = str((user or {}).get('userId') or '').strip()
+    primary_uid = YKT.primary_summary().get('userId') or ''
+    if not target_aid and uid and primary_uid and uid == primary_uid:
+        try:
+            tmp_store.path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return '', '该账号已是当前主账号，无需重复加入帮签池'
+
+    aid = target_aid or (YKT.pool.find_by_user_id(uid) if uid else '')
+    if not aid:
+        try:
+            aid = YKT.pool.create_helper(
+                name=remark or str((user or {}).get('name') or ''),
+                user_id=uid,
+            )
+        except ValueError as exc:
+            try:
+                tmp_store.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return '', str(exc)
+    dst = YKT.pool.store_path(aid)
+    try:
+        same_file = (tmp_store.path.resolve() == dst.resolve())
+    except OSError:
+        same_file = False
+    if not same_file:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists():
+            # 目标室友已有独立配置文件：合并新凭据，保留原 device_uuid / checked 与另一套凭据
+            dst_store = yktcore.Store(dst)
+            raw_new = tmp_store.read_raw()
+            if raw_new.get('app_cookie'):
+                dst_store.save_app_cookie(str(raw_new['app_cookie']))
+            if raw_new.get('cookie'):
+                dst_store.save_cookie(str(raw_new['cookie']))
+            if 'app_identity' in raw_new:
+                dst_store.save_app_identity(bool(raw_new['app_identity']))
+            if isinstance(raw_new.get('user'), dict) and raw_new['user']:
+                dst_store.save_user(raw_new['user'])
+            try:
+                tmp_store.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        else:
+            try:
+                tmp_store.path.replace(dst)
+            except OSError:
+                try:
+                    dst.write_bytes(tmp_store.path.read_bytes())
+                    tmp_store.path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    with YKT.pool._lock:
+        YKT.pool._instances.pop(aid, None)
+    YKT.pool.update_user_meta(aid, user or {}, remark=remark)
+    return aid, ''
+
+
+# ------------------------------------------------------------- 学习通签到
+def _cx_priority_names() -> list[str]:
+    """当前时段正在上的课程名，扫描时置顶。JW 是后初始化的，取值时才引用。"""
+    try:
+        return jwschedule.schedule_context(
+            JW.cached_payload(cached=True)).get('activeNames') or []
+    except Exception:                                    # noqa: BLE001
+        return []
+
+
+def _apply_cx_signer_settings(signer) -> None:
+    """把设置灌进任意一个 signer（每个账号 slot 与无账号 fallback 都走这里）。"""
+    cx_cfg = read_settings()['cx']
+    signer.default_location = dict(cx_cfg['location'] or {})
+    signer.probe_warn_km = float(cx_cfg.get('probeWarnKm') or 5.0)
+    signer.map_key = str(cx_cfg.get('mapKey') or '')
+    signer.place_switch_km = float(cx_cfg.get('placeSwitchKm') or 10.0)
+    signer.scan_inactive = bool(cx_cfg.get('scanInactive', True))
+    by_id = {x['id']: x for x in (cx_cfg.get('locations') or [])}
+    signer.primary_location = dict(by_id.get(cx_cfg.get('primaryId')) or {})
+    signer.secondary_location = dict(by_id.get(cx_cfg.get('secondaryId')) or {})
+    signer.extra_courses = list(cx_cfg.get('extraCourses') or [])
+    signer.priority_names_fn = _cx_priority_names
+
+
+def _init_cx_signer(signer) -> None:
+    """CxPool 创建新账号 slot 时注入设置，避免切号后设置丢失。"""
+    _apply_cx_signer_settings(signer)
+
+
+class CxState:
+    """学习通签到状态。协议在 src/cxapi.py + cxsign.py，这里只管并发和缓存。
+
+    多账号下 signer 是动态属性：永远指向 CxPool 当前账号的 slot。
+    没有账号时返回纯内存 fallback，绝不重建 cx.json。
+    """
+
+    def __init__(self, pool=None):
+        self.lock = threading.RLock()
+        self.pool = pool
+        self._fallback_signer = None
         self.qr_uuid = ''
         self.qr_enc = ''
         self.qr_state = 'idle'
@@ -1505,6 +2494,20 @@ class CxState:
         self.qr_born = 0.0
         self.last_scan = 0.0
         self.error = ''
+        self._auto_at = 0.0          # 上次尝试"用存的密码自动重登"的时间
+
+    @property
+    def signer(self):
+        slot = self.pool.active() if self.pool is not None else None
+        if slot is not None:
+            return slot.signer
+        if self._fallback_signer is None:
+            uid = getattr(self.pool, 'unique_id', '') if self.pool is not None else ''
+            store = cxapi.CxStore(path=None, unique_id=uid, persist=False)
+            api = cxapi.Cx(store=store)
+            self._fallback_signer = cxsign.CxSigner(api=api, signed_path=None)
+            _apply_cx_signer_settings(self._fallback_signer)
+        return self._fallback_signer
 
     @property
     def logged_in(self) -> bool:
@@ -1517,8 +2520,7 @@ class CxState:
                 prof = self.signer.profile()
             except Exception:                        # noqa: BLE001
                 prof = {'ok': False}
-            snap = self.signer._snapshot() if self.signer._cache else {
-                'ok': True, 'courses': [], 'signs': []}
+            snap = self.signer._snapshot()
             return {
                 'ok': True,
                 'loggedIn': self.logged_in,
@@ -1532,27 +2534,53 @@ class CxState:
             }
 
     def sync_location(self) -> None:
-        """把设置里的默认坐标灌给签到器。
-
-        每次扫描/签到前调一次，这样在设置里改完坐标不用重启就生效。
-        """
-        cx_cfg = read_settings()['cx']
-        self.signer.default_location = dict(cx_cfg['location'] or {})
-        self.signer.probe_warn_km = float(cx_cfg.get('probeWarnKm') or 5.0)
-        self.signer.map_key = str(cx_cfg.get('mapKey') or '')
-        self.signer.place_switch_km = float(cx_cfg.get('placeSwitchKm') or 10.0)
-        self.signer.scan_inactive = bool(cx_cfg.get('scanInactive', True))
-        by_id = {x['id']: x for x in (cx_cfg.get('locations') or [])}
-        self.signer.primary_location = dict(by_id.get(cx_cfg.get('primaryId')) or {})
-        self.signer.secondary_location = dict(by_id.get(cx_cfg.get('secondaryId')) or {})
+        """把设置灌给当前账号的签到器；每次扫描/签到前调一次。"""
+        _apply_cx_signer_settings(self.signer)
 
     def sync_extra_courses(self) -> None:
-        """把设置里的手动加课灌给签到器（课程中心没收录的课，如商益学）。"""
-        self.signer.extra_courses = list(
-            read_settings()['cx']['extraCourses'] or [])
+        """与 sync_location 同源：手动加课也在 _apply_cx_signer_settings 里同步。"""
+        _apply_cx_signer_settings(self.signer)
+
+    def ensure_login(self) -> bool:
+        """cookie 没了但存过手机号+密码时，静默重登一次。
+
+        为什么要这一步：安卓上覆盖安装（同包名同签名）不会清私有目录，登录态
+        本来是留得住的；但学习通的 cookie 本身有寿命，到期后前端只会显示
+        "未登录"，用户就得重新输手机号密码。存过密码之后这里自动补上，
+        60 秒内最多试一次，失败不刷屏。
+        """
+        if self.logged_in:
+            return True
+        now = time.time()
+        if now - self._auto_at < 60:
+            return False
+        self._auto_at = now
+        try:
+            phone, pwd = cxapi.CxStore().get_creds()
+        except Exception:                            # noqa: BLE001
+            return False
+        if not phone or not pwd:
+            return False
+        try:
+            ok, msg = self.signer.api.login_by_password(phone, pwd)
+        except Exception as exc:                     # noqa: BLE001
+            yktcore.log(f'[学习通] 自动重登异常：{exc}')
+            return False
+        if ok:
+            with self.lock:
+                self.error = ''
+            yktcore.log('[学习通] 已用本机保存的账号密码自动重登')
+            try:
+                CX_IM.notify_login_changed()
+            except Exception:                        # noqa: BLE001
+                pass
+        else:
+            yktcore.log(f'[学习通] 自动重登失败：{msg}')
+        return ok
 
     def scan(self, force: bool = True, fast: bool = False) -> dict:
         with self.lock:
+            self.ensure_login()
             try:
                 self.sync_location()
                 self.sync_extra_courses()
@@ -1567,16 +2595,291 @@ class CxState:
                 return {'ok': False, 'courses': [], 'signs': [], 'error': self.error}
 
 
-CX = CxState()
+CX_POOL = cxpool.CxPool(yktcore.CONFIG_DIR, init_signer_fn=_init_cx_signer)
+CX = CxState(pool=CX_POOL)
+CX_INTERACT = cxinteract.CxInteractService()
 
 
-def _on_backend_im_activities(items: list[dict], realtime: bool) -> None:
+def _on_backend_im_activities(items: list[dict], realtime: bool,
+                              account_uid: str = '') -> None:
     """后端环信长连接收到群聊签到后，直接并入列表并触发秒签（不依赖 WebView）。"""
-    added = cxsign.set_chat_signs(items)
-    queued = AUTOSIGN.on_im_events(items, realtime=realtime)
+    added = cxsign.set_chat_signs(items, account_uid=account_uid)
+    if realtime and items:
+        with CX.lock:
+            signer = CX.signer
+            cur_uid = str(getattr(signer.api, 'uid', '') or '')
+        if (not account_uid or account_uid == cur_uid) and hasattr(signer, 'upsert_im_sign'):
+            for raw in items:
+                signer.upsert_im_sign(raw)
+    queued = AUTOSIGN.on_im_events(items, realtime=realtime, account_uid=account_uid)
     if added or queued:
         tag = '实时推送' if realtime else '漫游补录'
         yktcore.log(f'[后端IM] {tag}：新增 {added} 条，入秒签队 {queued} 条')
+
+
+_AUTO_QUIZ_LOCK = threading.Lock()
+_AUTO_QUIZ_EVENTS: dict[tuple[str, str], threading.Event] = {}
+
+
+def _cancel_auto_quiz(uid: str, active_id: str) -> None:
+    """毫秒级唤醒并取消指定随堂练习的定时自动交题等待线程。"""
+    key = (str(uid or ''), str(active_id or '').strip())
+    with _AUTO_QUIZ_LOCK:
+        ev = _AUTO_QUIZ_EVENTS.get(key)
+    if ev is not None:
+        ev.set()
+
+
+def _cancel_all_auto_quiz(uid: str | None = None) -> None:
+    """关闭开关或账号登出/移除时，一次性唤醒并取消待提交线程（支持按 uid 过滤）。"""
+    target = str(uid or '').strip() if uid is not None else ''
+    with _AUTO_QUIZ_LOCK:
+        if target:
+            evs = [ev for (u, _aid), ev in _AUTO_QUIZ_EVENTS.items() if u == target]
+        else:
+            evs = list(_AUTO_QUIZ_EVENTS.values())
+    for ev in evs:
+        ev.set()
+
+
+def _maybe_schedule_auto_quiz(api, items: list[dict]) -> None:
+    """当用户开启「自动交随堂练习」时，按雨课堂同款限时尾声策略自动填入并定时提交（零 AI 依赖）。"""
+    try:
+        cfg = read_settings()
+        if not (cfg.get('cx') or {}).get('autoQuiz'):
+            return
+    except Exception:                                    # noqa: BLE001
+        return
+    uid = str(getattr(api, 'uid', '') or '')
+    if not uid:
+        return
+    for raw in (items or []):
+        if cxapi._int(raw.get('type'), 0) != 42:
+            continue
+        if raw.get('answered') or raw.get('expired'):
+            continue
+        if cxapi._int(raw.get('status'), 1) != 1:
+            continue
+        aid = str(raw.get('activeId') or '').strip()
+        if not aid or not CX_INTERACT.should_auto_attempt(uid, aid):
+            continue
+        snap = dict(raw)
+        found_ts = time.time()
+        cancel_ev = threading.Event()
+        with _AUTO_QUIZ_LOCK:
+            old_ev = _AUTO_QUIZ_EVENTS.get((uid, aid))
+            if old_ev is not None:
+                old_ev.set()
+            _AUTO_QUIZ_EVENTS[(uid, aid)] = cancel_ev
+
+        def _worker(target_api=api, target_item=snap, target_aid=aid, target_uid=uid,
+                    t0=found_ts, ev=cancel_ev):
+            import random
+            key = (target_uid, target_aid)
+            try:
+                cur_cfg = read_settings()
+                subj_mode = str((cur_cfg.get('cx') or {}).get('autoQuizSubjective') or 'skip_notify')
+                ai_cfg = cur_cfg.get('ai') or {}
+                jitter = random.uniform(-0.04, 0.04)
+                prep = CX_INTERACT.prepare_auto_quiz(
+                    target_api, target_item, found_at=t0, jitter=jitter,
+                    subjective_mode=subj_mode, ai_cfg=ai_cfg,
+                )
+                course_lbl = str(target_item.get('courseName') or '').strip()
+                quiz_lbl = str(target_item.get('name') or '随堂练习').strip()
+                ev_name = (f'{course_lbl} · {quiz_lbl}'
+                           if (course_lbl and course_lbl not in quiz_lbl) else quiz_lbl)
+                if not prep.get('ready'):
+                    if prep.get('retryable'):
+                        CX_INTERACT.reset_auto_attempt(target_uid, target_aid)
+                    yktcore.log(
+                        f'[学习通][自动交题] activeId={target_aid} 跳过：{prep.get("msg")}')
+                    if prep.get('needNotify'):
+                        try:
+                            AUTOSIGN._record(
+                                'cx', 'notice', ev_name,
+                                str(prep.get('notifyReason') or prep.get('msg') or '含简答题，请手动处理'),
+                                trigger='随堂练习提醒',
+                                notify=True,
+                                ref_id=target_aid,
+                            )
+                        except Exception as nexc:        # noqa: BLE001
+                            yktcore.log(f'[学习通][自动交题] 推送主观题提醒失败：{nexc}')
+                    return
+                submit_at = float(prep.get('submitAt') or time.time())
+                eta_str = time.strftime('%H:%M:%S', time.localtime(submit_at))
+                yktcore.log(
+                    f'[学习通][自动交题] activeId={target_aid} 已就绪（{prep.get("reason")}），'
+                    f'预计 {eta_str} 提交 {prep.get("filled")} 题')
+                # 单次精准睡眠：零轮询 CPU 唤醒，手动提交或关开关时由 ev.set() 毫秒级打断
+                rem = submit_at - time.time()
+                if rem > 0 and not CX_INTERACT.is_submitted(target_uid, target_aid):
+                    ev.wait(timeout=rem)
+                if CX_INTERACT.is_submitted(target_uid, target_aid):
+                    CX_INTERACT.clear_auto_schedule(target_uid, target_aid)
+                    return
+                try:
+                    latest_cx = (read_settings().get('cx') or {})
+                    if not latest_cx.get('autoQuiz'):
+                        CX_INTERACT.reset_auto_attempt(target_uid, target_aid)
+                        yktcore.log(f'[学习通][自动交题] activeId={target_aid} 已取消（开关已关闭）')
+                        return
+                    if prep.get('hasSubjective'):
+                        latest_subj = str(latest_cx.get('autoQuizSubjective') or 'skip_notify')
+                        if latest_subj != subj_mode:
+                            CX_INTERACT.reset_auto_attempt(target_uid, target_aid)
+                            yktcore.log(
+                                f'[学习通][自动交题] activeId={target_aid} 已取消（简答题策略已变更为 {latest_subj}）')
+                            return
+                except Exception as cexc:                # noqa: BLE001
+                    yktcore.log(f'[学习通][自动交题] 复检开关状态异常：{cexc}')
+                if ev.is_set():
+                    CX_INTERACT.clear_auto_schedule(target_uid, target_aid)
+                    return
+                res = CX_INTERACT.quiz_submit(
+                    target_api, prep['courseId'], prep['classId'], target_aid, prep['answers'])
+                CX_INTERACT.clear_auto_schedule(target_uid, target_aid)
+                yktcore.log(
+                    f'[学习通][自动交题] activeId={target_aid} '
+                    f'ok={res.get("ok")} msg={res.get("msg")}')
+                try:
+                    if res.get('ok'):
+                        used_ai = bool(prep.get('usedAi'))
+                        AUTOSIGN._record(
+                            'cx', 'answered', ev_name,
+                            f'已自动提交（共 {prep.get("filled") or 0} 题' + ('，含 AI 简答）' if used_ai else '）'),
+                            trigger='AI 随堂练习作答' if used_ai else '随堂练习自动交题',
+                            notify=True,
+                            ref_id=target_aid,
+                        )
+                    else:
+                        AUTOSIGN._record(
+                            'cx', 'failed', ev_name,
+                            f'自动交题失败：{res.get("msg") or "未知错误"}',
+                            trigger='随堂练习自动交题',
+                            notify=True,
+                            ref_id=target_aid,
+                        )
+                except Exception:                        # noqa: BLE001
+                    pass
+            except Exception as exc:                     # noqa: BLE001
+                CX_INTERACT.reset_auto_attempt(target_uid, target_aid)
+                yktcore.log(f'[学习通][自动交题] activeId={target_aid} 异常：{exc}')
+            finally:
+                with _AUTO_QUIZ_LOCK:
+                    if _AUTO_QUIZ_EVENTS.get(key) is ev:
+                        _AUTO_QUIZ_EVENTS.pop(key, None)
+
+        threading.Thread(target=_worker, name=f'cx-autoquiz-{aid}', daemon=True).start()
+
+
+def _on_backend_im_interaction(item: dict, account_uid: str = '') -> None:
+    """后端环信收到课堂互动（非签到）通知：写缓存，并在开启自动交题时异步触发。"""
+    try:
+        uid = str(account_uid or '')
+        api = None
+        if uid:
+            slot = CX_POOL.get(uid)
+            if slot and getattr(slot, 'signer', None):
+                api = slot.signer.api
+        if api is None:
+            try:
+                api = CX.signer.api
+                if not uid:
+                    uid = str(api.uid or '')
+            except Exception:                            # noqa: BLE001
+                api = None
+        CX_INTERACT.record_activity(uid, item, source='im')
+        yktcore.log(
+            f'[后端IM] 收到课堂互动 type={item.get("type")} '
+            f'name={item.get("name")}')
+        if api is not None and cxapi._int(item.get('type'), 0) == 42:
+            _maybe_schedule_auto_quiz(api, [item])
+    except Exception as exc:                             # noqa: BLE001
+        yktcore.log(f'[后端IM] 记录互动事件异常：{exc}')
+
+
+# 扫码新增副账号用的临时会话：绝不写 .config/cx.json，确认成功后才转正。
+_QR_ADD = {'store': None, 'api': None, 'uuid': '', 'enc': '', 'remark': ''}
+# P0-1（2026-12-17 第三轮审查）：普通扫码登录同样走临时 store，
+# 这里必须有自己的会话槽。上一轮只写了用法没写定义，/api/cx/qr 每次都 NameError。
+_QR_NORMAL = {'store': None, 'api': None}
+
+
+def _cx_accounts_payload() -> dict:
+    meta = CX_POOL.list_accounts()
+    rows = []
+    for a in meta.get('accounts') or []:
+        uid = str(a.get('uid') or '')
+        slot = CX_POOL.get(uid)
+        rows.append({
+            'uid': uid,
+            'name': str(a.get('name') or ''),
+            'remark': str(a.get('label') or ''),
+            'school': str(a.get('school') or ''),
+            'loggedIn': bool(slot is not None and slot.api.ready),
+            'hasFace': bool(cxapi.has_local_face(uid)),
+            'status': str(a.get('status') or 'ok'),
+        })
+    return {
+        'ok': True,
+        'primaryUid': str(meta.get('primary_uid') or ''),
+        'activeUid': str(meta.get('active_uid') or ''),
+        'epoch': int(meta.get('epoch') or CX_POOL.epoch),
+        'accounts': rows,
+    }
+
+
+def _cx_promote_login_if_needed(api) -> bool:
+    """把临时 store 的登录态落到 cx-acc-<uid>.json，并重建该账号的 slot。
+
+    返回 True 表示活跃账号从旧 uid 换成了另一个 uid（调用方要跑切号重置）。
+
+    P0-2（2026-12-17 第三轮审查）：上一版在 `active_uid == uid` 时直接 return ''，
+    前提是「cookie 已经写回它自己的文件」—— 那个前提在改成临时 store 登录之后
+    已经不成立：临时 store 是纯内存（persist=False），不落盘就等于凭据被 GC 丢弃。
+    症状是同号登出/过期后重登，接口回 ok=True 但 loggedIn 仍 False。
+
+    现在「落盘」与「是否换号」拆开：
+      · 无论同号还是换号，一律 add_from_temp_store 落盘 + 驱逐旧 slot；
+      · 只有 old_active 与 uid 不同，才返回 True 触发切号重置。
+    """
+    uid = str(getattr(api, 'uid', '') or '').strip()
+    if not uid:
+        return False
+    old_active = str(CX_POOL.active_uid() or '').strip()
+    user_info = {'uid': uid, 'name': getattr(api, 'name', ''),
+                 'school': getattr(api, 'school', '')}
+    CX_POOL.add_from_temp_store(api.store, user_info, make_active=True)
+    # 临时登录用的是 cx-block-add.json，落盘后顺手清掉目标账号与临时登录的旧封禁
+    for _bp in (yktcore.CONFIG_DIR / f'cx-block-{uid}.json',
+                yktcore.CONFIG_DIR / 'cx-block-add.json'):
+        try:
+            cxapi.clear_block(_bp)
+        except Exception:                            # noqa: BLE001
+            pass
+    return bool(old_active and old_active != uid)
+
+
+def _reset_cx_runtime_for_switch() -> None:
+    """切号/删当前号后统一重置：自动签到、互动缓存、IM 长连接、前端快照。"""
+    if 'AUTOSIGN' in globals():
+        AUTOSIGN.reset_cx_state()
+    CX.last_scan = 0.0
+    CX.error = ''
+    CX_INTERACT.clear_cache()
+    # P1-4：切号必须清空群聊签到池，否则旧号的消息会串进新号的列表
+    try:
+        _cleared = cxsign.clear_chat_signs()
+        if _cleared:
+            yktcore.log(f'[学习通] 切号清空群聊签到池 {_cleared} 条')
+    except Exception:                                # noqa: BLE001
+        pass
+    if 'CX_IM' in globals():
+        CX_IM.reset_for_account_switch()
+        CX_IM.notify_login_changed()
+    if 'AUTOSIGN' in globals():
+        AUTOSIGN.resume()
 
 
 _POWER_STATE = {'foreground': True, 'online': True}
@@ -1599,6 +2902,14 @@ def _probe_network() -> bool:
 def _cx_im_should_connect() -> tuple[bool, str]:
     """根据网络、深夜休眠、前后台与自动签到开关决定是否维持环信长连接。"""
     global _LAST_NET_PROBE
+    # 学习通账号被风控限制期间连 IM 也是白撞墙，直接停到解除时间
+    try:
+        until = cxapi.blocked_until(getattr(CX.signer.api, 'block_path', None))
+    except Exception:                                # noqa: BLE001
+        until = 0.0
+    if until:
+        return False, ('学习通账号受限，' +
+                       time.strftime('%m-%d %H:%M', time.localtime(until)) + ' 解除')
     if not _POWER_STATE.get('online', True):
         # 安卓 WebView 切网时 online 事件可能不触发，前端会一直报 offline。
         # 每 30 秒自己探一次外网，通了就恢复，不把长连接永久卡在 paused。
@@ -1662,10 +2973,33 @@ def _set_power_state(foreground=None, online=None) -> dict:
     return dict(_POWER_STATE)
 
 
+def _today_priority_courses() -> list[str]:
+    """返回今日教务课表（优先正在上/即将上的课）课程名列表，供 IM 漫游置顶排序。"""
+    try:
+        jw_data = JW.cached_payload(cached=True)
+        out: list[str] = []
+        seen: set[str] = set()
+        for nm in (jwschedule.schedule_context(jw_data).get('activeNames') or []):
+            s = str(nm or '').strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+        for row in (jwschedule.today_courses(jw_data) or []):
+            s = str((row or {}).get('name') or '').strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+        return out
+    except Exception:                                  # noqa: BLE001
+        return []
+
+
 CX_IM = cxim.BackendIMClient(
     get_cx_state=lambda: CX,
     on_activities=_on_backend_im_activities,
     should_connect=_cx_im_should_connect,
+    priority_courses_fn=_today_priority_courses,
+    on_interaction=_on_backend_im_interaction,
 )
 
 JW = jwapi.JwClient(get_credentials=read_creds)
@@ -1674,24 +3008,211 @@ try:
 except Exception:                                            # noqa: BLE001
     pass
 
+# 校园卡：token 与卡信息缓存在 .config/ycard.json，密码单独存 card-creds.json（DPAPI）
+CARD = ycard.YcardClient(cache_path=yktcore.CONFIG_DIR / 'ycard.json', log=yktcore.log)
+CARD_CRED_FILE = yktcore.CONFIG_DIR / 'card-creds.json'
+CARD_LOCK = threading.Lock()
+
 # 学习通并发扫描优先扫教务当前正在上的课程
 try:
     CX.signer.priority_names_fn = lambda: jwschedule.schedule_context(
         JW.cached_payload(cached=True)).get('activeNames') or []
 except Exception:                                            # noqa: BLE001
     pass
+def _trigger_cx_fanout(source_uid: str, item: dict, sign_ctx: dict | None = None,
+                       res: dict | None = None,
+                       target_uids: list[str] | None = None,
+                       force: bool = False) -> None:
+    """主号/当前号动态二维码签成功后，按需在后台 0.8~1.4s 错峰串行帮签共有课副账号。"""
+    if CX_POOL is None or not isinstance(item, dict):
+        return
+    aid = str(item.get('activeId') or '').strip()
+    ctx_chk = sign_ctx or {}
+    is_qr = (str(item.get('signType') or '').lower() == 'qrcode' or bool(str(ctx_chk.get('enc') or '').strip()))
+    if not aid or not is_qr:
+        return
+    try:
+        if not force and not (read_settings().get('cx') or {}).get('autoFanout'):
+            return
+        accs = CX_POOL.list_accounts().get('accounts') or []
+        if len(accs) < 2:
+            return
+    except Exception:                                        # noqa: BLE001
+        return
+
+    src_uid = str(source_uid or CX_POOL.active_uid() or '').strip()
+    ctx = dict(sign_ctx or {})
+    used_loc = (res or {}).get('usedLocation') if isinstance(res, dict) else None
+    if isinstance(used_loc, dict) and used_loc.get('lat') is not None and used_loc.get('lng') is not None:
+        lat = used_loc.get('lat')
+        lng = used_loc.get('lng')
+        address = str(used_loc.get('address') or ctx.get('address') or '')
+    else:
+        lat = ctx.get('lat')
+        lng = ctx.get('lng')
+        address = str(ctx.get('address') or '')
+    item_snap = dict(item)
+    label = str(item_snap.get('courseName') or item_snap.get('name') or '学习通签到')
+
+    def _worker():
+        try:
+            out = CX_POOL.fanout_sign(
+                src_uid,
+                item_snap,
+                pattern=str(ctx.get('pattern') or ''),
+                code=str(ctx.get('code') or ''),
+                enc=str(ctx.get('enc') or ''),
+                enc2=str(ctx.get('enc2') or ''),
+                address=address,
+                lat=lat,
+                lng=lng,
+                target_uids=target_uids,
+            )
+        except Exception as exc:                             # noqa: BLE001
+            core.log(f'[学习通] 多账号帮签异常：{exc}')
+            return
+        if out.get('dedup') or not out.get('total'):
+            return
+        signed = out.get('signed') or []
+        already = out.get('already') or []
+        skipped = out.get('skipped') or []
+        failed = out.get('failed') or []
+        aborted = bool(out.get('aborted'))
+        parts = []
+        if signed:
+            parts.append('已帮签：' + '、'.join(x.get('name') or x.get('uid') or '' for x in signed))
+        if already:
+            parts.append(f'已签过 {len(already)}')
+        if skipped:
+            parts.append(f'跳过 {len(skipped)}')
+        if failed:
+            f_txt = '、'.join(f"{x.get('name') or x.get('uid')}({x.get('reason') or '失败'})" for x in failed[:2])
+            parts.append(f'失败：{f_txt}')
+        if aborted and out.get('abortReason'):
+            parts.append(str(out['abortReason']))
+        summary = ' · '.join(parts) if parts else '无共有课副账号需要帮签'
+        core.log(f'[学习通] 多账号帮签完成 {label}：{summary}')
+        # 仅在真正帮签成功、失败或触发风控熔断时推守护通知；全是非共有课/已签过则静默不打扰
+        if signed or failed or aborted:
+            st = 'signed' if (signed and not failed and not aborted) else 'need_action'
+            try:
+                AUTOSIGN._record('cx', st, label, summary,
+                                 trigger='多账号帮签', notify=True,
+                                 ref_id=f'fanout:{aid}')
+            except Exception:                                # noqa: BLE001
+                pass
+
+    threading.Thread(target=_worker, name=f'cx-fanout-{aid}', daemon=True).start()
+
+
+_YKT_FANOUT_LOCK = threading.Lock()
+_YKT_FANOUT_INFLIGHT: set[str] = set()
+
+
+def _trigger_ykt_qr_fanout(lid: str, cid: str, cname: str, qr_url: str,
+                           account_ids: list[str] | None = None) -> None:
+    """雨课堂主号动态二维码签成功后，后台 0.2~0.4s 错峰串行帮签帮签池中的共有课室友号。"""
+    lid = str(lid or '').strip()
+    qr_url = str(qr_url or '').strip()
+    if not lid or not qr_url:
+        return
+    try:
+        pri = YKT.primary_summary()
+        helpers = [a for a in YKT.pool.list(exclude_user_id=pri.get('userId') or '')
+                   if a.get('hasApp') or a.get('hasWeb')]
+        if isinstance(account_ids, list):
+            wanted = {str(x).strip() for x in account_ids if str(x).strip()}
+            helpers = [a for a in helpers if str(a.get('id') or '') in wanted]
+    except Exception:                                        # noqa: BLE001
+        return
+    if not helpers:
+        return
+    with _YKT_FANOUT_LOCK:
+        if lid in _YKT_FANOUT_INFLIGHT:
+            return
+        _YKT_FANOUT_INFLIGHT.add(lid)
+
+    def _is_not_in_class(res_obj: dict) -> bool:
+        c = res_obj.get('code')
+        txt = f'{res_obj.get("msg") or ""} {res_obj.get("detail") or ""}'
+        return (c in (50004, 50014, 50015, 50019)
+                or any(k in txt for k in ('不在班', '未加入', '不是该班', '无权限', 'NOT_IN_CLASS')))
+
+    def _worker():
+        import random
+        signed, already, skipped, failed = [], [], [], []
+        try:
+            for info in helpers:
+                aid = info['id']
+                acc_name = info.get('name') or aid
+                time.sleep(random.uniform(0.2, 0.4))
+                try:
+                    inst = YKT.pool.get(aid)
+                    if not inst.cookie:
+                        skipped.append(acc_name)
+                        continue
+                    r = inst.signin_full(
+                        lid, cid, cname, allow_wait=False,
+                        sign_mode='scan', qr_url=qr_url,
+                        scan_free_first=False,
+                        allow_lid_fetch=False,
+                    )
+                    st_r = str(r.get('status') or '')
+                    if st_r in ('checked', 'already'):
+                        real_lid = str(r.get('lessonId') or lid).strip() or lid
+                        try:
+                            inst.store.mark_checked(real_lid)
+                        except Exception:                    # noqa: BLE001
+                            pass
+                        (already if st_r == 'already' else signed).append(acc_name)
+                    elif _is_not_in_class(r):
+                        skipped.append(acc_name)
+                    else:
+                        failed.append(f"{acc_name}({str(r.get('detail') or st_r or '失败')[:30]})")
+                except Exception as exc:                     # noqa: BLE001
+                    failed.append(f'{acc_name}({str(exc)[:30]})')
+        finally:
+            with _YKT_FANOUT_LOCK:
+                _YKT_FANOUT_INFLIGHT.discard(lid)
+        parts = []
+        if signed:
+            parts.append('已帮签：' + '、'.join(signed))
+        if already:
+            parts.append(f'已签过 {len(already)}')
+        if skipped:
+            parts.append(f'跳过 {len(skipped)}')
+        if failed:
+            parts.append('失败：' + '、'.join(failed[:2]))
+        summary = ' · '.join(parts) if parts else '无共有课室友需要帮签'
+        yktcore.log(f'[雨课堂] 动态码多账号帮签完成 {cname or lid}：{summary}')
+        if signed or failed:
+            st = 'signed' if (signed and not failed) else 'need_action'
+            try:
+                AUTOSIGN._record('ykt', st, cname or '雨课堂签到', summary,
+                                 trigger='多账号帮签', notify=True,
+                                 ref_id=f'fanout:{lid}')
+            except Exception:                                # noqa: BLE001
+                pass
+
+    threading.Thread(target=_worker, name=f'ykt-fanout-{lid}', daemon=True).start()
+
 
 AUTOSIGN = autosign.AutoSignEngine(
     get_settings=read_settings,
     get_cx=lambda: CX,
     get_ykt=lambda: YKT,
     qr_grabber=qr_from_relay,
+    live_qr_watcher=LIVE_QR_WATCHER,
     im_status_fn=CX_IM.status_payload,
     on_location_used=_on_autosign_location_used,
     is_foreground=lambda: bool(_POWER_STATE['foreground']),
     is_online=lambda: bool(_POWER_STATE['online']),
     get_jw=lambda: JW.cached_payload(cached=True),
     get_jw_raw=lambda: JW,
+    campus_reachable=lambda: _is_campus_live_reachable(),
+    on_event=lambda _ev: (_notify_android_poll(), _poke_telemetry_sync()),
+    live_qr_ready_fn=_live_qr_ready_payload,
+    cx_identity_fn=lambda: (CX_POOL.active_uid() if CX_POOL else '', CX_POOL.epoch if CX_POOL else 0),
 )
 
 
@@ -1771,10 +3292,133 @@ class Handler(BaseHTTPRequestHandler):
         except (UnicodeDecodeError, ValueError):
             return {}
 
+    # ------------------------------------------------------------- 校园卡
+    def _card_guard(self, fn):
+        """统一把 CardError 翻成 ``{ok:false, error, kind}``：前端只认这一层。"""
+        try:
+            payload = fn()
+            if isinstance(payload, dict):
+                payload.setdefault('ok', True)
+            self._json(payload)
+        except ycard.CardError as exc:
+            self._json({'ok': False, 'error': str(exc), 'kind': exc.kind})
+        except Exception as exc:                              # noqa: BLE001
+            yktcore.log(f'[校园卡] {exc.__class__.__name__}: {exc}')
+            self._json({'ok': False, 'error': f'校园卡服务异常：{exc}', 'kind': 'error'})
+
+    @staticmethod
+    def _card_login_with_saved(force: bool = False):
+        """有缓存 token 就直接用；没有/过期就拿存下来的密码重新登录。"""
+        user, pwd = read_card_creds()
+        if not CARD.logged_in or force:
+            if not pwd:
+                raise ycard.CardError('还没有填「智慧安大」密码（和教务密码不是同一个）', 'credentials')
+            CARD.login(user, pwd, force=force)
+        return user
+
+    def _card_overview(self, month: str = '', force: bool = False):
+        def run():
+            with CARD_LOCK:
+                self._card_login_with_saved(force=force)
+                try:
+                    info = CARD.card_info()
+                except ycard.CardError as exc:
+                    if exc.kind != 'expired':
+                        raise
+                    self._card_login_with_saved(force=True)
+                    info = CARD.card_info()
+                now = time.localtime()
+                year, mon = now.tm_year, now.tm_mon
+                if month and len(month) >= 7:
+                    try:
+                        year, mon = int(month[:4]), int(month[5:7])
+                    except ValueError:
+                        pass
+                time_from, time_to = ycard.month_range(year, mon)
+                summary = CARD.turnover_count(time_from, time_to)
+                page = CARD.turnover(page=1, size=20, time_from=time_from, time_to=time_to)
+                return {'ok': True, 'month': '%04d-%02d' % (year, mon),
+                        'card': info, 'summary': summary,
+                        'records': page['records'], 'total': page['total'],
+                        'pages': page['pages']}
+        return run
+
+    def _card_get(self, path: str):
+        if path == '/api/card/state':
+            user, pwd = read_card_creds()
+            self._json({'ok': True, 'loggedIn': CARD.logged_in,
+                        'hasPassword': bool(pwd), 'username': user,
+                        'profile': dict(CARD.profile), 'expireAt': int(CARD.expire_at)})
+            return
+        if path == '/api/card/overview':
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            month = (qs.get('month') or [''])[0]
+            force = '1' in (qs.get('force') or [])
+            self._card_guard(self._card_overview(month=month, force=force))
+            return
+        if path == '/api/card/records':
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            month = (qs.get('month') or [''])[0]
+
+            def run():
+                with CARD_LOCK:
+                    self._card_login_with_saved()
+                    now = time.localtime()
+                    year, mon = now.tm_year, now.tm_mon
+                    if month and len(month) >= 7:
+                        try:
+                            year, mon = int(month[:4]), int(month[5:7])
+                        except ValueError:
+                            pass
+                    time_from, time_to = ycard.month_range(year, mon)
+                    try:
+                        page_no = max(1, int((qs.get('page') or ['1'])[0]))
+                    except ValueError:
+                        page_no = 1
+                    kind = (qs.get('type') or [''])[0]
+                    return CARD.turnover(page=page_no, size=20, time_from=time_from,
+                                         time_to=time_to, kind=kind if kind in ('1', '2') else None)
+            self._card_guard(run)
+            return
+        self._json({'ok': False, 'error': 'unknown card endpoint'}, 404)
+
+    def _card_post(self, path: str):
+        if path == '/api/card/login':
+            body = self._body()
+
+            def run():
+                user = str(body.get('username') or '').strip()
+                pwd = str(body.get('password') or '')
+                if not pwd:
+                    _, pwd = read_card_creds()
+                if not user:
+                    user = read_card_creds()[0]
+                if not user or not pwd:
+                    raise ycard.CardError('要先填学号和智慧安大密码', 'credentials')
+                with CARD_LOCK:
+                    CARD.login(user, pwd, force=True)
+                    write_card_creds(user, pwd)
+                return self._card_overview()()
+            self._card_guard(run)
+            return
+        if path == '/api/card/logout':
+            with CARD_LOCK:
+                CARD.clear()
+            self._json({'ok': True})
+            return
+        self._json({'ok': False, 'error': 'unknown card endpoint'}, 404)
+
     def _jw_get(self, path: str):
         """HFUT 教务系统 GET 路由（状态/缓存/通知公告）。"""
         if path == '/api/jw/state':
-            self._json(JW.cached_payload(cached=True))
+            payload = JW.cached_payload(cached=True)
+            try:
+                cu, cp = read_creds()
+            except Exception:                            # noqa: BLE001
+                cu, cp = '', ''
+            payload['savedUsername'] = cu or str(JW.username or '')
+            payload['hasSavedPassword'] = bool(cp)
+            self._json(payload)
             return
         if path == '/api/jw/news':
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -1871,6 +3515,45 @@ class Handler(BaseHTTPRequestHandler):
         def one(name: str, default: str = '') -> str:
             return (q.get(name) or [default])[0]
 
+        if path == '/api/cx/interactions':
+            api = CX.signer.api
+            items = CX_INTERACT.list_interactions(
+                api, CX.signer.cached_raw_interactions(), allowed_types=(42, 43, 14, 11, 5))
+            _maybe_schedule_auto_quiz(api, items)
+            self._json({'ok': True, 'items': items})
+            return
+
+        if path == '/api/cx/pick':
+            active_id = one('activeId').strip()
+            if not active_id:
+                self._json({'ok': False, 'state': 'error',
+                            'picked': False, 'chosen': [], 'error': '缺少 activeId'})
+                return
+            self._json(CX_INTERACT.pick_attend(CX.signer.api, active_id))
+            return
+
+        if path == '/api/cx/interaction/detail':
+            typ = cxapi._int(one('type', '0'), 0)
+            active_id = one('activeId').strip()
+            if not active_id:
+                self._json({'ok': False, 'error': '缺少 activeId'})
+                return
+            api = CX.signer.api
+            if typ == 42:
+                self._json(CX_INTERACT.quiz_detail(api, active_id))
+                return
+            if typ == 43:
+                self._json(CX_INTERACT.vote_detail(api, active_id))
+                return
+            if typ == 14:
+                self._json(CX_INTERACT.questionnaire_detail(api, active_id))
+                return
+            if typ == 5:
+                self._json(CX_INTERACT.topic_detail(api, active_id))
+                return
+            self._json({'ok': False, 'error': '该互动类型将在后续步骤支持'})
+            return
+
         if path == '/api/cx/captcha/start':
             # 取一张滑块验证码：返回背景/拼图地址 + token/iv/ts，前端拖完再回来换 validate
             ref = one('referer') or 'https://mobilelearn.chaoxing.com/'
@@ -1892,7 +3575,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/cx/captcha/img':
             # 验证码图在 captcha-b.chaoxing.com，带 Referer 才给，走本地代理也避开前端跨域
             u = one('u')
-            if not u.startswith(('http://', 'https://')):
+            if not cxinteract._is_allowed_url(u, ('chaoxing.com', 'cldisk.com')):
                 self._send(400, b'bad url', 'text/plain; charset=utf-8')
                 return
             try:
@@ -1915,19 +3598,75 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == '/api/cx/state':
-            self._json(CX.payload())
+            out = CX.payload()
+            # 账号被封期间前端要显示横幅并置灰按钮
+            try:
+                until = cxapi.blocked_until(getattr(CX.signer.api, 'block_path', None))
+            except Exception:                        # noqa: BLE001
+                until = 0.0
+            out['blockedUntil'] = int(until * 1000) if until else 0
+            out['blockedText'] = (
+                '学习通账号受限，' + time.strftime('%m-%d %H:%M', time.localtime(until)) + ' 解除'
+                if until else '')
+            self._json(out)
+            return
+
+        if path == '/api/cx/accounts':
+            self._json(_cx_accounts_payload())
+            return
+
+        if path == '/api/cx/qr/new':
+            mode = one('mode') or 'normal'
+            if mode == 'add':
+                try:
+                    store = cxapi.CxStore(
+                        path=None, unique_id=CX_POOL.unique_id, persist=False)
+                    api = cxapi.Cx(store=store,
+                                   block_path=yktcore.CONFIG_DIR / 'cx-block-add.json')
+                    data = api.login_qr_new()
+                    with CX.lock:
+                        _QR_ADD.update({'store': store, 'api': api,
+                                        'uuid': data['uuid'], 'enc': data['enc'],
+                                        'remark': one('remark')})
+                    img = ''
+                    if data.get('uuid'):
+                        url = (cxapi.PASSPORT + '/createqr?'
+                               + urllib.parse.urlencode({'uuid': data['uuid'],
+                                                         'fid': '-1', 'type': '3'}))
+                        try:
+                            raw = yktcore.fetch_bytes(
+                                url, referer=cxapi.PASSPORT + '/login',
+                                cookie=api.cookie, timeout=20)
+                            if raw:
+                                img = ('data:image/png;base64,'
+                                       + base64.b64encode(raw).decode('ascii'))
+                        except Exception:                # noqa: BLE001
+                            pass
+                    self._json({'ok': bool(data.get('uuid')), 'uuid': data.get('uuid'),
+                                'enc': data.get('enc'), 'img': img, 'mode': 'add'})
+                except Exception as e:                  # noqa: BLE001
+                    self._json({'ok': False, 'error': friendly_error(e)})
+                return
+            self._json({'ok': False, 'error': '仅支持 mode=add，普通扫码请使用 /api/cx/qr'})
             return
 
         if path == '/api/cx/qr':
             # 取一个二维码登录用的 uuid/enc。图由前端用 uuid 画，不依赖外链。
             try:
-                data = CX.signer.api.login_qr_new()
+                # P1-2R：同样用临时 store，避免扫码登录把新账号写进旧账号文件
+                _store_n = cxapi.CxStore(
+                    path=None, unique_id=CX_POOL.unique_id, persist=False)
+                _api_n = cxapi.Cx(
+                    store=_store_n,
+                    block_path=yktcore.CONFIG_DIR / 'cx-block-add.json')
+                data = _api_n.login_qr_new()
                 with CX.lock:
                     CX.qr_uuid = data['uuid']
                     CX.qr_enc = data['enc']
                     CX.qr_state = 'waiting'
                     CX.qr_msg = '等待扫码…'
                     CX.qr_born = time.time()
+                    _QR_NORMAL.update({'store': _store_n, 'api': _api_n})
                 if not data['uuid']:
                     self._json({'ok': False, 'error': '取二维码失败'})
                     return
@@ -1953,9 +3692,14 @@ class Handler(BaseHTTPRequestHandler):
                    urllib.parse.urlencode({'uuid': u, 'fid': '-1', 'type': '3'}))
             # 必须带上取码时的会话 cookie：createqr 用匿名会话会被服务端当成
             # 另一个会话，轮询那边立刻回「会话已失效」。
+            # P1-1（2026-12-17 第三轮审查）：取码走的是 _QR_NORMAL 的临时 store，
+            # 这里若还传 CX.signer.api.cookie，就是拿旧账号/空的会话去要图。
+            with CX.lock:
+                _qr_api = _QR_NORMAL.get('api')
+            _qr_cookie = _qr_api.cookie if _qr_api is not None else CX.signer.api.cookie
             try:
                 raw = yktcore.fetch_bytes(url, referer=cxapi.PASSPORT + '/login',
-                                          cookie=CX.signer.api.cookie, timeout=20)
+                                          cookie=_qr_cookie, timeout=20)
             except Exception:                        # noqa: BLE001
                 raw = None
             if not raw:
@@ -1966,13 +3710,55 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == '/api/cx/qr/poll':
             # 前端每 2 秒问一次。扫码成功后就拉用户信息（拿 sc/cid）。
+            mode = one('mode') or 'normal'
+            if mode == 'add':
+                with CX.lock:
+                    api_add = _QR_ADD.get('api')
+                    uid_add = str(_QR_ADD.get('uuid') or '')
+                    enc_add = str(_QR_ADD.get('enc') or '')
+                    remark_add = str(_QR_ADD.get('remark') or '')
+                if api_add is None or not uid_add:
+                    self._json({'ok': False, 'state': 'idle', 'message': '没有二维码'})
+                    return
+                try:
+                    state, msg = api_add.login_qr_poll(uid_add, enc_add)
+                except Exception as e:                  # noqa: BLE001
+                    self._json({'ok': False, 'state': 'error',
+                                'message': friendly_error(e)})
+                    return
+                if state == 'ok':
+                    ok, msg = api_add.refresh_user()
+                    if not ok:
+                        self._json({'ok': False, 'state': 'fail', 'message': msg})
+                        return
+                    user_info = {'uid': api_add.uid, 'name': api_add.name,
+                                 'school': api_add.school}
+                    new_uid = CX_POOL.add_from_temp_store(
+                        api_add.store, user_info, make_active=False)
+                    if remark_add:
+                        CX_POOL.rename(new_uid, remark_add)
+                    try:
+                        cxapi.clear_block(yktcore.CONFIG_DIR / 'cx-block-add.json')
+                    except Exception:                # noqa: BLE001
+                        pass
+                    with CX.lock:
+                        _QR_ADD.update({'store': None, 'api': None,
+                                        'uuid': '', 'enc': '', 'remark': ''})
+                    self._json({'ok': True, 'state': 'ok', 'uid': new_uid,
+                                'message': '副账号已添加'})
+                else:
+                    self._json({'ok': False, 'state': state, 'message': msg})
+                return
             with CX.lock:
                 uid, enc = CX.qr_uuid, CX.qr_enc
             if not uid:
                 self._json({'ok': False, 'state': 'idle', 'message': '没有二维码'})
                 return
             try:
-                state, msg = CX.signer.api.login_qr_poll(uid, enc)
+                # P1-2R：normal 模式从临时会话取 api，不要碰 CX.signer.api
+                with CX.lock:
+                    api_qr = _QR_NORMAL.get('api') or CX.signer.api
+                state, msg = api_qr.login_qr_poll(uid, enc)
             except Exception as e:                   # noqa: BLE001
                 self._json({'ok': False, 'state': 'error',
                             'message': friendly_error(e)})
@@ -1983,7 +3769,14 @@ class Handler(BaseHTTPRequestHandler):
                 if state in ('ok', 'fail', 'expired'):
                     CX.qr_uuid = ''
             if state == 'ok':
-                CX_IM.notify_login_changed()
+                _switched = _cx_promote_login_if_needed(api_qr)
+                with CX.lock:
+                    _QR_NORMAL.clear()
+                if _switched:
+                    _reset_cx_runtime_for_switch()
+                else:
+                    CX_INTERACT.clear_cache()
+                    CX_IM.notify_login_changed()
             self._json({'ok': state == 'ok', 'state': state, 'message': msg,
                         'loggedIn': CX.logged_in,
                         'profile': CX.signer.profile() if CX.logged_in else {}})
@@ -2086,8 +3879,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == '/api/cx/face':
-            fp = Path(cxapi.local_face_path())
-            saved = cxapi.has_local_face()
+            uid = str(CX.signer.api.uid or '')
+            fp = Path(cxapi.local_face_path(uid))
+            saved = cxapi.has_local_face(uid)
             if one('img') == '1':
                 if not saved:
                     self._send(404, b'no local face', 'text/plain; charset=utf-8')
@@ -2159,21 +3953,180 @@ class Handler(BaseHTTPRequestHandler):
     def _cx_post(self, path: str):
         body = self._body()
 
+        if path == '/api/cx/interaction/submit':
+            typ = cxapi._int(body.get('type'), 0)
+            active_id = str(body.get('activeId') or '').strip()
+            course_id = str(body.get('courseId') or '').strip()
+            class_id = str(body.get('classId') or '').strip()
+            answers = body.get('answers')
+            if not active_id or not isinstance(answers, dict):
+                self._json({'ok': False, 'msg': '参数不完整'})
+                return
+            api = CX.signer.api
+            if typ == 42:
+                res = CX_INTERACT.quiz_submit(
+                    api, course_id, class_id, active_id, answers)
+                if res.get('ok'):
+                    _cancel_auto_quiz(getattr(api, 'uid', ''), active_id)
+                self._json(res)
+                return
+            if typ == 43:
+                if not answers:
+                    self._json({'ok': False, 'msg': '请选择投票选项'})
+                    return
+                qid = next(iter(answers))
+                opt = answers.get(qid)
+                if isinstance(opt, list):
+                    opt = opt[0] if opt else ''
+                self._json(CX_INTERACT.vote_submit(
+                    api, course_id, class_id, active_id,
+                    str(qid), str(opt or '')))
+                return
+            if typ == 14:
+                self._json(CX_INTERACT.questionnaire_submit(
+                    api, course_id, class_id, active_id, answers))
+                return
+            if typ == 5:
+                reply_txt = str(answers.get('reply') or '').strip()
+                self._json(CX_INTERACT.topic_reply(
+                    api, course_id, class_id, active_id, reply_txt))
+                return
+            self._json({'ok': False, 'msg': '该互动类型将在后续步骤支持'})
+            return
+
+        if path == '/api/cx/accounts':
+            action = str(body.get('action') or '').strip()
+            if action == 'switch':
+                uid = str(body.get('uid') or '').strip()
+                if not any(str(a.get('uid') or '') == uid
+                           for a in (CX_POOL.list_accounts().get('accounts') or [])):
+                    self._json({'ok': False, 'error': '账号不存在'})
+                    return
+                if CX_POOL.active_uid() == uid:
+                    self._json({'ok': True})
+                    return
+                # P1-1（2026-12-17 审查）：顺序必须先是 set_active 再 reset。
+                # _reset_cx_runtime_for_switch 里会 CX_IM.notify_login_changed()，
+                # 那一刻 im 线程读 CX.signer 拿到的必须是**新账号**；反过来写的话
+                # IM 按旧号重连、旧号群消息又因 account_uid != active_uid 被丢弃，
+                # 新号秒签静默失效。
+                CX_POOL.set_active(uid)
+                _reset_cx_runtime_for_switch()
+                self._json({'ok': True})
+                return
+            if action == 'rename':
+                uid = str(body.get('uid') or '').strip()
+                remark = str(body.get('remark') or '').strip()
+                if not CX_POOL.rename(uid, remark):
+                    self._json({'ok': False, 'error': '账号不存在'})
+                    return
+                self._json({'ok': True})
+                return
+            if action == 'remove':
+                uid = str(body.get('uid') or '').strip()
+                old_active = CX_POOL.active_uid()
+                if not CX_POOL.remove(uid):
+                    self._json({'ok': False, 'error': '账号不存在'})
+                    return
+                _cancel_all_auto_quiz(uid)
+                CX_INTERACT.clear_cache(uid)
+                if old_active == uid:
+                    _reset_cx_runtime_for_switch()
+                self._json({'ok': True})
+                return
+            if action == 'add':
+                phone = str(body.get('phone') or '').strip()
+                pwd = str(body.get('password') or '')
+                remark = str(body.get('remark') or '').strip()
+                if not phone or not pwd:
+                    self._json({'ok': False, 'error': '要手机号和密码'})
+                    return
+                try:
+                    store = cxapi.CxStore(
+                        path=None, unique_id=CX_POOL.unique_id, persist=False)
+                    api_add = cxapi.Cx(
+                        store=store,
+                        block_path=yktcore.CONFIG_DIR / 'cx-block-add.json')
+                    ok, msg = api_add.login_by_password(phone, pwd)
+                    if not ok:
+                        self._json({'ok': False, 'error': msg})
+                        return
+                    ok, msg = api_add.refresh_user()
+                    if not ok:
+                        self._json({'ok': False, 'error': msg})
+                        return
+                    user_info = {'uid': api_add.uid, 'name': api_add.name,
+                                 'school': api_add.school}
+                    new_uid = CX_POOL.add_from_temp_store(
+                        store, user_info, make_active=False)
+                    if remark:
+                        CX_POOL.rename(new_uid, remark)
+                    try:
+                        cxapi.clear_block(yktcore.CONFIG_DIR / 'cx-block-add.json')
+                    except Exception:                # noqa: BLE001
+                        pass
+                except Exception as e:                  # noqa: BLE001
+                    self._json({'ok': False, 'error': friendly_error(e)})
+                    return
+                self._json({'ok': True, 'uid': new_uid})
+                return
+            self._json({'ok': False, 'error': '未知操作'})
+            return
+
+        if path == '/api/cx/accounts/refresh':
+            for a in (CX_POOL.list_accounts().get('accounts') or []):
+                uid = str(a.get('uid') or '')
+                slot = CX_POOL.get(uid)
+                if slot is None:
+                    CX_POOL.set_status(uid, 'expired')
+                    continue
+                try:
+                    ok, _msg = slot.api.refresh_user()
+                except Exception:                       # noqa: BLE001
+                    ok = False
+                CX_POOL.set_status(uid, 'ok' if ok else 'expired')
+            self._json(_cx_accounts_payload())
+            return
+
         if path == '/api/cx/login':
             phone = str(body.get('phone') or '').strip()
             pwd = str(body.get('password') or '')
             if not phone or not pwd:
                 self._json({'ok': False, 'error': '要手机号和密码'})
                 return
+            # P1-2R（2026-12-17 第二轮审查）：**一律**用临时 store 登录。
+            # login_by_password 内部的 _absorb_cookies() / refresh_user() 会在
+            # promote 之前就把 cookie 和 user 写进 self.store —— 若用 CX.signer.api，
+            # 那是当前活跃账号的文件，新账号凭据会直接覆写旧账号（并污染内存槽位）。
+            # 只有临时 store（persist=False）能保证「登录期间不碰任何账号文件」。
             try:
-                ok, msg = CX.signer.api.login_by_password(phone, pwd)
+                store = cxapi.CxStore(
+                    path=None, unique_id=CX_POOL.unique_id, persist=False)
+                api_login = cxapi.Cx(
+                    store=store,
+                    block_path=yktcore.CONFIG_DIR / 'cx-block-add.json')
+                ok, msg = api_login.login_by_password(phone, pwd)
             except Exception as e:                   # noqa: BLE001
                 self._json({'ok': False, 'error': friendly_error(e)})
                 return
             with CX.lock:
                 CX.error = '' if ok else msg
             if ok:
+                # 记住手机号+密码：以后 cookie 过期（包括覆盖安装后）自动重登，
+                # 不用再手输。存法与教务、校园卡一致（Windows DPAPI / 安卓原样）。
+                try:
+                    cxapi.CxStore().save_creds(phone, pwd)
+                except Exception:                # noqa: BLE001
+                    pass
                 CX_IM.notify_login_changed()
+                if _cx_promote_login_if_needed(api_login):
+                    # 换了账号：旧号的 AUTOSIGN 追踪、群聊池、IM 去重游标都要清。
+                    # 该函数内部已经调过 CX_INTERACT.clear_cache() 与
+                    # CX_IM.notify_login_changed()，这里不再重复触发。
+                    _reset_cx_runtime_for_switch()
+                else:
+                    CX_INTERACT.clear_cache()
+                    CX_IM.notify_login_changed()
             self._json({'ok': ok, 'error': '' if ok else msg,
                         'profile': CX.signer.profile() if ok else {}})
             return
@@ -2183,9 +4136,18 @@ class Handler(BaseHTTPRequestHandler):
                 CX.signer.api.logout()
             except Exception:                        # noqa: BLE001
                 pass
+            # 主动退出 = 明确不想再自动登录，顺手把记住的密码删掉
+            try:
+                cxapi.CxStore().clear_creds()
+            except Exception:                        # noqa: BLE001
+                pass
             with CX.lock:
                 CX.qr_uuid = CX.qr_enc = ''
                 CX.qr_state = 'idle'
+                # 登出时把临时扫码会话一并丢掉，避免残留旧 store
+                _QR_NORMAL.clear()
+            _cancel_all_auto_quiz()
+            CX_INTERACT.clear_cache()
             CX_IM.notify_login_changed()
             self._json({'ok': True})
             return
@@ -2196,8 +4158,18 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == '/api/cx/scan':
-            self._json(CX.scan(force=bool(body.get('force', True)),
-                               fast=bool(body.get('fast', False))))
+            out = CX.scan(force=bool(body.get('force', True)),
+                          fast=bool(body.get('fast', False)))
+            try:
+                until = cxapi.blocked_until(getattr(CX.signer.api, 'block_path', None))
+            except Exception:                        # noqa: BLE001
+                until = 0.0
+            out['blockedUntil'] = int(until * 1000) if until else 0
+            if until:
+                out['blockedText'] = ('学习通账号受限，'
+                                      + time.strftime('%m-%d %H:%M', time.localtime(until))
+                                      + ' 解除')
+            self._json(out)
             return
 
         if path == '/api/cx/sign':
@@ -2227,11 +4199,11 @@ class Handler(BaseHTTPRequestHandler):
                         yktcore.log(f'[学习通] 群聊活动 {item.get("activeId")} 判定为 {st}')
                 except Exception as e:               # noqa: BLE001
                     yktcore.log(f'[学习通] 群聊活动补类型失败：{e}')
-            # 二维码签到：没给 enc 就先去正在播的课件画面里找码（学习通签到码
-            # 也是打在老师屏幕/PPT 上的，和雨课堂动态码同一种东西）。
-            # 找不到再退回前端弹框手填，不把球直接踢回用户。
+            # 手动点签到：快速截码 2 轮（~2.5s 响应），抓不到迅速弹选码框不卡手；
+            # 后台自动签到守护走 tries=3 + 延迟复试，覆盖 HLS 10s+ 延迟窗口。
             if str(item.get('signType') or '') == 'qrcode' and not enc_arg:
-                grab = qr_from_relay(tries=5, hosts=yktqr.CX_HOSTS, label='学习通')
+                grab = grab_cx_qr_from_ppt(
+                    course_name=str(item.get('courseName') or ''), tries=2)
                 if grab.get('ok'):
                     try:
                         qr_data, qr_err = CX.signer.parse_qr(grab['urls'][0])
@@ -2240,10 +4212,10 @@ class Handler(BaseHTTPRequestHandler):
                     if qr_err:
                         qr_note = '画面里的码解析失败：' + qr_err
                     else:
+                        # 纯本地字符串比对二维码 URL 里的 id 与当前活动 activeId（零网络请求，绝不触发 enc 轮换）
                         aid_in_qr = str(qr_data.get('activeId') or '')
                         if aid_in_qr and aid_in_qr != str(item.get('activeId') or ''):
-                            # 抓到的可能是别的课/上一场的码，宁可不动
-                            qr_note = f'画面里的码属于另一场签到（{aid_in_qr}），没有提交'
+                            qr_note = f'画面里的码属于另一场签到（{aid_in_qr}），未提交'
                         else:
                             enc_arg = str(qr_data.get('enc') or '')
                             code_arg = code_arg or str(qr_data.get('code') or '')
@@ -2274,7 +4246,7 @@ class Handler(BaseHTTPRequestHandler):
                     with open(face_tmp, 'wb') as ff:
                         ff.write(face_raw)
                     if body.get('saveFace'):
-                        cxapi.save_local_face(face_raw)
+                        cxapi.save_local_face(face_raw, str(CX.signer.api.uid or ''))
                 except Exception as e:               # noqa: BLE001
                     if face_tmp:
                         try:
@@ -2363,13 +4335,33 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 except Exception:                    # noqa: BLE001
                     pass
+                fanout_flag = body.get('fanout')
+                if fanout_flag is not False:
+                    f_uids = body.get('fanoutUids')
+                    _trigger_cx_fanout(
+                        str(CX.signer.api.uid or ''),
+                        item,
+                        {
+                            'pattern': str(body.get('pattern') or ''),
+                            'code': code_arg,
+                            'enc': enc_arg,
+                            'enc2': str(body.get('enc2') or ''),
+                            'address': str(body.get('address') or mem.get('address') or ''),
+                            'lat': body_lat if body_lat is not None else mem.get('lat'),
+                            'lng': body_lng if body_lng is not None else mem.get('lng'),
+                        },
+                        res,
+                        target_uids=f_uids if isinstance(f_uids, list) else None,
+                        force=(fanout_flag is True),
+                    )
             self._json(res)
             return
 
         if path == '/api/cx/face':
             action = str(body.get('action') or '').strip()
+            uid = str(CX.signer.api.uid or '')
             if action == 'clear':
-                removed = cxapi.clear_local_face()
+                removed = cxapi.clear_local_face(uid)
                 self._json({'ok': True, 'saved': False, 'removed': removed})
                 return
             b64 = str(body.get('image') or '').strip()
@@ -2381,7 +4373,7 @@ class Handler(BaseHTTPRequestHandler):
                 raw = base64.b64decode(raw_b64)
                 if not raw:
                     raise ValueError('空的图片数据')
-                cxapi.save_local_face(raw)
+                cxapi.save_local_face(raw, uid)
             except Exception as e:                   # noqa: BLE001
                 self._json({'ok': False, 'error': friendly_error(e)})
                 return
@@ -2419,7 +4411,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'ok': False, 'error': 'items 要数组'})
                 return
             realtime = bool(body.get('realtime', True))
-            added = cxsign.set_chat_signs(items)
+            # P1-4：前端推来的消息属于「当前活跃账号」，显式标记归属
+            _cur_uid = str(getattr(CX.signer.api, 'uid', '') or '')
+            added = cxsign.set_chat_signs(items, account_uid=_cur_uid)
             queued = AUTOSIGN.on_im_events(items, realtime=realtime)
             if added:
                 yktcore.log(f'[群聊] 收到 {added} 条新活动（共 {len(cxsign._CHAT_SIGNS)} 条，入秒签队 {queued} 条）')
@@ -2537,6 +4531,14 @@ class Handler(BaseHTTPRequestHandler):
         def one(name: str, default: str = '') -> str:
             return (q.get(name) or [default])[0]
 
+        if path == '/api/ykt/accounts':
+            pri = YKT.primary_summary()
+            self._json({'ok': True,
+                        'primary': pri,
+                        'accounts': YKT.pool.list(exclude_user_id=pri.get('userId') or ''),
+                        'max': yktpool.MAX_ACCOUNTS})
+            return
+
         if path == '/api/ykt/applogin/page':
             # 人机验证页：内嵌 TCaptcha，滑完 POST 回 /applogin/callback
             html = yktapplogin.captcha_html('/api/ykt/applogin/callback')
@@ -2563,6 +4565,87 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/ykt/qrframe':
             # 手动/调试用：从正在播的画面里读一次码
             self._json(qr_from_relay(tries=4))
+            return
+
+        if path == '/api/ykt/live_qr':
+            # 路线 ② 辅助：从正在播的 PPT 画面里截取并放大二维码区域，
+            # 供用户用手机官方 App 对屏直扫（绝不向雨课堂提交 qr-code/verify）。
+            course_name = one('course')
+            force = one('force') in ('1', 'true', 'yes')
+            try:
+                since = int(one('since') or 0)
+            except ValueError:
+                since = 0
+            frame = b''
+            seq = 0
+            active_flv = STREAM_HUB.active_channel_url('ppt')
+            live_active = bool(PPT_RELAY.running or active_flv or LIVE_QR_WATCHER.snapshot().get('activeCount'))
+            if PPT_RELAY.running:
+                cur_seq = int(PPT_RELAY.snapshot().get('seq') or 0)
+                if since > 0 and cur_seq == since and not force:
+                    self._json({'ok': True, 'unchanged': True, 'seq': cur_seq})
+                    return
+                seq, frame, _at = PPT_RELAY.wait_frame(0, timeout=1.0)
+                frame = frame or b''
+            if not frame:
+                w_seq, w_frame, _w_at = LIVE_QR_WATCHER.latest_frame(max_age=2.5)
+                if w_frame:
+                    if since > 0 and w_seq == since and not force:
+                        self._json({'ok': True, 'unchanged': True, 'seq': w_seq})
+                        return
+                    seq, frame = w_seq, w_frame
+            if not frame and (force or active_flv) and _is_campus_live_reachable():
+                src = active_flv
+                if not src:
+                    rtmp_url, hls_url = _resolve_ppt_for_course(course_name)
+                    src = rtmp_url or hls_url
+                if src and STREAM_HUB.has_ffmpeg():
+                    now_g = time.time()
+                    with _LIVE_QR_GRAB_LOCK:
+                        cached_ok = (
+                            not force
+                            and _LIVE_QR_GRAB_CACHE['src'] == src
+                            and _LIVE_QR_GRAB_CACHE['frame']
+                            and (now_g - float(_LIVE_QR_GRAB_CACHE['at'] or 0.0)) < 1.2
+                        )
+                        if cached_ok:
+                            seq = int(_LIVE_QR_GRAB_CACHE['seq'])
+                            frame = _LIVE_QR_GRAB_CACHE['frame']
+                    if not frame:
+                        grabbed = STREAM_HUB.grab_frame(src, timeout=4.5) or b''
+                        if grabbed:
+                            with _LIVE_QR_GRAB_LOCK:
+                                _LIVE_QR_GRAB_CACHE['seq'] = int(_LIVE_QR_GRAB_CACHE['seq']) + 1
+                                _LIVE_QR_GRAB_CACHE['src'] = src
+                                _LIVE_QR_GRAB_CACHE['frame'] = grabbed
+                                _LIVE_QR_GRAB_CACHE['at'] = time.time()
+                                seq = int(_LIVE_QR_GRAB_CACHE['seq'])
+                            frame = grabbed
+                    elif since > 0 and seq == since and not force:
+                        self._json({'ok': True, 'unchanged': True, 'seq': seq})
+                        return
+            if not frame:
+                self._json({
+                    'ok': True, 'found': False, 'cropped': False,
+                    'relayStopped': not live_active,
+                    'dataUrl': '', 'seq': seq,
+                    'at': time.strftime('%H:%M:%S'),
+                    'note': 'PPT 直播画面暂未出帧，请稍后重试' if live_active else 'PPT 直播画面未开启，请先点击开始播放 PPT 画面',
+                })
+                return
+            got = yktqr.crop_qr_from_frame(frame, hosts=yktqr.YKT_HOSTS, label='雨课堂')
+            img_raw = got.get('image') or b''
+            mime = got.get('mime') or 'image/jpeg'
+            data_url = (f'data:{mime};base64,' + base64.b64encode(img_raw).decode('ascii')) if img_raw else ''
+            self._json({
+                'ok': True,
+                'found': bool(got.get('found')),
+                'cropped': bool(got.get('cropped')),
+                'dataUrl': data_url,
+                'seq': seq,
+                'at': time.strftime('%H:%M:%S'),
+                'note': str(got.get('note') or ''),
+            })
             return
 
         if path == '/api/ykt/img':
@@ -2625,6 +4708,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'ok': True, 'lessonId': lid, 'presId': pick.get('id'),
                             'title': pick.get('title') or '课堂课件',
                             'slides': pick.get('slides') or [],
+                            'currentIndex': pick.get('currentIndex', -1),
                             'total': len(items)})
             except Exception as e:               # noqa: BLE001
                 self._json({'ok': False, 'error': str(e)})
@@ -2648,12 +4732,21 @@ class Handler(BaseHTTPRequestHandler):
                 wait = float(one('wait', '12') or 12)
             except ValueError:
                 wait = 12.0
+            cur_si = 0
             try:
-                items, err = YKT.ykt.questions(lid, wait)
+                items, err, cur_si = YKT.ykt.questions(lid, wait)
             except Exception as e:               # noqa: BLE001
                 items, err = [], str(e)
+            # 注意：**不要**把课件里的预埋未发布题并进 items。
+            # 前端 renderQuestions() 会自己从 PRES_CACHE 的 slides 取未发布题，
+            # 渲染成「未发布」卡片（带 AI 解析、不给提交按钮）。
+            # 若在这里合并，会有两个后果：
+            #   · 前端的 pending 去重会把它当成「已发布」，未发布卡片消失；
+            #   · autosign 的 AI 自动提交会尝试交这些题（服务端无记录，必失败）。
             self._json({'ok': not err, 'error': err, 'lessonId': lid,
-                        'items': items, 'at': int(time.time())})
+                        'items': items, 'at': int(time.time()),
+                        # 老师当前放映页（0-based，-1 = 没拿到）
+                        'currentIndex': (cur_si - 1) if cur_si and cur_si > 0 else -1})
             return
 
         self._json({'error': 'unknown ykt endpoint'}, 404)
@@ -2662,40 +4755,51 @@ class Handler(BaseHTTPRequestHandler):
     def _ykt_post(self, path: str):
         body = self._body()
 
-        # ---- 方案 A：App 登录（免扫动态码的前置条件）----
+        # ---- 方案 A：App 登录（支持主账号与帮签副账号直登，不切换主账号）----
         if path == '/api/ykt/applogin/start':
             acc = str(body.get('account') or '').strip()
             pwd = str(body.get('password') or '')
             kind = int(body.get('kind') or 1)
+            target_aid = str(body.get('accountId') or '').strip()
+            create_helper = bool(body.get('createHelper'))
+            remark = str(body.get('remark') or '').strip()
             if not acc or not pwd:
                 self._json({'ok': False,
                             'error': '手机号/账号和验证码（或密码）都要填'})
                 return
-            APPLOGIN.begin(acc, pwd, kind, stage='login')
+            APPLOGIN.begin(acc, pwd, kind, stage='login',
+                           target_account_id=target_aid,
+                           create_helper=create_helper,
+                           target_remark=remark)
             self._json({'ok': True, 'state': 'waiting',
                         'page': '/api/ykt/applogin/page'})
             return
 
         if path == '/api/ykt/applogin/sendsms':
-            # 短信登录第一步：发码。这一步也要人机验证凭据，所以先把手机号
-            # 暂存进状态，等 callback 拿到 ticket/rand 再真正发出。
             phone = str(body.get('phone') or body.get('account') or '').strip()
+            target_aid = str(body.get('accountId') or '').strip()
+            create_helper = bool(body.get('createHelper'))
+            remark = str(body.get('remark') or '').strip()
             if not phone:
                 self._json({'ok': False, 'error': '先填手机号'})
                 return
-            APPLOGIN.begin(phone, '', 3, stage='send')
+            APPLOGIN.begin(phone, '', 3, stage='send',
+                           target_account_id=target_aid,
+                           create_helper=create_helper,
+                           target_remark=remark)
             self._json({'ok': True, 'state': 'waiting',
                         'page': '/api/ykt/applogin/page'})
             return
 
         if path == '/api/ykt/applogin/callback':
-            # 验证页滑完回传 ticket/rand。按 stage 决定这次验证服务哪一步：
-            # send = 反短信登录的发码请求；login = 核码/登录。
             ticket = str(body.get('ticket') or '')
             rand = str(body.get('rand') or '')
             with APPLOGIN.lock:
                 acc, pwd, kind = APPLOGIN.account, APPLOGIN.password, APPLOGIN.kind
                 stage = APPLOGIN.stage
+                target_aid = APPLOGIN.target_account_id
+                create_helper = APPLOGIN.create_helper
+                remark = APPLOGIN.target_remark
                 if stage != 'send':
                     APPLOGIN.state = 'verifying'
                     APPLOGIN.message = '正在登录…'
@@ -2706,8 +4810,6 @@ class Handler(BaseHTTPRequestHandler):
                         APPLOGIN.message = '发码会话已失效，请重新填手机号'
                     self._json({'ok': False, 'error': APPLOGIN.message})
                     return
-                # 先落中间态：send_sms 最长 25 秒，这段时间前端要能显示「正在发送」，
-                # 否则用户看到的是「还没验证」的旧文案。
                 APPLOGIN.mark_sending()
                 try:
                     sent, why = yktapplogin.send_sms(acc, ticket, rand)
@@ -2729,50 +4831,154 @@ class Handler(BaseHTTPRequestHandler):
                     APPLOGIN.message = '登录会话已失效，请重新填写账号密码'
                 self._json({'ok': False, 'error': APPLOGIN.message})
                 return
+
+            is_helper = bool(create_helper or target_aid)
+            tmp_path: Path | None = None
+            if is_helper:
+                if target_aid:
+                    target_store = YKT.pool.get(target_aid).store
+                else:
+                    tmp_path = YKT.pool.root / f'.tmp-ykt-{secrets.token_hex(4)}.json'
+                    target_store = yktcore.Store(tmp_path)
+            else:
+                target_store = YKT.ykt.store
+
             try:
-                ok, err, user = yktapplogin.login(acc, pwd, ticket, rand, kind)
+                ok, err, user = yktapplogin.login(
+                    acc, pwd, ticket, rand, kind, store=target_store)
             except Exception as e:                   # noqa: BLE001
                 ok, err, user = False, friendly_error(e), {}
             if ok:
-                # 登录成功 ≠ App 身份可用。先自检，只有自检通过才切身份。
-                # 早先无条件切，结果一套对 on-lesson 无效的 App 凭据把整个
-                # 雨课堂会话顶成 50000，用户看到的就是「登录成功但什么也没变」。
                 try:
-                    ver = yktapplogin.verify_identity()
+                    ver = yktapplogin.verify_identity(store=target_store)
                 except Exception as e:               # noqa: BLE001
                     ver = {'ok': False, 'note': friendly_error(e)}
                 usable = bool(ver.get('ok'))
+                saved_aid = target_aid
+                dup_note = ''
+                if is_helper:
+                    target_store.save_app_identity(usable)
+                    saved_aid, dup_note = _commit_helper_store(
+                        target_store, user, target_aid=target_aid, remark=remark)
+                    if dup_note:
+                        usable = False
+                else:
+                    yktcore.set_identity(usable, YKT.ykt.store)
+                    yktcore.set_app_uid((user.get('userId') or '') if usable else '')
+                    YKT.ykt._clear_runtime_caches()
+                    if isinstance(user, dict) and user.get('name'):
+                        with YKT.ykt._lock:
+                            YKT.ykt.user = dict(user)
+                    try:
+                        YKT.refresh(force=True)
+                    except Exception:                # noqa: BLE001
+                        pass
+
                 with APPLOGIN.lock:
-                    APPLOGIN.state = 'ok' if usable else 'fail'
+                    APPLOGIN.state = 'ok' if (usable and not dup_note) else 'fail'
                     APPLOGIN.user = user
                     APPLOGIN.verify = ver
-                    APPLOGIN.message = ('App 身份可用' if usable
-                                        else ('App 登录成功，但 ' + (ver.get('note') or '身份不可用')))
-                    APPLOGIN.password = ''           # 密码不留在内存里
-                # 身份开关跟着自检结果走，并且落盘（重启后仍然生效）
-                yktcore.set_identity(usable)
-                if usable:
-                    yktcore.set_app_uid(user.get('userId') or '')
-                    try:
-                        YKT.refresh(force=True)
-                    except Exception:                # noqa: BLE001
-                        pass
-                else:
-                    # App 身份不可用：把身份钉回 web，别让整个面板一起废掉
-                    yktcore.set_app_uid('')
-                    try:
-                        YKT.refresh(force=True)
-                    except Exception:                # noqa: BLE001
-                        pass
-                self._json({'ok': True, 'name': user.get('name') or '',
+                    APPLOGIN.target_account_id = saved_aid
+                    APPLOGIN.message = (
+                        dup_note or
+                        ('帮签账号已就绪' if (is_helper and usable)
+                         else ('App 身份可用' if usable
+                               else ('App 登录成功，但 ' + (ver.get('note') or '身份不可用'))))
+                    )
+                    APPLOGIN.password = ''
+                self._json({'ok': not bool(dup_note), 'name': user.get('name') or '',
                             'school': user.get('school') or '',
+                            'accountId': saved_aid,
+                            'isHelper': is_helper,
                             'identity': 'app' if usable else 'web',
+                            'error': dup_note,
                             'verify': ver})
             else:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 with APPLOGIN.lock:
                     APPLOGIN.state = 'fail'
                     APPLOGIN.message = err or '登录失败'
                 self._json({'ok': False, 'error': err or '登录失败'})
+            return
+
+        # ---- 微信扫码登录（同时支持主账号与帮签副账号）----
+        if path == '/api/ykt/qrlogin/start':
+            target_aid = str(body.get('accountId') or '').strip()
+            create_helper = bool(body.get('createHelper'))
+            remark = str(body.get('remark') or '').strip()
+            res = yktapplogin.qr_pre_info()
+            if not res.get('ok'):
+                self._json(res)
+                return
+            QRLOGIN.begin(res['token'], target_account_id=target_aid,
+                          create_helper=create_helper, target_remark=remark)
+            self._json({'ok': True, 'token': res['token'],
+                        'qrImage': res.get('qrImage') or '',
+                        'qrContent': res.get('qrContent') or ''})
+            return
+
+        if path == '/api/ykt/qrlogin/poll':
+            with QRLOGIN.lock:
+                tok = str(body.get('token') or QRLOGIN.token or '').strip()
+                target_aid = QRLOGIN.target_account_id
+                create_helper = QRLOGIN.create_helper
+                remark = str(body.get('remark') or '').strip()[:24] or QRLOGIN.target_remark
+            if not tok:
+                self._json({'ok': False, 'status': 'expired', 'message': '二维码已失效'})
+                return
+            is_helper = bool(create_helper or target_aid)
+            tmp_path = None
+            if is_helper:
+                if target_aid:
+                    target_store = YKT.pool.get(target_aid).store
+                else:
+                    tmp_path = YKT.pool.root / f'.tmp-ykt-qr-{secrets.token_hex(4)}.json'
+                    target_store = yktcore.Store(tmp_path)
+            else:
+                target_store = YKT.ykt.store
+            res = yktapplogin.qr_poll(tok, store=target_store)
+            st = res.get('status')
+            if st == 'confirmed':
+                user = res.get('user') or {}
+                saved_aid = target_aid
+                dup_note = ''
+                if is_helper:
+                    saved_aid, dup_note = _commit_helper_store(
+                        target_store, user, target_aid=target_aid, remark=remark)
+                else:
+                    YKT.ykt._clear_runtime_caches()
+                    if isinstance(user, dict) and user.get('name'):
+                        with YKT.ykt._lock:
+                            YKT.ykt.user = dict(user)
+                    try:
+                        YKT.refresh(force=True)
+                    except Exception:                # noqa: BLE001
+                        pass
+                QRLOGIN.clear()
+                if dup_note:
+                    self._json({'ok': False, 'status': 'fail', 'message': dup_note})
+                    return
+                self._json({'ok': True, 'status': 'confirmed', 'user': user,
+                            'accountId': saved_aid, 'isHelper': is_helper,
+                            'message': '扫码登录成功'})
+                return
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if st in ('expired', 'fail'):
+                QRLOGIN.clear()
+            self._json(res)
+            return
+
+        if path == '/api/ykt/qrlogin/cancel':
+            QRLOGIN.clear()
+            self._json({'ok': True})
             return
 
         if path == '/api/ykt/applogin/state':
@@ -2788,13 +4994,19 @@ class Handler(BaseHTTPRequestHandler):
         # 两套接口，手工粘 cookie 只会带来第二套会互相踢掉的登录态。
 
         if path == '/api/ykt/logout':
+            old_uid = str((YKT.primary_summary() or {}).get('userId') or '').strip()
             YKT.ykt.clear_cookie()
-            YKT.ykt.store.save_user({})
+            # 若旧版曾把主账号本人迁移进过帮签池，退出登录时顺手清掉自身残留副本，
+            # 避免主号未登录后本人又冒回室友列表。
+            if old_uid:
+                dup_id = YKT.pool.find_by_user_id(old_uid)
+                if dup_id:
+                    YKT.pool.remove(dup_id)
             with YKT.lock:
                 YKT.lessons = []
                 YKT.loaded = False
                 YKT.status_text = '未登录'
-            self._json({'ok': True})
+            self._json({'ok': True, 'primary': YKT.primary_summary()})
             return
 
         if path == '/api/ykt/refresh':
@@ -2817,13 +5029,16 @@ class Handler(BaseHTTPRequestHandler):
                     allow_wait=bool(body.get('wait')),
                     signin_status=known.get('signinStatus') or 0,
                     sign_mode=cfg['ykt']['signMode'],
+                    scan_free_first=bool(cfg['ykt'].get('scanFreeFirst')),
                     qr_url=str(body.get('qr') or ''))
             except Exception as e:               # noqa: BLE001
                 self._json({'ok': False, 'error': str(e)})
                 return
-            # 需要动态码：不把球踢回给用户，直接从正在播的画面里读一次码再签
+            # 需要动态码：不把球踢回给用户，直接从正在播的画面里读一次码再签。
+            # 课程名必须传下去——一个教室可能同时有多路 PPT 流，按课名才能找对。
             if res.get('status') == 'need_scan' and not str(body.get('qr') or ''):
-                grab = qr_from_relay()
+                grab = qr_from_relay(
+                    course_name=str(known.get('name') or body.get('name') or ''))
                 if grab.get('ok'):
                     try:
                         res2 = YKT.ykt.signin_full(
@@ -2833,6 +5048,7 @@ class Handler(BaseHTTPRequestHandler):
                             signin_status=known.get('signinStatus') or 0,
                             sign_mode='scan', qr_url=grab['urls'][0])
                         res2['autoQr'] = True
+                        res2['qrUsed'] = grab['urls'][0]
                         res = res2
                     except Exception as e:       # noqa: BLE001
                         res['detail'] = (res.get('detail') or '') + \
@@ -2861,6 +5077,12 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 except Exception:                    # noqa: BLE001
                     pass
+            elif res.get('status') == 'need_scan':
+                try:
+                    AUTOSIGN.mark_ykt_awaiting_scan(
+                        lid, verify_blocked=bool(res.get('needUpgrade')))
+                except Exception:                    # noqa: BLE001
+                    pass
             self._json(res)
             return
 
@@ -2881,19 +5103,23 @@ class Handler(BaseHTTPRequestHandler):
                     if not lid:
                         continue
                     try:
+                        _ykt_cfg = read_settings()['ykt']
                         res = YKT.ykt.signin_full(
                             lid, str(item.get('classroomId') or ''),
                             str(item.get('name') or ''),
                             allow_wait=bool(body.get('wait')),
                             signin_status=item.get('signinStatus') or 0,
-                            sign_mode=read_settings()['ykt']['signMode'],
+                            sign_mode=_ykt_cfg['signMode'],
+                            scan_free_first=bool(_ykt_cfg.get('scanFreeFirst')),
                             qr_url=str((item or {}).get('qr') or ''))
                     except Exception as e:       # noqa: BLE001
                         res = {'ok': False, 'status': 'failed', 'lessonId': lid,
                                'name': item.get('name') or '', 'detail': str(e)}
                     # 批量签到同样自动取码：动态码课堂不会因为"没给码"整批失败
                     if res.get('status') == 'need_scan' and not str((item or {}).get('qr') or ''):
-                        grab = qr_from_relay(tries=3)
+                        grab = qr_from_relay(
+                            tries=3,
+                            course_name=str(item.get('name') or item.get('courseName') or ''))
                         if grab.get('ok'):
                             try:
                                 res2 = YKT.ykt.signin_full(
@@ -2903,6 +5129,7 @@ class Handler(BaseHTTPRequestHandler):
                                     signin_status=item.get('signinStatus') or 0,
                                     sign_mode='scan', qr_url=grab['urls'][0])
                                 res2['autoQr'] = True
+                                res2['qrUsed'] = grab['urls'][0]
                                 res = res2
                             except Exception as e:       # noqa: BLE001
                                 res['detail'] = (res.get('detail') or '') + \
@@ -2920,6 +5147,12 @@ class Handler(BaseHTTPRequestHandler):
                             )
                         except Exception:            # noqa: BLE001
                             pass
+                    elif str(res.get('status') or '') == 'need_scan':
+                        try:
+                            AUTOSIGN.mark_ykt_awaiting_scan(
+                                lid, verify_blocked=bool(res.get('needUpgrade')))
+                        except Exception:            # noqa: BLE001
+                            pass
                     results.append(res)
             finally:
                 with YKT.lock:
@@ -2928,12 +5161,243 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'ok': True, 'results': results, 'lessons': YKT.lessons})
             return
 
+        if path == '/api/ykt/accounts':
+            # 帮签副账号池：建空白槽位（不切换、不碰主账号）
+            name = str(body.get('name') or '').strip()
+            try:
+                aid = YKT.pool.create_helper(name)
+            except ValueError as exc:
+                self._json({'ok': False, 'error': str(exc)})
+                return
+            pri = YKT.primary_summary()
+            self._json({'ok': True, 'id': aid, 'primary': pri,
+                        'accounts': YKT.pool.list(exclude_user_id=pri.get('userId') or '')})
+            return
+
+        if path == '/api/ykt/accounts/rename':
+            aid = str(body.get('id') or '').strip()
+            name = str(body.get('name') or '').strip()
+            if not aid or not name:
+                self._json({'ok': False, 'error': '缺少 id 或 name'})
+                return
+            ok = YKT.pool.rename(aid, name)
+            pri = YKT.primary_summary()
+            self._json({'ok': bool(ok), 'primary': pri,
+                        'accounts': YKT.pool.list(exclude_user_id=pri.get('userId') or '')})
+            return
+
+        if path == '/api/ykt/accounts/remove':
+            aid = str(body.get('id') or '').strip()
+            if not aid:
+                self._json({'ok': False, 'error': '缺少 id'})
+                return
+            ok = YKT.pool.remove(aid)
+            pri = YKT.primary_summary()
+            self._json({'ok': bool(ok), 'primary': pri,
+                        'accounts': YKT.pool.list(exclude_user_id=pri.get('userId') or '')})
+            return
+
+        if path == '/api/ykt/fanout':
+            # 多账号共有课签到：主账号始终在第一位立即提交（0ms），帮签池里已勾选的
+            # 室友按 0.2~0.4s（200~400ms）随机错峰并发提交；全部复用主账号当前 lessonId，绝不浪费额
+            # 外网络请求去逐个拉课表或换课号。
+            qr = str(body.get('qrContent') or '').strip()
+            lid = str(body.get('lessonId') or '').strip()
+            cid = str(body.get('classroomId') or '').strip()
+            cname = str(body.get('name') or '').strip()
+            import random
+            include_primary = body.get('includePrimary')
+            include_primary = True if include_primary is None else bool(include_primary)
+            ids = body.get('accountIds')
+            # 雨课堂动态码窗口较短（约 5 秒），扫码批量帮签默认按 0.2~0.4 秒随机错峰
+            if body.get('staggerMinMs') is not None or body.get('staggerMaxMs') is not None:
+                s_min = max(0, min(int(body.get('staggerMinMs') or 200), 5000))
+                s_max = max(s_min, min(int(body.get('staggerMaxMs') or 400), 5000))
+            elif body.get('staggerMs') is not None:
+                s_val = max(0, min(int(body.get('staggerMs') or 0), 5000))
+                s_min = s_max = s_val
+            else:
+                s_min, s_max = 200, 400
+            if not lid:
+                self._json({'ok': False, 'error': '主账号当前没有进行中的共有课，请先刷新课程'})
+                return
+
+            pri = YKT.primary_summary()
+            helpers = YKT.pool.list(exclude_user_id=pri.get('userId') or '')
+            helper_map = {a['id']: a for a in helpers}
+
+            # 组装执行列表：[('__primary__', 主账号名, YKT.ykt), (aid, 室友名, pool.get(aid)), ...]
+            plan: list[tuple[str, str, yktapi.Ykt]] = []
+            if include_primary:
+                plan.append(('__primary__', pri.get('name') or '主账号', YKT.ykt))
+            if isinstance(ids, list):
+                wanted = [str(x) for x in ids if str(x) in helper_map]
+            else:
+                wanted = [a['id'] for a in helpers if a.get('hasApp') or a.get('hasWeb')]
+            for aid in wanted:
+                info = helper_map[aid]
+                plan.append((aid, info.get('name') or aid, YKT.pool.get(aid)))
+
+            if not plan:
+                self._json({'ok': False, 'error': '没有可用账号'})
+                return
+
+            # 预先生成递增随机延迟表：第 0 个（主号）立即签，后续每个顺延 0.2~0.4s 错峰
+            delays_sec: list[float] = [0.0]
+            acc_delay = 0.0
+            for _ in range(1, len(plan)):
+                gap_ms = random.uniform(s_min, s_max) if s_max > s_min else float(s_min)
+                acc_delay += gap_ms / 1000.0
+                delays_sec.append(acc_delay)
+
+            results = []
+            lock = threading.Lock()
+
+            def _is_not_in_class(res_obj: dict) -> bool:
+                c = res_obj.get('code')
+                txt = f'{res_obj.get("msg") or ""} {res_obj.get("detail") or ""}'
+                return (c in (50004, 50014, 50015, 50019)
+                        or any(k in txt for k in ('不在班', '未加入', '不是该班', '无权限', 'NOT_IN_CLASS')))
+
+            fanout_scan_free = bool((read_settings().get('ykt') or {}).get('scanFreeFirst'))
+            # 有动态码走扫码通道；没有码（App 身份签到后的室友补签）按设置里的签到方式提交
+            fanout_smode = 'scan' if qr else str((read_settings().get('ykt') or {}).get('signMode') or 'both')
+
+            def _one(idx: int, aid: str, acc_name: str, inst: yktapi.Ykt) -> None:
+                if idx and delays_sec[idx] > 0:
+                    time.sleep(delays_sec[idx])
+                try:
+                    if not inst.cookie:
+                        with lock:
+                            results.append({'accountId': aid, 'name': acc_name,
+                                            'ok': False, 'stage': 'not_logged_in',
+                                            'retryable': False, 'detail': '未登录'})
+                        return
+                    # 严格使用主账号共有课 lessonId，窗口内不发额外 app/scan；副号仅走动态二维码，不尝试免扫码
+                    r = inst.signin_full(lid, cid, cname, allow_wait=False,
+                                         sign_mode=fanout_smode, qr_url=qr,
+                                         scan_free_first=(fanout_scan_free and aid == '__primary__'),
+                                         allow_lid_fetch=not bool(qr))
+                    ok_one = r.get('status') in ('checked', 'already')
+                    not_shared = (not ok_one) and _is_not_in_class(r)
+                    if ok_one:
+                        real_lid = str(r.get('lessonId') or lid).strip() or lid
+                        try:
+                            inst.store.mark_checked(real_lid)
+                        except Exception:            # noqa: BLE001
+                            pass
+                        if aid == '__primary__':
+                            with YKT.lock:
+                                for row in YKT.lessons:
+                                    if str(row.get('lessonId') or '') == real_lid:
+                                        try:
+                                            row['checkedAt'] = inst.store.load_checked().get(real_lid, '')
+                                        except Exception:  # noqa: BLE001
+                                            pass
+                                        row['signinStatus'] = 1
+                            try:
+                                if 'AUTOSIGN' in globals() and AUTOSIGN is not None:
+                                    AUTOSIGN.mark_resolved('ykt', real_lid, detail='扫码批量签到',
+                                                           count_signed=False)
+                                    AUTOSIGN.wake_ykt_questions()
+                            except Exception:        # noqa: BLE001
+                                pass
+                    with lock:
+                        results.append({
+                            'accountId': aid, 'name': acc_name,
+                            'ok': ok_one,
+                            'stage': 'not_in_class' if not_shared else r.get('status'),
+                            'code': r.get('code'),
+                            'retryable': (not ok_one) and (not not_shared) and not bool(r.get('needUpgrade')),
+                            'detail': ('非共有课，已跳过' if not_shared
+                                       else str(r.get('detail') or '')[:80]),
+                        })
+                except Exception as exc:             # noqa: BLE001
+                    with lock:
+                        results.append({'accountId': aid, 'name': acc_name,
+                                        'ok': False, 'stage': 'error',
+                                        'retryable': True, 'detail': str(exc)[:80]})
+
+            started = time.time()
+            with ThreadPoolExecutor(max_workers=min(8, len(plan))) as ex:
+                futs = [ex.submit(_one, i, aid, nm, inst)
+                        for i, (aid, nm, inst) in enumerate(plan)]
+                for f in futs:
+                    f.result()
+            order = {aid: i for i, (aid, _, _) in enumerate(plan)}
+            results.sort(key=lambda x: order.get(x.get('accountId'), 99))
+            ok_cnt = sum(1 for x in results if x['ok'])
+            skip_cnt = sum(1 for x in results if x.get('stage') == 'not_in_class')
+            self._json({'ok': ok_cnt == len(plan) - skip_cnt and ok_cnt > 0,
+                        'signed': ok_cnt, 'skipped': skip_cnt,
+                        'total': len(plan), 'results': results,
+                        'durationMs': int((time.time() - started) * 1000)})
+            return
+
+        if path == '/api/ykt/scan_signin':
+            # 摄像头扫到老师的码后，直接对当前账号 verify + checkin。
+            # 安卓帮签的单账号版本；批量版见 /api/ykt/fanout。
+            qr = str(body.get('qrContent') or '').strip()
+            lid = str(body.get('lessonId') or '').strip()
+            cid = str(body.get('classroomId') or '').strip()
+            cname = str(body.get('name') or '').strip()
+            if not qr:
+                self._json({'ok': False, 'error': '缺少二维码内容'})
+                return
+            if not YKT.logged_in:
+                self._json({'ok': False, 'error': '雨课堂未登录'})
+                return
+            try:
+                res = YKT.ykt.signin_full(lid, cid, cname, allow_wait=False,
+                                          sign_mode='scan', qr_url=qr,
+                                          scan_free_first=bool(
+                                              read_settings()['ykt'].get('scanFreeFirst')),
+                                          # 有 lessonId 就别在 5 秒窗口里再换一次
+                                          allow_lid_fetch=not bool(lid))
+            except Exception as exc:                 # noqa: BLE001
+                self._json({'ok': False, 'error': str(exc)[:120]})
+                return
+            ok = res.get('status') in ('checked', 'already')
+            real_lid = str(res.get('lessonId') or lid).strip() or lid
+            if ok:
+                try:
+                    YKT.ykt.store.mark_checked(real_lid)
+                except Exception:                    # noqa: BLE001
+                    pass
+                with YKT.lock:
+                    for row in YKT.lessons:
+                        if str(row.get('lessonId') or '') == real_lid:
+                            try:
+                                row['checkedAt'] = YKT.ykt.store.load_checked().get(real_lid, '')
+                            except Exception:        # noqa: BLE001
+                                pass
+                            row['signinStatus'] = 1
+                try:
+                    if 'AUTOSIGN' in globals() and AUTOSIGN is not None:
+                        AUTOSIGN.mark_resolved('ykt', real_lid, detail='扫码签到',
+                                               count_signed=False)
+                        AUTOSIGN.wake_ykt_questions()
+                except Exception as exc:             # noqa: BLE001
+                    yktcore.log(f'[扫码签到] 同步自动签到引擎失败：{exc}')
+                if body.get('fanout') is True:
+                    f_ids = body.get('accountIds')
+                    _trigger_ykt_qr_fanout(
+                        real_lid, cid, cname, qr,
+                        account_ids=f_ids if isinstance(f_ids, list) else None,
+                    )
+            self._json({'ok': ok, 'status': res.get('status'),
+                        'detail': res.get('detail'), 'code': res.get('code'),
+                        'msg': res.get('msg'),
+                        'qrExpired': bool(res.get('qrExpired'))})
+            return
+
         if path == '/api/ykt/mark':
             lid = str(body.get('lessonId') or '')
             if not lid:
                 self._json({'ok': False, 'error': '缺少 lessonId'})
                 return
-            if body.get('on', True):
+            on = bool(body.get('on', True))
+            if on:
                 YKT.ykt.store.mark_checked(lid)
             else:
                 YKT.ykt.store.unmark_checked(lid)
@@ -2941,7 +5405,84 @@ class Handler(BaseHTTPRequestHandler):
                 for row in YKT.lessons:
                     if row['lessonId'] == lid:
                         row['checkedAt'] = YKT.ykt.store.load_checked().get(lid, '')
+                        row['signinStatus'] = 1 if on else 0
+            # 同步到自动签到引擎：否则「已签」只改了本地标记，
+            # 后台还挂在 need_action 上，红点不消、课件与随堂题也不会开始拉。
+            try:
+                if 'AUTOSIGN' in globals() and AUTOSIGN is not None:
+                    if on:
+                        AUTOSIGN.mark_resolved('ykt', lid, detail='已手动标记签到',
+                                               count_signed=False)
+                        # 立刻唤醒，别等下一拍 120 秒
+                        AUTOSIGN.wake_ykt_questions()
+                    else:
+                        AUTOSIGN.unmark_ykt(lid)
+            except Exception as exc:                     # noqa: BLE001
+                yktcore.log(f'[标记] 同步自动签到引擎失败：{exc}')
             self._json({'ok': True})
+            return
+
+        if path == '/api/ykt/probe_now':
+            # 路线 ② 极速接管：手机官方 App 扫完动态码后，一键立即探一次进班态，
+            # 不用干等 15s/45s/120s 下一拍；确认已签后立刻唤醒课件与 AI 随堂题。
+            lid = str(body.get('lessonId') or '').strip()
+            cid = str(body.get('classroomId') or '').strip()
+            cname = str(body.get('name') or '').strip()
+            if not lid:
+                self._json({'ok': False, 'error': '缺少 lessonId'})
+                return
+            if not YKT.logged_in:
+                self._json({'ok': False, 'error': '雨课堂未登录'})
+                return
+            if not cid or not cname:
+                with YKT.lock:
+                    for row in YKT.lessons:
+                        if str(row.get('lessonId') or '') == lid:
+                            cid = cid or str(row.get('classroomId') or '')
+                            cname = cname or str(row.get('name') or row.get('courseName') or '')
+                            break
+            pr = YKT.ykt.probe_joined(lid, cid)
+            pst = str(pr.get('status') or 'failed')
+            if pst == 'checked':
+                checked_at = ''
+                try:
+                    checked_at = YKT.ykt.store.load_checked().get(lid, '')
+                except Exception:                        # noqa: BLE001
+                    checked_at = time.strftime('%H:%M')
+                with YKT.lock:
+                    for row in YKT.lessons:
+                        if str(row.get('lessonId') or '') == lid:
+                            row['checkedAt'] = checked_at or time.strftime('%H:%M')
+                            row['signinStatus'] = 1
+                try:
+                    if 'AUTOSIGN' in globals() and AUTOSIGN is not None:
+                        AUTOSIGN.mark_resolved('ykt', lid, detail='官方 App 扫码签到已同步',
+                                               count_signed=False)
+                        AUTOSIGN.wake_ykt_questions()
+                except Exception:                        # noqa: BLE001
+                    pass
+                self._json({'ok': True, 'status': 'checked',
+                            'detail': '已确认签到，正在接管课件与 AI 随堂题'})
+                return
+            if pst == 'need_scan':
+                try:
+                    if 'AUTOSIGN' in globals() and AUTOSIGN is not None:
+                        AUTOSIGN.reset_ykt_probe(lid)
+                except Exception:                        # noqa: BLE001
+                    pass
+                self._json({'ok': True, 'status': 'need_scan',
+                            'detail': '服务端尚未同步扫码结果，已切回 15s 快速探测'})
+                return
+            if pst == 'joined':
+                self._json({'ok': True, 'status': 'joined',
+                            'detail': '已进班（老师暂未开启考勤活动）'})
+                return
+            if pst == 'ended':
+                self._json({'ok': True, 'status': 'ended',
+                            'detail': '该课堂已结束'})
+                return
+            self._json({'ok': False, 'status': pst,
+                        'detail': str(pr.get('msg') or '探测未成功，请稍后再试')})
             return
 
         if path == '/api/ykt/answer':
@@ -2953,8 +5494,9 @@ class Handler(BaseHTTPRequestHandler):
                 ptype = 1
             text = str(body.get('text') or '')
             result = yktapi.normalize_result(ptype, text)
-            fallback = int(body.get('fallbackDt') or time.time())
-            dt = yktapi.norm_dt(int(body.get('dt') or 0), fallback)
+            # dt 一律取**提交时刻的毫秒时间戳**（2026-12-10 官方 HAR 实测）：
+            # 前端传来的题目 dt 是发布时刻且可能是秒，用它必被 400 拒。
+            dt = yktapi.now_dt_ms()
             bearer = ''
             try:
                 cred = YKT.ykt.creds_for(lid)
@@ -2995,6 +5537,7 @@ class Handler(BaseHTTPRequestHandler):
             '.png': 'image/png',
             '.ico': 'image/x-icon',
             '.json': 'application/json; charset=utf-8',
+            '.webmanifest': 'application/manifest+json; charset=utf-8',
         }.get(ext, 'application/octet-stream')
         self._send(200, target.read_bytes(), ctype)
 
@@ -3017,6 +5560,9 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith('/api/jw/'):
             self._jw_get(path)
             return
+        if path.startswith('/api/card/'):
+            self._card_get(path)
+            return
         if path == '/api/settings':
             cfg = read_settings()
             _enrich_location_memory_names(cfg)
@@ -3027,6 +5573,12 @@ class Handler(BaseHTTPRequestHandler):
             inc = '1' in (qs.get('secrets') or []) or 'true' in (qs.get('secrets') or [])
             self._json({'ok': True, **export_settings(include_secrets=inc)})
             return
+        if path == '/api/cloud/notices':
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            force = '1' in (qs.get('force') or []) or 'true' in (qs.get('force') or [])
+            self._cloud_notices(force=force)
+            return
+
         if path == '/api/update/check':
             # force=1 是用户手动点「检查更新」，否则走 30 分钟缓存
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -3045,6 +5597,20 @@ class Handler(BaseHTTPRequestHandler):
                 text = diag.build_report(HERE, sections=sections)
                 self._json({'ok': True, 'text': text,
                             'bytes': len(text.encode('utf-8'))})
+            except Exception as e:                   # noqa: BLE001
+                self._json({'ok': False, 'error': friendly_error(e)})
+            return
+
+        if path == '/api/logs':
+            # 页面上的「查看日志」：挑日期、按关键字筛、自己定条数。
+            # 安卓的日志在应用私有目录，用户翻不到，只能从这里看。
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try:
+                out = diag.read_log(
+                    date=(qs.get('date') or [''])[0],
+                    keyword=(qs.get('q') or [''])[0],
+                    limit=int((qs.get('limit') or ['500'])[0] or 500))
+                self._json({'ok': True, **out})
             except Exception as e:                   # noqa: BLE001
                 self._json({'ok': False, 'error': friendly_error(e)})
             return
@@ -3070,6 +5636,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/autosign/report':
             self._json(AUTOSIGN.report_payload())
             return
+        if path == '/api/live/campus':
+            # 校园网可达性轻量探测（默认 8s 缓存；传 force=1 强制重测）：
+            # 安卓直播折叠条展开前先问一次，校外环境直接提示，不发无意义的拉流请求。
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            force = '1' in (qs.get('force') or [])
+            self._json({'ok': True,
+                        'reachable': _is_campus_live_reachable(force=force)})
+            return
+
         if path == '/api/live/state':
             with STATE.lock:
                 auto = dict(STATE.auto)
@@ -3077,7 +5652,15 @@ class Handler(BaseHTTPRequestHandler):
                           'statusName': str(c.get('statusName') or '')}
                          for c in live_courses(STATE.courses)]
             self._json({'ok': True, 'auto': auto, 'lives': lives,
+                        'streams': list(auto.get('streams') or []),
+                        'hub': STREAM_HUB.snapshot(),
                         'ppt': PPT_RELAY.snapshot(), 'settings': read_settings()})
+            return
+        if path == '/api/live/flv':
+            self._serve_live_flv()
+            return
+        if path == '/api/live/hls':
+            self._serve_live_hls()
             return
         if path == '/api/live/ppt/ws':
             self._serve_ppt_ws()
@@ -3086,6 +5669,112 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'error': 'unknown endpoint'}, 404)
             return
         self._static(path)
+
+    def _serve_live_flv(self):
+        """低延迟 HTTP-FLV 无损转发（RTMP -> ffmpeg -c copy -f flv -> mpegts.js）。"""
+        if (self.headers.get('Sec-Fetch-Site') or '').lower() == 'cross-site':
+            self._json({'ok': False, 'error': 'forbidden'}, 403)
+            return
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        url = (qs.get('url') or [''])[0].strip()
+        channel = (qs.get('channel') or ['ppt'])[0].strip() or 'ppt'
+        want_audio = (qs.get('audio') or ['0'])[0].strip() in ('1', 'true', 'yes')
+        if not streamhub.is_allowed_stream_url(url, extra_hosts=_allowed_stream_hosts()):
+            yktcore.log(f'[直播FLV] 拒绝：非法流地址 {url[:70]}')
+            self._json({'ok': False, 'error': '非法的流地址'}, 403)
+            return
+        # 这三行是 2026-12-15 加的：之前 /api/live/flv 一句话都不记，
+        # 前端降级到 HLS 时完全查不出是"没 RTMP"还是"FFmpeg 起不来"。
+        _ff = STREAM_HUB.has_ffmpeg()
+        _can = STREAM_HUB.can_flv(url)
+        yktcore.log(f'[直播FLV] 请求 ch={channel} audio={want_audio} '
+                    f'ffmpeg={_ff} canFlv={_can} url={url[:70]}')
+        if not _can:
+            yktcore.log(f'[直播FLV] 拒绝：本机无 ffmpeg 且该地址不是 rtmp:// '
+                        f'（安卓只能转发 RTMP 源）url={url[:70]}')
+            self._json({'ok': False, 'error': '当前地址不支持低延迟 FLV 转发，请改走 HLS 模式'}, 503)
+            return
+        if PPT_RELAY.running and not PPT_RELAY.manual:
+            PPT_RELAY.stop()
+        try:
+            sess = STREAM_HUB.open_flv(channel, url, with_audio=want_audio)
+        except Exception as e:                                       # noqa: BLE001
+            yktcore.log(f'[直播FLV] open_flv 失败：{e}  url={url[:70]}')
+            self._json({'ok': False, 'error': f'启动流转发失败：{e}'}, 500)
+            return
+        yktcore.log(f'[直播FLV] 已开流 ch={channel} backend={getattr(sess, "backend", "ffmpeg")}')
+        _sent = 0
+        _t0 = time.time()
+        self.send_response(200)
+        self.send_header('Content-Type', 'video/x-flv')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Connection', 'close')
+        self.send_header('X-Accel-Buffering', 'no')
+        self.end_headers()
+        self.close_connection = True
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        try:
+            for chunk in sess.iter_chunks(16384):
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                _sent += len(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            sess.close()
+            # 关键指标：0 字节说明"开流成功但拿不到数据"，
+            # 前端 10 秒看门狗就会判 FLV 不可用并回落 HLS。
+            # 有了这行才能区分"RTMP 连不上"和"拿到数据但前端解不了"。
+            _el = max(0.001, time.time() - _t0)
+            yktcore.log(f'[直播FLV] 结束 ch={channel} 推送 {_sent} B / {_el:.1f}s '
+                        f'({_sent / _el / 1024:.0f} KB/s)')
+
+    def _serve_live_hls(self):
+        """同源代理校内 HLS（.m3u8 重写相对分片路径 + .ts 透传），供 hls.js / 安卓播放。"""
+        if (self.headers.get('Sec-Fetch-Site') or '').lower() == 'cross-site':
+            self._json({'ok': False, 'error': 'forbidden'}, 403)
+            return
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        url = (qs.get('url') or [''])[0].strip()
+        if not streamhub.is_allowed_stream_url(url, extra_hosts=_allowed_stream_hosts()):
+            self._json({'ok': False, 'error': '非法的 HLS 地址'}, 403)
+            return
+        if not url.lower().startswith(('http://', 'https://')):
+            self._json({'ok': False, 'error': '仅支持 HTTP(S) HLS 地址'}, 400)
+            return
+        try:
+            raw, ctype, final_url = _fetch_hls_bytes(url, timeout=8.0)
+        except urllib.error.HTTPError as e:
+            self._json({'ok': False, 'error': f'上游 HLS HTTP {e.code}'}, e.code if 400 <= e.code < 600 else 502)
+            return
+        except Exception as e:                                       # noqa: BLE001
+            self._json({'ok': False, 'error': f'HLS 拉取失败：{e}'}, 502)
+            return
+        is_m3u8 = '.m3u8' in final_url.lower() or 'mpegurl' in ctype or raw.lstrip().startswith(b'#EXTM3U')
+        if is_m3u8:
+            rewritten = streamhub.rewrite_hls_playlist(raw.decode('utf-8', 'replace'), final_url).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8')
+            self.send_header('Content-Length', str(len(rewritten)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            try:
+                self.wfile.write(rewritten)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', ctype or 'video/mp2t')
+        self.send_header('Content-Length', str(len(raw)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
 
     def _serve_ppt_ws(self):
         """把 PPT 帧按 WebSocket 推给页面。帧率靠 relay 的节流，这里只管转发。"""
@@ -3101,6 +5790,7 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         sock = self.connection
         try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.settimeout(8)        # 只防写死锁；读用 select，不吃超时
         except OSError:
             return
@@ -3125,12 +5815,38 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):                               # noqa: N802
         self.do_GET()
 
+    def _cloud_notices(self, force: bool = False) -> None:
+        """公告查询：合并网络拉取结果与本机已读，同时返回未读列表与全部有效公告。"""
+        ver = ''
+        try:
+            ver = str(json.loads((HERE / 'version.json').read_text('utf-8-sig'))
+                      .get('version') or '')
+        except (OSError, ValueError):
+            ver = ''
+        plat = 'android' if cloud.is_android() else 'windows'
+        cfg_dir = yktcore.CONFIG_FILE.parent
+        got = cloud.fetch_notices(cfg_dir, yktcore.request, force=bool(force))
+        rids = cloud.read_ids(cfg_dir)
+        all_active = cloud.active_notices(got.get('notices') or [], plat, ver, rids)
+        shown = [n for n in all_active if not n.get('read')]
+        self._json({'ok': True, 'notices': shown,
+                    'allNotices': all_active,
+                    'unreadCount': len(shown),
+                    'pollIntervalSec': int(got.get('poll_interval_sec') or 300),
+                    'cached': bool(got.get('cached')),
+                    'error': str(got.get('error') or '')})
+
     def _origin_ok(self) -> bool:
         """拦截来自第三方网页的跨站 POST（防本地服务 CSRF）。无 Origin 的本机调用放行。"""
         origin = (self.headers.get('Origin') or '').strip()
         if not origin or origin == 'null':
             return True
         parsed = urllib.parse.urlsplit(origin)
+        host = (self.headers.get('Host') or '').rsplit(':', 1)[0].lower()
+        if host and (parsed.hostname or '').lower() == host:
+            # 同源放行：手机通过内网地址（http://192.168.x.x:端口）访问时，
+            # Origin 是那个内网地址，不能再只认 127.0.0.1
+            return True
         return (parsed.scheme in ('http', 'https')
                 and (parsed.hostname or '').lower() in ('127.0.0.1', 'localhost'))
 
@@ -3148,10 +5864,46 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith('/api/jw/'):
             self._jw_post(path)
             return
+        if path.startswith('/api/card/'):
+            self._card_post(path)
+            return
         body = self._body()
+        if not isinstance(body, dict):
+            body = {}
+
+        if path == '/api/cloud/notices':
+            self._cloud_notices(force=bool(body.get('force')))
+            return
+
+        if path == '/api/cloud/read':
+            raw_ids = body.get('ids')
+            if isinstance(raw_ids, list) and raw_ids:
+                ids = [str(x or '').strip() for x in raw_ids if str(x or '').strip()]
+            else:
+                nid = str(body.get('id') or '').strip()
+                ids = [nid] if nid else []
+            if not ids:
+                self._json({'ok': False, 'error': '缺少 id'})
+                return
+            cloud.mark_read_many(yktcore.CONFIG_FILE.parent, ids)
+            self._json({'ok': True})
+            return
+
+        if path == '/api/cloud/telemetry':
+            # 统计：按需触发一次（前端在冷启动/登录态变化时调）
+            counts = body.get('counts') if isinstance(body.get('counts'), dict) else None
+            out = _run_telemetry_ping(counts=counts, force=bool(body.get('force')))
+            self._json(out)
+            return
 
         if path == '/api/settings':
-            cfg = write_settings(body or {})
+            force_ai = bool((body or {}).get('forceThinking'))
+            try:
+                cfg = write_settings(body or {}, force_ai=force_ai)
+            except ValueError as exc:
+                # needConfirm：前端弹一次确认，用户认可后带 forceThinking=true 重发
+                self._json({'ok': False, 'error': str(exc), 'needConfirm': True}, code=400)
+                return
             if isinstance(body, dict) and ('autoPlay' in body or 'streams' in body):
                 wake_autopilot()
             try:
@@ -3220,7 +5972,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/ai/test':
             cfg_ai = dict((read_settings().get('ai') or {}))
             if isinstance(body, dict):
-                for k in ('protocol', 'baseUrl', 'model', 'apiKey'):
+                for k in ('protocol', 'baseUrl', 'model', 'apiKey', 'reasoningEffort'):
                     if isinstance(body.get(k), str) and body.get(k).strip():
                         cfg_ai[k] = body[k].strip()
             self._json(aihelper.test_connection(cfg_ai))
@@ -3391,9 +6143,69 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == '/api/live/ppt/stop':
             PPT_RELAY.stop()
+            STREAM_HUB.stop_all()
             with STATE.lock:
                 STATE.auto.update(phase='stopped', message='已停止拉取画面')
-            self._json({'ok': True, 'ppt': PPT_RELAY.snapshot()})
+            self._json({'ok': True, 'ppt': PPT_RELAY.snapshot(), 'hub': STREAM_HUB.snapshot()})
+            return
+
+        if path == '/api/live/stop':
+            ch = str(body.get('channel') or '').strip()
+            if ch:
+                STREAM_HUB.stop_channel(ch)
+            else:
+                STREAM_HUB.stop_all()
+                PPT_RELAY.stop()
+            self._json({'ok': True, 'hub': STREAM_HUB.snapshot(), 'ppt': PPT_RELAY.snapshot()})
+            return
+
+        if path == '/api/live/qr_frame':
+            img_b64 = str(body.get('image') or '').strip()
+            plat = str(body.get('platform') or 'auto').strip().lower()
+            if ',' in img_b64 and img_b64.startswith('data:'):
+                img_b64 = img_b64.split(',', 1)[1]
+            if not img_b64 or len(img_b64) > 6 * 1024 * 1024:
+                self._json({'ok': False, 'urls': [], 'note': '截帧数据为空或过大'}, 400)
+                return
+            try:
+                raw = base64.b64decode(img_b64)
+            except Exception:                                        # noqa: BLE001
+                self._json({'ok': False, 'urls': [], 'note': '截帧 base64 格式无效'}, 400)
+                return
+            if plat in ('cx', 'ykt'):
+                hosts = yktqr.CX_HOSTS if plat == 'cx' else yktqr.YKT_HOSTS
+                label = '学习通' if plat == 'cx' else '雨课堂'
+                self._json(yktqr.decode_frame(raw, hosts=hosts, label=label))
+                return
+            if not yktqr.decoder_available():
+                self._json({'ok': False, 'platform': '', 'urls': [],
+                            'note': '当前设备没有可用的二维码解码器'})
+                return
+            codes = yktqr.decode_bytes(raw)
+            ykt_urls = yktqr.pick_ykt(codes)
+            if ykt_urls:
+                self._json({'ok': True, 'platform': 'ykt', 'url': ykt_urls[0],
+                            'urls': ykt_urls, 'note': ''})
+                return
+            cx_urls = yktqr.pick_cx(codes)
+            if cx_urls:
+                try:
+                    data, err = CX.signer.parse_qr(cx_urls[0])
+                except Exception as exc:                             # noqa: BLE001
+                    self._json({'ok': False, 'platform': 'cx', 'url': cx_urls[0],
+                                'urls': cx_urls, 'error': friendly_error(exc),
+                                'note': friendly_error(exc)})
+                    return
+                self._json({'ok': not err, 'platform': 'cx', 'url': cx_urls[0],
+                            'urls': cx_urls, 'data': data, 'error': err,
+                            'note': err or ''})
+                return
+            if codes:
+                self._json({'ok': False, 'platform': '', 'urls': [], 'codes': codes[:3],
+                            'note': '画面里识别到二维码，但不是学习通或雨课堂签到码'})
+                return
+            self._json({'ok': False, 'platform': '', 'urls': [],
+                        'note': '当前画面暂未检测到学习通或雨课堂签到二维码'})
             return
 
         if path == '/api/live/ppt/start':
@@ -3401,37 +6213,57 @@ class Handler(BaseHTTPRequestHandler):
             url = str(body.get('url') or '')
             lid = str(body.get('id') or '')
             title = str(body.get('title') or '')
-            if not url:
+            mode = str(body.get('mode') or '').strip().lower()
+            resolved_streams: list[dict] = []
+            if not url or mode == 'native':
+                if not _is_campus_live_reachable(force=True):
+                    self._json({
+                        'ok': False,
+                        'error': '连不上校内直播服务（172.31.241.28）。请连接校园网 WiFi 或 EasyConnect VPN 后重试。',
+                        'ppt': PPT_RELAY.snapshot(), 'hub': STREAM_HUB.snapshot(),
+                    })
+                    return
                 try:
                     api = STATE.ensure_api()
                     if not lid:
-                        lives = live_courses(STATE.courses)
+                        lives = _fresh_live_courses(api, course_name=title, max_age=60.0)
                         if not lives:
-                            rows = api.list_lives()
-                            with STATE.lock:
-                                STATE.courses = rows
-                            lives = live_courses(rows)
-                        if not lives:
-                            self._json({'ok': False, 'error': '现在没有正在直播的课程', 'ppt': PPT_RELAY.snapshot()})
+                            self._json({'ok': False, 'error': '现在没有正在直播的课程',
+                                        'ppt': PPT_RELAY.snapshot(), 'hub': STREAM_HUB.snapshot()})
                             return
-                        lid = str(lives[0].get('id') or '')
-                        title = title or str(lives[0].get('name') or '')
+                        picked_live = _pick_best_live_course(lives, course_name=title)
+                        lid = str((picked_live or lives[0]).get('id') or '')
+                        title = title or str((picked_live or lives[0]).get('name') or '')
                     streams = get_streams(api, lid)
+                    resolved_streams = _serialize_live_streams(streams)
                     ppt = ppt_stream(streams)
-                    if not ppt:
-                        self._json({'ok': False, 'error': '这堂课没有 PPT 流', 'ppt': PPT_RELAY.snapshot()})
+                    if not ppt and not resolved_streams:
+                        self._json({'ok': False, 'error': '这堂课没有可用直播流',
+                                    'ppt': PPT_RELAY.snapshot(), 'hub': STREAM_HUB.snapshot()})
                         return
-                    url = ppt.get('rtmp') or ppt.get('hls') or ''
+                    if not url and ppt:
+                        url = ppt.get('rtmp') or ppt.get('hls') or ''
                 except Exception as e:                    # noqa: BLE001
-                    self._json({'ok': False, 'error': friendly_error(e), 'ppt': PPT_RELAY.snapshot()})
+                    self._json({'ok': False, 'error': friendly_error(e),
+                                'ppt': PPT_RELAY.snapshot(), 'hub': STREAM_HUB.snapshot()})
                     return
+            if mode == 'native':
+                with STATE.lock:
+                    STATE.auto.update(phase='playing', lessonId=lid, title=title,
+                                      streams=resolved_streams, message='', at=time.time())
+                self._json({'ok': True, 'mode': 'native', 'lessonId': lid, 'title': title,
+                            'streams': resolved_streams, 'hub': STREAM_HUB.snapshot(),
+                            'ppt': PPT_RELAY.snapshot()})
+                return
             res = PPT_RELAY.start(url, title=title, manual=True,
                                   fps=cfg['ppt']['fps'], quality=cfg['ppt']['quality'])
             if res.get('ok'):
                 with STATE.lock:
                     STATE.auto.update(phase='playing', lessonId=lid, title=title,
+                                      streams=resolved_streams or list(STATE.auto.get('streams') or []),
                                       message='', at=time.time())
-            self._json({**res, 'ppt': PPT_RELAY.snapshot()})
+            self._json({**res, 'streams': resolved_streams, 'hub': STREAM_HUB.snapshot(),
+                        'ppt': PPT_RELAY.snapshot()})
             return
 
         if path == '/api/client_log':
@@ -3485,6 +6317,7 @@ class Handler(BaseHTTPRequestHandler):
                 courses = api.list_lives()           # 复用刚登录的会话
                 with STATE.lock:
                     STATE.courses = courses
+                    STATE.courses_at = time.time()
                     STATE.no_account = False
                     STATE.loaded = True
                     STATE.status = f'就绪 · {len(courses)} 场直播'
@@ -3663,7 +6496,7 @@ class LocalServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
-def pick_port(preferred: int) -> int:
+def pick_port(preferred: int, host: str = '127.0.0.1') -> int:
     for port in range(preferred, preferred + 20):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
@@ -3671,24 +6504,109 @@ def pick_port(preferred: int) -> int:
             else:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
-                s.bind(('127.0.0.1', port))
+                s.bind((host, port))
                 return port
             except OSError:
                 continue
     raise SystemExit('没有可用端口')
 
 
+def lan_ip() -> str:
+    """本机在局域网里的地址；拿不到就返回空串。
+
+    只做一次 UDP connect（不会真的发包），用来让 Windows 选出默认出口网卡，
+    比遍历网卡更稳，也不会因为多个虚拟网卡（WSL / VMware）认错。
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(('223.5.5.5', 80))
+            return s.getsockname()[0]
+    except OSError:
+        return ''
+def _run_telemetry_ping(counts: dict | None = None, force: bool = False) -> dict:
+    """汇总当前版本、登录态与今日签到/AI 次数，交由 cloud.send_ping 按需去重上报。"""
+    ver = ''
+    try:
+        ver = str(json.loads((HERE / 'version.json').read_text('utf-8-sig'))
+                  .get('version') or '')
+    except (OSError, ValueError):
+        ver = ''
+    ykt_uid = cx_uid = ''
+    try:
+        ykt_uid = str((YKT.ykt.user or {}).get('userId') or '')
+    except Exception:                                      # noqa: BLE001
+        ykt_uid = ''
+    try:
+        cx_uid = CX_POOL.primary_uid() if CX_POOL else ''
+    except Exception:                                      # noqa: BLE001
+        cx_uid = ''
+    jw_on = False
+    try:
+        jw_on = bool(read_creds()[0])
+    except Exception:                                      # noqa: BLE001
+        jw_on = False
+    use_counts = counts if isinstance(counts, dict) and counts else None
+    if not use_counts:
+        try:
+            use_counts = AUTOSIGN.today_counts()
+        except Exception:                                  # noqa: BLE001
+            use_counts = {}
+    return cloud.send_ping(yktcore.CONFIG_FILE.parent, yktcore.request, ver,
+                           ykt_uid=ykt_uid, cx_uid=cx_uid,
+                           jw_logged_in=jw_on, counts=use_counts,
+                           force=force)
+
+
+_TELEMETRY_WAKE = threading.Event()
+
+
+def _poke_telemetry_sync() -> None:
+    """签到/AI 等事件落盘时异步唤醒遥测线程，避免高频固定轮询。"""
+    _TELEMETRY_WAKE.set()
+
+
+def _start_telemetry_sync() -> None:
+    """事件驱动 + 30 分钟超低频兜底：夜间休眠与断网期间零磁盘 I/O 与零网络请求。"""
+    def _loop():
+        _TELEMETRY_WAKE.wait(timeout=25.0)
+        while True:
+            woke = _TELEMETRY_WAKE.is_set()
+            _TELEMETRY_WAKE.clear()
+            if woke:
+                # 合并短时间内的连续事件（如帮签多账号/连发多题），5 秒后再统一上报
+                time.sleep(5.0)
+                _TELEMETRY_WAKE.clear()
+            try:
+                online = _POWER_STATE.get('online', True)
+                sleeping = ('AUTOSIGN' in globals() and AUTOSIGN.is_sleeping())
+                if online and not sleeping:
+                    _run_telemetry_ping(force=False)
+            except Exception:                              # noqa: BLE001
+                pass
+            _TELEMETRY_WAKE.wait(timeout=1800.0)
+    threading.Thread(target=_loop, name='telemetry-sync', daemon=True).start()
+
+
 def main():
     startup_housekeeping()
-    port = int(os.environ.get('HFUT_PORT') or 0) or pick_port(DEFAULT_PORT)
-    srv = LocalServer(('127.0.0.1', port), Handler)
+    host = (os.environ.get('HFUT_HOST') or '').strip() or '127.0.0.1'
+    if host.lower() in ('*', 'lan', 'any'):
+        host = '0.0.0.0'
+    port = int(os.environ.get('HFUT_PORT') or 0) or pick_port(DEFAULT_PORT, host)
+    srv = LocalServer((host, port), Handler)
     YKT.start_monitor()
     CX_IM.start()
     AUTOSIGN.start()
     start_autopilot()
+    # 开机就试着用存下来的账号密码恢复学习通登录态（覆盖安装 / 重启后都适用）
+    threading.Thread(target=CX.ensure_login, daemon=True).start()
+    _start_telemetry_sync()
     srv.daemon_threads = True
     url = f'http://127.0.0.1:{port}/'
-    print(json.dumps({'port': port, 'url': url}), flush=True)
+    # 监听 0.0.0.0 时顺便把内网地址报出来：iPhone 用 Safari 打开这个地址
+    # 就能「添加到主屏幕」，当成 App 用（见 README 的 iOS 一节）
+    lan = f'http://{lan_ip()}:{port}/' if host == '0.0.0.0' and lan_ip() else ''
+    print(json.dumps({'port': port, 'url': url, 'lan': lan}, flush=True))
 
     # 预热：后台先把课表拉下来，页面一打开就有内容
     threading.Thread(target=STATE.load, daemon=True).start()
@@ -3698,6 +6616,8 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        STREAM_HUB.stop_all()
+        PPT_RELAY.stop()
         srv.server_close()
 
 

@@ -258,6 +258,7 @@ def login(account: str, password: str, ticket: str, rand: str,
 
     store = store or core.Store()
     is_email = '@' in acc
+    ident = (True, '', store.get_device_uuid())
 
     # 短信登录：先核码，再拿 code 去登录。核不过就不必浪费一次登录请求
     # （服务端那边 ticket 也是一次性的，白跑一次就得重新过人机验证）。
@@ -280,7 +281,8 @@ def login(account: str, password: str, ticket: str, rand: str,
 
     r = core.request('POST', LOGIN_URL, cookie=store.get_app_cookie(), referer='',
                      data=body, with_headers=True, timeout=30,
-                     extra_headers=dict(core.APP_HEADERS), tag='ykt-applogin')
+                     extra_headers=dict(core.APP_HEADERS),
+                     identity=ident, tag='ykt-applogin')
     code = core.jcode(r.body)
     msg = str(core.jstr(r.body, 'msg') or '')
     core.log(f'[App登录] code={code} msg={msg}')
@@ -308,12 +310,15 @@ def login(account: str, password: str, ticket: str, rand: str,
     return True, '', prof
 
 
-def fetch_profile(store: core.Store | None = None) -> tuple[bool, dict]:
-    """拿用户信息。走 App 身份，确认这套凭据在 App 头下是有效的。"""
+def fetch_profile(store: core.Store | None = None,
+                  cookie_override: str = '') -> tuple[bool, dict]:
+    """拿用户信息。支持 App 凭据或显式 cookie（微信扫码登录复用）。"""
     store = store or core.Store()
-    r = core.request('GET', PROFILE_URL, cookie=store.get_app_cookie(), referer='',
+    ck = cookie_override or store.get_app_cookie() or store.get_cookie()
+    ident = (True, '', store.get_device_uuid())
+    r = core.request('GET', PROFILE_URL, cookie=ck, referer='',
                      timeout=20, extra_headers=dict(core.APP_HEADERS),
-                     tag='ykt-appprofile')
+                     identity=ident, tag='ykt-appprofile')
     d = core.jdata(r.body) or {}
     prof = d.get('user_profile') if isinstance(d, dict) else None
     if not isinstance(prof, dict):
@@ -327,7 +332,8 @@ def fetch_profile(store: core.Store | None = None) -> tuple[bool, dict]:
     }
     if uid:
         store.save_user(user)
-        core.set_app_uid(uid)
+        if store._is_default_store():
+            core.set_app_uid(uid)
     return bool(uid), user
 
 
@@ -343,16 +349,86 @@ def verify_identity(store: core.Store | None = None) -> dict:
         return {'ok': False, 'code': 0, 'msg': 'empty',
                 'note': '没有 App 凭据（登录响应里没有 set-cookie）'}
     url = core.SERVER + '/api/v3/classroom/on-lesson'
+    ident = (True, str((store.get_user() or {}).get('userId') or ''),
+             store.get_device_uuid())
     r = core.request('GET', url, cookie=ck, referer='',
                      timeout=20, extra_headers=dict(core.APP_HEADERS),
-                     tag='ykt-appverify')
+                     identity=ident, tag='ykt-appverify')
     code = core.jcode(r.body)
     msg = str(core.jstr(r.body, 'msg') or '')
     if code == 0:
         return {'ok': True, 'code': 0, 'msg': 'OK',
-                'note': 'App 身份可用，签到应该能免扫'}
+                'note': 'App 身份可用，支持动态码签到'}
     if code == 50000:
         return {'ok': False, 'code': code, 'msg': msg,
                 'note': 'App 身份不被接受：这套凭据在 App 头下仍然 UNAUTHENTICATED'}
     return {'ok': False, 'code': code, 'msg': msg,
             'note': (msg or core.head(r.body, 100))}
+
+
+# ------------------------------------------------------------ 微信扫码登录（Web 凭据）
+QR_PREINFO_URL = core.SERVER + '/api/v3/user/login/pre-info'
+QR_LOGIN_URL = core.SERVER + '/api/v3/user/login'
+
+
+def qr_pre_info() -> dict:
+    """向雨课堂申请一张微信扫码登录二维码。
+
+    返回 {ok, token, qrImage, qrContent, error}。
+    注意：该接口下发的是网页凭据（写入 cookie 槽，不覆盖 app_cookie）。
+    """
+    r = core.request('GET', QR_PREINFO_URL, referer=core.SERVER + '/',
+                     timeout=15, identity=(False, '', ''), tag='ykt-qr-preinfo')
+    if r.status != 200 or r.looks_like_html:
+        return {'ok': False, 'error': f'获取二维码失败（HTTP {r.status}）'}
+    code = core.jcode(r.body)
+    d = core.jdata(r.body) or {}
+    if code != 0 or not isinstance(d, dict):
+        msg = str(core.jstr(r.body, 'msg') or '')
+        return {'ok': False, 'error': msg or f'获取二维码失败（code={code}）'}
+    token = str(d.get('token') or '').strip()
+    qr_img = str(d.get('qrImage') or d.get('qr_image') or '').strip()
+    qr_content = str(d.get('qrContent') or d.get('qr_content') or '').strip()
+    if not token:
+        return {'ok': False, 'error': '服务端返回空登录 token'}
+    return {'ok': True, 'token': token, 'qrImage': qr_img, 'qrContent': qr_content}
+
+
+def qr_poll(token: str, store: core.Store | None = None) -> dict:
+    """轮询一次微信扫码登录状态。
+
+    返回 {ok, status: 'pending'|'confirmed'|'expired'|'fail', user, message}。
+    """
+    tok = str(token or '').strip()
+    if not tok:
+        return {'ok': False, 'status': 'expired', 'message': '二维码已失效，请刷新'}
+    r = core.request('POST', QR_LOGIN_URL, referer=core.SERVER + '/',
+                     data={'token': tok}, with_headers=True, timeout=15,
+                     identity=(False, '', ''), tag='ykt-qr-poll')
+    if r.status == 28 or (r.status == 0 and not r.body):
+        # 长轮询超时属于正常等待态
+        return {'ok': True, 'status': 'pending', 'message': '等待微信扫码…'}
+    code = core.jcode(r.body)
+    msg = str(core.jstr(r.body, 'msg') or '')
+    if code == 0:
+        target = store or core.Store()
+        fresh = core.parse_set_cookies(r.headers, full=True)
+        if not fresh:
+            return {'ok': False, 'status': 'fail',
+                    'message': '扫码成功但未收到登录凭据（set-cookie 为空）'}
+        target.save_cookie(fresh)
+        # 绝不覆盖已有 App 凭据；若本来就没有 App 凭据，才把身份设为 web
+        if not target.get_app_cookie():
+            if target._is_default_store():
+                core.set_identity(False, target)
+            else:
+                target.save_app_identity(False)
+        _, user = fetch_profile(target, cookie_override=fresh)
+        core.log(f'[扫码登录] 成功 user={(user or {}).get("name") or "?"}')
+        return {'ok': True, 'status': 'confirmed', 'user': user or {},
+                'message': '扫码登录成功'}
+    if code == 50001 or '等待' in msg or '未扫描' in msg or 'TIMEOUT' in msg.upper():
+        return {'ok': True, 'status': 'pending', 'message': '等待微信扫码…'}
+    if any(k in msg for k in ('过期', '失效', '不存在')):
+        return {'ok': False, 'status': 'expired', 'message': msg or '二维码已过期，请刷新'}
+    return {'ok': False, 'status': 'pending', 'message': msg or f'等待扫码（code={code}）'}

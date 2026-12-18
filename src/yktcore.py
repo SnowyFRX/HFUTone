@@ -30,6 +30,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -42,7 +43,23 @@ from pathlib import Path
 # --------------------------------------------------------------------- 常量
 
 SERVER = 'https://changjiang.yuketang.cn'
+# 备用入口：长江雨课堂和全国站是同一套接口、同一套凭据。主站解析不动时
+# （DNS / 证书 / 网关抖动）换这个再试一次，比直接给用户报"网络错误"强。
+FALLBACK_SERVER = 'https://www.yuketang.cn'
 CDN_BASE = 'https://qn-scd1.yuketang.cn/'
+
+
+def server_bases() -> tuple[str, ...]:
+    """本次要试的接口入口，主站优先、备用站兜底。
+
+    只在"连不上"（进程退出码非 0 / status 0）时才值得换站；返回 4xx/5xx
+    说明服务端已经收到了请求，换域名只会重复提交，所以调用方按这个语义用。
+    """
+    out = [SERVER.rstrip('/')]
+    fb = (FALLBACK_SERVER or '').rstrip('/')
+    if fb and fb not in out:
+        out.append(fb)
+    return tuple(out)
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
 
@@ -56,23 +73,42 @@ UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
 # App 登录（拿 App 体系的凭据）之后能直接启用。
 APP_UA = 'Android'
 
+# 官方客户端指纹。2026-12-12 拆 1.3.7（versionCode 2000）逐条核对：
+#   Header  xtua: client=app&tag=1.3.7&platform=Android
+#   Header  xtbz: ykt        x-client: app        buildnumber: 2000
+#   Query   ?xtbz=ykt-app&app_version=1.3.7
+# 旧版这里写的是 tag=1.3.3 / buildnumber=1610，服务端按 tag 灰度，落后一个
+# 大版本就可能被塞进旧客户端分支（1.3.7 的签到判定文案出现
+# "Please sign in within the allowed range"，时窗比之前紧），所以跟官方对齐。
+APP_TAG = '1.3.7'
+APP_VERSION_CODE = '2000'
+APP_QUERY = f'xtbz=ykt-app&app_version={APP_TAG}'
+
 APP_HEADERS = {
     'user-agent': APP_UA,
     'accept': 'application/json',
     'brand': 'google Pixel 9 Pro',
     'uuid': '',
-    'buildnumber': '1610',
-    'xtua': 'client=app&tag=1.3.3&platform=Android',
+    'buildnumber': APP_VERSION_CODE,
+    'xtua': f'client=app&tag={APP_TAG}&platform=Android',
     'systemversion': '16',
     'incremental': '14624737',
     'isphysicaldevice': 'true',
     'xtbz': 'ykt',
     'x-client': 'app',
+    # 1.3.7 的 qr-code/verify 必须带这个头，否则回落 51203（请升级客户端）。
+    # hyacinthus 把它放在所有 App 请求的公共头里（连 checkin 都带），
+    # 我们原先只在 verify 上临时加，checkin(ticket) 被拒时这是可疑原因之一。
+    'X-App-Flow': 'v3',
 }
 
 # 当前登录用户的 uid，登录后由 yktapi 灌进来，随每个雨课堂请求带 x-uid。
 # 空着也能发（少个头），但带上更接近真 App。
 _app_uid = ''
+
+# 设备 uuid。单账号走全局值；多账号（帮签副账号）由 Ykt 实例自带，
+# 每个账号的 Store 里有独立 device_uuid，不再共用同一个值。
+_app_uuid = ''
 
 # 是否把雨课堂请求整体伪装成 App 客户端。
 #
@@ -95,10 +131,24 @@ _identity_lock = threading.RLock()
 APP_IDENTITY = False
 
 
-def get_identity_snapshot() -> tuple[bool, str]:
-    """原子读取当前身份开关与 uid，供请求头构造使用。"""
+def _csrftoken_from_cookie(cookie: str) -> str:
+    """从 cookie 串里取 csrftoken 的值，取不到返回空。
+
+    官方 1.3.7 每个请求都带 x-csrftoken（逆向确认出现 1 次），
+    我们以前从来不带。这里只从已有 cookie 里读，**不凭空伪造**——
+    伪造的值服务端校验不过，反而增加异常特征。
+    """
+    for part in (cookie or '').split(';'):
+        k, _, v = part.strip().partition('=')
+        if k.strip() == 'csrftoken' and v:
+            return v.strip()
+    return ''
+
+
+def get_identity_snapshot() -> tuple[bool, str, str]:
+    """原子读取当前身份开关、uid 与设备 uuid，供请求头构造使用。"""
     with _identity_lock:
-        return APP_IDENTITY, _app_uid
+        return APP_IDENTITY, _app_uid, _app_uuid
 
 
 def set_app_uid(uid) -> None:
@@ -106,6 +156,13 @@ def set_app_uid(uid) -> None:
     global _app_uid
     with _identity_lock:
         _app_uid = str(uid or '').strip()
+
+
+def set_app_uuid(uid) -> None:
+    """设置设备 uuid。与 _app_uid 共用一把锁，随每个 App 身份请求发送。"""
+    global _app_uuid
+    with _identity_lock:
+        _app_uuid = str(uid or '').strip()
 
 
 def set_identity(app: bool, store: Store | None = None) -> bool:
@@ -139,6 +196,11 @@ def restore_identity(store: Store | None = None) -> bool:
         if want and not have:
             store.save_app_identity(False)
             log('[身份] 上次是 App 身份，但 App 凭据已丢失，回退到 web')
+        # 设备 uuid 独立于身份：web 身份以后切到 App 也能直接用
+        try:
+            set_app_uuid(store.get_device_uuid())
+        except Exception as exc:                     # noqa: BLE001
+            log(f'[身份] 设备 uuid 恢复失败：{exc}')
         return APP_IDENTITY
 
 
@@ -401,7 +463,9 @@ def _request_py(method: str, url: str, *, cookie: str = '', referer: str = '',
                 data: object | None = None, with_headers: bool = False,
                 timeout: int = 20, extra_headers: dict | None = None,
                 tag: str = '', form: dict | None = None,
-                files: dict | None = None, follow: bool = False) -> Resp:
+                files: dict | None = None, follow: bool = False,
+                identity: tuple[bool, str, str] | None = None,
+                raw_body: bytes | None = None) -> Resp:
     """纯 Python 版 HTTP，等价于 curl 那条路径。
 
     存在的原因：Android 上没有 curl 可执行文件，而整套业务逻辑都靠 request()。
@@ -410,12 +474,25 @@ def _request_py(method: str, url: str, *, cookie: str = '', referer: str = '',
     """
     started = time.perf_counter()
     extra = {k: v for k, v in (extra_headers or {}).items() if k}
-    app_on, app_uid = get_identity_snapshot()
+    # identity 显式传入时优先：多账号场景下每个 Ykt 实例必须用自己的 uid/uuid，
+    # 不能走模块级全局（否则两个实例会互相覆盖，签到串号）。
+    app_on, app_uid, app_uuid = (identity if identity is not None
+                                 else get_identity_snapshot())
     if app_on and is_ykt_url(url):
         merged = dict(APP_HEADERS)
         merged.update(extra)
+        # x-uid 保留不动：逆向显示 1.3.7 不再发它，但老接口可能有隐式依赖，
+        # 删了风险大于收益。调用方显式给了就不覆盖。
         if app_uid and not any(k.lower() == 'x-uid' for k in merged):
             merged['x-uid'] = app_uid
+        # 注意：APP_HEADERS 里本来就有 'uuid': '' 这个键，
+        # 用「键是否已存在」判断永远为真、永远填不进去（2026-12-12 踩过）。
+        # 这里判断「值是否为空」，调用方显式给了非空值才保留。
+        if app_uuid and not str(merged.get('uuid') or '').strip():
+            merged['uuid'] = app_uuid
+        token = _csrftoken_from_cookie(cookie)
+        if token and not any(k.lower() == 'x-csrftoken' for k in merged):
+            merged['x-csrftoken'] = token
         extra = merged
     if not any(k.lower() == 'user-agent' for k in extra):
         extra['User-Agent'] = UA
@@ -425,7 +502,9 @@ def _request_py(method: str, url: str, *, cookie: str = '', referer: str = '',
         extra['Referer'] = referer
 
     body: bytes | None = None
-    if data is not None:
+    if raw_body is not None:
+        body = raw_body
+    elif data is not None:
         body = json.dumps(data, ensure_ascii=False,
                           separators=(',', ':')).encode('utf-8')
         extra['Content-Type'] = 'application/json'
@@ -561,15 +640,18 @@ def request(method: str, url: str, *, cookie: str = '', referer: str = '',
             data: object | None = None, with_headers: bool = False,
             timeout: int = 20, extra_headers: dict | None = None,
             tag: str = '', form: dict | None = None,
-            files: dict | None = None, follow: bool = False) -> Resp:
+            files: dict | None = None, follow: bool = False,
+            identity: tuple[bool, str, str] | None = None,
+            raw_body: bytes | None = None) -> Resp:
     """发一次请求。extra_headers 覆盖自定义头。
 
     data  按 JSON 序列化（雨课堂那一套接口都用 JSON）
     form  application/x-www-form-urlencoded（学习通全套接口都用这个）
     files multipart/form-data，{字段名: 本地文件路径}，和 form 可同时给
+    raw_body 原始字节请求体（优先级最高，学习通问卷重复同名键用）
     follow 跟随 3xx 跳转，登录链路要它
 
-    三种 body 互斥，按 data -> files -> form 的优先级取第一个非空的。
+    几种 body 互斥，按 raw_body -> data -> files -> form 的优先级取第一个非空的。
     """
     if replay_dir():
         r = _replay(url, with_headers)
@@ -581,7 +663,8 @@ def request(method: str, url: str, *, cookie: str = '', referer: str = '',
         return _request_py(method, url, cookie=cookie, referer=referer,
                            data=data, with_headers=with_headers,
                            timeout=timeout, extra_headers=extra_headers,
-                           tag=tag, form=form, files=files, follow=follow)
+                           tag=tag, form=form, files=files, follow=follow,
+                           identity=identity, raw_body=raw_body)
 
     args = [curl_path(), '-s', '--max-time', str(int(timeout))]
     if follow:
@@ -604,12 +687,23 @@ def request(method: str, url: str, *, cookie: str = '', referer: str = '',
     #
     # 注意 APP_IDENTITY 默认是 False：长江雨课堂的 web cookie 在 App 身份下
     # 会被判 UNAUTHENTICATED（见上面常量的实测记录），硬开会把整个会话弄废。
-    app_on, app_uid = get_identity_snapshot()
+    app_on, app_uid, app_uuid = (identity if identity is not None
+                                 else get_identity_snapshot())
     if app_on and is_ykt_url(url):
         merged = dict(APP_HEADERS)
         merged.update(extra)
+        # x-uid 保留（理由同上），不主动删
         if app_uid and not any(k.lower() == 'x-uid' for k in merged):
             merged['x-uid'] = app_uid
+        # 注意：APP_HEADERS 里本来就有 'uuid': '' 这个键，
+        # 用「键是否已存在」判断永远为真、永远填不进去（2026-12-12 踩过）。
+        # 这里判断「值是否为空」，调用方显式给了非空值才保留。
+        if app_uuid and not str(merged.get('uuid') or '').strip():
+            merged['uuid'] = app_uuid
+        token = _csrftoken_from_cookie(cookie)
+        # 严格：cookie 里有 csrftoken= 才带，没有就不发（不凭空伪造）
+        if token and not any(k.lower() == 'x-csrftoken' for k in merged):
+            merged['x-csrftoken'] = token
         extra = merged
 
     # multipart 上传要摘掉调用方的 content-type：学习通 App 头固定写
@@ -622,7 +716,13 @@ def request(method: str, url: str, *, cookie: str = '', referer: str = '',
         args += ['-H', f'User-Agent: {UA}']
     for k, v in extra.items():
         args += ['-H', f'{k}: {(v or "")}'.replace('"', "'")]
-    if data is not None:
+    tmp_body_path = ''
+    if raw_body is not None:
+        fd, tmp_body_path = tempfile.mkstemp(prefix='hfutone-body-')
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(raw_body)
+        args += ['--data-binary', f'@{tmp_body_path}']
+    elif data is not None:
         args += ['-H', 'Content-Type: application/json',
                  '-d', json.dumps(data, ensure_ascii=False, separators=(',', ':'))]
     elif files:
@@ -649,6 +749,12 @@ def request(method: str, url: str, *, cookie: str = '', referer: str = '',
     except OSError as exc:
         log(f'[HTTP] {method} {url}  启动失败 {exc}')
         return Resp(0, '', '', 127, 0)
+    finally:
+        if tmp_body_path:
+            try:
+                os.unlink(tmp_body_path)
+            except OSError:
+                pass
 
     out = proc.stdout or ''
     err = proc.stderr or ''
@@ -904,10 +1010,18 @@ class Store:
             obj[key] = value
         return self.write_raw(obj)
 
+    def _is_default_store(self) -> bool:
+        try:
+            return self.path.resolve() == CONFIG_FILE.resolve()
+        except OSError:
+            return self.path == CONFIG_FILE
+
     def get_cookie(self) -> str:
         raw = self._get_enc('cookie')
         if raw:
             return raw
+        if not self._is_default_store():
+            return ''
         try:
             return COOKIE_FILE.read_text('utf-8').strip()
         except OSError:
@@ -921,10 +1035,11 @@ class Store:
             return False
         ok = self._save_enc('cookie', cookie)
         log(f'[配置] web cookie 已保存 {len(cookie)} 字符 {cookie[:14]}…')
-        try:
-            COOKIE_FILE.write_text(cookie, 'utf-8')
-        except OSError:
-            pass
+        if self._is_default_store():
+            try:
+                COOKIE_FILE.write_text(cookie, 'utf-8')
+            except OSError:
+                pass
         return ok
 
     def get_app_cookie(self) -> str:
@@ -947,10 +1062,11 @@ class Store:
     def clear_cookie(self) -> bool:
         obj = self.read_raw()
         obj.pop('cookie', None)
-        try:
-            COOKIE_FILE.unlink()
-        except OSError:
-            pass
+        if self._is_default_store():
+            try:
+                COOKIE_FILE.unlink()
+            except OSError:
+                pass
         return self.write_raw(obj)
 
     # -- 当前身份（App / web），必须落盘，否则重启后 App 登录白做
@@ -963,6 +1079,24 @@ class Store:
         return self.write_raw(obj)
 
     # -- 登录用户（姓名/学校/头像地址），明文存，不敏感，用来在界面里显示"是谁"
+    def get_device_uuid(self) -> str:
+        """设备 uuid：首次生成 uuid4().hex 并落盘，之后长期复用。
+
+        官方 App 由 UuidUtil 生成并持久化（逆向确认 1.3.7 里 uuid 出现 10 次，
+        比 1.3.6 的 6 次更多）。我们以前一直发空串——每次启动随机换一个
+        会被服务端判异常设备，所以必须落盘复用。
+        """
+        with self._lock:
+            obj = self.read_raw()
+            val = str(obj.get('device_uuid') or '').strip()
+            if val:
+                return val
+            val = uuid.uuid4().hex
+            obj['device_uuid'] = val
+            self.write_raw(obj)
+            log(f'[配置] 首次生成设备 uuid {val[:8]}…（已落盘，长期复用）')
+            return val
+
     def get_user(self) -> dict:
         u = self.read_raw().get('user')
         return u if isinstance(u, dict) else {}

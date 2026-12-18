@@ -12,14 +12,14 @@ import datetime
 import re
 
 DEFAULT_START_TIMES = {
-    1: '08:00', 2: '09:00', 3: '10:10', 4: '11:10',
-    5: '14:00', 6: '15:00', 7: '16:10', 8: '17:10',
-    9: '19:00', 10: '20:00', 11: '21:00',
+    1: '08:00', 2: '08:55', 3: '10:00', 4: '10:55',
+    5: '14:00', 6: '14:55', 7: '15:50', 8: '16:45',
+    9: '19:20', 10: '20:15', 11: '21:10',
 }
 DEFAULT_END_TIMES = {
-    1: '08:50', 2: '09:50', 3: '11:00', 4: '12:00',
-    5: '14:50', 6: '15:50', 7: '17:00', 8: '18:00',
-    9: '19:50', 10: '20:50', 11: '21:50',
+    1: '08:45', 2: '09:40', 3: '10:45', 4: '11:40',
+    5: '14:45', 6: '15:40', 7: '16:35', 8: '17:30',
+    9: '20:05', 10: '21:00', 11: '21:55',
 }
 
 
@@ -224,6 +224,115 @@ def schedule_context(jw_data: dict | None,
         'nextWindowSec': next_window_sec,
         'label': label,
     }
+
+
+def prelive_qr_context(jw_data: dict | None,
+                       now_dt: datetime.datetime | None = None,
+                       lead_sec: int = 60,
+                       hold_sec: int = 180) -> dict:
+    """精确到秒计算课前预盯流窗口 [start - lead_sec, start + hold_sec]。
+
+    返回 {'active': [...], 'nextWakeSec': float | None}。
+    key 固定为 pre:<YYYY-MM-DD>:<归一化课程名>:<HH:MM>（必须以 pre: 开头，
+    供 LiveQrWatcher 平台识别与正式任务 handoff 使用）。
+    """
+    dt = now_dt or datetime.datetime.now()
+    todays = today_courses(jw_data, dt)
+    if not todays:
+        return {'active': [], 'nextWakeSec': None}
+
+    lead = max(0, min(300, int(lead_sec)))
+    hold = max(60, min(600, int(hold_sec)))
+    today_iso = dt.date().isoformat()
+    cur_sec = dt.hour * 3600 + dt.minute * 60 + dt.second + dt.microsecond / 1e6
+
+    active: list[dict] = []
+    next_wake: float | None = None
+    for c in todays:
+        start_sec = float(c['startMin'] * 60)
+        win_start = start_sec - lead
+        win_end = start_sec + hold
+        norm = normalize_course_name(c['name']) or str(c['name'] or '').strip()
+        if win_start <= cur_sec <= win_end:
+            active.append({
+                'key': f'pre:{today_iso}:{norm}:{c["startTime"]}',
+                'name': c['name'],
+                'room': c.get('room', ''),
+                'startTime': c['startTime'],
+                'remSec': max(5.0, win_end - cur_sec),
+                'startSec': start_sec,
+            })
+        elif cur_sec < win_start:
+            wait = win_start - cur_sec
+            if next_wake is None or wait < next_wake:
+                next_wake = wait
+
+    return {'active': active, 'nextWakeSec': next_wake}
+
+
+def break_qr_context(jw_data: dict | None,
+                     now_dt: datetime.datetime | None = None,
+                     lead_sec: int = 30,
+                     tail_sec: int = 60) -> dict:
+    """计算连堂课课间补盯窗口 [unit_k 结束 - lead_sec, unit_{k+1} 开始 + tail_sec]。
+
+    仅对 endUnit > startUnit 的连堂课程生效；课间长度 < 3 分钟或 > 30 分钟的间隔跳过。
+    返回 {'active': [...], 'nextWakeSec': float | None}；key 以 pre: 开头并带 :brk 后缀，
+    复用预盯流的取消 / handoff / 跨日清理与状态展示。
+    """
+    dt = now_dt or datetime.datetime.now()
+    todays = today_courses(jw_data, dt)
+    if not todays:
+        return {'active': [], 'nextWakeSec': None}
+
+    lead = max(0, min(120, int(lead_sec)))
+    tail = max(0, min(300, int(tail_sec)))
+    lmap = _layout_map((jw_data or {}).get('layout') or [])
+    today_iso = dt.date().isoformat()
+    cur_sec = dt.hour * 3600 + dt.minute * 60 + dt.second + dt.microsecond / 1e6
+
+    def _unit_start_min(k: int) -> int | None:
+        st = str((lmap.get(k) or ('', ''))[0] or DEFAULT_START_TIMES.get(k) or '').strip()
+        return _hhmm_to_min(st)
+
+    def _unit_end_min(k: int) -> int | None:
+        et = str((lmap.get(k) or ('', ''))[1] or DEFAULT_END_TIMES.get(k) or '').strip()
+        return _hhmm_to_min(et)
+
+    active: list[dict] = []
+    next_wake: float | None = None
+    for c in todays:
+        su = int(c.get('startUnit') or 1)
+        eu = int(c.get('endUnit') or su)
+        if eu <= su:
+            continue
+        norm = normalize_course_name(c['name']) or str(c['name'] or '').strip()
+        for k in range(su, eu):
+            end_min = _unit_end_min(k)
+            next_start_min = _unit_start_min(k + 1)
+            if end_min is None or next_start_min is None:
+                continue
+            gap_sec = (next_start_min - end_min) * 60
+            if gap_sec < 180 or gap_sec > 1800:
+                continue
+            win_start = end_min * 60 - lead
+            win_end = next_start_min * 60 + tail
+            if win_start <= cur_sec <= win_end:
+                active.append({
+                    'key': f'pre:{today_iso}:{norm}:{c["startTime"]}:brk{k}',
+                    'name': c['name'],
+                    'room': c.get('room', ''),
+                    'startTime': c['startTime'],
+                    'breakStart': f'{end_min // 60:02d}:{end_min % 60:02d}',
+                    'breakEnd': f'{next_start_min // 60:02d}:{next_start_min % 60:02d}',
+                    'remSec': max(5.0, win_end - cur_sec),
+                    'brk': True,
+                })
+            elif cur_sec < win_start:
+                wait = win_start - cur_sec
+                if next_wake is None or wait < next_wake:
+                    next_wake = wait
+    return {'active': active, 'nextWakeSec': next_wake}
 
 
 def due_class_reminders(jw_data: dict | None,
