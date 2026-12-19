@@ -13,7 +13,7 @@
   'use strict';
 
   var POLL_MS = 180000;          // 3 分钟，与服务端 poll_interval_sec 默认值一致
-  var BLOCKING_FLOWS = '#cxFaceBackdrop.open, #cxCapBackdrop.open, #yktAppBackdrop.open';
+  var BLOCKING_FLOWS = '#cxFaceBackdrop.open, #cxCapBackdrop.open, #yktAppBackdrop.open, #hfutOnboarding.is-visible, body.onboarding-open';
   var timer = 0;
   var urgentRetryTimer = 0;
   var allNotices = [];           // 全部有效公告（含已读，带 read 标记）

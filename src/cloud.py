@@ -224,10 +224,26 @@ def _notice_priority(n: dict) -> int:
     return 0
 
 
+VALID_SCHOOLS = ('hfut', 'ahu', 'none')
+
+
+def _school_matches(schools: list, current: str) -> bool:
+    """公告学校定向匹配：空列表 = 全学校；否则要求当前学校命中。
+
+    未传 current 时按 hfut 处理（兼容尚未支持双校的旧客户端）。
+    """
+    norm = {str(s or '').strip().lower() for s in (schools or []) if str(s or '').strip()}
+    if not norm:
+        return True
+    cur = str(current or '').strip().lower() or 'hfut'
+    return cur in norm
+
+
 def active_notices(notices: list, platform_name: str, version: str,
                    read_ids: list | None = None,
-                   now: float | None = None) -> list:
-    """按平台 / 版本 / 有效期过滤，返回所有当前有效公告（含已读，附带 read 字段）。
+                   now: float | None = None,
+                   school: str = '') -> list:
+    """按平台 / 学校 / 版本 / 有效期过滤，返回所有当前有效公告（含已读，附带 read 字段）。
 
     排序：未读优先 > 紧急度高优先 > id 倒序。
     """
@@ -242,6 +258,8 @@ def active_notices(notices: list, platform_name: str, version: str,
             continue
         plats = n.get('platforms') or []
         if not _platform_matches(plats, platform_name):
+            continue
+        if not _school_matches(n.get('schools') or [], school):
             continue
         mn = str(n.get('min_version') or '')
         mx = str(n.get('max_version') or '')
@@ -264,8 +282,9 @@ def active_notices(notices: list, platform_name: str, version: str,
 
 
 def visible_notices(notices: list, platform_name: str, version: str,
-                    read_ids: list, now: float | None = None) -> list:
-    """按平台 / 版本 / 有效期 / 已读过滤，返回应当展示的未读公告。"""
+                    read_ids: list, now: float | None = None,
+                    school: str = '') -> list:
+    """按平台 / 学校 / 版本 / 有效期 / 已读过滤，返回应当展示的未读公告。"""
     now = time.time() if now is None else now
     read_set = {str(x) for x in (read_ids or []) if str(x)}
     out = []
@@ -277,6 +296,8 @@ def visible_notices(notices: list, platform_name: str, version: str,
             continue
         plats = n.get('platforms') or []
         if not _platform_matches(plats, platform_name):
+            continue
+        if not _school_matches(n.get('schools') or [], school):
             continue
         mn = str(n.get('min_version') or '')
         mx = str(n.get('max_version') or '')
@@ -373,14 +394,22 @@ def should_ping(config_dir: Path, today: str, login_sig: str,
 def send_ping(config_dir: Path, request: Callable[..., object],
               version: str, ykt_uid: object = '', cx_uid: object = '',
               jw_logged_in: bool = False, counts: Optional[dict] = None,
-              force: bool = False) -> dict:
-    """上报一次匿名统计。同一天同一登录态且计数未增长只报一次（force 可跳过）。"""
+              force: bool = False, jw_school: str = '') -> dict:
+    """上报一次匿名统计。同一天同一登录态且计数未增长只报一次（force 可跳过）。
+
+    jw_school 为当前生效学校模式（hfut / ahu / none），会并入 login_sig：
+    当天切换学校后即使计数没涨也会补报一次，服务端才能准确统计合工大/安大教务分布。
+    """
     from datetime import datetime, timezone, timedelta
     today = datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d')
 
     ykt_h = hash_id(ykt_uid)
     cx_h = hash_id(cx_uid)
-    login_sig = (ykt_h or '-') + '|' + (cx_h or '-') + '|' + ('1' if jw_logged_in else '0')
+    sc = str(jw_school or '').strip().lower()
+    if sc not in VALID_SCHOOLS:
+        sc = ''
+    login_sig = ((ykt_h or '-') + '|' + (cx_h or '-') + '|'
+                 + ('1' if jw_logged_in else '0') + '|' + (sc or '-'))
     norm_cnt = _norm_counts(counts)
 
     if not force and not should_ping(config_dir, today, login_sig, norm_cnt, version):
@@ -392,6 +421,7 @@ def send_ping(config_dir: Path, request: Callable[..., object],
         'ykt_hash': ykt_h or None,
         'cx_hash': cx_h or None,
         'jw_logged_in': bool(jw_logged_in),
+        'jw_school': sc or None,
         'app_version': version,
         'platform': platform_name(),
         'os': f'{platform.system()} {platform.release()}'[:64],

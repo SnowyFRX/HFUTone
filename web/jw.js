@@ -27,6 +27,8 @@
     xc: []
   };
   var state = null;
+  var currentSchool = 'hfut';
+  var currentCaps = { hasJw: true, hasLive: true, hasCard: false, hasNews: true, hasWebvpn: true, hasUniapp: true };
   var activeTab = 'timetable';
   var lastAcademicTab = 'exams';
   var newsLoadedOnce = false;
@@ -38,8 +40,210 @@
   var userPickedWeek = false;
   var userToggledWebvpn = false;
   var lastOpenedDate = '';
+  var schoolSwitchSeq = 0;
+
+  function defaultCapsFor(sc) {
+    if (sc === 'ahu') {
+      return { hasJw: true, hasLive: false, hasCard: true, hasNews: false, hasWebvpn: false, hasUniapp: false };
+    }
+    if (sc === 'none') {
+      return { hasJw: false, hasLive: false, hasCard: false, hasNews: false, hasWebvpn: false, hasUniapp: false };
+    }
+    return { hasJw: true, hasLive: true, hasCard: false, hasNews: true, hasWebvpn: true, hasUniapp: true };
+  }
+
+  function mergeCaps(sc, caps) {
+    var base = defaultCapsFor(sc);
+    if (caps && typeof caps === 'object') {
+      for (var k in caps) {
+        if (Object.prototype.hasOwnProperty.call(caps, k) && caps[k] !== undefined) {
+          base[k] = !!caps[k];
+        }
+      }
+    }
+    return base;
+  }
+
+  function applySchoolUI(school, caps) {
+    var sc = (school === 'ahu' || school === 'none') ? school : 'hfut';
+    currentSchool = sc;
+    currentCaps = mergeCaps(sc, caps);
+    var b = document.body;
+    if (b) {
+      b.classList.toggle('school-hfut', sc === 'hfut');
+      b.classList.toggle('school-ahu', sc === 'ahu');
+      b.classList.toggle('school-none', sc === 'none');
+      b.classList.toggle('has-live', !!currentCaps.hasLive);
+      b.classList.toggle('has-card', !!currentCaps.hasCard);
+    }
+
+    var btnCard = $('btnCard');
+    if (btnCard) { btnCard.hidden = !currentCaps.hasCard; }
+    var btnTt = $('btnTimetable');
+    if (btnTt) { btnTt.hidden = !currentCaps.hasJw; }
+    var navCard = $('androidNavCard');
+    if (navCard) { navCard.hidden = !currentCaps.hasCard; }
+    var navJw = document.querySelector('#androidBottomNav [data-android-tab="jw"]');
+    if (navJw) { navJw.hidden = !currentCaps.hasJw; }
+    if (!currentCaps.hasCard && window.HFUTCard && typeof window.HFUTCard.reset === 'function') {
+      window.HFUTCard.reset();
+    }
+    if (!currentCaps.hasLive && window.HFUTMobileLive && typeof window.HFUTMobileLive.collapse === 'function') {
+      window.HFUTMobileLive.collapse();
+    }
+
+    ['setYktQrAutoSignRow', 'setCxAutoLiveQrRow', 'setPreLiveQrWatchRow', 'setBreakQrWatchRow', 'setLiveGroup'].forEach(function (id) {
+      var el = $(id);
+      if (el) { el.hidden = !currentCaps.hasLive; }
+    });
+    ['setScheduleSmartPollRow', 'setClassRemindRow', 'setExamRemindRow'].forEach(function (id) {
+      var el = $(id);
+      if (el) { el.hidden = !currentCaps.hasJw; }
+    });
+
+    document.title = sc === 'ahu'
+      ? 'HFUTone · 安大教务、校园卡与课堂'
+      : (sc === 'none' ? 'HFUTone · 雨课堂与学习通' : 'HFUTone · 工大直播课堂与雨课堂');
+    var brandSub = $('brandSub');
+    if (brandSub) {
+      brandSub.textContent = sc === 'ahu'
+        ? '安大教务 · 校园卡 · 雨课堂 · 学习通'
+        : (sc === 'none' ? '雨课堂 · 学习通 · 课堂守护' : '直播课堂 · 雨课堂 · 学习通 · 教务');
+    }
+    var btnJw = $('btnJw');
+    if (btnJw) {
+      btnJw.title = sc === 'ahu' ? '安大教务与课表' : (sc === 'none' ? '校内教务（未绑定）' : '工大教务与课表');
+    }
+    var btnAccount = $('btnAccount');
+    if (btnAccount) { btnAccount.hidden = !currentCaps.hasLive; }
+    var viewJw = $('viewJw');
+    if (viewJw) {
+      viewJw.setAttribute('aria-label', sc === 'ahu' ? '安大教务' : (sc === 'none' ? '校内教务' : '工大教务'));
+    }
+    var aboutLead = $('aboutLead');
+    if (aboutLead) {
+      aboutLead.textContent = sc === 'ahu'
+        ? 'HFUTone 把安大教务、校园卡与雨课堂 / 学习通收进同一个本机客户端——先了解它的能力边界，用起来会更顺手。'
+        : (sc === 'none'
+          ? 'HFUTone 把雨课堂与学习通的自动签到、随堂题与守护提醒收进同一个本机客户端——先了解它的能力边界，用起来会更顺手。'
+          : 'HFUTone 把合工大日常上课最常用的功能收进同一个本机客户端——先了解它的能力边界，用起来会更顺手。');
+    }
+    var readyHint = $('setLiveQrReadyHint');
+    if (readyHint && !currentCaps.hasLive) { readyHint.hidden = true; }
+
+    var kicker = $('jwKicker');
+    if (kicker) {
+      kicker.textContent = sc === 'ahu' ? 'AHU ACADEMIC' : (sc === 'none' ? 'ACADEMIC' : 'HFUT ACADEMIC');
+    }
+    var titleEl = $('jwModalTitle');
+    if (titleEl && !(b && b.classList.contains('mode-tt'))) {
+      titleEl.textContent = sc === 'ahu' ? '安大教务' : (sc === 'none' ? '校内教务' : '工大教务');
+    }
+    var acctBtn = $('jwAcctBtn');
+    if (acctBtn) { acctBtn.textContent = sc === 'ahu' ? '安大教务账号' : '统一认证账号'; }
+    var credsHd = document.querySelector('#jwCredsBox .jw-creds-hd span');
+    if (credsHd) {
+      credsHd.textContent = sc === 'ahu'
+        ? '安大教务账号（jw.ahu.edu.cn，非智慧安大密码，仅保存在本机）'
+        : '工大统一身份认证账号（仅保存在本机）';
+    }
+    var userInp = $('jwUserInput');
+    if (userInp) { userInp.placeholder = sc === 'ahu' ? '安大学号' : '工大学号'; }
+    var passInp = $('jwPassInput');
+    if (passInp) { passInp.placeholder = sc === 'ahu' ? '安大教务系统密码' : '统一认证密码'; }
+    var capLabel = document.querySelector('#jwCaptchaBox .jw-captcha-label');
+    if (capLabel) {
+      capLabel.textContent = sc === 'ahu' ? '安大教务图形验证码（点图换一张）' : '统一认证图形验证码（点图换一张）';
+    }
+
+    var heroActs = $('jwHeroActions');
+    if (heroActs) { heroActs.hidden = !currentCaps.hasJw; }
+    var tabsNav = $('jwTabsNav');
+    if (tabsNav) { tabsNav.hidden = !currentCaps.hasJw; }
+    var noneCard = $('jwNoneCard');
+    if (noneCard) { noneCard.hidden = !!currentCaps.hasJw; }
+
+    var newsTab = document.querySelector('#viewJw .jw-tab[data-jw-tab="news"]');
+    if (newsTab) { newsTab.hidden = !currentCaps.hasNews; }
+    var vpnTab = document.querySelector('#viewJw .jw-tab[data-jw-tab="webvpn"]');
+    if (vpnTab) { vpnTab.hidden = !currentCaps.hasWebvpn; }
+
+    if (!currentCaps.hasNews && lastAcademicTab === 'news') { lastAcademicTab = 'exams'; }
+    if (!currentCaps.hasWebvpn && lastAcademicTab === 'webvpn') { lastAcademicTab = 'exams'; }
+    if (!currentCaps.hasJw) {
+      hideCaptcha();
+      if ($('jwCredsBox')) { $('jwCredsBox').hidden = true; }
+      document.querySelectorAll('#viewJw .jw-pane').forEach(function (p) { p.hidden = true; });
+    } else if ((activeTab === 'news' && !currentCaps.hasNews) || (activeTab === 'webvpn' && !currentCaps.hasWebvpn)) {
+      switchTab('timetable');
+    } else {
+      document.querySelectorAll('#viewJw .jw-pane').forEach(function (p) {
+        p.hidden = p.getAttribute('data-jw-pane') !== activeTab;
+      });
+    }
+
+    // 学校切换入口统一收敛到设置页与免教务空态卡
+    document.querySelectorAll('#setSchoolSeg [data-set-school]').forEach(function (btn) {
+      var on = btn.getAttribute('data-set-school') === sc;
+      btn.classList.toggle('on', on);
+      btn.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    var capHint = $('setSchoolCapHint');
+    if (capHint) {
+      if (sc === 'ahu') {
+        capHint.textContent = '当前：安徽大学 · 支持安大教务课表/考试/方案/档案 + 独立校园卡板块；不拉取合工大教室直播与通知';
+      } else if (sc === 'none') {
+        capHint.textContent = '当前：免教务模式 · 仅启用雨课堂与学习通课堂签到，不连接任何学校教务、校园卡或教室直播';
+      } else {
+        capHint.textContent = '当前：合肥工业大学 · 支持教务课表、教室直播、直播截码、教务通知与 WebVPN 工具';
+      }
+    }
+    var schoolSig = sc + ':' + JSON.stringify(currentCaps);
+    if (applySchoolUI._lastSig !== schoolSig) {
+      applySchoolUI._lastSig = schoolSig;
+      try {
+        window.dispatchEvent(new CustomEvent('hfut:school-change', { detail: { school: sc, caps: currentCaps } }));
+      } catch (_) {}
+    }
+  }
+
+  function switchSchool(target) {
+    var sc = (target === 'ahu' || target === 'none') ? target : 'hfut';
+    var seq = ++schoolSwitchSeq;
+    setMsg('正在切换学校模式…', true);
+    return jwApi('/api/jw/school', { school: sc }).then(function (d) {
+      if (seq !== schoolSwitchSeq) { return d; }
+      if (!d || !d.ok) {
+        setMsg((d && d.error) || '切换学校失败');
+        return d;
+      }
+      state = null;
+      savedCreds.username = '';
+      savedCreds.hasPassword = false;
+      savedCreds.loaded = false;
+      var uInp0 = $('jwUserInput');
+      var pInp0 = $('jwPassInput');
+      if (uInp0) { uInp0.value = ''; }
+      if (pInp0) { pInp0.value = ''; pInp0.removeAttribute('data-saved-mask'); }
+      selectedWeek = -1;
+      userPickedWeek = false;
+      hideCaptcha();
+      if ($('jwCredsBox')) { $('jwCredsBox').hidden = true; }
+      applySchoolUI(d.school, d.capabilities);
+      if (d.school === 'none') {
+        if ($('homeTodaySchedule')) { $('homeTodaySchedule').hidden = true; }
+        if ($('homeUpcomingExams')) { $('homeUpcomingExams').hidden = true; }
+        if ($('jwHomeStrip')) { $('jwHomeStrip').hidden = true; }
+        setMsg('已切换为免教务模式', true);
+        return d;
+      }
+      setMsg('已切换为' + (d.school === 'ahu' ? '安徽大学' : '合肥工业大学') + '教务', true);
+      return loadCachedState().then(function () { return d; });
+    });
+  }
 
   function getExplicitWebvpn() {
+    if (!currentCaps.hasWebvpn) { return undefined; }
     var vpnChk = $('jwWebvpnToggle');
     return (userToggledWebvpn && vpnChk) ? !!vpnChk.checked : undefined;
   }
@@ -364,7 +568,9 @@
       var emp = document.createElement('div');
       emp.className = 'jw-empty';
       var p = document.createElement('p');
-      p.textContent = '教务课表与成绩为合工大专属功能；外校同学可忽略此页，直接返回使用雨课堂、学习通签到与 AI 随堂题。工大同学点下方按钮即可拉取本学期课表（自动识别校内直连 / WebVPN）。';
+      p.textContent = currentSchool === 'ahu'
+        ? '点下方按钮登录安大教务（jw.ahu.edu.cn）即可拉取本学期课表、考试与学籍档案；也可直接返回「课堂」页使用雨课堂与学习通。'
+        : '点下方按钮登录工大统一认证即可拉取本学期课表（自动识别校内直连 / WebVPN）；也可直接返回「课堂」页使用雨课堂与学习通。';
       emp.appendChild(p);
       var btn = document.createElement('button');
       btn.type = 'button';
@@ -373,6 +579,7 @@
       btn.addEventListener('click', function () { syncTimetable(true); });
       emp.appendChild(btn);
       wrap.appendChild(emp);
+      renderHomeTodaySchedule(state);
       return;
     }
 
@@ -809,6 +1016,7 @@
   function loadCachedState() {
     return jwApi('/api/jw/state').then(function (d) {
       if (d) {
+        if (d.school) { applySchoolUI(d.school, d.capabilities); }
         updateSavedCredsFromState(d);
         renderTimetable(d);
         renderExams(d.exams);
@@ -1049,17 +1257,23 @@
   function ensureJwLoginThen(actionName, useVpn, nextFn) {
     setMsg('');
     hideCaptcha();
+    var isAhu = currentSchool === 'ahu';
     return jwApi('/api/jw/login', { useWebvpn: useVpn }).then(function (lr) {
       if (lr && lr.needCreds) {
         pendingActionAfterCaptcha = actionName;
         showCredsBox(true);
-        setMsg(lr.error || '请先填写工大学号与统一认证密码');
+        setMsg(lr.error || (isAhu ? '请先填写安大学号与教务密码' : '请先填写工大学号与统一认证密码'));
         return null;
       }
       if (lr && lr.needCaptcha) {
-        pendingActionAfterCaptcha = actionName;
-        showCaptcha(lr.captchaImage);
-        setMsg(lr.error || '请输入统一认证图形验证码');
+        if (lr.captchaImage) {
+          pendingActionAfterCaptcha = actionName;
+          showCaptcha(lr.captchaImage);
+          setMsg(lr.error || (isAhu ? '请输入安大教务图形验证码' : '请输入统一认证图形验证码'));
+        } else {
+          hideCaptcha();
+          setMsg(lr.error || '教务需要人机验证，请稍后重试');
+        }
         return null;
       }
       if (!lr || !lr.ok) {
@@ -1077,16 +1291,18 @@
     var saveBtn = $('jwCredsSave');
     var u = (uInp && uInp.value || '').trim();
     var p = (pInp && pInp.value || '');
+    var isAhu = currentSchool === 'ahu';
+    var pwdName = isAhu ? '安大教务密码' : '统一认证密码';
     var usingMask = !!(pInp && pInp.getAttribute('data-saved-mask') === '1' && p === SAVED_PASS_MASK);
     if (!u) {
-      setMsg('请填写工大学号');
+      setMsg(isAhu ? '请填写安大学号' : '请填写工大学号');
       if (uInp) { uInp.focus(); }
       return;
     }
     var canReuseSaved = savedCreds.hasPassword && savedCreds.username && u === savedCreds.username;
     if (usingMask) {
       if (!canReuseSaved) {
-        setMsg('切换新学号时请重新输入对应的统一认证密码');
+        setMsg('切换新学号时请重新输入对应的' + pwdName);
         if (pInp) {
           pInp.value = '';
           pInp.removeAttribute('data-saved-mask');
@@ -1096,7 +1312,7 @@
       }
       p = '';
     } else if (!p && !canReuseSaved) {
-      setMsg('请同时填写学号和统一认证密码');
+      setMsg('请同时填写学号和' + pwdName);
       if (pInp) { pInp.focus(); }
       return;
     }
@@ -1116,8 +1332,13 @@
       }
       if (lr && lr.needCaptcha) {
         hideCredsBox();
-        showCaptcha(lr.captchaImage);
-        setMsg(lr.error || '账号已保存，请输入图形验证码完成登录');
+        if (lr.captchaImage) {
+          showCaptcha(lr.captchaImage);
+          setMsg(lr.error || '账号已保存，请输入图形验证码完成登录');
+        } else {
+          hideCaptcha();
+          setMsg(lr.error || '账号已保存，但教务需要人机验证，请稍后重试');
+        }
         return;
       }
       if (!lr || !lr.ok) {
@@ -1125,7 +1346,7 @@
         return;
       }
       hideCredsBox();
-      setMsg('统一认证登录成功，正在同步数据…', true);
+      setMsg((isAhu ? '安大教务' : '统一认证') + '登录成功，正在同步数据…', true);
       var act = pendingActionAfterCaptcha || activeTab || 'timetable';
       pendingActionAfterCaptcha = '';
       if (act === 'exams') { syncExams(true); }
@@ -1220,8 +1441,13 @@
       force: true
     }).then(function (lr) {
       if (lr && lr.needCaptcha) {
-        showCaptcha(lr.captchaImage);
-        setMsg(lr.error || '请重新输入验证码');
+        if (lr.captchaImage) {
+          showCaptcha(lr.captchaImage);
+          setMsg(lr.error || '请重新输入验证码');
+        } else {
+          hideCaptcha();
+          setMsg(lr.error || '教务需要人机验证，请稍后重试');
+        }
         return;
       }
       if (!lr || !lr.ok) {
@@ -1295,7 +1521,15 @@
   }
 
   function switchTab(name) {
-    activeTab = name || 'timetable';
+    if (!currentCaps.hasJw) {
+      document.querySelectorAll('#viewJw .jw-pane').forEach(function (p) { p.hidden = true; });
+      return;
+    }
+    var target = name || 'timetable';
+    if ((target === 'news' && !currentCaps.hasNews) || (target === 'webvpn' && !currentCaps.hasWebvpn)) {
+      target = 'exams';
+    }
+    activeTab = target;
     if (activeTab !== 'timetable') {
       lastAcademicTab = activeTab;
     }
@@ -1311,7 +1545,7 @@
       p.hidden = p.getAttribute('data-jw-pane') !== activeTab;
     });
     syncTopButtonForTab(activeTab);
-    if (activeTab === 'news' && !newsLoadedOnce) {
+    if (activeTab === 'news' && currentCaps.hasNews && !newsLoadedOnce) {
       newsLoadedOnce = true;
       loadNews(1);
     } else if (state && state.loggedIn) {
@@ -1326,6 +1560,9 @@
   }
 
   function closeOtherFullPages() {
+    if (document.body.classList.contains('mode-card') && window.HFUTCard && typeof window.HFUTCard.close === 'function') {
+      window.HFUTCard.close();
+    }
     ['settingsBackdrop', 'aboutBackdrop', 'funReportBackdrop'].forEach(function (id) {
       var el = $(id);
       if (el) { el.classList.remove('open'); }
@@ -1352,7 +1589,10 @@
     view.hidden = false;
     if (btnJw) { btnJw.setAttribute('aria-pressed', isTt ? 'false' : 'true'); }
     if (btnTt) { btnTt.setAttribute('aria-pressed', isTt ? 'true' : 'false'); }
-    if (titleEl) { titleEl.textContent = isTt ? '我的课表' : '工大教务'; }
+    if (titleEl) {
+      var scTitle = currentSchool === 'ahu' ? '安大教务' : (currentSchool === 'none' ? '校内教务' : '工大教务');
+      titleEl.textContent = isTt ? '我的课表' : scTitle;
+    }
     switchTab(isTt ? 'timetable' : (lastAcademicTab || 'exams'));
     // 每次打开板块都重新拉 state：探活结果（sessionAlive）随时间变化，
     // 只在启动时读一次会把「已断连」状态卡死在旧值上。
@@ -1446,6 +1686,10 @@
         return true;
       }
     }
+    if (document.body.classList.contains('mode-card') && window.HFUTCard && typeof window.HFUTCard.close === 'function') {
+      window.HFUTCard.close();
+      return true;
+    }
     if (document.body.classList.contains('mode-jw')) {
       var det = $('jwCourseDetail');
       if (det && !det.hidden) { det.hidden = true; return true; }
@@ -1510,8 +1754,11 @@
       if (typeof MutationObserver !== 'undefined') {
         new MutationObserver(function () {
           if (el.classList.contains('open')) {
-            // 互斥关闭其他页内大板块（含课表/教务及其他子页）
+            // 互斥关闭其他页内大板块（含课表/教务/校园卡及其他子页）
             if (document.body.classList.contains('mode-jw')) { closeJw(); }
+            if (document.body.classList.contains('mode-card') && window.HFUTCard && typeof window.HFUTCard.close === 'function') {
+              window.HFUTCard.close();
+            }
             ids.forEach(function (other) {
               if (other !== id) {
                 var oel = $(other);
@@ -1559,17 +1806,26 @@
       brandH1.style.cursor = 'pointer';
       brandH1.addEventListener('click', function () {
         if (document.body.classList.contains('mode-jw')) { closeJw(); }
+        if (document.body.classList.contains('mode-card') && window.HFUTCard && typeof window.HFUTCard.close === 'function') {
+          window.HFUTCard.close();
+        }
       });
     }
     var btnYkt = $('btnYkt');
     if (btnYkt) {
       btnYkt.addEventListener('click', function () {
         if (document.body.classList.contains('mode-jw')) { closeJw(); }
+        if (document.body.classList.contains('mode-card') && window.HFUTCard && typeof window.HFUTCard.close === 'function') {
+          window.HFUTCard.close();
+        }
       });
     }
     document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape' && document.body.classList.contains('mode-jw')) {
-        closeJw();
+      if (e.key === 'Escape') {
+        if (document.body.classList.contains('mode-jw')) { closeJw(); }
+        if (document.body.classList.contains('mode-card') && window.HFUTCard && typeof window.HFUTCard.close === 'function') {
+          window.HFUTCard.close();
+        }
       }
     });
 
@@ -1595,10 +1851,25 @@
         openJw('academic');
       });
     }
-    // 启动时静默读一次本地缓存，把今日课表进度与即将到来的考试卡片挂到主界面下端
+    // 绑定教务页与设置页的双校运行时切换入口
+    document.querySelectorAll('#jwNoneCard [data-jw-school]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var sc = btn.getAttribute('data-jw-school') || 'hfut';
+        if (sc !== currentSchool) { switchSchool(sc); }
+      });
+    });
+    document.querySelectorAll('#setSchoolSeg [data-set-school]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var sc = btn.getAttribute('data-set-school') || 'hfut';
+        if (sc !== currentSchool) { switchSchool(sc); }
+      });
+    });
+
+    // 启动时静默读一次本地缓存，同步当前学校能力集并挂上今日课表与考试卡片
     jwApi('/api/jw/state').then(function (d) {
       if (d) {
         state = d;
+        if (d.school) { applySchoolUI(d.school, d.capabilities); }
         if (d.courses) { renderHomeTodaySchedule(d); }
         if (d.exams) { renderHomeUpcomingExams(d.exams); }
       }
@@ -1608,6 +1879,13 @@
     }, { pauseOffline: false });
 
     window.HFUTJw = { open: openJw, close: closeJw, toggle: toggleAcademic, openTimetable: toggleTimetable };
+    window.HFUTSchool = {
+      current: function () { return currentSchool; },
+      capabilities: function () { return currentCaps; },
+      caps: function () { return currentCaps; },
+      apply: applySchoolUI,
+      switchTo: switchSchool
+    };
 
     var syncBtn = $('jwSyncBtn');
     if (syncBtn) { syncBtn.addEventListener('click', runActiveTabSync); }

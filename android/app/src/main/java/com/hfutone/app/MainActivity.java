@@ -473,8 +473,8 @@ public class MainActivity extends Activity {
         // 先显示暖纸面启动页，避免 Python 启动或首次解压期间白屏无反馈
         showLoadingSplash();
 
-        // 电池白名单提示放在首屏之后：web 已就绪，postDelayed 才有意义
-        ensureBatteryWhitelist();
+        // 电池白名单提示改由前端在首次引导结束/老用户跳过后通过 HFUTAndroid.maybePromptBatteryWhitelist() 触发，
+        // 避免冷启动时与 7 步开局引导或紧急公告弹窗叠在一起。
 
         // debug 包才开 WebView 调试：桌面 chrome://inspect 能直接看到页面控制台，
         // 前端布局/接口问题不用每次 adb logcat 猜。release 包保持关闭。
@@ -888,6 +888,13 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void pollNow() {
             KeepAliveService.pollNow();
+        }
+
+        @JavascriptInterface
+        public void maybePromptBatteryWhitelist() {
+            MainActivity act = actRef.get();
+            if (act == null || act.isFinishing()) { return; }
+            act.runOnUiThread(act::ensureBatteryWhitelist);
         }
     }
 

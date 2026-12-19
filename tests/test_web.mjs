@@ -263,6 +263,24 @@ test('jw.js 教务探活状态分支正确处理断连红标与刚刚探活且�
   assert.doesNotMatch(jwSrc, /\?\./);
 });
 
+test('双校改动静态回归：空 captchaImage 不弹框、引导按学校写开关、校园卡刷新不再带 force', () => {
+  const jwSrc = fs.readFileSync(path.join(WEB, 'jw.js'), 'utf-8');
+  const jwLines = jwSrc.split(/\r?\n/);
+  jwLines.forEach((line, i) => {
+    if (line.includes('showCaptcha(lr.captchaImage)')) {
+      const ctx = jwLines.slice(Math.max(0, i - 5), i + 1).join('\n');
+      assert.match(ctx, /if\s*\([^)]*lr\.captchaImage[^)]*\)\s*\{/,
+        `jw.js 第 ${i + 1} 行 showCaptcha 缺少 captchaImage 守卫`);
+    }
+  });
+  const obSrc = fs.readFileSync(path.join(WEB, 'onboarding.js'), 'utf-8');
+  assert.match(obSrc, /if\s*\(\w+\.school === 'hfut'\)\s*\{\s*yktPatch\.qrAutoSign/);
+  assert.match(obSrc, /if\s*\(\w+\.school !== 'none'\)\s*\{\s*patch\.autoSign/);
+  const cardSrc = fs.readFileSync(path.join(WEB, 'card.js'), 'utf-8');
+  assert.doesNotMatch(cardSrc, /force=1/);
+  assert.match(cardSrc, /function loadOverview\(\)/);
+});
+
 test('cx.js 封禁状态：状态轮询同步 blockedUntil、自动扫描静默、applySignedEvents 只标已签', () => {
   const src = fs.readFileSync(path.join(WEB, 'cx.js'), 'utf8');
   // apply() 必须读 /api/cx/state 里的 blockedUntil，横幅才不依赖一次扫描
@@ -408,6 +426,23 @@ test('cloud.js 安卓公告红点、回看列表与紧急公告中心弹窗（Ch
   assert.equal(elements.cloudUrgentBadge.textContent !== undefined, true);
   assert.equal(elements.androidNoticeDot.hidden, true, '确认紧急公告后红点应清除');
   assert.deepEqual(readPosts[readPosts.length - 1], { id: 'n-urg-1' });
+});
+
+test('双校统计链路静态回归：公告按学校过滤、遥测上报当前学校模式', () => {
+  const serverSrc = fs.readFileSync(path.join(WEB, '..', 'web', 'server.py'), 'utf8');
+  const cloudSrc = fs.readFileSync(path.join(WEB, '..', 'src', 'cloud.py'), 'utf8');
+  assert.match(serverSrc, /active_notices\(got\.get\('notices'\) or \[\], plat, ver, rids, school=school\)/,
+    '公告查询必须把当前学校模式传给 active_notices');
+  assert.match(serverSrc, /jwapi\.normalize_school\(getattr\(JW, 'school', 'hfut'\)\)/,
+    '_run_telemetry_ping 应读取当前生效学校并归一化');
+  assert.match(serverSrc, /jw_school=jw_school/,
+    '遥测上报必须携带 jw_school');
+  assert.match(cloudSrc, /def _school_matches\(schools: list, current: str\)/,
+    'cloud.py 应提供公告学校定向匹配');
+  assert.match(cloudSrc, /'jw_school': sc or None/,
+    'telemetry ping 请求体应包含 jw_school');
+  assert.match(cloudSrc, /'\|' \+ \(sc or '-'\)/,
+    'login_sig 应包含学校模式，切校后当天也会补报');
 });
 
 test('ppt-guard.js / mobile.js / ykt.css / mobile.css 后台直播截码雷达态势、锁屏省电与 Chromium 83 兼容', () => {

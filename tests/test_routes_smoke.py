@@ -50,6 +50,11 @@ def check(cond, msg):
 
 tmp = _mktmp('routes')
 core.CONFIG_DIR = tmp
+sv.CRED_DIR = tmp
+sv.CRED_FILE = tmp / 'jw-creds.json'
+sv.AHU_CRED_FILE = tmp / 'jw-creds-ahu.json'
+sv.CARD_CRED_FILE = tmp / 'card-creds.json'
+sv.CARD = sv.ycard.YcardClient(cache_path=tmp / 'ycard.json')
 sv.SETTINGS_FILE = tmp / 'settings.json'
 
 # Mock 上游外部接口，保证完全离线可测
@@ -100,6 +105,7 @@ GET_ROUTES = (
     '/api/cx/place/suggest?kw=%E5%B7%A5%E5%A4%A7',
     '/api/cx/scan?force=0&fast=1',
     '/api/ykt/state',
+    '/api/card/state',
     '/api/diag/text?sections=header,events',
 )
 for path in GET_ROUTES:
@@ -205,6 +211,23 @@ try:
           f'/api/ykt/scan_signin 关闭时应传 False（实际 {_fake_scan.kwargs[-1]}）')
 finally:
     sv.YKT._primary = _old_primary
+
+print('--- 2c. 学校切换与校园卡路由冒烟 ---')
+c_sw, t_sw = req('POST', '/api/jw/school', {'school': 'ahu'})
+obj_sw = json.loads(t_sw)
+check(c_sw == 200 and obj_sw.get('ok') is True and obj_sw.get('school') == 'ahu',
+      f'POST /api/jw/school -> ahu 成功（HTTP {c_sw}）')
+c_cs, t_cs = req('GET', '/api/card/state')
+obj_cs = json.loads(t_cs)
+check(c_cs == 200 and obj_cs.get('supported') is True, '安大模式下 /api/card/state supported=True')
+c_co, t_co = req('GET', '/api/card/overview?month=2026-12')
+check(c_co == 200 and json.loads(t_co).get('kind') in ('credentials', 'expired', None),
+      f'GET /api/card/overview 无凭据不 500（HTTP {c_co}）')
+c_cr, t_cr = req('GET', '/api/card/records?month=2026-12&page=1')
+check(c_cr == 200 and json.loads(t_cr).get('kind') in ('credentials', 'expired', None),
+      f'GET /api/card/records 无凭据不 500（HTTP {c_cr}）')
+c_sw2, t_sw2 = req('POST', '/api/jw/school', {'school': 'hfut'})
+check(c_sw2 == 200 and json.loads(t_sw2).get('school') == 'hfut', '切回 hfut 成功')
 
 srv.shutdown()
 
@@ -329,6 +352,7 @@ check(r_del.get('status') == 'delayed', 'delay 策略课程首次进入延迟队
 fake_now[0] += 130.0
 eng3._run_due_delayed(fake_now[0])
 check(eng3._cx_track['a_del'].get('done') is True, '到达延迟时间后自动完成签到')
+
 
 print()
 if fails:

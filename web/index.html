@@ -53,12 +53,14 @@
   window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
 })();
 </script>
-<link rel="stylesheet" href="app.css?v=2026.12.18.1200">
-<link rel="stylesheet" href="ykt.css?v=2026.12.18.1200">
-<link rel="stylesheet" href="jw.css?v=2026.12.18.1200">
-<link rel="stylesheet" href="motion.css?v=2026.12.18.1200">
-<link rel="stylesheet" href="mobile.css?v=2026.12.18.1200">
-<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.18.1200" id="flexGapFallback" disabled>
+<link rel="stylesheet" href="app.css?v=2026.12.18.1216">
+<link rel="stylesheet" href="ykt.css?v=2026.12.18.1216">
+<link rel="stylesheet" href="jw.css?v=2026.12.18.1216">
+<link rel="stylesheet" href="card.css?v=2026.12.18.1216">
+<link rel="stylesheet" href="motion.css?v=2026.12.18.1216">
+<link rel="stylesheet" href="mobile.css?v=2026.12.18.1216">
+<link rel="stylesheet" href="onboarding.css?v=2026.12.18.1216">
+<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.18.1216" id="flexGapFallback" disabled>
 <script>
 /* flex 布局的 gap 从 Chromium 84 才支持；桌面端 QtWebEngine 5.15.2 内核是
    Chromium 83.0.4103.122（从 Qt5WebEngineCore.dll 实测），170 处 flex+gap
@@ -83,7 +85,7 @@
   <header class="head" data-enter style="--d:0">
     <div class="brand">
       <div class="brand-row">
-        <span class="android-brand-mark" aria-hidden="true"><img src="app-icon.png?v=2026.12.10.1035" alt=""></span>
+        <span class="android-brand-mark" aria-hidden="true"><img src="app-icon.png?v=2026.12.18.1216" alt=""></span>
         <h1>HFUTone</h1>
         <span class="android-guard-pill" id="androidGuardPill" role="status">
           <span class="android-guard-dot" id="androidGuardDot" aria-hidden="true"></span>
@@ -102,6 +104,9 @@
       </button>
       <button id="btnJw" type="button" aria-pressed="false" aria-controls="viewJw" title="教务与课表">
         <svg class="head-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg><span class="btn-label"> 教务</span>
+      </button>
+      <button id="btnCard" type="button" aria-pressed="false" aria-controls="viewCard" title="安大校园卡" hidden>
+        <svg class="head-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2.5"/><line x1="2" y1="10" x2="22" y2="10"/><line x1="6" y1="15" x2="10" y2="15"/></svg><span class="btn-label"> 校园卡</span>
       </button>
       <button id="btnSettings" type="button" aria-haspopup="dialog" aria-controls="settingsBackdrop" title="设置">
         <svg class="head-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="10" cy="18" r="2" fill="currentColor"/></svg><span class="btn-label"> 设置</span><span class="badge" id="updateDot" hidden></span>
@@ -442,7 +447,7 @@
     <div class="jw-hero">
       <div class="jw-hero-top">
         <div class="jw-hero-left">
-          <span class="jw-kicker">HFUT ACADEMIC</span>
+          <span class="jw-kicker" id="jwKicker">HFUT ACADEMIC</span>
           <div class="jw-title-row">
             <h2 id="jwModalTitle">工大教务</h2>
             <span class="jw-status-pill" id="jwStatusPill">未同步</span>
@@ -450,13 +455,13 @@
         </div>
         <button type="button" class="jw-back-btn" id="jwCloseBtn">← 返回课堂</button>
       </div>
-      <div class="jw-hero-actions">
+      <div class="jw-hero-actions" id="jwHeroActions">
         <button type="button" class="jw-acct-btn" id="jwAcctBtn">统一认证账号</button>
         <button type="button" class="primary jw-sync-btn" id="jwSyncBtn">同步课表</button>
       </div>
     </div>
 
-    <nav class="jw-tabs" role="tablist" aria-label="教务功能切换">
+    <nav class="jw-tabs" id="jwTabsNav" role="tablist" aria-label="教务功能切换">
       <button type="button" class="jw-tab is-active" data-jw-tab="timetable" role="tab" aria-selected="true">周课表</button>
       <button type="button" class="jw-tab" data-jw-tab="exams" role="tab" aria-selected="false">考试</button>
       <button type="button" class="jw-tab" data-jw-tab="news" role="tab" aria-selected="false">通知</button>
@@ -467,6 +472,15 @@
 
     <div class="jw-body">
       <p class="jw-msg" id="jwMsg" role="status" hidden></p>
+
+      <div class="jw-none-card" id="jwNoneCard" hidden>
+        <h3>当前处于「免教务模式」</h3>
+        <p>仅使用雨课堂与学习通的课堂签到与随堂题功能；不会拉取任何学校教务、校园卡或教室直播数据。</p>
+        <div class="jw-none-actions">
+          <button type="button" class="primary" data-jw-school="hfut">切换到合肥工业大学</button>
+          <button type="button" data-jw-school="ahu">切换到安徽大学</button>
+        </div>
+      </div>
 
       <div class="jw-creds-box" id="jwCredsBox" hidden>
         <div class="jw-creds-hd">
@@ -563,6 +577,88 @@
             <button type="button" id="jwVpnCopy" hidden>复制结果</button>
           </div>
           <div class="jw-vpn-out" id="jwVpnOutput" hidden></div>
+        </div>
+      </section>
+    </div>
+  </section>
+
+  <!-- 安大校园卡（一卡通）一级页面（仅 school === 'ahu' 开放） -->
+  <section class="card-view" id="viewCard" aria-label="安大校园卡" hidden>
+    <div class="card-shell">
+      <article class="card-hero" id="cardHero" data-tone="ok">
+        <div class="card-hero-top">
+          <div class="card-hero-brand">
+            <span class="card-hero-badge">AHU YCARD</span>
+            <span class="card-hero-type" id="cardType">校园卡</span>
+          </div>
+          <div class="card-hero-right">
+            <button type="button" class="card-hero-back" id="cardBackBtn">← 返回课堂</button>
+            <button type="button" class="card-hero-logout" id="cardLogoutBtn" title="退出校园卡账号" hidden>退出</button>
+            <button type="button" class="card-hero-refresh" id="cardRefresh" title="刷新余额与流水" aria-label="刷新">↻</button>
+          </div>
+        </div>
+        <p class="card-hero-label">当前余额</p>
+        <p class="card-hero-balance" id="cardBalanceRow">
+          <span class="card-hero-unit">¥</span>
+          <strong id="cardBalance">--</strong>
+        </p>
+        <div class="card-hero-meta">
+          <span id="cardOwner">未登录</span>
+          <span class="card-hero-dot" aria-hidden="true"></span>
+          <span id="cardNo">—</span>
+          <span class="card-hero-dot" aria-hidden="true"></span>
+          <span id="cardStatus">—</span>
+        </div>
+        <div class="card-hero-accounts" id="cardAccounts" hidden></div>
+      </article>
+
+      <section class="card-login" id="cardLogin" hidden>
+        <h3 class="card-login-title">登录智慧安大（校园卡独立凭据）</h3>
+        <p class="card-login-tip">校园卡通过<b>智慧安大（one.ahu.edu.cn）</b>统一身份认证登录，密码与安大教务系统可能不同，仅保存在本机。</p>
+        <label class="card-field">
+          <span>学号</span>
+          <input type="text" id="cardUser" autocomplete="username" placeholder="学号（可留空复用安大教务学号）">
+        </label>
+        <label class="card-field">
+          <span>智慧安大密码</span>
+          <input type="password" id="cardPass" autocomplete="current-password" placeholder="智慧安大统一认证密码">
+        </label>
+        <div class="card-login-actions">
+          <button type="button" class="primary" id="cardLoginBtn">登录并查询</button>
+          <span class="card-login-msg" id="cardLoginMsg" role="status"></span>
+        </div>
+      </section>
+
+      <section class="card-stats" aria-label="本月收支统计">
+        <div class="card-stat">
+          <span class="card-stat-label">本月支出</span>
+          <strong class="card-stat-value expense" id="cardExpense">--</strong>
+        </div>
+        <div class="card-stat">
+          <span class="card-stat-label">本月入账</span>
+          <strong class="card-stat-value income" id="cardIncome">--</strong>
+        </div>
+        <div class="card-stat">
+          <span class="card-stat-label">流水笔数</span>
+          <strong class="card-stat-value" id="cardCount">--</strong>
+        </div>
+      </section>
+
+      <section class="card-bills" aria-label="消费流水">
+        <div class="card-bills-head">
+          <h3>账单流水</h3>
+          <div class="card-bills-tools">
+            <div class="card-seg" id="cardTypeSeg" role="tablist" aria-label="筛选收支">
+              <button type="button" class="on" data-type="" role="tab" aria-selected="true">全部</button>
+              <button type="button" data-type="2" role="tab" aria-selected="false">支出</button>
+              <button type="button" data-type="1" role="tab" aria-selected="false">入账</button>
+            </div>
+            <input type="month" class="card-month" id="cardMonth" aria-label="选择月份">
+          </div>
+        </div>
+        <div class="card-bills-list" id="cardBills"></div>
+        <div class="card-bills-more">
+          <button type="button" id="cardMore" hidden>加载更多</button>
         </div>
       </section>
     </div>
@@ -1107,16 +1203,16 @@
                 <span><b>深夜自动休眠（23:30 ~ 07:00）</b><em>夜间息屏暂停心跳与轮询，早 7 点恢复</em></span>
                 <input type="checkbox" class="set-switch" id="setNightSleep" checked>
               </label>
-              <label class="set-row">
-                <span><b>课表驱动智能轮询（工大教务）</b><em>导入课表后生效，外校保持标准轮询</em></span>
+              <label class="set-row" id="setScheduleSmartPollRow">
+                <span><b>课表驱动智能轮询（校内教务）</b><em>同步合工大或安大课表后生效，免教务模式保持标准轮询</em></span>
                 <input type="checkbox" class="set-switch" id="setScheduleSmartPoll" checked>
               </label>
-              <label class="set-row">
-                <span><b>课前 1 分钟预盯流截码（工大教务）</b><em>导入课表且在校园网时，开课前 1 分钟静默起流，截到二维码即签；无码静默到截止</em></span>
+              <label class="set-row" id="setPreLiveQrWatchRow">
+                <span><b>课前 1 分钟预盯流截码（合工大教室直播）</b><em>导入合工大课表且在校园网时，开课前 1 分钟静默起流，截到二维码即签；无码静默到截止</em></span>
                 <input type="checkbox" class="set-switch" id="setPreLiveQrWatch" checked>
               </label>
-              <label class="set-row">
-                <span><b>课间条件补盯（工大教务）</b><em>仅连堂课且有未签未截止的二维码活动时，第一节下课才静默补盯；平时零拉流</em></span>
+              <label class="set-row" id="setBreakQrWatchRow">
+                <span><b>课间条件补盯（合工大教室直播）</b><em>仅连堂课且有未签未截止的二维码活动时，第一节下课才静默补盯；平时零拉流</em></span>
                 <input type="checkbox" class="set-switch" id="setBreakQrWatch" checked>
               </label>
             </div>
@@ -1264,12 +1360,12 @@
         <div class="set-group" id="setNotifyGroup">
           <p class="set-title">课表提醒与音效</p>
           <div class="set-card-list">
-            <label class="set-row">
-              <span><b>课前 10 分钟教室提醒（工大教务）</b><em>导入课表后本地准时提醒，未登录静默</em></span>
+            <label class="set-row" id="setClassRemindRow">
+              <span><b>课前 10 分钟教室提醒（校内教务）</b><em>同步合工大或安大课表后本地准时提醒，未登录静默</em></span>
               <input type="checkbox" class="set-switch" id="setClassRemind" checked>
             </label>
-            <label class="set-row">
-              <span><b>考前自动提醒（工大教务）</b><em>前一天与当天早上提醒，未登录静默</em></span>
+            <label class="set-row" id="setExamRemindRow">
+              <span><b>考前自动提醒（校内教务）</b><em>前一天与当天早上提醒，未登录静默</em></span>
               <input type="checkbox" class="set-switch" id="setExamRemind" checked>
             </label>
           </div>
@@ -1373,8 +1469,36 @@
         </details>
       </div>
 
-      <!-- ④ 通用（桌面端直播推流 + 关于更新 + 备份迁移 + 问题诊断） -->
+      <!-- ④ 通用（所属学校与教务 + 桌面端直播推流 + 关于更新 + 备份迁移 + 问题诊断） -->
       <div class="set-pane set-pane-single" data-pane="misc" hidden>
+        <div class="set-group" id="setSchoolGroup">
+          <p class="set-title">所属学校与教务系统</p>
+          <p class="set-hint">两校教务账号与课表缓存完全隔离，切换后即时生效，自动按学校能力开启或隐藏对应板块。</p>
+          <div class="set-school-grid" id="setSchoolSeg" role="tablist" aria-label="选择所属学校">
+            <button type="button" class="set-school-card on" data-set-school="hfut" role="tab" aria-selected="true">
+              <span class="set-school-check" aria-hidden="true">✓</span>
+              <span class="set-school-badge"><img src="crest-hfut.png" alt="合肥工业大学校徽"></span>
+              <span class="set-school-name">合肥工业大学</span>
+              <span class="set-school-sub">课表 · 直播</span>
+            </button>
+            <button type="button" class="set-school-card" data-set-school="ahu" role="tab" aria-selected="false">
+              <span class="set-school-check" aria-hidden="true">✓</span>
+              <span class="set-school-badge"><img src="crest-ahu.png" alt="安徽大学校徽"></span>
+              <span class="set-school-name">安徽大学</span>
+              <span class="set-school-sub">课表 · 校园卡</span>
+            </button>
+            <button type="button" class="set-school-card" data-set-school="none" role="tab" aria-selected="false">
+              <span class="set-school-check" aria-hidden="true">✓</span>
+              <span class="set-school-badge is-none" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/></svg>
+              </span>
+              <span class="set-school-name">免教务模式</span>
+              <span class="set-school-sub">仅雨课堂·学习通</span>
+            </button>
+          </div>
+          <p class="set-school-cap" id="setSchoolCapHint" role="status">当前：合肥工业大学 · 支持教务课表、教室直播、直播截码、教务通知与 WebVPN</p>
+        </div>
+
         <div class="set-group set-card-list set-live-only" id="setLiveGroup">
           <p class="set-title">直播推流（桌面端）</p>
           <label class="set-row">
@@ -1414,6 +1538,7 @@
           </div>
           <div class="set-about-android set-android-only">
             <button type="button" class="android-btn-soft set-full-btn" id="androidOpenAboutBtn">查看安卓使用说明与边界提示</button>
+            <button type="button" class="android-btn-soft set-full-btn" id="androidReplayOnboardingBtn" style="margin-top:8px;">重新运行首次启动引导</button>
           </div>
         </div>
 
@@ -1683,7 +1808,7 @@
 <div class="backdrop" id="aboutBackdrop" role="dialog" aria-modal="true" aria-labelledby="aboutTitle">
   <div class="sheet sheet-wide">
     <h2 id="aboutTitle">说明</h2>
-    <p class="lead">HFUTone 把合工大日常上课最常用的四件事收进同一个本机客户端——先了解它的能力边界，用起来会更顺手。</p>
+    <p class="lead" id="aboutLead">HFUTone 把日常上课最常用的功能收进同一个本机客户端——先了解它的能力边界，用起来会更顺手。</p>
 
     <div class="set-group">
       <p class="set-title">四大核心板块</p>
@@ -1838,6 +1963,12 @@
     </span>
     <span>教务</span>
   </button>
+  <button type="button" class="android-nav-btn" id="androidNavCard" data-android-tab="card" hidden>
+    <span class="android-nav-pill">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2.5"/><line x1="2" y1="10" x2="22" y2="10"/><line x1="6" y1="15" x2="10" y2="15"/></svg>
+    </span>
+    <span>校园卡</span>
+  </button>
   <button type="button" class="android-nav-btn" data-android-tab="guard">
     <span class="android-nav-pill">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
@@ -1872,21 +2003,21 @@
 
 <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 
-<script src="timer-hub.js?v=2026.12.18.1200"></script>
-<script src="select-enhance.js?v=2026.12.18.1200"></script>
-<script src="cloud.js?v=2026.12.18.1200"></script>
-<script src="scan.js?v=2026.12.18.1200"></script>
-<script src="ascii-sharks.bundle.js?v=2026.12.18.1200"></script>
-<script src="app.js?v=2026.12.18.1200"></script>
-<script src="ykt.js?v=2026.12.18.1200"></script>
-<script src="cxgap.js?v=2026.12.18.1200"></script>
-<script src="gesture.js?v=2026.12.18.1200"></script>
-<script src="location.js?v=2026.12.18.1200"></script>
-<script src="cxinteract.js?v=2026.12.18.1200"></script>
-<script src="cx.js?v=2026.12.18.1200"></script>
-<script src="im.js?v=2026.12.18.1200"></script>
-<script src="ppt.js?v=2026.12.18.1200"></script>
-<script src="ppt-guard.js?v=2026.12.18.1200"></script>
+<script src="timer-hub.js?v=2026.12.18.1216"></script>
+<script src="select-enhance.js?v=2026.12.18.1216"></script>
+<script src="cloud.js?v=2026.12.18.1216"></script>
+<script src="scan.js?v=2026.12.18.1216"></script>
+<script src="ascii-sharks.bundle.js?v=2026.12.18.1216"></script>
+<script src="app.js?v=2026.12.18.1216"></script>
+<script src="ykt.js?v=2026.12.18.1216"></script>
+<script src="cxgap.js?v=2026.12.18.1216"></script>
+<script src="gesture.js?v=2026.12.18.1216"></script>
+<script src="location.js?v=2026.12.18.1216"></script>
+<script src="cxinteract.js?v=2026.12.18.1216"></script>
+<script src="cx.js?v=2026.12.18.1216"></script>
+<script src="im.js?v=2026.12.18.1216"></script>
+<script src="ppt.js?v=2026.12.18.1216"></script>
+<script src="ppt-guard.js?v=2026.12.18.1216"></script>
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
@@ -1928,10 +2059,12 @@
   </div>
 </div>
 
-<script src="mobile.js?v=2026.12.18.1200"></script>
-<script src="update.js?v=2026.12.18.1200"></script>
-<script src="fun.js?v=2026.12.18.1200"></script>
-<script src="jw.js?v=2026.12.18.1200"></script>
-<script src="motion.js?v=2026.12.18.1200"></script>
+<script src="mobile.js?v=2026.12.18.1216"></script>
+<script src="update.js?v=2026.12.18.1216"></script>
+<script src="fun.js?v=2026.12.18.1216"></script>
+<script src="jw.js?v=2026.12.18.1216"></script>
+<script src="card.js?v=2026.12.18.1216"></script>
+<script src="onboarding.js?v=2026.12.18.1216"></script>
+<script src="motion.js?v=2026.12.18.1216"></script>
 </body>
 </html>

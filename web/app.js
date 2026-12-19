@@ -412,12 +412,21 @@
     rowsEl.innerHTML = '';
     if (!courses.length) {
       if (state.noAccount) {
+        const sc = (window.HFUTSchool && window.HFUTSchool.current) ? window.HFUTSchool.current() : 'hfut';
         const emp = document.createElement('div');
         emp.className = 'empty';
         const st = document.createElement('strong');
-        st.textContent = '未登录合工大账号（免教务模式）';
         const desc = document.createElement('span');
-        desc.textContent = '外校同学可直接点击右上角「在线课堂」使用雨课堂、学习通签到与 AI 随堂题，无需登录此账号。';
+        if (sc === 'ahu') {
+          st.textContent = '当前为安徽大学模式';
+          desc.textContent = '教室直播仅支持合肥工业大学；请使用顶部「在线课堂」「教务」或「校园卡」。';
+        } else if (sc === 'none') {
+          st.textContent = '当前为免教务模式';
+          desc.textContent = '可直接点击「在线课堂」使用雨课堂、学习通签到与 AI 随堂题，无需绑定校内教务。';
+        } else {
+          st.textContent = '未登录工大账号';
+          desc.textContent = '暂不看直播时，可直接点击「在线课堂」使用雨课堂、学习通签到与 AI 随堂题。';
+        }
         const acts = document.createElement('div');
         acts.className = 'empty-actions';
         const bSide = document.createElement('button');
@@ -427,11 +436,14 @@
         bSide.addEventListener('click', () => {
           if (window.HFUTYkt && window.HFUTYkt.setSide) window.HFUTYkt.setSide(true);
         });
-        const bLogin = document.createElement('button');
-        bLogin.type = 'button';
-        bLogin.textContent = '登录工大账号';
-        bLogin.addEventListener('click', () => openLogin({}));
-        acts.append(bSide, bLogin);
+        acts.append(bSide);
+        if (sc === 'hfut') {
+          const bLogin = document.createElement('button');
+          bLogin.type = 'button';
+          bLogin.textContent = '登录工大账号';
+          bLogin.addEventListener('click', () => openLogin({}));
+          acts.append(bLogin);
+        }
         emp.append(st, desc, acts);
         rowsEl.appendChild(emp);
         return;
@@ -575,15 +587,24 @@
     if (!state.upcoming.length) {
       const hasCourses = state.courses.length > 0;
       if (!hasCourses && state.noAccount) {
+        const sc = (window.HFUTSchool && window.HFUTSchool.current) ? window.HFUTSchool.current() : 'hfut';
         const box = document.createElement('div');
         box.className = 'empty-deck';
         const mark = document.createElement('div');
         mark.className = 'empty-mark';
         mark.textContent = '✦';
         const strong = document.createElement('strong');
-        strong.textContent = '免合工大账号即可使用';
         const p = document.createElement('p');
-        p.textContent = '外校同学或暂不看工大直播，无需登录统一认证；通过右侧「在线课堂」即可使用学习通自动签到、雨课堂自动签到、课件查看与 AI 随堂题。';
+        if (sc === 'ahu') {
+          strong.textContent = '当前为安徽大学模式';
+          p.textContent = '教室 PPT 直播仅适用于合肥工业大学；请使用顶部「在线课堂」「教务」和「校园卡」板块。';
+        } else if (sc === 'none') {
+          strong.textContent = '当前为免教务模式';
+          p.textContent = '无需绑定学校教务；通过右侧「在线课堂」即可使用学习通自动签到、雨课堂自动签到、课件查看与 AI 随堂题。';
+        } else {
+          strong.textContent = '免登录直播即可使用课堂功能';
+          p.textContent = '暂不看工大教室直播时，无需登录统一认证；通过右侧「在线课堂」即可使用学习通与雨课堂自动签到、课件查看与 AI 随堂题。';
+        }
         const acts = document.createElement('div');
         acts.className = 'empty-actions';
         const bSide = document.createElement('button');
@@ -593,11 +614,14 @@
         bSide.addEventListener('click', () => {
           if (window.HFUTYkt && window.HFUTYkt.setSide) window.HFUTYkt.setSide(true);
         });
-        const bLogin = document.createElement('button');
-        bLogin.type = 'button';
-        bLogin.textContent = '我是工大同学，去登录';
-        bLogin.addEventListener('click', () => openLogin({}));
-        acts.append(bSide, bLogin);
+        acts.append(bSide);
+        if (sc === 'hfut') {
+          const bLogin = document.createElement('button');
+          bLogin.type = 'button';
+          bLogin.textContent = '我是工大同学，去登录';
+          bLogin.addEventListener('click', () => openLogin({}));
+          acts.append(bLogin);
+        }
         box.append(mark, strong, p, acts);
         deckEl.appendChild(box);
         updateDeck();
@@ -793,7 +817,11 @@
       if (offlineMode) scheduleOfflineProbe();
       else clearTimeout(offlineTimer);
       if (state.noAccount && !n) {
-        setStatus(data.status || '免工大账号模式 · 可直接使用雨课堂 / 学习通', '');
+        const sc = (window.HFUTSchool && window.HFUTSchool.current) ? window.HFUTSchool.current() : 'hfut';
+        const fallbackSt = sc === 'ahu'
+          ? '安徽大学模式 · 可使用教务 / 校园卡 / 在线课堂'
+          : (sc === 'none' ? '免教务模式 · 可直接使用雨课堂 / 学习通' : '免直播登录 · 可直接使用雨课堂 / 学习通');
+        setStatus((sc === 'hfut' && data.status) ? data.status : fallbackSt, '');
         hideNotice();
         if (!autoOpenedSide) {
           autoOpenedSide = true;
@@ -1035,6 +1063,26 @@
     if (!state.busy) {
       setStatus('网络连接已恢复，正在刷新…', 'busy');
       load(true);
+    }
+  });
+  window.addEventListener('hfut:school-change', (ev) => {
+    const sc = (ev && ev.detail && ev.detail.school) || 'hfut';
+    if (sc !== 'hfut') {
+      state.courses = [];
+      state.noAccount = true;
+      state.offline = false;
+      renderCourses([], { animate: false });
+      const fallbackSt = sc === 'ahu'
+        ? '安徽大学模式 · 可使用教务 / 校园卡 / 在线课堂'
+        : '免教务模式 · 可直接使用雨课堂 / 学习通';
+      setStatus(fallbackSt, '');
+      return;
+    }
+    if (!state.busy) {
+      load(false);
+    } else if (state.noAccount && !state.courses.length) {
+      renderCourses([], { animate: false });
+      setStatus('免直播登录 · 可直接使用雨课堂 / 学习通', '');
     }
   });
 

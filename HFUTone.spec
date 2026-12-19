@@ -33,6 +33,8 @@ a = Analysis(                  # noqa: F821
         # web/im/Easemob.js（环信 Web SDK）：子目录也要带上，glob('*') 只扫顶层
         (str(p), 'web/im') for p in (WEB / 'im').glob('*') if p.is_file()
     ] + [
+        (str(p), 'web/vendor') for p in (WEB / 'vendor').glob('*') if p.is_file()
+    ] + [
         # 内置 curl：LibreSSL 版，学校网关按 TLS 指纹拦 HTML 时必须走它
         (str(CURL / name), 'vendor/curl')
         for name in ('curl.exe.gz', 'libcurl-x64.dll.gz', 'cacert.pem.gz', 'manifest.txt')
@@ -41,9 +43,9 @@ a = Analysis(                  # noqa: F821
         (str(ROOT / 'vendor' / 'ffmpeg' / 'ffmpeg.exe'), 'vendor/ffmpeg'),
     ] + [(str(ROOT / 'assets' / 'hfutlive-hd.png'), 'assets')],
     hiddenimports=['server', 'hfutlive', 'yktcore', 'yktapi', 'yktws',
-                   'yktapplogin', 'yktqr', 'hfutplay', 'wsserve',
+                   'yktapplogin', 'yktqr', 'hfutplay', 'streamhub', 'wsserve',
                    'cxapi', 'cxsign', 'cxcrypto', 'cxdes', 'cxchat', 'cxim', 'autosign',
-                   'jwschedule', 'jw', 'jwnews', 'aihelper', 'aicache', 'updater', 'diag',
+                   'jwapi', 'jwschedule', 'jwnews', 'jwcaptcha', 'ycard', 'aihelper', 'aicache', 'updater', 'diag',
                    'cv2', 'numpy'],
     hookspath=[],
     hooksconfig={},
