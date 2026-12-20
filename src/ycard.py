@@ -409,18 +409,14 @@ class YcardClient:
         return bool(self.token)
 
     # -- 登录 ---------------------------------------------------------------
-    def login(self, username, password, force=False):
-        username = (username or '').strip()
-        if not username or not password:
-            raise CardError('要先填学号和智慧安大密码', 'credentials')
-        if self.token and not force and time.time() < self.expire_at - 60:
-            return self.state()
-        ticket, jar = _cas_ticket(username, password, self.log)
-        code, _u, _h, text = _fetch(jar, BASE + '/berserker-auth/oauth/token',
-                                    data={'username': ticket, 'password': ticket, 'grant_type': 'password',
-                                          'scope': 'all', 'loginFrom': 'h5', 'logintype': 'sso',
-                                          'device_token': 'h5', 'synAccessSource': 'h5'},
-                                    headers={'Authorization': 'Basic ' + OAUTH_BASIC})
+    def _exchange_ticket(self, ticket, jar, fallback_sno=''):
+        """用一次性 CAS ticket 向 ycard 换取 bearer access_token 并保存。"""
+        _code, _u, _h, text = _fetch(
+            jar, BASE + '/berserker-auth/oauth/token',
+            data={'username': ticket, 'password': ticket, 'grant_type': 'password',
+                  'scope': 'all', 'loginFrom': 'h5', 'logintype': 'sso',
+                  'device_token': 'h5', 'synAccessSource': 'h5'},
+            headers={'Authorization': 'Basic ' + OAUTH_BASIC})
         try:
             payload = json.loads(text)
         except ValueError:
@@ -430,7 +426,7 @@ class YcardClient:
             raise CardError('校园卡换取令牌失败：%s' % (payload.get('error_description') or payload.get('msg') or text[:120]),
                             'auth')
         self.token = token
-        self.profile = {'sno': str(payload.get('sno') or username), 'name': str(payload.get('name') or '')}
+        self.profile = {'sno': str(payload.get('sno') or fallback_sno), 'name': str(payload.get('name') or '')}
         try:
             ttl = int(payload.get('expires_in') or 0)
         except (TypeError, ValueError):
@@ -438,6 +434,47 @@ class YcardClient:
         self.expire_at = time.time() + (ttl if ttl > 0 else 3600)
         self._save()
         return self.state()
+
+    def login(self, username, password, force=False):
+        username = (username or '').strip()
+        if not username or not password:
+            raise CardError('要先填学号和智慧安大密码', 'credentials')
+        if self.token and not force and time.time() < self.expire_at - 60:
+            return self.state()
+        ticket, jar = _cas_ticket(username, password, self.log)
+        return self._exchange_ticket(ticket, jar, fallback_sno=username)
+
+    def login_via_cas_cookie(self, cas_cookie, force=True):
+        """复用智慧安大（one.ahu.edu.cn）已登录的 CAS Cookie（如扫码产出的 CASTGC）直接换取校园卡 token。"""
+        raw = str(cas_cookie or '').strip()
+        if not raw:
+            raise CardError('缺少智慧安大 CAS 登录态', 'auth')
+        if self.token and not force and time.time() < self.expire_at - 60:
+            return self.state()
+        jar = _Jar()
+        for part in raw.split(';'):
+            if '=' not in part:
+                continue
+            k, v = part.strip().split('=', 1)
+            k = k.strip()
+            v = v.strip()
+            if k and v:
+                jar.items[('one.ahu.edu.cn', k)] = (v, False)
+        url = BASE + '/berserker-auth/cas/redirect/neusoftCas?targetUrl=' + urllib.parse.quote(TARGET_URL, safe='')
+        for _ in range(12):
+            code, final, headers, _text = _fetch(jar, url)
+            match = re.search(r'[?&]ticket=([^&#]+)', final)
+            if match:
+                return self._exchange_ticket(urllib.parse.unquote(match.group(1)), jar)
+            location = headers.get('Location') if headers else None
+            if not location:
+                break
+            nxt = urllib.parse.urljoin(final, location)
+            match2 = re.search(r'[?&]ticket=([^&#]+)', nxt)
+            if match2:
+                return self._exchange_ticket(urllib.parse.unquote(match2.group(1)), jar)
+            url = nxt
+        raise CardError('智慧安大扫码会话未下发校园卡票据', 'expired')
 
     # -- 底层请求 -----------------------------------------------------------
     def _api(self, path, query=None, method='GET'):
@@ -456,12 +493,22 @@ class YcardClient:
         except ValueError:
             raise CardError('校园卡接口返回了非 JSON（HTTP %s）' % code, 'protocol')
 
+    def _check_ok(self, payload, action):
+        if not isinstance(payload, dict):
+            raise CardError('%s失败：返回格式异常' % action, 'protocol')
+        if not payload.get('success', True):
+            code = str(payload.get('code') or '')
+            msg = str(payload.get('msg') or payload.get('message') or '未知原因')
+            if code in ('401', '403') or '登录' in msg or '过期' in msg or '失效' in msg:
+                self.clear()
+                raise CardError('校园卡登录态过期了，重新登录一次', 'expired')
+            raise CardError('%s失败：%s' % (action, msg), 'server')
+
     # -- 卡信息 -------------------------------------------------------------
     def card_info(self):
         payload = self._api('/berserker-app/ykt/tsm/queryCard',
                             {'scene': 'cardRecharge', 'synAccessSource': 'h5'})
-        if not isinstance(payload, dict) or not payload.get('success', True):
-            raise CardError('查余额失败：%s' % ((payload or {}).get('msg') or '未知原因'), 'server')
+        self._check_ok(payload, '查余额')
         return parse_card_info(payload, self.profile)
 
     # -- 流水 / 汇总 --------------------------------------------------------
@@ -474,11 +521,13 @@ class YcardClient:
         if kind in ('1', '2'):
             query['type'] = kind
         payload = self._api('/berserker-search/search/personal/turnover', query)
+        self._check_ok(payload, '查消费流水')
         return parse_turnover(payload)
 
     def turnover_count(self, time_from, time_to):
         payload = self._api('/berserker-search/statistics/turnover/count',
                             {'timeFrom': time_from, 'timeTo': time_to, 'synAccessSource': 'h5'})
+        self._check_ok(payload, '查月度汇总')
         return parse_turnover_count(payload)
 
     def state(self):

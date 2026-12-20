@@ -45,7 +45,7 @@ a = Analysis(                  # noqa: F821
     hiddenimports=['server', 'hfutlive', 'yktcore', 'yktapi', 'yktws',
                    'yktapplogin', 'yktqr', 'hfutplay', 'streamhub', 'wsserve',
                    'cxapi', 'cxsign', 'cxcrypto', 'cxdes', 'cxchat', 'cxim', 'autosign',
-                   'jwapi', 'jwschedule', 'jwnews', 'jwcaptcha', 'ycard', 'aihelper', 'aicache', 'updater', 'diag',
+                   'jwapi', 'jwschedule', 'jwnews', 'jwcaptcha', 'qrencode', 'ycard', 'aihelper', 'aicache', 'updater', 'diag',
                    'cv2', 'numpy'],
     hookspath=[],
     hooksconfig={},

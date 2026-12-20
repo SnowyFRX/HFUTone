@@ -228,7 +228,7 @@
       selectedWeek = -1;
       userPickedWeek = false;
       hideCaptcha();
-      if ($('jwCredsBox')) { $('jwCredsBox').hidden = true; }
+      hideCredsBox();
       applySchoolUI(d.school, d.capabilities);
       if (d.school === 'none') {
         if ($('homeTodaySchedule')) { $('homeTodaySchedule').hidden = true; }
@@ -1227,11 +1227,215 @@
     }
   }
 
-  function showCredsBox(focusUser) {
+  var ahuAuthTab = 'qr';
+  var ahuQrMode = 'cas';
+  var ahuQrTimer = 0;
+  var ahuQrSeq = 0;
+  var ahuQrUrl = '';
+  var ahuQrActive = false;
+  var ahuQrPollInflight = false;
+
+  function copyPlainText(txt, onOk, onErr) {
+    if (!txt) { return; }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(onOk, function () { fallbackCopy(txt, onOk, onErr); });
+    } else {
+      fallbackCopy(txt, onOk, onErr);
+    }
+  }
+  function fallbackCopy(txt, onOk, onErr) {
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = txt;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      if (ok) { if (onOk) { onOk(); } }
+      else if (onErr) { onErr(); }
+    } catch (_) {
+      if (onErr) { onErr(); }
+    }
+  }
+
+  function stopAhuQr(cancelServer) {
+    ahuQrSeq++;
+    ahuQrPollInflight = false;
+    if (ahuQrTimer) { clearInterval(ahuQrTimer); ahuQrTimer = 0; }
+    if (cancelServer && ahuQrActive && currentSchool === 'ahu') {
+      ahuQrActive = false;
+      jwApi('/api/jw/ahu_qr/cancel', {}).catch(function () {});
+    } else if (cancelServer) {
+      ahuQrActive = false;
+    }
+  }
+
+  function setAhuQrStale(on, label) {
+    var frame = $('jwAhuQrFrame');
+    var stale = $('jwAhuQrStale');
+    var txt = $('jwAhuQrStaleText');
+    if (frame) { frame.classList.toggle('is-stale', !!on); }
+    if (stale) { stale.hidden = !on; }
+    if (txt && label) { txt.textContent = label; }
+  }
+
+  function setAhuQrLoading(on, label) {
+    var ph = $('jwAhuQrPlaceholder');
+    if (!ph) { return; }
+    ph.hidden = !on;
+    if (on) {
+      ph.innerHTML = '<span class="jw-qr-spin" aria-hidden="true"></span><span>' + (label || '正在获取二维码…') + '</span>';
+    }
+  }
+
+  function setAhuQrStatus(text, tone) {
+    var el = $('jwAhuQrStatus');
+    if (!el) { return; }
+    el.textContent = text || '';
+    el.classList.toggle('is-ok', tone === 'ok');
+    el.classList.toggle('is-warn', tone === 'warn');
+  }
+
+  function syncAhuAuthUi() {
+    var isAhu = currentSchool === 'ahu';
+    var seg = $('jwAhuAuthSeg');
+    var qrPane = $('jwAhuQrPane');
+    var row = $('jwCredsRow');
+    if (seg) {
+      seg.hidden = !isAhu;
+      seg.querySelectorAll('[data-ahu-auth]').forEach(function (b) {
+        var on = b.getAttribute('data-ahu-auth') === ahuAuthTab;
+        b.classList.toggle('is-on', on);
+        b.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+    }
+    var showQr = isAhu && ahuAuthTab === 'qr';
+    if (qrPane) { qrPane.hidden = !showQr; }
+    if (row) { row.hidden = showQr; }
+    var modes = $('jwAhuQrModes');
+    if (modes) {
+      modes.querySelectorAll('[data-qr-mode]').forEach(function (b) {
+        var on = b.getAttribute('data-qr-mode') === ahuQrMode;
+        b.classList.toggle('is-on', on);
+        b.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+    }
+    var tip = $('jwAhuQrTip');
+    if (tip) {
+      tip.textContent = ahuQrMode === 'wechat'
+        ? '使用已绑定安大教务的微信扫一扫，支持实时回显扫码状态（仅登录教务）。'
+        : '微信或钉钉扫码确认，免输密码无滑块，并顺手同步登录安大校园卡；手机单机可点「复制授权链接」发给自己微信打开。';
+    }
+  }
+
+  function pollAhuQrOnce(mySeq) {
+    if (mySeq !== ahuQrSeq || ahuQrPollInflight) { return; }
+    ahuQrPollInflight = true;
+    jwApi('/api/jw/ahu_qr/poll').then(function (p) {
+      ahuQrPollInflight = false;
+      if (mySeq !== ahuQrSeq || !p) { return; }
+      var st = p.status || 'idle';
+      if (st === 'scanned') {
+        setAhuQrStatus(p.message || '已扫码，请在微信确认登录', 'ok');
+      } else if (st === 'confirming') {
+        setAhuQrStatus(p.message || '已确认，正在进入安大教务…', 'ok');
+      } else if (st === 'ok') {
+        ahuQrActive = false;
+        stopAhuQr(false);
+        setAhuQrStale(false);
+        // 扫码可能已切换账号并清理后端保存凭据，重置前端缓存避免下次展示旧密码掩码
+        savedCreds.username = '';
+        savedCreds.hasPassword = false;
+        savedCreds.loaded = false;
+        if ($('jwUserInput')) { $('jwUserInput').value = p.username || ''; }
+        if ($('jwPassInput')) {
+          $('jwPassInput').value = '';
+          $('jwPassInput').removeAttribute('data-saved-mask');
+        }
+        setAhuQrStatus(p.message || '登录成功！', 'ok');
+        hideCredsBox();
+        setMsg(p.cardSynced ? '扫码登录成功，教务与校园卡已同步，正在拉取课表…' : '扫码登录成功，正在拉取课表…', true);
+        if (p.cardSynced && window.HFUTCard && typeof window.HFUTCard.reload === 'function') {
+          try { window.HFUTCard.reload(); } catch (_) {}
+        }
+        var act = pendingActionAfterCaptcha || activeTab || 'timetable';
+        pendingActionAfterCaptcha = null;
+        if (act === 'exams') { syncExams(true); }
+        else if (act === 'profile') { syncProfile(true); }
+        else if (act === 'program') { syncProgram(true); }
+        else { syncTimetable(true); }
+      } else if (st === 'idle' || st === 'expired' || st === 'cancelled' || st === 'error') {
+        ahuQrActive = false;
+        stopAhuQr(false);
+        var staleLabel = st === 'expired' ? '已过期，点此刷新' : (st === 'cancelled' ? '已取消，点此刷新' : '已失效，点此刷新');
+        setAhuQrStale(true, staleLabel);
+        setAhuQrStatus(
+          st === 'idle' ? '二维码会话已失效，请点击刷新' : (p.message || '扫码未完成，请点击刷新重试'),
+          'warn'
+        );
+      }
+    }).catch(function () {
+      ahuQrPollInflight = false;
+    });
+  }
+
+  function startAhuQr(mode) {
+    if (currentSchool !== 'ahu') { return; }
+    if (mode) { ahuQrMode = mode; }
+    stopAhuQr(false);
+    syncAhuAuthUi();
+    var mySeq = ++ahuQrSeq;
+    ahuQrUrl = '';
+    var img = $('jwAhuQrImg');
+    var copyBtn = $('jwAhuQrCopy');
+    if (img) { img.hidden = true; img.removeAttribute('src'); }
+    setAhuQrStale(false);
+    setAhuQrLoading(true, '正在获取二维码…');
+    if (copyBtn) { copyBtn.hidden = true; }
+    setAhuQrStatus('正在向安大认证服务请求二维码…', '');
+    ahuQrActive = true;
+
+    jwApi('/api/jw/ahu_qr/start', { mode: ahuQrMode }).then(function (d) {
+      if (mySeq !== ahuQrSeq) { return; }
+      if (!d || !d.ok || !d.qrImage) {
+        ahuQrActive = false;
+        setAhuQrLoading(false);
+        setAhuQrStale(true, '获取失败，点此重试');
+        setAhuQrStatus((d && d.error) || '获取二维码失败', 'warn');
+        return;
+      }
+      if (img) { img.src = d.qrImage; img.hidden = false; }
+      setAhuQrLoading(false);
+      setAhuQrStale(false);
+      ahuQrUrl = d.qrUrl || '';
+      if (copyBtn) { copyBtn.hidden = !ahuQrUrl; }
+      setAhuQrStatus(d.message || '请扫码确认登录', '');
+
+      ahuQrTimer = setInterval(function () {
+        if (mySeq !== ahuQrSeq) { stopAhuQr(false); return; }
+        pollAhuQrOnce(mySeq);
+      }, 1500);
+    }).catch(function () {
+      if (mySeq !== ahuQrSeq) { return; }
+      ahuQrActive = false;
+      setAhuQrLoading(false);
+      setAhuQrStale(true, '网络异常，点此重试');
+      setAhuQrStatus('连接本地服务失败，请重试', 'warn');
+    });
+  }
+
+  function showCredsBox(focusUser, preferTab) {
     var box = $('jwCredsBox');
     if (!box) { return; }
     wireCredsInputHelpers();
     box.hidden = false;
+    if (currentSchool === 'ahu') {
+      if (preferTab === 'qr' || preferTab === 'pwd') { ahuAuthTab = preferTab; }
+      else if (!savedCreds.hasPassword) { ahuAuthTab = 'qr'; }
+    }
+    syncAhuAuthUi();
     fillCredsInputs();
     if (!savedCreds.loaded || (!savedCreds.username && !savedCreds.hasPassword)) {
       jwApi('/api/jw/state').then(function (d) {
@@ -1240,6 +1444,10 @@
           fillCredsInputs();
         }
       });
+    }
+    if (currentSchool === 'ahu' && ahuAuthTab === 'qr') {
+      startAhuQr(ahuQrMode);
+      return;
     }
     var u = $('jwUserInput');
     var p = $('jwPassInput');
@@ -1250,6 +1458,7 @@
   }
 
   function hideCredsBox() {
+    stopAhuQr(true);
     var box = $('jwCredsBox');
     if (box) { box.hidden = true; }
   }
@@ -1272,7 +1481,13 @@
           setMsg(lr.error || (isAhu ? '请输入安大教务图形验证码' : '请输入统一认证图形验证码'));
         } else {
           hideCaptcha();
-          setMsg(lr.error || '教务需要人机验证，请稍后重试');
+          if (isAhu) {
+            pendingActionAfterCaptcha = actionName;
+            showCredsBox(false, 'qr');
+            setMsg('教务触发滑块风控，可直接用下方扫码登录（免滑块）');
+          } else {
+            setMsg(lr.error || '教务需要人机验证，请稍后重试');
+          }
         }
         return null;
       }
@@ -1325,17 +1540,22 @@
       useWebvpn: useVpn,
       force: true
     }).then(function (lr) {
-      if (lr && (lr.ok || lr.needCaptcha)) {
+      if (lr && (lr.ok || (!isAhu && lr.needCaptcha))) {
         savedCreds.username = u;
         savedCreds.hasPassword = true;
         savedCreds.loaded = true;
       }
       if (lr && lr.needCaptcha) {
-        hideCredsBox();
         if (lr.captchaImage) {
+          hideCredsBox();
           showCaptcha(lr.captchaImage);
           setMsg(lr.error || '账号已保存，请输入图形验证码完成登录');
+        } else if (isAhu) {
+          hideCaptcha();
+          showCredsBox(false, 'qr');
+          setMsg('安大教务触发滑块风控，请直接用下方扫码登录（免滑块）');
         } else {
+          hideCredsBox();
           hideCaptcha();
           setMsg(lr.error || '账号已保存，但教务需要人机验证，请稍后重试');
         }
@@ -1432,6 +1652,7 @@
   function submitCaptcha() {
     var inp = $('jwCaptchaInput');
     var subBtn = $('jwCaptchaSubmit');
+    var isAhu = (currentSchool === 'ahu');
     var code = (inp && inp.value || '').trim();
     if (!code) { setMsg('请输入 4 位图形验证码'); return; }
     if (subBtn) { subBtn.disabled = true; subBtn.textContent = '验证中…'; }
@@ -1446,7 +1667,12 @@
           setMsg(lr.error || '请重新输入验证码');
         } else {
           hideCaptcha();
-          setMsg(lr.error || '教务需要人机验证，请稍后重试');
+          if (isAhu) {
+            showCredsBox(false, 'qr');
+            setMsg('教务触发滑块风控，可直接用下方扫码登录（免滑块）');
+          } else {
+            setMsg(lr.error || '教务需要人机验证，请稍后重试');
+          }
         }
         return;
       }
@@ -1601,6 +1827,7 @@
   }
 
   function closeJw() {
+    hideCredsBox();
     var view = $('viewJw');
     var btnJw = $('btnJw');
     var btnTt = $('btnTimetable');
@@ -1694,7 +1921,7 @@
       var det = $('jwCourseDetail');
       if (det && !det.hidden) { det.hidden = true; return true; }
       var crd = $('jwCredsBox');
-      if (crd && !crd.hidden) { crd.hidden = true; return true; }
+      if (crd && !crd.hidden) { hideCredsBox(); return true; }
       var cap = $('jwCaptchaBox');
       if (cap && !cap.hidden) { cap.hidden = true; return true; }
       closeJw();
@@ -1899,6 +2126,63 @@
     }
     var credsCancel = $('jwCredsCancel');
     if (credsCancel) { credsCancel.addEventListener('click', hideCredsBox); }
+    var ahuAuthSeg = $('jwAhuAuthSeg');
+    if (ahuAuthSeg) {
+      ahuAuthSeg.addEventListener('click', function (e) {
+        var btn = e.target && e.target.closest ? e.target.closest('[data-ahu-auth]') : null;
+        if (!btn) { return; }
+        var tab = btn.getAttribute('data-ahu-auth') || 'qr';
+        if (tab === ahuAuthTab) { return; }
+        ahuAuthTab = tab;
+        syncAhuAuthUi();
+        if (tab === 'qr') {
+          startAhuQr(ahuQrMode);
+        } else {
+          stopAhuQr(true);
+          var u = $('jwUserInput');
+          if (u) { u.focus(); }
+        }
+      });
+    }
+    var ahuQrModes = $('jwAhuQrModes');
+    if (ahuQrModes) {
+      ahuQrModes.addEventListener('click', function (e) {
+        var btn = e.target && e.target.closest ? e.target.closest('[data-qr-mode]') : null;
+        if (!btn) { return; }
+        var m = btn.getAttribute('data-qr-mode') || 'cas';
+        if (m === ahuQrMode && ahuQrTimer) { return; }
+        startAhuQr(m);
+      });
+    }
+    var ahuQrRefresh = $('jwAhuQrRefresh');
+    if (ahuQrRefresh) { ahuQrRefresh.addEventListener('click', function () { startAhuQr(ahuQrMode); }); }
+    var ahuQrFrame = $('jwAhuQrFrame');
+    if (ahuQrFrame) {
+      ahuQrFrame.addEventListener('click', function () { startAhuQr(ahuQrMode); });
+      ahuQrFrame.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          startAhuQr(ahuQrMode);
+        }
+      });
+    }
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && ahuQrTimer && currentSchool === 'ahu') {
+        pollAhuQrOnce(ahuQrSeq);
+      }
+    });
+    var ahuQrCopy = $('jwAhuQrCopy');
+    if (ahuQrCopy) {
+      ahuQrCopy.addEventListener('click', function () {
+        if (!ahuQrUrl) { return; }
+        copyPlainText(ahuQrUrl, function () {
+          setAhuQrStatus('已复制授权链接，去微信粘贴打开确认即可', 'ok');
+          setMsg('已复制智慧安大授权链接，可在微信中打开确认', true);
+        }, function () {
+          setMsg('复制失败，请截屏二维码到微信扫一扫');
+        });
+      });
+    }
     var credsSave = $('jwCredsSave');
     if (credsSave) { credsSave.addEventListener('click', saveCredsAndLogin); }
     var passInp = $('jwPassInput');

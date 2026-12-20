@@ -251,8 +251,255 @@ body.is-android .card-hero-back { display: none; }
 }
 
 .card-login-title { margin: 0 0 4px; font-weight: 650; color: var(--ink, #1c1c1c); }
-.card-login-tip { margin: 0 0 14px; font-size: 12.5px; line-height: 1.65; color: var(--body, #5f5f5d); }
+.card-login-tip { margin: 0 0 12px; font-size: 12.5px; line-height: 1.6; color: var(--body, #5f5f5d); }
 .card-login-tip b { color: var(--accent-deep, #a9583e); }
+
+.card-auth-seg {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--hairline, rgba(28, 28, 28, 0.06));
+  gap: 2px;
+  margin-bottom: 14px;
+}
+
+.card-auth-seg button {
+  padding: 6px 13px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--body, #5f5f5d);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.card-auth-seg button.is-on {
+  background: var(--surface, #fff);
+  color: var(--ink, #1c1c1c);
+  box-shadow: 0 1px 4px rgba(28, 28, 28, 0.12);
+}
+
+.card-qr-pane[hidden],
+.card-pwd-pane[hidden],
+.card-qr-frame img[hidden],
+.card-qr-ph[hidden],
+.card-qr-stale[hidden],
+.card-qr-actions button[hidden] {
+  display: none !important;
+}
+
+.card-qr-body {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: -7px;
+}
+
+.card-qr-frame {
+  position: relative;
+  width: 172px;
+  height: 172px;
+  flex: 0 0 172px;
+  margin: 7px;
+  padding: 10px;
+  box-sizing: border-box;
+  border-radius: 16px;
+  border: 1px solid var(--hairline-strong, rgba(28, 28, 28, 0.12));
+  background: var(--surface, #fff);
+  box-shadow: 0 4px 14px -10px rgba(28, 28, 28, 0.22);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  cursor: pointer;
+  transition: border-color 160ms ease, transform 120ms ease;
+}
+
+.card-qr-frame:hover,
+.card-qr-frame:focus-visible {
+  border-color: var(--accent, #cc785c);
+  outline: none;
+}
+
+.card-qr-frame:active {
+  transform: scale(0.98);
+}
+
+.card-qr-frame img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  image-rendering: -webkit-optimize-contrast;
+  image-rendering: crisp-edges;
+  image-rendering: pixelated;
+  transition: opacity 180ms ease;
+}
+
+.card-qr-frame.is-stale img {
+  opacity: 0.28;
+}
+
+.card-qr-ph {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: var(--muted, #8e8e93);
+  text-align: center;
+  padding: 8px;
+}
+
+.card-qr-spin {
+  width: 22px;
+  height: 22px;
+  margin-bottom: 8px;
+  border-radius: 50%;
+  border: 2px solid var(--hairline-strong, rgba(28, 28, 28, 0.14));
+  border-top-color: var(--accent, #cc785c);
+  animation: cardQrSpin 760ms linear infinite;
+}
+
+@keyframes cardQrSpin {
+  to { transform: rotate(360deg); }
+}
+
+.card-qr-stale {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.84);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  padding: 10px;
+  text-align: center;
+}
+
+.card-qr-stale-icon {
+  width: 34px;
+  height: 34px;
+  line-height: 34px;
+  border-radius: 50%;
+  background: var(--ink, #1c1c1c);
+  color: #fff;
+  font-size: 16px;
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+
+.card-qr-stale-text {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink, #1c1c1c);
+}
+
+.card-qr-side {
+  flex: 1 1 200px;
+  min-width: 0;
+  margin: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.card-qr-status {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink, #1c1c1c);
+}
+
+.card-qr-status.is-ok { color: var(--live, #34a853); }
+.card-qr-status.is-warn { color: var(--accent-deep, #a94f32); }
+
+.card-qr-tip {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--body, #5f5f5d);
+}
+
+.card-qr-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.card-qr-actions button {
+  padding: 6px 13px;
+  border-radius: 9px;
+  border: 1px solid var(--hairline-strong, rgba(28, 28, 28, 0.12));
+  background: var(--paper-soft, #faf9f6);
+  color: var(--ink, #1c1c1c);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.card-qr-actions button.is-primary {
+  background: var(--accent-soft, rgba(204, 120, 92, 0.12));
+  border-color: var(--accent, #cc785c);
+  color: var(--accent-deep, #a94f32);
+}
+
+@media (max-width: 560px) {
+  .card-auth-seg {
+    display: flex;
+    width: 100%;
+    box-sizing: border-box;
+  }
+  .card-auth-seg button {
+    flex: 1 1 0;
+  }
+  .card-qr-body {
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+  }
+  .card-qr-side {
+    flex-basis: auto;
+    width: calc(100% - 14px);
+    align-items: center;
+  }
+  .card-qr-actions {
+    justify-content: center;
+  }
+}
+
+.card-pass-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.card-pass-wrap input {
+  padding-right: 38px;
+}
+
+.card-eye-btn {
+  position: absolute;
+  right: 6px;
+  width: 30px;
+  height: 30px;
+  border: none;
+  background: transparent;
+  color: var(--muted, #8e8e93);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
 
 .card-field {
   display: grid;

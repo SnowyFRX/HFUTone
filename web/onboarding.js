@@ -79,6 +79,8 @@
     aiTested: false,
     webhook: '',
     perms: { battery: false, autostart: false, overlay: false, notify: false },
+    ahuAuthTab: 'qr',
+    ahuQrMode: 'cas',
     busyNext: false,
     mounted: false,
     open: false
@@ -89,8 +91,13 @@
   var yktPollTimer = null;
   var yktCapCancelCb = null;
   var yktCapPollFn = null;
+  var ahuQrTimer = null;
+  var ahuQrSeq = 0;
+  var ahuQrUrl = '';
+  var ahuQrActive = false;
+  var ahuQrPollInflight = false;
+  var ahuCasCardFallback = false;
   var closeTimer = 0;
-  var batteryPromptTimer = 0;
 
   var NAV_SVG = {
     classroom: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><polygon points="10 8 16 12 10 16 10 8"/></svg>',
@@ -302,26 +309,54 @@
               '</div>' +
               '<span class="ob-badge" id="ob_jwModeBadge">校内外自动登录</span>' +
             '</div>' +
-            '<div class="ios-row">' +
-              '<label class="ios-row-label" for="ob_inpJwUser">学号</label>' +
-              '<input class="ios-inp" id="ob_inpJwUser" type="text" autocomplete="username" placeholder="例如 2024210001">' +
+            '<div class="ob-ahu-auth-wrap" id="ob_ahuAuthWrap" hidden>' +
+              '<div class="ob-ahu-auth-seg" id="ob_ahuAuthSeg" role="tablist">' +
+                '<button type="button" class="is-on" data-ob-ahu-auth="qr" role="tab" aria-selected="true">扫码登录（推荐）</button>' +
+                '<button type="button" data-ob-ahu-auth="pwd" role="tab" aria-selected="false">账号密码</button>' +
+              '</div>' +
             '</div>' +
-            '<div class="ios-row">' +
-              '<label class="ios-row-label" for="ob_inpJwPass">密码</label>' +
-              '<input class="ios-inp" id="ob_inpJwPass" type="password" autocomplete="current-password" placeholder="统一认证密码">' +
-              '<button type="button" class="eye-btn" data-eye="ob_inpJwPass" aria-label="显示密码">' +
-                '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>' +
-              '</button>' +
+            '<div class="ob-ahu-qr-pane" id="ob_ahuQrPane" hidden>' +
+              '<div class="ob-ahu-qr-modes" id="ob_ahuQrModes" role="tablist" aria-label="扫码通道">' +
+                '<button type="button" class="is-on" data-ob-qr-mode="cas" role="tab" aria-selected="true">智慧安大（教务+校园卡）</button>' +
+                '<button type="button" data-ob-qr-mode="wechat" role="tab" aria-selected="false">教务微信直扫</button>' +
+              '</div>' +
+              '<div class="ob-ahu-qr-frame" id="ob_ahuQrFrame" role="button" tabindex="0" aria-label="刷新安大教务登录二维码" title="点击刷新二维码">' +
+                '<img id="ob_ahuQrImg" alt="安大教务登录二维码" hidden>' +
+                '<div class="ob-ahu-qr-ph" id="ob_ahuQrPh"><span class="ob-qr-spin" aria-hidden="true"></span><span>正在获取二维码…</span></div>' +
+                '<div class="ob-ahu-qr-stale" id="ob_ahuQrStale" hidden>' +
+                  '<span class="ob-ahu-qr-stale-icon" aria-hidden="true">↻</span>' +
+                  '<span class="ob-ahu-qr-stale-text" id="ob_ahuQrStaleText">已过期，点此刷新</span>' +
+                '</div>' +
+              '</div>' +
+              '<p class="ob-ahu-qr-status" id="ob_ahuQrStatus" role="status" aria-live="polite">准备扫码中…</p>' +
+              '<p class="ob-ahu-qr-tip" id="ob_ahuQrTip">微信或钉钉扫码免滑块，成功后自动同步教务与校园卡；单机可点下方复制链接发到微信打开。</p>' +
+              '<div class="ob-ahu-qr-acts">' +
+                '<button type="button" id="ob_ahuQrRefresh">刷新二维码</button>' +
+                '<button type="button" class="is-primary" id="ob_ahuQrCopy" hidden>复制链接发微信</button>' +
+              '</div>' +
             '</div>' +
-            '<div class="ios-row" id="ob_jwCapRow" hidden>' +
-              '<label class="ios-row-label" for="ob_inpJwCap">验证码</label>' +
-              '<input class="ios-inp" id="ob_inpJwCap" type="text" maxlength="6" autocomplete="off" placeholder="输入验证码">' +
-              '<img class="ob-cap-img" id="ob_jwCapImg" alt="图形验证码" title="点击刷新">' +
-            '</div>' +
-            '<div class="verify-wrap">' +
-              '<button type="button" class="verify-btn" id="ob_btnVerifyJw">' +
-                '<span>验证并同步课表</span>' +
-              '</button>' +
+            '<div id="ob_jwPwdFields">' +
+              '<div class="ios-row">' +
+                '<label class="ios-row-label" for="ob_inpJwUser">学号</label>' +
+                '<input class="ios-inp" id="ob_inpJwUser" type="text" autocomplete="username" placeholder="例如 2024210001">' +
+              '</div>' +
+              '<div class="ios-row">' +
+                '<label class="ios-row-label" for="ob_inpJwPass">密码</label>' +
+                '<input class="ios-inp" id="ob_inpJwPass" type="password" autocomplete="current-password" placeholder="统一认证密码">' +
+                '<button type="button" class="eye-btn" data-eye="ob_inpJwPass" aria-label="显示密码">' +
+                  '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>' +
+                '</button>' +
+              '</div>' +
+              '<div class="ios-row" id="ob_jwCapRow" hidden>' +
+                '<label class="ios-row-label" for="ob_inpJwCap">验证码</label>' +
+                '<input class="ios-inp" id="ob_inpJwCap" type="text" maxlength="6" autocomplete="off" placeholder="输入验证码">' +
+                '<img class="ob-cap-img" id="ob_jwCapImg" alt="图形验证码" title="点击刷新">' +
+              '</div>' +
+              '<div class="verify-wrap">' +
+                '<button type="button" class="verify-btn" id="ob_btnVerifyJw">' +
+                  '<span>验证并同步课表</span>' +
+                '</button>' +
+              '</div>' +
             '</div>' +
           '</div>' +
 
@@ -339,7 +374,13 @@
               '<svg class="fold-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>' +
             '</button>' +
             '<div class="fold-body">' +
-              '<input class="inp-soft" id="ob_inpCardPass" type="password" autocomplete="current-password" placeholder="智慧安大 CAS 密码（留空可稍后再登）">' +
+              '<input class="inp-soft ob-ahu-card-user" id="ob_inpCardUser" type="text" autocomplete="username" placeholder="安大学号（如 E12345678）" hidden>' +
+              '<div class="ob-card-pass-wrap">' +
+                '<input class="inp-soft" id="ob_inpCardPass" type="password" autocomplete="current-password" placeholder="智慧安大 CAS 密码（留空可稍后再登）">' +
+                '<button type="button" class="eye-btn" data-eye="ob_inpCardPass" aria-label="显示密码">' +
+                  '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>' +
+                '</button>' +
+              '</div>' +
               '<button type="button" class="verify-btn" id="ob_btnVerifyCard" style="margin-top:9px;">' +
                 '<span>验证并绑定校园卡</span>' +
               '</button>' +
@@ -710,6 +751,7 @@
       if ($('ob_jwBannerCrest')) { $('ob_jwBannerCrest').src = CRESTS[state.school] || CRESTS.hfut; }
     }
     if ($('ob_ahuCardFold')) { $('ob_ahuCardFold').hidden = (state.school !== 'ahu'); }
+    syncObAhuAuthUi();
     if ($('ob_rowPreLive')) { $('ob_rowPreLive').style.display = (state.school === 'hfut') ? 'flex' : 'none'; }
     if ($('ob_cardJwRemind')) { $('ob_cardJwRemind').style.display = (state.school === 'none') ? 'none' : 'block'; }
 
@@ -935,6 +977,11 @@
       }
     }
     state.step = target;
+    if (target === 2 && state.school === 'ahu' && state.ahuAuthTab === 'qr' && !state.jwVerified) {
+      startObAhuQr(state.ahuQrMode);
+    } else if (target !== 2) {
+      stopObAhuQr(true);
+    }
 
     var light = $('ob_aliveLight');
     if (light) {
@@ -1125,23 +1172,224 @@
     }).catch(function () {});
   }
 
-  function scheduleBatteryPrompt() {
-    if (!window.HFUTAndroid || typeof window.HFUTAndroid.maybePromptBatteryWhitelist !== 'function') { return; }
-    if (batteryPromptTimer) { clearTimeout(batteryPromptTimer); batteryPromptTimer = 0; }
-    var tries = 0;
-    function attempt() {
-      batteryPromptTimer = 0;
-      if (state.open) { return; }
-      if (document.querySelector('#cloudUrgentBackdrop.open, #updateBackdrop.open, #cxFaceBackdrop.open, #cxCapBackdrop.open, #yktAppBackdrop.open')) {
-        if (++tries <= 30) { batteryPromptTimer = setTimeout(attempt, 2000); }
+  function stopObAhuQr(cancelServer) {
+    ahuQrSeq++;
+    ahuQrPollInflight = false;
+    if (ahuQrTimer) { clearInterval(ahuQrTimer); ahuQrTimer = null; }
+    if (cancelServer && ahuQrActive) {
+      ahuQrActive = false;
+      api('/api/jw/ahu_qr/cancel', {}).catch(function () {});
+    } else if (cancelServer) {
+      ahuQrActive = false;
+    }
+  }
+
+  function setObAhuQrStale(on, label) {
+    var frame = $('ob_ahuQrFrame');
+    var stale = $('ob_ahuQrStale');
+    var txt = $('ob_ahuQrStaleText');
+    if (frame) { frame.classList.toggle('is-stale', !!on); }
+    if (stale) { stale.hidden = !on; }
+    if (txt && label) { txt.textContent = label; }
+  }
+
+  function setObAhuQrLoading(on, label) {
+    var ph = $('ob_ahuQrPh');
+    if (!ph) { return; }
+    ph.hidden = !on;
+    if (on) {
+      ph.innerHTML = '<span class="ob-qr-spin" aria-hidden="true"></span><span>' + (label || '正在获取二维码…') + '</span>';
+    }
+  }
+
+  function setObAhuQrStatus(txt, tone) {
+    var el = $('ob_ahuQrStatus');
+    if (!el) { return; }
+    el.textContent = txt || '';
+    el.classList.toggle('is-ok', tone === 'ok');
+    el.classList.toggle('is-warn', tone === 'warn');
+  }
+
+  function copyText(txt, onOk, onErr) {
+    if (!txt) { return; }
+    function fallback() {
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = txt;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        var ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (ok) { if (onOk) { onOk(); } }
+        else if (onErr) { onErr(); }
+      } catch (_) {
+        if (onErr) { onErr(); }
+      }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(onOk, fallback);
+    } else {
+      fallback();
+    }
+  }
+
+  function getObCardUsername() {
+    var cu = $('ob_inpCardUser');
+    var ju = $('ob_inpJwUser');
+    if (cu && !cu.hidden && (cu.value || '').trim()) {
+      return cu.value.trim();
+    }
+    if (ju && (ju.value || '').trim()) {
+      return ju.value.trim();
+    }
+    return (cu && cu.value || '').trim();
+  }
+
+  function syncObAhuAuthUi() {
+    var isAhu = (state.school === 'ahu');
+    var showQr = isAhu && state.ahuAuthTab === 'qr';
+    if ($('ob_ahuAuthWrap')) { $('ob_ahuAuthWrap').hidden = !isAhu; }
+    if ($('ob_ahuQrPane')) { $('ob_ahuQrPane').hidden = !showQr; }
+    if ($('ob_jwPwdFields')) { $('ob_jwPwdFields').hidden = showQr; }
+    if ($('ob_inpCardUser')) {
+      $('ob_inpCardUser').hidden = !showQr;
+      if (showQr && !$('ob_inpCardUser').value && $('ob_inpJwUser') && $('ob_inpJwUser').value) {
+        $('ob_inpCardUser').value = $('ob_inpJwUser').value.trim();
+      }
+    }
+    var seg = $('ob_ahuAuthSeg');
+    if (seg) {
+      var btns = seg.querySelectorAll('[data-ob-ahu-auth]');
+      for (var i = 0; i < btns.length; i++) {
+        var on = btns[i].getAttribute('data-ob-ahu-auth') === state.ahuAuthTab;
+        btns[i].classList.toggle('is-on', on);
+        btns[i].setAttribute('aria-selected', on ? 'true' : 'false');
+      }
+    }
+    var modes = $('ob_ahuQrModes');
+    if (modes) {
+      var mb = modes.querySelectorAll('[data-ob-qr-mode]');
+      for (var j = 0; j < mb.length; j++) {
+        var mon = mb[j].getAttribute('data-ob-qr-mode') === state.ahuQrMode;
+        mb[j].classList.toggle('is-on', mon);
+        mb[j].setAttribute('aria-selected', mon ? 'true' : 'false');
+      }
+    }
+    // 默认「智慧安大（教务+校园卡）」扫码已自动绑定校园卡，隐藏下方手动密码绑定避免误解；
+    // 切到微信直扫、账号密码、或 CAS 扫码未同步到校园卡时再显示手动绑定入口
+    if ($('ob_ahuCardFold')) {
+      var hideForCasDual = showQr && state.ahuQrMode === 'cas' && !ahuCasCardFallback;
+      $('ob_ahuCardFold').hidden = (!isAhu) || hideForCasDual;
+    }
+    var tip = $('ob_ahuQrTip');
+    if (tip) {
+      tip.textContent = state.ahuQrMode === 'wechat'
+        ? '使用已绑定安大教务的微信扫一扫（仅登录教务，校园卡可在下方选填）。'
+        : '微信或钉钉扫码免滑块，成功后自动同步教务与校园卡；单机可点「复制链接发微信」在微信内直接打开确认。';
+    }
+  }
+
+  function pollObAhuQrOnce(mySeq) {
+    if (mySeq !== ahuQrSeq || ahuQrPollInflight) { return; }
+    ahuQrPollInflight = true;
+    api('/api/jw/ahu_qr/poll').then(function (p) {
+      ahuQrPollInflight = false;
+      if (mySeq !== ahuQrSeq || !p) { return; }
+      var st = p.status || 'idle';
+      if (st === 'scanned') {
+        setObAhuQrStatus(p.message || '已扫码，请在微信点确认', 'ok');
+      } else if (st === 'confirming') {
+        setObAhuQrStatus(p.message || '已确认，正在进入安大教务…', 'ok');
+      } else if (st === 'ok') {
+        ahuQrActive = false;
+        stopObAhuQr(false);
+        setObAhuQrStale(false);
+        state.jwVerified = true;
+        if (p.username) {
+          if ($('ob_inpJwUser') && !$('ob_inpJwUser').value) { $('ob_inpJwUser').value = p.username; }
+          if ($('ob_inpCardUser') && !$('ob_inpCardUser').value) { $('ob_inpCardUser').value = p.username; }
+        }
+        if (p.cardSynced) {
+          state.cardVerified = true;
+          ahuCasCardFallback = false;
+          if ($('ob_ahuCardFold')) { $('ob_ahuCardFold').classList.remove('is-open'); }
+          var sub = document.querySelector('#ob_ahuCardFold .fold-head-sub');
+          if (sub) { sub.textContent = '✓ 已随智慧安大扫码自动绑定'; }
+        } else if (state.ahuQrMode === 'cas') {
+          ahuCasCardFallback = true;
+        }
+        syncObAhuAuthUi();
+        setObAhuQrStatus('扫码成功，正在同步本学期课表…', 'ok');
+        api('/api/jw/timetable', { force: true }).then(function (tt) {
+          var cnt = (tt && tt.ok && Array.isArray(tt.courses)) ? tt.courses.length : 0;
+          state.jwCourseCount = cnt;
+          var msg = '✓ ' + (cnt > 0 ? ('已同步 ' + cnt + ' 门课') : '教务已登录') + (p.cardSynced ? ' · 校园卡已同步' : '');
+          setObAhuQrStatus(msg, 'ok');
+          renderFooter();
+          showToast(p.cardSynced ? '教务与校园卡已同步就绪' : '安大教务课表同步成功');
+        }).catch(function () {
+          setObAhuQrStatus('✓ 教务已登录' + (p.cardSynced ? ' · 校园卡已同步' : ''), 'ok');
+          renderFooter();
+          showToast('安大教务登录成功');
+        });
+      } else if (st === 'idle' || st === 'expired' || st === 'cancelled' || st === 'error') {
+        ahuQrActive = false;
+        stopObAhuQr(false);
+        var staleLabel = st === 'expired' ? '已过期，点此刷新' : (st === 'cancelled' ? '已取消，点此刷新' : '已失效，点此刷新');
+        setObAhuQrStale(true, staleLabel);
+        setObAhuQrStatus(
+          st === 'idle' ? '二维码会话已失效，请点击刷新' : (p.message || '扫码未完成，点击刷新重试'),
+          'warn'
+        );
+      }
+    }).catch(function () {
+      ahuQrPollInflight = false;
+    });
+  }
+
+  function startObAhuQr(mode) {
+    if (state.school !== 'ahu') { return; }
+    if (mode) { state.ahuQrMode = mode; }
+    stopObAhuQr(false);
+    syncObAhuAuthUi();
+    var mySeq = ++ahuQrSeq;
+    ahuQrUrl = '';
+    var img = $('ob_ahuQrImg');
+    var copyBtn = $('ob_ahuQrCopy');
+    if (img) { img.hidden = true; img.removeAttribute('src'); }
+    setObAhuQrStale(false);
+    setObAhuQrLoading(true, '正在获取二维码…');
+    if (copyBtn) { copyBtn.hidden = true; }
+    setObAhuQrStatus('正在连接安大认证服务…', '');
+    ahuQrActive = true;
+
+    api('/api/jw/ahu_qr/start', { mode: state.ahuQrMode }).then(function (d) {
+      if (mySeq !== ahuQrSeq) { return; }
+      if (!d || !d.ok || !d.qrImage) {
+        ahuQrActive = false;
+        setObAhuQrLoading(false);
+        setObAhuQrStale(true, '获取失败，点此重试');
+        setObAhuQrStatus((d && d.error) || '获取二维码失败', 'warn');
         return;
       }
-      try { window.HFUTAndroid.maybePromptBatteryWhitelist(); } catch (_) {}
-    }
-    batteryPromptTimer = setTimeout(attempt, 1200);
+      if (img) { img.src = d.qrImage; img.hidden = false; }
+      setObAhuQrLoading(false);
+      setObAhuQrStale(false);
+      ahuQrUrl = d.qrUrl || '';
+      if (copyBtn) { copyBtn.hidden = !ahuQrUrl; }
+      setObAhuQrStatus(d.message || '请扫码确认登录', '');
+
+      ahuQrTimer = setInterval(function () {
+        if (mySeq !== ahuQrSeq) { stopObAhuQr(false); return; }
+        pollObAhuQrOnce(mySeq);
+      }, 1500);
+    });
   }
 
   function finishOnboarding(skipped) {
+    stopObAhuQr(true);
     closeCapSheet(true);
     api('/api/settings', {
       onboarding: { done: true, skipped: !!skipped, version: 1 }
@@ -1206,9 +1454,16 @@
     for (var scIdx = 0; scIdx < schoolCards.length; scIdx++) {
       schoolCards[scIdx].addEventListener('click', function () {
         var sc = this.getAttribute('data-school') || 'hfut';
+        stopObAhuQr(true);
         state.school = sc;
         state.jwVerified = false;
+        state.cardVerified = false;
         state.jwCourseCount = 0;
+        state.ahuAuthTab = 'qr';
+        state.ahuQrMode = 'cas';
+        ahuCasCardFallback = false;
+        var cardSub = document.querySelector('#ob_ahuCardFold .fold-head-sub');
+        if (cardSub) { cardSub.textContent = '「智慧安大」密码与教务密码不是同一个'; }
         var vb = $('ob_btnVerifyJw');
         if (vb) {
           vb.classList.remove('is-ok');
@@ -1218,6 +1473,55 @@
         syncSchoolContext(true);
         renderProgress();
         showToast('已切换至 ' + (SCHOOL_META[sc] || SCHOOL_META.hfut).name);
+      });
+    }
+
+    /* Step 2 安大扫码 / 账密切换与通道事件 */
+    if ($('ob_ahuAuthSeg')) {
+      $('ob_ahuAuthSeg').addEventListener('click', function (e) {
+        var btn = e.target && e.target.closest ? e.target.closest('[data-ob-ahu-auth]') : null;
+        if (!btn) { return; }
+        var tab = btn.getAttribute('data-ob-ahu-auth') || 'qr';
+        if (tab === state.ahuAuthTab) { return; }
+        state.ahuAuthTab = tab;
+        syncObAhuAuthUi();
+        if (tab === 'qr') {
+          if (!state.jwVerified) { startObAhuQr(state.ahuQrMode); }
+        } else {
+          stopObAhuQr(true);
+        }
+      });
+    }
+    if ($('ob_ahuQrModes')) {
+      $('ob_ahuQrModes').addEventListener('click', function (e) {
+        var btn = e.target && e.target.closest ? e.target.closest('[data-ob-qr-mode]') : null;
+        if (!btn) { return; }
+        var m = btn.getAttribute('data-ob-qr-mode') || 'cas';
+        if (m === state.ahuQrMode && ahuQrTimer) { return; }
+        startObAhuQr(m);
+      });
+    }
+    if ($('ob_ahuQrRefresh')) {
+      $('ob_ahuQrRefresh').addEventListener('click', function () { startObAhuQr(state.ahuQrMode); });
+    }
+    if ($('ob_ahuQrFrame')) {
+      $('ob_ahuQrFrame').addEventListener('click', function () { startObAhuQr(state.ahuQrMode); });
+      $('ob_ahuQrFrame').addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          startObAhuQr(state.ahuQrMode);
+        }
+      });
+    }
+    if ($('ob_ahuQrCopy')) {
+      $('ob_ahuQrCopy').addEventListener('click', function () {
+        if (!ahuQrUrl) { return; }
+        copyText(ahuQrUrl, function () {
+          setObAhuQrStatus('已复制授权链接，去微信粘贴打开确认即可', 'ok');
+          showToast('已复制链接，去微信发给自己点开即可确认');
+        }, function () {
+          showToast('复制失败，请截屏二维码到微信扫一扫');
+        });
       });
     }
 
@@ -1252,6 +1556,15 @@
             if ($('ob_jwCapImg')) { $('ob_jwCapImg').src = d.captchaImage; }
             shakeBtn(btnJw);
             showToast(d.error || '请输入图形验证码后重试');
+            return;
+          }
+          if (d && d.needCaptcha && !d.captchaImage && state.school === 'ahu') {
+            btnJw.disabled = false;
+            btnJw.innerHTML = '<span>验证并同步课表</span>';
+            state.ahuAuthTab = 'qr';
+            syncObAhuAuthUi();
+            startObAhuQr(state.ahuQrMode);
+            showToast('安大教务触发滑块风控，已自动切至免滑块扫码');
             return;
           }
           if (!d || !d.ok) {
@@ -1299,11 +1612,12 @@
     if ($('ob_btnVerifyCard')) {
       $('ob_btnVerifyCard').addEventListener('click', function () {
         var btn = this;
-        var u = ($('ob_inpJwUser') && $('ob_inpJwUser').value || '').trim();
+        var u = getObCardUsername();
         var p = ($('ob_inpCardPass') && $('ob_inpCardPass').value) || '';
         if (!u || !p) {
           shakeBtn(btn);
-          showToast(!u ? '请先在上方填写安大学号' : '请填写智慧安大 CAS 密码');
+          showToast(!u ? '请先填写安大学号' : '请填写智慧安大 CAS 密码');
+          if (!u && $('ob_inpCardUser') && !$('ob_inpCardUser').hidden) { $('ob_inpCardUser').focus(); }
           return;
         }
         btn.disabled = true;
@@ -1734,7 +2048,7 @@
         }
         if (state.step === 2) {
           var cardPass = ($('ob_inpCardPass') && $('ob_inpCardPass').value) || '';
-          var jwUser = ($('ob_inpJwUser') && $('ob_inpJwUser').value || '').trim();
+          var jwUser = getObCardUsername();
           if (state.school === 'ahu' && !state.cardVerified && jwUser && cardPass) {
             state.busyNext = true;
             nextBtn.disabled = true;
@@ -1810,6 +2124,9 @@
     document.addEventListener('visibilitychange', function () {
       if (!document.hidden && state.open && state.step === 5) { renderPerms(); }
       if (!document.hidden && state.open && state.step === 3) { refreshYktStatus(); }
+      if (!document.hidden && state.open && state.step === 2 && ahuQrTimer && state.school === 'ahu') {
+        pollObAhuQrOnce(ahuQrSeq);
+      }
     });
 
     /* 安卓系统物理返回键接管 */
@@ -1917,6 +2234,17 @@
     state.jwVerified = false;
     state.jwCourseCount = 0;
     state.cardVerified = false;
+    state.ahuAuthTab = 'qr';
+    state.ahuQrMode = 'cas';
+    ahuCasCardFallback = false;
+    stopObAhuQr(true);
+    var cardSub0 = document.querySelector('#ob_ahuCardFold .fold-head-sub');
+    if (cardSub0) { cardSub0.textContent = '「智慧安大」密码与教务密码不是同一个'; }
+    if ($('ob_inpCardUser')) { $('ob_inpCardUser').value = ''; }
+    if ($('ob_ahuQrImg')) { $('ob_ahuQrImg').hidden = true; $('ob_ahuQrImg').removeAttribute('src'); }
+    setObAhuQrStale(false);
+    setObAhuQrLoading(false);
+    if ($('ob_ahuQrCopy')) { $('ob_ahuQrCopy').hidden = true; }
     state.yktVerified = false;
     state.cxVerified = false;
     state.aiTested = false;

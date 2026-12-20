@@ -1946,6 +1946,15 @@ def write_ahu_creds(username: str, password: str) -> None:
         yktcore.log(f'[教务] 安大凭据保存失败：{exc}')
 
 
+def clear_ahu_creds() -> None:
+    """扫码切换到不同/未知安大账号时清除本机保存的旧教务密码，防会话过期后静默切回旧账号。"""
+    try:
+        if AHU_CRED_FILE.exists():
+            AHU_CRED_FILE.unlink()
+    except OSError as exc:
+        yktcore.log(f'[教务] 安大凭据清理失败：{exc}')
+
+
 def read_active_jw_creds() -> tuple[str, str]:
     """按当前生效学校返回对应教务凭据，杜绝跨校串用。"""
     try:
@@ -3099,6 +3108,21 @@ except Exception:                                            # noqa: BLE001
 CARD = ycard.YcardClient(cache_path=CRED_DIR / 'ycard.json', log=yktcore.log)
 CARD_LOCK = threading.RLock()
 
+
+def _sync_ahu_card_from_cas_cookie(cas_cookie: str) -> dict:
+    with CARD_LOCK:
+        saved_u, saved_p = read_card_creds()
+        res = CARD.login_via_cas_cookie(cas_cookie, force=True)
+        if res.get('loggedIn'):
+            new_sno = str((res.get('profile') or {}).get('sno') or '').strip()
+            if (saved_u or saved_p) and (not new_sno or str(saved_u).strip() != new_sno):
+                clear_card_creds()
+        return res
+
+
+JW.set_ahu_cas_hook(_sync_ahu_card_from_cas_cookie)
+JW.set_ahu_creds_clear_hook(clear_ahu_creds)
+
 def _trigger_cx_fanout(source_uid: str, item: dict, sign_ctx: dict | None = None,
                        res: dict | None = None,
                        target_uids: list[str] | None = None,
@@ -3424,7 +3448,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._card_login_with_saved(force=True)
                 return fn()
 
-    def _card_overview(self, month: str = ''):
+    def _card_overview(self, month: str = '', kind: str = ''):
         def run():
             now = time.localtime()
             year, mon = now.tm_year, now.tm_mon
@@ -3436,11 +3460,13 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     pass
             time_from, time_to = ycard.month_range(year, mon)
+            kind_filter = kind if kind in ('1', '2') else None
 
             def fetch_all():
                 info = CARD.card_info()
                 summary = CARD.turnover_count(time_from, time_to)
-                page = CARD.turnover(page=1, size=20, time_from=time_from, time_to=time_to)
+                page = CARD.turnover(page=1, size=20, time_from=time_from, time_to=time_to,
+                                     kind=kind_filter)
                 return {'ok': True, 'month': '%04d-%02d' % (year, mon),
                         'card': info, 'summary': summary,
                         'records': page['records'], 'total': page['total'],
@@ -3462,7 +3488,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/card/overview':
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             month = (qs.get('month') or [''])[0]
-            self._card_guard(self._card_overview(month=month))
+            kind = (qs.get('type') or [''])[0]
+            self._card_guard(self._card_overview(month=month, kind=kind))
             return
         if path == '/api/card/records':
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -3537,6 +3564,9 @@ class Handler(BaseHTTPRequestHandler):
             payload['hasSavedPassword'] = bool(cp)
             self._json(payload)
             return
+        if path == '/api/jw/ahu_qr/poll':
+            self._json(JW.ahu_qr_poll())
+            return
         if path == '/api/jw/news':
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             src = (q.get('source') or ['jwc'])[0]
@@ -3566,6 +3596,13 @@ class Handler(BaseHTTPRequestHandler):
             payload['hasSavedPassword'] = bool(cp)
             self._json({'ok': True, 'school': sc, 'capabilities': JW.capabilities(), 'state': payload})
             return
+        if path == '/api/jw/ahu_qr/start':
+            mode = str(body.get('mode') or 'cas').strip().lower()
+            self._json(JW.ahu_qr_start(mode=mode))
+            return
+        if path == '/api/jw/ahu_qr/cancel':
+            self._json(JW.ahu_qr_cancel())
+            return
         if path == '/api/jw/login':
             use_vpn = body.get('useWebvpn')
             if JW.school == 'hfut' and isinstance(use_vpn, bool):
@@ -3579,11 +3616,12 @@ class Handler(BaseHTTPRequestHandler):
                 use_webvpn=(use_vpn if (JW.school == 'hfut' and isinstance(use_vpn, bool)) else None),
                 force=bool(body.get('force')),
             )
-            # 按当前学校写入各自独立的凭据文件，严禁跨校覆盖
-            if u and p and (res.get('ok') or res.get('needCaptcha')):
-                if JW.school == 'ahu':
+            # 按当前学校写入各自独立的凭据文件，严禁跨校覆盖；
+            # 安大无人工图形验证码二次提交流程，仅登录成功时落盘，避免滑块失败覆盖旧凭据
+            if u and p:
+                if JW.school == 'ahu' and res.get('ok'):
                     write_ahu_creds(u, p)
-                elif JW.school == 'hfut':
+                elif JW.school == 'hfut' and (res.get('ok') or res.get('needCaptcha')):
                     write_creds(u, p)
             self._json(res)
             return

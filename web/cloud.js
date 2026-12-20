@@ -22,6 +22,7 @@
   var activeUrgent = null;       // 正在中心弹窗展示的紧急公告
   var autoPromptedIds = {};      // 本会话已自动弹过的紧急公告 id，防离线重试刷屏
   var busy = false;
+  var pendingReload = false;
   var loadedOnce = false;
   var lastError = '';
   var lastCheckAt = 0;
@@ -434,6 +435,16 @@
     syncUnread();
     renderEntry();
 
+    // 学校切换等场景下清除已不在当前有效公告集中的旧队列项
+    var validIds = {};
+    for (var vi = 0; vi < allNotices.length; vi++) {
+      var vid = String((allNotices[vi] && allNotices[vi].id) || '');
+      if (vid) { validIds[vid] = true; }
+    }
+    urgentQueue = urgentQueue.filter(function (item) {
+      return item && validIds[String(item.id || '')];
+    });
+
     var sheetBd = $('cloudBackdrop');
     if (sheetBd && sheetBd.classList.contains('open')) {
       renderSheet(allNotices, null);
@@ -455,7 +466,10 @@
   }
 
   function load(force) {
-    if (busy) { return Promise.resolve(); }
+    if (busy) {
+      if (force) { pendingReload = true; }
+      return Promise.resolve();
+    }
     busy = true;
     lastCheckAt = Date.now();
     setRefreshBusy(true);
@@ -479,6 +493,11 @@
       .then(function () {
         busy = false;
         setRefreshBusy(false);
+        if (pendingReload) {
+          pendingReload = false;
+          setTimeout(function () { load(true); }, 0);
+          return;
+        }
         if (!applied) {
           var sheetBd = $('cloudBackdrop');
           if (sheetBd && sheetBd.classList.contains('open')) {
@@ -578,7 +597,10 @@
       }
     };
     if (document.addEventListener) { document.addEventListener('visibilitychange', onResume); }
-    if (window.addEventListener) { window.addEventListener('pageshow', onResume); }
+    if (window.addEventListener) {
+      window.addEventListener('pageshow', onResume);
+      window.addEventListener('hfut:school-change', function () { load(true); });
+    }
     // 匿名统计：冷启动后 5s 与 30s 各触发一次（服务端/本地按日+登录态自动去重）
     setTimeout(pingTelemetry, 5000);
     setTimeout(pingTelemetry, 30000);
