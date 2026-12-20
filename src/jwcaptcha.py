@@ -9,7 +9,7 @@
 判"不可信"，让上层换一张图重试，绝不硬提交。
 
 只有 PNG 且 colorType 2/6、位深 8 会被解析；本模块不依赖 cv2，numpy 可选
-（没有 numpy 时直接返回 None，由上层退回人工）。
+（没有 numpy 时退回纯 Python 逐像素拟合）。
 """
 from __future__ import annotations
 
@@ -26,35 +26,66 @@ except Exception:                       # noqa: BLE001
 MIN_SEPARATION = 1.12
 # 绝对残差上限（0~255 灰阶），超过说明模型不成立
 MAX_RESIDUAL = 45.0
+MAX_DIM = 2048
+MAX_RAW_BYTES = 8 * 1024 * 1024
 
 
 def _decode_png(blob: bytes) -> tuple[int, int, int, bytes]:
-    """极简 PNG 解码：只支持位深 8、colorType 2(RGB)/6(RGBA)、非隔行。"""
+    """极简 PNG 解码：只支持位深 8、colorType 2(RGB)/6(RGBA)、非隔行，带尺寸与解压上限防 OOM。"""
     if blob[:8] != b'\x89PNG\r\n\x1a\n':
         raise ValueError('not a png')
     pos = 8
     width = height = depth = ctype = 0
     interlace = 1
     idat = bytearray()
+    saw_iend = False
     n = len(blob)
     while pos + 8 <= n:
         ln = struct.unpack('>I', blob[pos:pos + 4])[0]
+        # 2026-12-19：原来只检查 8+ln，漏了末尾 4 字节 CRC —— 截断文件会静默少读。
+        if pos + 12 + ln > n:
+            raise ValueError('truncated png chunk')
         typ = blob[pos + 4:pos + 8]
         data = blob[pos + 8:pos + 8 + ln]
+        # PNG 每个 chunk 尾部 4 字节是 CRC32(type + data)。以前完全跳过，
+        # 坏图会解出错误像素（虽然不崩，但求解结果不可信）。这里严格校验，
+        # 让上层按「解码失败 → 换一张图重试」处理。
+        #
+        # 注意：CRC 必须放在按类型分发**之前** —— 否则 IEND 会先 break，
+        # 它末尾的 CRC 就被跳过了，截断文件能静默通过（2026-12-19 实测踩到）。
+        want_crc = struct.unpack('>I', blob[pos + 8 + ln:pos + 12 + ln])[0]
+        got_crc = zlib.crc32(typ + data) & 0xFFFFFFFF
+        if got_crc != want_crc:
+            raise ValueError('png chunk crc mismatch: %s' % typ.decode('ascii', 'replace'))
         pos += 12 + ln
         if typ == b'IHDR':
+            if len(data) != 13:
+                raise ValueError('invalid IHDR')
             width, height, depth, ctype, _comp, _filt, interlace = struct.unpack(
                 '>IIBBBBB', data)
         elif typ == b'IDAT':
             idat += data
         elif typ == b'IEND':
+            saw_iend = True
             break
+    # 2026-12-19：截断恰好落在 IEND 中间时，while 条件直接为假、循环静默结束，
+    # 前面的 CRC 校验根本轮不到。必须显式要求见过 IEND，否则不完整文件会被当成功。
+    if not saw_iend:
+        raise ValueError('missing IEND chunk')
+    if not (1 <= width <= MAX_DIM and 1 <= height <= MAX_DIM):
+        raise ValueError(f'invalid png dims {width}x{height}')
     if depth != 8 or ctype not in (2, 6) or interlace != 0:
         raise ValueError(f'unsupported png depth={depth} ctype={ctype} interlace={interlace}')
 
     ch = 4 if ctype == 6 else 3
-    raw = zlib.decompress(bytes(idat))
     stride = width * ch
+    expected = height * (stride + 1)
+    if expected > MAX_RAW_BYTES:
+        raise ValueError(f'png too large: {expected} bytes')
+    decomp = zlib.decompressobj()
+    raw = decomp.decompress(bytes(idat), expected + 1024)
+    if len(raw) < expected:
+        raise ValueError(f'truncated png data: {len(raw)} < {expected}')
     out = bytearray(height * stride)
     prev = bytearray(stride)
     p = 0
@@ -104,7 +135,12 @@ def solve(bg_png: bytes, piece_png: bytes) -> dict | None:
     try:
         bw, bh, bch, bbuf = _decode_png(bg_png)
         pw, ph, pch, pbuf = _decode_png(piece_png)
-    except Exception:                   # noqa: BLE001
+    except Exception as exc:            # noqa: BLE001
+        try:
+            import yktcore as _core
+            _core.log(f'[滑块] PNG 解码跳过：{exc}')
+        except Exception:               # noqa: BLE001
+            pass
         return None
     if pch != 4 or ph > bh or pw >= bw:
         return None
@@ -165,7 +201,6 @@ def _solve_pure(bw: int, bh: int, bch: int, bbuf: bytes,
 
     掩膜像素超过 600 个时按步长抽样，精度不变但耗时从数秒降到 1 秒内。
     """
-    # 拼图：收集不透明像素 (x, y, r, g, b) 与形状包围盒
     mask: list[tuple[int, int, int, int, int]] = []
     y_min = ph
     y_max = -1
@@ -246,4 +281,3 @@ def _strip(b64: str) -> str:
     if s.startswith('data:'):
         s = s.split(',', 1)[-1]
     return s
-

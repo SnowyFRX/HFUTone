@@ -157,7 +157,9 @@
     }
     if (readyHint && d.liveQrReady) {
       var rdy = d.liveQrReady;
-      var wantAny = !!(rdy.cxLiveQr || rdy.yktLiveQr);
+      var _getCaps = window.HFUTSchool && (window.HFUTSchool.capabilities || window.HFUTSchool.caps);
+      var hasLive = !_getCaps || !!(_getCaps() || {}).hasLive;
+      var wantAny = hasLive && !!(rdy.cxLiveQr || rdy.yktLiveQr);
       if (!wantAny) {
         readyHint.hidden = true;
       } else {

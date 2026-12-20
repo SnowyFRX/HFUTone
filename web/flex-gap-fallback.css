@@ -85,6 +85,19 @@ body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) .empty-deck > :
 .acc-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
 .acc-name > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
 .acc-btns > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.card-hero-top > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
+.card-hero-brand > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.card-hero-right > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.card-hero-balance > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.card-hero-meta > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.card-hero-accounts > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.card-account-chip > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.card-auth-seg > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 2px !important; }
+.card-qr-side > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 6px !important; }
+.card-qr-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.card-login-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
+.card-bills-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.card-bills-tools > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
 #aboutBackdrop.inline-subpage.open .about-list > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 10px !important; }
 .jw-home-strip > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
 .jw-home-today-hd > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
@@ -103,6 +116,11 @@ body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) .empty-deck > :
 .jw-creds-box > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 10px !important; }
 .jw-creds-hd > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
 .jw-creds-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.jw-ahu-auth-seg > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 2px !important; }
+.jw-ahu-qr > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 10px !important; }
+.jw-ahu-qr-modes > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+.jw-ahu-qr-side > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 6px !important; }
+.jw-ahu-qr-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
 .jw-tabs > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
 .jw-bar > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
 .jw-captcha-box > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 10px !important; }
@@ -129,6 +147,8 @@ body.desktop-ppt-live:not(.is-android) .workspace:not(.all-open) .empty-deck > :
 .jw-profile-kv > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 2px !important; }
 .jw-vpn-card > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 12px !important; }
 .jw-vpn-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+.jw-none-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+.set-school-card > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 6px !important; }
 .brand-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
 .side-tabs button > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
 body.is-android .brand-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 9px !important; }
@@ -160,6 +180,39 @@ body.is-android.mode-jw #viewJw .jw-tabs > :not(.mo-pill):not([hidden]) ~ :not(.
 body.is-android .backdrop.inline-subpage .sheet-actions > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
 body.is-android #settingsBackdrop .set-nav > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 2px !important; }
 body.is-android #setAndroidPermGroup .set-perm-chips > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 8px !important; }
+#hfutOnboarding .ob-back-btn > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 2px !important; }
+#hfutOnboarding .ob-dots > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 5px !important; }
+#hfutOnboarding .fc-sign > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+#hfutOnboarding .school-list > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 12px !important; }
+#hfutOnboarding .school-hd > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
+#hfutOnboarding .school-id > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 13px !important; }
+#hfutOnboarding .school-tags > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+#hfutOnboarding .card-school-left > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+#hfutOnboarding .ios-row > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+#hfutOnboarding .row-switch > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 12px !important; }
+#hfutOnboarding .row-main > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 11px !important; }
+#hfutOnboarding .campus-chips > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+#hfutOnboarding .fold-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+#hfutOnboarding .fold-head-left > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 11px !important; }
+#hfutOnboarding .verify-btn > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+#hfutOnboarding .perm-hero > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 14px !important; }
+#hfutOnboarding .perm-hero-left > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 13px !important; }
+#hfutOnboarding .perm-card > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+#hfutOnboarding .perm-left > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 11px !important; }
+#hfutOnboarding .login-hint > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 10px !important; }
+#hfutOnboarding .login-hint-left > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 9px !important; }
+#hfutOnboarding .cx-fold-head > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+#hfutOnboarding .ai-preset-bar > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
+#hfutOnboarding .ai-field-stack > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 8px !important; }
+#hfutOnboarding .next-tip > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 9px !important; }
+#hfutOnboarding .done-row strong > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+#hfutOnboarding .mock-nav-item > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 3px !important; }
+#hfutOnboarding .ob-footer > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 8px !important; }
+#hfutOnboarding .btn-primary > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+#hfutOnboarding .ob-ahu-auth-seg > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 2px !important; }
+#hfutOnboarding .ob-ahu-qr-pane > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-top: 11px !important; }
+#hfutOnboarding .ob-ahu-qr-modes > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }
+#hfutOnboarding .ob-ahu-qr-acts > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 8px !important; }
 .side-tabs > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 2px !important; }
 .ykt-titlerow > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: var(--s3) !important; }
 .seg > :not(.mo-pill):not([hidden]) ~ :not(.mo-pill):not([hidden]) { margin-left: 6px !important; }

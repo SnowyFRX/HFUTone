@@ -80,6 +80,7 @@
     if (body) {
       body.classList.toggle('android-tab-classroom', tab === 'classroom');
       body.classList.toggle('android-tab-jw', tab === 'jw');
+      body.classList.toggle('android-tab-card', tab === 'card');
       body.classList.toggle('android-tab-guard', tab === 'guard');
       body.classList.toggle('android-tab-settings', tab === 'settings');
     }
@@ -143,6 +144,10 @@
     }
     switchingTab = true;
     try {
+      if (tab !== 'card' && window.HFUTCard && typeof window.HFUTCard.close === 'function'
+          && body && body.classList.contains('mode-card')) {
+        window.HFUTCard.close();
+      }
       if (tab === 'classroom') {
         closeInlineSubpages('');
         if (window.HFUTJw && typeof window.HFUTJw.close === 'function'
@@ -156,6 +161,16 @@
         setActiveNavVisual('jw');
         if (window.HFUTJw && typeof window.HFUTJw.open === 'function') {
           window.HFUTJw.open('timetable');
+        }
+      } else if (tab === 'card') {
+        closeInlineSubpages('');
+        if (window.HFUTJw && typeof window.HFUTJw.close === 'function'
+            && body && body.classList.contains('mode-jw')) {
+          window.HFUTJw.close();
+        }
+        setActiveNavVisual('card');
+        if (window.HFUTCard && typeof window.HFUTCard.open === 'function') {
+          window.HFUTCard.open();
         }
       } else if (tab === 'guard') {
         closeInlineSubpages('');
@@ -423,7 +438,8 @@
           }
         };
         if (subBtn) {
-          if (it.signType === 'qrcode') {
+          var hasLiveCap = !(body && (body.classList.contains('school-ahu') || body.classList.contains('school-none')));
+          if (it.signType === 'qrcode' && hasLiveCap) {
             subBtn.hidden = false;
             subBtn.textContent = '直播截码';
             heroActionSub = function () {
@@ -456,8 +472,9 @@
       return;
     }
 
-    // 3) 今日正在上课 / 即将上课
-    var sched = findNextScheduleSummary(cachedJwState);
+    // 3) 今日正在上课 / 即将上课（免教务模式跳过）
+    var isSchoolNone = !!(body && body.classList.contains('school-none'));
+    var sched = isSchoolNone ? null : findNextScheduleSummary(cachedJwState);
     if (sched && (sched.kind === 'ongoing' || sched.kind === 'later_today')) {
       var c0 = sched.course;
       setCardTone('urgent');
@@ -478,24 +495,30 @@
       if (mainBtn) { mainBtn.textContent = '查看周课表'; }
       heroActionMain = function () { goAndroidTab('jw'); };
       if (subBtn) {
-        subBtn.hidden = false;
-        subBtn.textContent = '教室直播';
-        heroActionSub = function () {
-          var lb = $('androidLiveBtn');
-          var lc = $('androidLiveCard');
-          if (lb && !LIVE.open) { lb.click(); }
-          if (lc && lc.scrollIntoView) {
-            setTimeout(function () {
-              try { lc.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (_) {}
-            }, 60);
-          }
-        };
+        var canLive = !(body && (body.classList.contains('school-ahu') || body.classList.contains('school-none')));
+        if (canLive) {
+          subBtn.hidden = false;
+          subBtn.textContent = '教室直播';
+          heroActionSub = function () {
+            var lb = $('androidLiveBtn');
+            var lc = $('androidLiveCard');
+            if (lb && !LIVE.open) { lb.click(); }
+            if (lc && lc.scrollIntoView) {
+              setTimeout(function () {
+                try { lc.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (_) {}
+              }, 60);
+            }
+          };
+        } else {
+          subBtn.hidden = true;
+          heroActionSub = null;
+        }
       }
       return;
     }
 
-    // 4a) 今天没课 / 今日课程已结束 → 优先展示 30 天内最近考试倒计时（右侧大号突出剩余天数）
-    var nextExam = findNearestExam(cachedJwState);
+    // 4a) 今天没课 / 今日课程已结束 → 优先展示 30 天内最近考试倒计时（免教务模式跳过）
+    var nextExam = isSchoolNone ? null : findNearestExam(cachedJwState);
     if (nextExam && nextExam.daysLeft <= 30) {
       setCardTone('exam');
       if (chip) { chip.textContent = '今日无课 · 考前倒计时'; }
@@ -563,10 +586,10 @@
     if (sub) {
       sub.textContent = totalSigned > 0
         ? ('近 30 天已累计签到 ' + totalSigned + ' 次 · 后台守护随时待命')
-        : '同步安大教务课表后，这里会自动预告下一节课与考试倒计时';
+        : (isSchoolNone ? '雨课堂与学习通后台守护待命中' : '同步校内教务课表后，这里会自动预告下一节课与考试倒计时');
     }
-    if (mainBtn) { mainBtn.textContent = '查看周课表'; }
-    heroActionMain = function () { goAndroidTab('jw'); };
+    if (mainBtn) { mainBtn.textContent = isSchoolNone ? '查看自动签到守护' : '查看周课表'; }
+    heroActionMain = function () { goAndroidTab(isSchoolNone ? 'guard' : 'jw'); };
     if (subBtn) {
       subBtn.hidden = false;
       subBtn.textContent = '换一签';
@@ -800,11 +823,13 @@
     body.classList.toggle('sheet-locked', anyModal);
     // 同步底部导航高亮：外部代码打开/关闭教务或设置时保持一致
     if (!switchingTab) {
-      if (body.classList.contains('mode-jw')) {
+      if (body.classList.contains('mode-card')) {
+        setActiveNavVisual('card');
+      } else if (body.classList.contains('mode-jw')) {
         setActiveNavVisual('jw');
       } else if (body.classList.contains('mode-settings') || body.classList.contains('mode-about')) {
         setActiveNavVisual('settings');
-      } else if (currentTab === 'jw' || currentTab === 'settings') {
+      } else if (currentTab === 'jw' || currentTab === 'card' || currentTab === 'settings') {
         setActiveNavVisual('classroom');
       }
     }
@@ -916,6 +941,15 @@
       openAbout.addEventListener('click', function () {
         var box = $('aboutBackdrop');
         if (box) { box.classList.add('open'); }
+      });
+    }
+    var replayOb = $('androidReplayOnboardingBtn');
+    if (replayOb) {
+      replayOb.addEventListener('click', function () {
+        closeInlineSubpages('');
+        if (window.HFUTOnboarding && typeof window.HFUTOnboarding.open === 'function') {
+          window.HFUTOnboarding.open(true);
+        }
       });
     }
     var closeAbout = $('aboutClose');
@@ -1079,6 +1113,17 @@
 
     setTimeout(primeYkt, 60);
     setTimeout(fetchHeroAuxData, 250);
+    window.addEventListener('hfut:school-change', function (ev) {
+      cachedJwState = null;
+      refreshHeroCard();
+      var sc = (ev && ev.detail && ev.detail.school) || 'ahu';
+      if ((currentTab === 'card' && sc !== 'ahu') || (currentTab === 'jw' && sc === 'none')) {
+        goAndroidTab('classroom');
+      }
+      if (sc && sc !== 'none') {
+        fetchHeroAuxData();
+      }
+    });
     setTimeout(refreshHeroCard, 750);
     TimerHub.every('mobile.hero', 60000, refreshHeroCard, { pauseOffline: false });
   });

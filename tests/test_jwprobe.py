@@ -28,7 +28,8 @@ import jwapi  # noqa: E402
 class _FakeClient(jwapi.JwClient):
     def __init__(self, tmpdir: Path):
         self._now = 10000.0
-        super().__init__(cache_path=tmpdir / 'jw-cache.json', clock=lambda: self._now)
+        super().__init__(cache_path=tmpdir / 'jw-cache.json', clock=lambda: self._now,
+                         school='hfut')
         self.calls: list[str] = []
         self.next_resp: tuple[int, dict, bytes, str] | Exception = (
             200, {}, b'<html>ok</html>', 'http://jxglstu.hfut.edu.cn/eams5-student/for-std/course-table/info/12345'
@@ -116,7 +117,7 @@ class JwProbeAliveTest(unittest.TestCase):
     def test_set_use_webvpn_requires_webvpn_cookie(self):
         with tempfile.TemporaryDirectory() as td:
             cli = self._make_logged_in(Path(td))
-            if jwapi.SCHOOL == 'ahu':
+            if cli.school == 'ahu':
                 # 安大没有 WebVPN 网关，开关必须保持关闭，且不影响既有会话
                 cli.webvpn_cookie = ''
                 cli.set_use_webvpn(True)

@@ -1,6 +1,6 @@
 {
-  "version": "3.2.7",
-  "code": 64,
-  "notes": "合并上游 3.2.5–3.2.7：雨课堂免扫码签到与课前预盯流、直播播放修复、摄像头光学取景框与截帧识码、学习通课堂互动与多账号池、更新器 SHA-256 校验、IM 签到免刷新直出等；保留并适配安大教务、校园卡、室友帮签与日志查看",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v3.2.7"
+  "version": "3.3.3",
+  "code": 67,
+  "notes": "修复智慧安大扫码一码双登时校园卡票据未生效的问题：兼容宽域 CASTGC Cookie 提取，跟进 neusoftCas 回调换取校园卡票据，并在扫码同步失败时自动回退到已保存的账号密码；同步失败时展示具体原因。其余功能与 3.3.2 一致。",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v3.3.2"
 }

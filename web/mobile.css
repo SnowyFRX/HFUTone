@@ -203,6 +203,7 @@ body.is-android #playHint,
 body.is-android #btnYkt,
 body.is-android #btnTimetable,
 body.is-android #btnJw,
+body.is-android #btnCard,
 body.is-android #btnSettings,
 body.is-android #btnAbout,
 body.is-android #btnAccount,
@@ -335,6 +336,7 @@ body.is-android #androidRefreshBtn {
   color: var(--m-ink-2) !important;
   box-shadow: var(--m-shadow-card) !important;
   position: relative;
+  overflow: visible !important;
   cursor: pointer;
   transition: transform 0.14s ease;
 }
@@ -344,14 +346,14 @@ body.is-android #androidNoticeBtn svg,
 body.is-android #androidRefreshBtn svg { width: 17px; height: 17px; }
 body.is-android .android-notice-dot {
   position: absolute;
-  top: -2px;
-  right: -2px;
-  width: 9px;
-  height: 9px;
+  top: 3px;
+  right: 3px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
   background: var(--m-red);
-  border: 2px solid var(--m-bg);
-  box-shadow: 0 0 0 1px rgba(194, 60, 60, 0.18);
+  border: 1.5px solid var(--m-surface);
+  box-shadow: 0 0 0 1px rgba(194, 60, 60, 0.22);
   pointer-events: none;
 }
 body.is-android .android-notice-dot.is-urgent {
@@ -422,6 +424,7 @@ body.is-android .android-nav-btn {
   cursor: pointer;
   padding: 0;
 }
+body.is-android .android-nav-btn[hidden] { display: none !important; }
 body.is-android .android-nav-pill {
   position: relative;
   width: 46px;
@@ -479,6 +482,7 @@ body.is-android .jw-home-strip {
 }
 body.is-android .jw-home-strip[hidden],
 body.is-android.mode-jw .jw-home-strip,
+body.is-android.mode-card .jw-home-strip,
 body.is-android.mode-subpage .jw-home-strip,
 body.is-android.android-tab-guard .jw-home-strip {
   display: none !important;
@@ -491,9 +495,12 @@ body.is-android .jw-home-exams-list {
   overflow: visible;
 }
 body.is-android.mode-jw .split,
+body.is-android.mode-card .split,
 body.is-android.mode-subpage .split,
 body.is-android.mode-jw #homeTodaySchedule,
 body.is-android.mode-jw #homeUpcomingExams,
+body.is-android.mode-card #homeTodaySchedule,
+body.is-android.mode-card #homeUpcomingExams,
 body.is-android.mode-subpage #homeTodaySchedule,
 body.is-android.mode-subpage #homeUpcomingExams,
 body.is-android.android-tab-guard #homeTodaySchedule,
@@ -535,6 +542,12 @@ body.is-android.android-tab-classroom .android-class-left {
 }
 body.is-android.android-tab-classroom #androidLiveCard {
   display: block;
+}
+body.is-android.school-ahu #androidLiveCard,
+body.is-android.school-none #androidLiveCard,
+body.is-android.school-ahu #liveCard,
+body.is-android.school-none #liveCard {
+  display: none !important;
 }
 body.is-android.android-tab-classroom #autoSignPanel,
 body.is-android.android-tab-classroom #androidGuardStrip,
@@ -1284,6 +1297,10 @@ body.is-android #settingsBackdrop .set-nav {
   overflow: hidden;
 }
 body.is-android #settingsBackdrop .set-tab {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  text-align: center !important;
   min-height: 36px !important;
   padding: 0 6px !important;
   border-radius: 999px !important;

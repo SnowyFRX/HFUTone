@@ -115,7 +115,7 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("让签到守护活过息屏")
                 .setMessage("系统在息屏后会清理后台进程，签到守护会静默停止，你不会收到任何提示。\n\n"
-                        + "把 HFUTone 排除出电池优化能明显降低被清理的概率。点「去设置」后系统会问一次，选「允许」。")
+                        + "把 AHUTone 排除出电池优化能明显降低被清理的概率。点「去设置」后系统会问一次，选「允许」。")
                 .setPositiveButton("去设置", (d, w) -> openBatterySettings())
                 .setNegativeButton("以后再说", null)
                 .show();
@@ -473,8 +473,7 @@ public class MainActivity extends Activity {
         // 先显示暖纸面启动页，避免 Python 启动或首次解压期间白屏无反馈
         showLoadingSplash();
 
-        // 电池白名单提示放在首屏之后：web 已就绪，postDelayed 才有意义
-        ensureBatteryWhitelist();
+        // 电池白名单与后台保活权限已统一收敛到 7 步开局引导 Step 5 与设置页，不再在冷启动或退出引导时弹老版原生 AlertDialog。
 
         // debug 包才开 WebView 调试：桌面 chrome://inspect 能直接看到页面控制台，
         // 前端布局/接口问题不用每次 adb logcat 猜。release 包保持关闭。
@@ -508,7 +507,7 @@ public class MainActivity extends Activity {
         box.setFocusable(true);
 
         TextView title = new TextView(this);
-        title.setText("HFUTone");
+        title.setText("AHUTone");
         title.setTextColor(Color.parseColor("#1C1C1C"));
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -888,6 +887,13 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void pollNow() {
             KeepAliveService.pollNow();
+        }
+
+        @JavascriptInterface
+        public void maybePromptBatteryWhitelist() {
+            MainActivity act = actRef.get();
+            if (act == null || act.isFinishing()) { return; }
+            act.runOnUiThread(act::ensureBatteryWhitelist);
         }
     }
 

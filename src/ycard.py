@@ -189,16 +189,18 @@ def str_enc(data, first='1', second='2', third='3'):
 
 # --------------------------------------------------------------------------- HTTP
 class _Jar:
-    """只按 host 后缀收录 cookie 的小罐子：跨 one.ahu.edu.cn / ycard.ahu.edu.cn 共用。"""
+    """按 (domain, name) 隔离收录 cookie 的小罐子：避免 one.ahu.edu.cn / ycard.ahu.edu.cn 互相串写。"""
 
     def __init__(self):
+        # key: (domain, name) -> (value, host_only)
         self.items = {}
 
-    def absorb(self, response):
+    def absorb(self, response, request_url=''):
         try:
             raw = response.headers.get_all('Set-Cookie') or []
         except AttributeError:
             raw = []
+        req_host = (urllib.parse.urlsplit(request_url).hostname or '').lower()
         for line in raw:
             first, _, attrs = line.partition(';')
             name, _, value = first.partition('=')
@@ -210,13 +212,20 @@ class _Jar:
                 key, _, val = attr.strip().partition('=')
                 if key.lower() == 'domain':
                     domain = val.strip().lstrip('.').lower()
-            self.items[name] = (value.strip(), domain)
+            host_only = not bool(domain)
+            effective_domain = domain or req_host
+            self.items[(effective_domain, name)] = (value.strip(), host_only)
 
     def header_for(self, url):
-        host = urllib.parse.urlsplit(url).hostname or ''
+        host = (urllib.parse.urlsplit(url).hostname or '').lower()
         picked = []
-        for name, (value, domain) in self.items.items():
-            if not domain or host == domain or host.endswith('.' + domain):
+        for (domain, name), (value, host_only) in self.items.items():
+            if not domain:
+                picked.append('%s=%s' % (name, value))
+            elif host_only:
+                if host == domain:
+                    picked.append('%s=%s' % (name, value))
+            elif host == domain or host.endswith('.' + domain):
                 picked.append('%s=%s' % (name, value))
         return '; '.join(picked)
 
@@ -255,13 +264,14 @@ def _fetch(jar, url, data=None, headers=None, method=None, follow=False):
         except (urllib.error.URLError, OSError) as exc:
             raise CardError('连不上校园卡服务：%s' % getattr(exc, 'reason', exc), 'network')
         if jar is not None:
-            jar.absorb(type('R', (), {'headers': raw_headers})())
+            jar.absorb(type('R', (), {'headers': raw_headers})(), current)
         location = raw_headers.get('Location') if raw_headers else None
         if not (follow and location and code // 100 == 3):
             return code, final, raw_headers, text
         current = urllib.parse.urljoin(final, location)
         body = None
         hdrs.pop('Content-Type', None)
+        hdrs.pop('Cookie', None)
         if jar is not None:
             cookie = jar.header_for(current)
             if cookie:
@@ -324,6 +334,13 @@ def _cas_ticket(username, password, log=None):
         raise CardError('智慧安大要求短信/设备验证，请先在浏览器登录一次该设备', 'device')
 
     location = headers.get('Location') if headers else None
+    if not location and code == 200:
+        err_m = re.search(r'id="(?:errormsg|msg)"[^>]*>([^<]+)<', text) or re.search(r'class="[^"]*auth_error[^"]*"[^>]*>([^<]+)<', text)
+        hint = (err_m.group(1).strip() if err_m else '')
+        if log:
+            log('CAS POST 200 without redirect: %s' % (hint or text[:120]))
+        if hint:
+            raise CardError('智慧安大登录被拒：%s' % hint, 'auth')
     for _ in range(12):
         if not location:
             break
@@ -333,7 +350,7 @@ def _cas_ticket(username, password, log=None):
             return urllib.parse.unquote(match.group(1)), jar
         _code, final, headers, _text = _fetch(jar, nxt)
         location = headers.get('Location') if headers else None
-    raise CardError('登录成功了但没拿到校园卡凭证', 'protocol')
+    raise CardError('登录未拿到校园卡凭证（HTTP %s）' % code, 'protocol')
 
 
 # --------------------------------------------------------------------------- 业务
@@ -351,7 +368,8 @@ class YcardClient:
         if not self.cache_path:
             return
         try:
-            blob = json.loads(open(self.cache_path, 'r', encoding='utf-8').read())
+            with open(self.cache_path, 'r', encoding='utf-8') as fp:
+                blob = json.load(fp)
         except (OSError, ValueError):
             return
         if isinstance(blob, dict):
@@ -363,9 +381,22 @@ class YcardClient:
         if not self.cache_path:
             return
         try:
-            with open(self.cache_path, 'w', encoding='utf-8') as fp:
+            parent = os.path.dirname(os.fspath(self.cache_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = os.fspath(self.cache_path) + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as fp:
                 json.dump({'token': self.token, 'expireAt': self.expire_at, 'profile': self.profile},
                           fp, ensure_ascii=False)
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, self.cache_path)
+            try:
+                os.chmod(self.cache_path, 0o600)
+            except OSError:
+                pass
         except OSError as exc:
             self.log('校园卡凭据保存失败：%s' % exc)
 
@@ -378,18 +409,14 @@ class YcardClient:
         return bool(self.token)
 
     # -- 登录 ---------------------------------------------------------------
-    def login(self, username, password, force=False):
-        username = (username or '').strip()
-        if not username or not password:
-            raise CardError('要先填学号和智慧安大密码', 'credentials')
-        if self.token and not force and time.time() < self.expire_at - 60:
-            return self.state()
-        ticket, jar = _cas_ticket(username, password, self.log)
-        code, _u, _h, text = _fetch(jar, BASE + '/berserker-auth/oauth/token',
-                                    data={'username': ticket, 'password': ticket, 'grant_type': 'password',
-                                          'scope': 'all', 'loginFrom': 'h5', 'logintype': 'sso',
-                                          'device_token': 'h5', 'synAccessSource': 'h5'},
-                                    headers={'Authorization': 'Basic ' + OAUTH_BASIC})
+    def _exchange_ticket(self, ticket, jar, fallback_sno=''):
+        """用一次性 CAS ticket 向 ycard 换取 bearer access_token 并保存。"""
+        _code, _u, _h, text = _fetch(
+            jar, BASE + '/berserker-auth/oauth/token',
+            data={'username': ticket, 'password': ticket, 'grant_type': 'password',
+                  'scope': 'all', 'loginFrom': 'h5', 'logintype': 'sso',
+                  'device_token': 'h5', 'synAccessSource': 'h5'},
+            headers={'Authorization': 'Basic ' + OAUTH_BASIC})
         try:
             payload = json.loads(text)
         except ValueError:
@@ -399,7 +426,7 @@ class YcardClient:
             raise CardError('校园卡换取令牌失败：%s' % (payload.get('error_description') or payload.get('msg') or text[:120]),
                             'auth')
         self.token = token
-        self.profile = {'sno': str(payload.get('sno') or username), 'name': str(payload.get('name') or '')}
+        self.profile = {'sno': str(payload.get('sno') or fallback_sno), 'name': str(payload.get('name') or '')}
         try:
             ttl = int(payload.get('expires_in') or 0)
         except (TypeError, ValueError):
@@ -407,6 +434,87 @@ class YcardClient:
         self.expire_at = time.time() + (ttl if ttl > 0 else 3600)
         self._save()
         return self.state()
+
+    def login(self, username, password, force=False):
+        username = (username or '').strip()
+        if not username or not password:
+            raise CardError('要先填学号和智慧安大密码', 'credentials')
+        if self.token and not force and time.time() < self.expire_at - 60:
+            return self.state()
+        ticket, jar = _cas_ticket(username, password, self.log)
+        return self._exchange_ticket(ticket, jar, fallback_sno=username)
+
+    def login_via_cas_cookie(self, cas_cookie, force=True):
+        """复用智慧安大（one.ahu.edu.cn）已登录的 CAS Cookie（如扫码产出的 CASTGC）直接换取校园卡 token。"""
+        raw = str(cas_cookie or '').strip()
+        if not raw:
+            raise CardError('缺少智慧安大 CAS 登录态', 'auth')
+        if self.token and not force and time.time() < self.expire_at - 60:
+            return self.state()
+        jar = _Jar()
+        for part in raw.split(';'):
+            if '=' not in part:
+                continue
+            k, v = part.strip().split('=', 1)
+            k = k.strip()
+            v = v.strip()
+            if k and v:
+                jar.items[('one.ahu.edu.cn', k)] = (v, False)
+        if 'CASTGC=' not in raw and self.log:
+            self.log('[校园卡] 扫码登录态里未发现 CASTGC Cookie，尝试直接换取票据')
+        url = BASE + '/berserker-auth/cas/redirect/neusoftCas?targetUrl=' + urllib.parse.quote(TARGET_URL, safe='')
+        cas_st_ticket = ''
+        final_ticket = ''
+        last_code = 0
+        last_url = url
+        for _ in range(14):
+            code, final, headers, text = _fetch(jar, url)
+            last_code = code
+            last_url = final or url
+            here = re.search(r'[?&]ticket=([^&#]+)', last_url)
+            if here:
+                ticket_here = urllib.parse.unquote(here.group(1))
+                if '/berserker-auth/cas/' in urllib.parse.urlsplit(last_url).path:
+                    cas_st_ticket = cas_st_ticket or ticket_here
+                else:
+                    final_ticket = ticket_here
+                    break
+            location = headers.get('Location') if headers else None
+            if not location:
+                break
+            nxt = urllib.parse.urljoin(last_url, location)
+            nxt_parts = urllib.parse.urlsplit(nxt)
+            nxt_host = (nxt_parts.hostname or '').lower()
+            nxt_path = nxt_parts.path or ''
+            match = re.search(r'[?&]ticket=([^&#]+)', nxt)
+            if match:
+                ticket = urllib.parse.unquote(match.group(1))
+                # CAS 回调 neusoftCas 还会再跳一次，把 CAS ST 票据换成校园卡自己的票据
+                if nxt_host.endswith('ycard.ahu.edu.cn') and '/berserker-auth/cas/' not in nxt_path:
+                    final_ticket = ticket
+                    break
+                cas_st_ticket = cas_st_ticket or ticket
+                url = nxt
+                continue
+            url = nxt
+        if not final_ticket and not cas_st_ticket:
+            if self.log:
+                self.log('[校园卡] 扫码 Cookie 未换到票据（HTTP %s，停在 %s）' % (last_code, last_url.split('?')[0]))
+            raise CardError('智慧安大扫码会话未下发校园卡票据', 'expired')
+        candidates = []
+        if final_ticket:
+            candidates.append(final_ticket)
+        if cas_st_ticket and cas_st_ticket not in candidates:
+            candidates.append(cas_st_ticket)
+        last_exc = None
+        for ticket in candidates:
+            try:
+                return self._exchange_ticket(ticket, jar)
+            except CardError as exc:
+                last_exc = exc
+                if self.log:
+                    self.log('[校园卡] 扫码票据兑换失败：%s' % exc)
+        raise last_exc or CardError('校园卡换取令牌失败', 'auth')
 
     # -- 底层请求 -----------------------------------------------------------
     def _api(self, path, query=None, method='GET'):
@@ -425,12 +533,22 @@ class YcardClient:
         except ValueError:
             raise CardError('校园卡接口返回了非 JSON（HTTP %s）' % code, 'protocol')
 
+    def _check_ok(self, payload, action):
+        if not isinstance(payload, dict):
+            raise CardError('%s失败：返回格式异常' % action, 'protocol')
+        if not payload.get('success', True):
+            code = str(payload.get('code') or '')
+            msg = str(payload.get('msg') or payload.get('message') or '未知原因')
+            if code in ('401', '403') or '登录' in msg or '过期' in msg or '失效' in msg:
+                self.clear()
+                raise CardError('校园卡登录态过期了，重新登录一次', 'expired')
+            raise CardError('%s失败：%s' % (action, msg), 'server')
+
     # -- 卡信息 -------------------------------------------------------------
     def card_info(self):
         payload = self._api('/berserker-app/ykt/tsm/queryCard',
                             {'scene': 'cardRecharge', 'synAccessSource': 'h5'})
-        if not isinstance(payload, dict) or not payload.get('success', True):
-            raise CardError('查余额失败：%s' % ((payload or {}).get('msg') or '未知原因'), 'server')
+        self._check_ok(payload, '查余额')
         return parse_card_info(payload, self.profile)
 
     # -- 流水 / 汇总 --------------------------------------------------------
@@ -443,11 +561,13 @@ class YcardClient:
         if kind in ('1', '2'):
             query['type'] = kind
         payload = self._api('/berserker-search/search/personal/turnover', query)
+        self._check_ok(payload, '查消费流水')
         return parse_turnover(payload)
 
     def turnover_count(self, time_from, time_to):
         payload = self._api('/berserker-search/statistics/turnover/count',
                             {'timeFrom': time_from, 'timeTo': time_to, 'synAccessSource': 'h5'})
+        self._check_ok(payload, '查月度汇总')
         return parse_turnover_count(payload)
 
     def state(self):
@@ -482,8 +602,6 @@ def parse_card_info(payload, profile=None):
         status = '已挂失'
     elif frozen:
         status = '已冻结'
-    elif _cents(card.get('acc_status')) and not balance:
-        status = '未激活'
     return {
         'ok': True,
         'balance': balance,

@@ -29,6 +29,8 @@ BAD_DIRS = {'.config', 'logs', '.qtcache', '__pycache__'}
 # 文件名命中即违规：这些是凭据/个人数据
 BAD_NAMES = {
     'ykt.json', 'cx.json', 'cx.json.bak', 'cx-accounts.json', 'cx-device.json',
+    'jw-creds.json', 'jw-creds-ahu.json', 'card-creds.json', 'ycard.json',
+    'jw-cache.json', 'jw-cache-ahu.json', 'jw-program.json', 'jw-program-ahu.json',
     'session.json', 'settings.json',
     'ykt-cookie.txt', 'courses.json', 'client-errors.log',
     '.do-not-ship',

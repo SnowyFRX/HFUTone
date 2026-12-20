@@ -2181,6 +2181,9 @@ class AutoSignEngine:
             return None
         if not isinstance(jw_data, dict) or not jw_data.get('courses'):
             return None
+        # 仅合工大具备教室 PPT 直播源，安大与免教务模式绝不尝试匹配合工大直播教室
+        if str(jw_data.get('school') or 'hfut') != 'hfut':
+            return None
         try:
             lead = max(0, min(300, int(acfg.get('preLiveQrLeadSec', 60))))
         except (TypeError, ValueError):
@@ -4081,10 +4084,13 @@ class AutoSignEngine:
         """
         get_jw = getattr(self, '_get_jw_raw', None)
         jw = get_jw() if get_jw else None
+        jw_school = str(getattr(jw, 'school', 'hfut') or 'hfut')
+        if jw_school == 'none':
+            return {'ok': True, 'skipped': 'school_none'}
         has_any = bool(
             jw is not None and (
                 getattr(jw, 'session_at', 0.0)
-                or getattr(jw, 'cas_tgc', '')
+                or (jw_school == 'hfut' and getattr(jw, 'cas_tgc', ''))
             )
         )
         if not has_any:
@@ -4119,9 +4125,9 @@ class AutoSignEngine:
                                  trigger='教务保活', ref_id='jw-session')
                 self._jw_dead_notified = False
                 return {'ok': True, 'alive': True, 'relogged': True, 'via': res.get('via') or 'login'}
-            # CAS 撞图形验证码时静默预热 UniApp 移动端 JWT（无验证码），确保课表/考试/学籍可兜底同步
+            # 仅合工大支持 UniApp 移动端兜底；安大教务无此通道
             uni_ok = False
-            if hasattr(jw, 'uniapp_login'):
+            if jw_school == 'hfut' and hasattr(jw, 'uniapp_login'):
                 try:
                     import jwapi as _jwapi
                     # UniApp 移动端通道是合工大专用接口，安大分支跳过
@@ -4129,12 +4135,13 @@ class AutoSignEngine:
                         uni_ok = bool((jw.uniapp_login() or {}).get('ok'))
                 except Exception:                            # noqa: BLE001
                     uni_ok = False
-            err = str(res.get('error') or '统一认证会话过期')
+            jw_label = '安大教务' if jw_school == 'ahu' else '工大教务'
+            err = str(res.get('error') or '教务会话过期')
             if res.get('needCreds'):
-                err = '未保存统一认证账号密码，请到「安大教务」重新登录'
+                err = f'未保存教务账号密码，请到「{jw_label}」重新登录'
             elif res.get('needCaptcha'):
                 err = ('统一认证要求图形验证码（已启用 UniApp 兜底同步课表/考试）'
-                       if uni_ok else '统一认证要求图形验证码，请到「安大教务」手动完成登录')
+                       if uni_ok else f'登录要求验证码，请到「{jw_label}」手动完成登录')
             if not self._jw_dead_notified:
                 self._jw_dead_notified = True
                 core.log(f'[教务保活] SESSION 已失效，自动重登未成功：{err}')

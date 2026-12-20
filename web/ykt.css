@@ -2516,6 +2516,8 @@ body:not(.is-android) .workspace.all-open > #liveCard .live-foot {
   cursor: pointer;
   transition: background .16s ease, opacity .18s ease;
 }
+.set-row[hidden],
+.set-group[hidden] { display: none !important; }
 
 .set-row:hover { background: var(--tint-4); }
 

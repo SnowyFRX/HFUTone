@@ -55,6 +55,7 @@ import jwapi                                                        # noqa: E402
 import ycard                                                        # noqa: E402
 import jwnews                                                       # noqa: E402
 import jwschedule                                                   # noqa: E402
+import ycard                                                        # noqa: E402
 import aihelper                                                     # noqa: E402
 import aicache                                                      # noqa: E402
 import streamhub                                                    # noqa: E402
@@ -122,6 +123,11 @@ def _is_campus_live_reachable(force: bool = False) -> bool:
     完全独立于教务会话（绝不触发 JW.login），校外环境下 ≤1.2 秒快速失败，
     避免直播/自动截码卡顿或干扰教务登录态。
     """
+    try:
+        if getattr(JW, 'school', 'hfut') != 'hfut':
+            return False
+    except NameError:
+        pass
     global _CAMPUS_NET_CACHE
     now = time.time()
     ts, ok = _CAMPUS_NET_CACHE
@@ -169,8 +175,9 @@ def _rank_live_courses(lives: list[dict], course_name: str = '') -> list[dict]:
         return []
     active_names: list[str] = []
     try:
-        ctx = jwschedule.schedule_context(JW.cached_payload(cached=True))
-        active_names = [str(x or '').strip() for x in (ctx.get('activeNames') or []) if str(x or '').strip()]
+        if getattr(JW, 'school', 'hfut') == 'hfut':
+            ctx = jwschedule.schedule_context(JW.cached_payload(cached=True))
+            active_names = [str(x or '').strip() for x in (ctx.get('activeNames') or []) if str(x or '').strip()]
     except Exception:                                                # noqa: BLE001
         active_names = []
 
@@ -633,6 +640,16 @@ def _on_live_qr_watch_state(active: bool, max_duration_sec: float) -> None:
 
 
 def _live_qr_ready_payload() -> dict:
+    try:
+        if getattr(JW, 'school', 'hfut') != 'hfut':
+            return {
+                'credsConfigured': False,
+                'campusKnown': True,
+                'campusReachable': False,
+                'schoolUnsupported': True,
+            }
+    except NameError:
+        pass
     u, p = read_creds()
     ts, campus_ok = _CAMPUS_NET_CACHE
     has_campus_sample = (time.time() - ts) < 120.0
@@ -724,6 +741,8 @@ except Exception:                                     # noqa: BLE001
     _CFG = Path(__file__).resolve().parent.parent / '.config'
 CRED_DIR = yktcore.CONFIG_DIR
 CRED_FILE = CRED_DIR / 'jw-creds.json'
+AHU_CRED_FILE = CRED_DIR / 'jw-creds-ahu.json'
+CARD_CRED_FILE = CRED_DIR / 'card-creds.json'
 LEGACY_CRED_FILE = _CFG / 'creds.json'
 COURSES_CACHE = CRED_DIR / 'courses.json'
 CLIENT_LOG = CRED_DIR / 'client-errors.log'
@@ -805,7 +824,13 @@ DEFAULT_SETTINGS = {
         'courseRules': {},
     },
     'jw': {
+        'school': 'ahu',
         'webVpn': False,
+    },
+    'onboarding': {
+        'done': False,
+        'skipped': False,
+        'version': 1,
     },
     'ai': {
         'provider': 'deepseek',
@@ -1167,8 +1192,21 @@ def read_settings() -> dict:
                 blob['autoSign']['courseRules'] = _clean_course_rules(auto_cfg['courseRules'])
         jw_cfg = raw.get('jw')
         if isinstance(jw_cfg, dict):
+            if isinstance(jw_cfg.get('school'), str):
+                blob['jw']['school'] = jwapi.normalize_school(jw_cfg['school'])
             if isinstance(jw_cfg.get('webVpn'), bool):
                 blob['jw']['webVpn'] = jw_cfg['webVpn']
+        ob_cfg = raw.get('onboarding')
+        if isinstance(ob_cfg, dict):
+            if isinstance(ob_cfg.get('done'), bool):
+                blob['onboarding']['done'] = ob_cfg['done']
+            if isinstance(ob_cfg.get('skipped'), bool):
+                blob['onboarding']['skipped'] = ob_cfg['skipped']
+            if ob_cfg.get('version') is not None:
+                try:
+                    blob['onboarding']['version'] = max(1, int(ob_cfg['version']))
+                except (TypeError, ValueError):
+                    pass
         ai_cfg = raw.get('ai')
         if isinstance(ai_cfg, dict):
             prov = str(ai_cfg.get('provider') or 'deepseek').strip().lower()
@@ -1372,11 +1410,56 @@ def write_settings(patch: dict, force_ai: bool = False) -> dict:
                 cur_rules.pop(str(rk or '').strip(), None)
     jw_cfg = patch.get('jw') or {}
     if isinstance(jw_cfg, dict):
+        if isinstance(jw_cfg.get('school'), str):
+            sc = jwapi.normalize_school(jw_cfg['school'])
+            cfg['jw']['school'] = sc
+            try:
+                JW.set_school(sc)
+                if sc == 'hfut':
+                    with STATE.lock:
+                        if STATE.no_account and not STATE.courses:
+                            STATE.loaded = False
+                else:
+                    LIVE_QR_WATCHER.cancel_all()
+                    try:
+                        if PPT_RELAY.running and not PPT_RELAY.manual:
+                            PPT_RELAY.stop()
+                    except NameError:
+                        pass
+                    with STATE.lock:
+                        STATE.api = None
+                        STATE.username = ''
+                        STATE.courses = []
+                        STATE.no_account = True
+                        STATE.loaded = True
+                        STATE.offline = False
+                        STATE.error = ''
+                        STATE.status = (
+                            '安徽大学模式 · 可使用教务 / 校园卡 / 在线课堂'
+                            if sc == 'ahu'
+                            else '免教务模式 · 可直接使用雨课堂 / 学习通'
+                        )
+                        STATE.auto.update(phase='off', lessonId='', title='', streams=[],
+                                          message='当前学校模式不启用教室直播',
+                                          players=0, playerNames=[])
+            except NameError:
+                pass
         if isinstance(jw_cfg.get('webVpn'), bool):
             cfg['jw']['webVpn'] = jw_cfg['webVpn']
             try:
                 JW.set_use_webvpn(jw_cfg['webVpn'])
             except NameError:
+                pass
+    ob_cfg = patch.get('onboarding') or {}
+    if isinstance(ob_cfg, dict):
+        if isinstance(ob_cfg.get('done'), bool):
+            cfg['onboarding']['done'] = ob_cfg['done']
+        if isinstance(ob_cfg.get('skipped'), bool):
+            cfg['onboarding']['skipped'] = ob_cfg['skipped']
+        if ob_cfg.get('version') is not None:
+            try:
+                cfg['onboarding']['version'] = max(1, int(ob_cfg['version']))
+            except (TypeError, ValueError):
                 pass
     ai_cfg = patch.get('ai') or {}
     if isinstance(ai_cfg, dict):
@@ -1656,6 +1739,19 @@ def autopilot_tick(now: float | None = None) -> None:
     global _AUTOPILOT_LAST_REFRESH
     ts = time.time() if now is None else float(now)
     cfg = read_settings()
+    if getattr(JW, 'school', 'hfut') != 'hfut':
+        # 安大 / 免教务模式不启用合工大教室直播：停掉自动接画面，不拉直播列表
+        if PPT_RELAY.running and not PPT_RELAY.manual:
+            PPT_RELAY.stop()
+        with STATE.lock:
+            if PPT_RELAY.running and PPT_RELAY.manual:
+                STATE.auto.update(phase='playing', message='',
+                                  lessonId=str(STATE.auto.get('lessonId') or ''))
+            else:
+                STATE.auto.update(phase='off', lessonId='', title='', streams=[],
+                                  message='当前学校模式不启用教室直播',
+                                  players=0, playerNames=[])
+        return
     if not cfg['autoPlay']:
         # 只收自动接的那一路。手动拉的画面（PPT_RELAY.manual）是用户自己点
         # 出来的，关开关不该顺手掐掉；状态也别覆盖成 off——否则用户刚手动
@@ -1870,32 +1966,131 @@ def write_creds(username: str, password: str) -> str:
         return 'none'
 
 
-# ----------------------------------------------------------------- 校园卡凭据
+def read_ahu_creds() -> tuple[str, str]:
+    """读取安大教务独立凭据（.config/jw-creds-ahu.json），与合工大及校园卡完全隔离。"""
+    try:
+        if AHU_CRED_FILE.exists():
+            blob = json.loads(AHU_CRED_FILE.read_text('utf-8'))
+            u = str(blob.get('username') or '')
+            p = _dec_secret(blob.get('password') or '')
+            if u and p:
+                return u, p
+    except (OSError, ValueError):
+        pass
+    return '', ''
+
+
+def _atomic_write_secret_json(path: Path, payload: dict) -> None:
+    """原子写入凭据 JSON，并在 POSIX/Android 下收紧为 0600 权限。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), 'utf-8')
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def write_ahu_creds(username: str, password: str) -> None:
+    try:
+        _atomic_write_secret_json(AHU_CRED_FILE, {
+            'username': username, 'password': _enc_secret(password),
+        })
+    except OSError as exc:
+        yktcore.log(f'[教务] 安大凭据保存失败：{exc}')
+
+
+def clear_ahu_creds() -> None:
+    """扫码切换到不同/未知安大账号时清除本机保存的旧教务密码，防会话过期后静默切回旧账号。"""
+    try:
+        if AHU_CRED_FILE.exists():
+            AHU_CRED_FILE.unlink()
+    except OSError as exc:
+        yktcore.log(f'[教务] 安大凭据清理失败：{exc}')
+
+
+def read_active_jw_creds() -> tuple[str, str]:
+    """按当前生效学校返回对应教务凭据，杜绝跨校串用。"""
+    try:
+        sc = getattr(JW, 'school', 'hfut')
+    except NameError:
+        sc = jwapi.normalize_school((read_settings().get('jw') or {}).get('school'))
+    if sc == 'ahu':
+        return read_ahu_creds()
+    if sc == 'none':
+        return '', ''
+    return read_creds()
+
+
 def read_card_creds() -> tuple[str, str]:
-    """校园卡凭据：学号默认沿用教务账号，密码是「智慧安大」那套（与教务密码不同）。"""
+    """安大校园卡凭据：密码为「智慧安大」CAS 密码，学号缺省仅沿用安大教务学号。"""
     user, pwd = '', ''
     try:
-        blob = json.loads(CARD_CRED_FILE.read_text('utf-8'))
-        user = str(blob.get('username') or '')
-        pwd = _dec_secret(blob.get('password') or '')
+        if CARD_CRED_FILE.exists():
+            blob = json.loads(CARD_CRED_FILE.read_text('utf-8'))
+            user = str(blob.get('username') or '')
+            pwd = _dec_secret(blob.get('password') or '')
     except (OSError, ValueError):
         pass
     if not user:
-        try:
-            user = read_creds()[0]
-        except Exception:                                     # noqa: BLE001
-            user = ''
+        user = read_ahu_creds()[0]
     return user, pwd
 
 
 def write_card_creds(username: str, password: str) -> None:
     try:
-        CARD_CRED_FILE.parent.mkdir(parents=True, exist_ok=True)
-        CARD_CRED_FILE.write_text(json.dumps({
+        _atomic_write_secret_json(CARD_CRED_FILE, {
             'username': username, 'password': _enc_secret(password),
-        }, ensure_ascii=False), 'utf-8')
+        })
     except OSError as exc:
         yktcore.log(f'[校园卡] 凭据保存失败：{exc}')
+
+
+def clear_card_creds() -> None:
+    """退出校园卡时清除本机保存的智慧安大密码，防止下次进入又静默自动重登。"""
+    try:
+        if CARD_CRED_FILE.exists():
+            CARD_CRED_FILE.unlink()
+    except OSError as exc:
+        yktcore.log(f'[校园卡] 凭据清理失败：{exc}')
+
+
+def _has_existing_user_data() -> bool:
+    """检测是否已有真实账号或课表缓存（不看 settings.json，避免引导中途杀后台被误判老用户）。
+
+    注意 ykt.json 在全新安装首次启动就会被写入 device_uuid（仅此一项不是用户数据），
+    所以不能只看文件存在/大小，必须确认里面有登录态或已签记录，否则首次启动引导
+    永远会被误判成老用户而跳过。
+    """
+    try:
+        ykt_path = CRED_DIR / 'ykt.json'
+        if ykt_path.exists():
+            raw = json.loads(ykt_path.read_text('utf-8'))
+            if isinstance(raw, dict):
+                user = raw.get('user')
+                checked = raw.get('checked')
+                if (str(raw.get('cookie') or '').strip()
+                        or str(raw.get('app_cookie') or '').strip()
+                        or (isinstance(user, dict) and bool(user))
+                        or (isinstance(checked, dict) and bool(checked))):
+                    return True
+    except (OSError, ValueError):
+        pass
+    for p in (CRED_DIR / 'jw-creds.json', CRED_DIR / 'jw-creds-ahu.json',
+              CRED_DIR / 'card-creds.json', CRED_DIR / 'cx.json',
+              CRED_DIR / 'cx-accounts.json', CRED_DIR / 'jw-cache.json',
+              CRED_DIR / 'jw-cache-ahu.json'):
+        try:
+            if p.exists() and p.stat().st_size > 2:
+                return True
+        except OSError:
+            pass
+    return False
 
 
 # --------------------------------------------------------------------- 状态
@@ -1924,10 +2119,12 @@ class State:
                      'playerNames': [], 'at': 0}
 
     def ensure_api(self, fresh: bool = False) -> HfutLive:
+        if getattr(JW, 'school', 'hfut') != 'hfut':
+            raise HfutLiveError('当前学校模式不启用合工大教室直播')
         if fresh:
             self.api = None
         if self.api is None:
-            u, p = read_creds()
+            u, p = read_active_jw_creds()
             self.username = u
             if not u or not p:
                 raise HfutLiveError(
@@ -1952,6 +2149,23 @@ class State:
         # 统一用外层 try/finally 兜底：无论哪个分支提前返回或抛异常，
         # self.loading / self._done 都绝不能泄漏，否则后续 load() 永久卡死。
         try:
+            # 非合工大模式（安徽大学 / 免教务）不具备工大教室直播能力：
+            # 直接返回空列表，不探工大内网、不读残留 creds.json/courses-cache.json。
+            sc = getattr(JW, 'school', 'hfut')
+            if sc != 'hfut':
+                with self.lock:
+                    self.username = ''
+                    self.courses = []
+                    self.no_account = True
+                    self.loaded = True
+                    self.offline = False
+                    self.error = ''
+                    self.status = (
+                        '安徽大学模式 · 可使用教务 / 校园卡 / 在线课堂'
+                        if sc == 'ahu'
+                        else '免教务模式 · 可直接使用雨课堂 / 学习通'
+                    )
+                return
             # 未登录合工大账号（外校同学或暂不用工大直播）时，若有本地缓存可离线读，
             # 否则直接进入「免工大账号模式」，不花 4 秒探校内网、不报错也不轮询 30 次。
             u, p = read_creds()
@@ -3002,23 +3216,46 @@ CX_IM = cxim.BackendIMClient(
     on_interaction=_on_backend_im_interaction,
 )
 
-JW = jwapi.JwClient(get_credentials=read_creds)
 try:
-    JW.use_webvpn = bool((read_settings().get('jw') or {}).get('webVpn'))
+    _init_jw_cfg = (read_settings().get('jw') or {})
+except Exception:                                            # noqa: BLE001
+    _init_jw_cfg = {}
+JW = jwapi.JwClient(
+    get_credentials=read_active_jw_creds,
+    school=jwapi.normalize_school(_init_jw_cfg.get('school')),
+)
+try:
+    if JW.school == 'hfut':
+        JW.use_webvpn = bool(_init_jw_cfg.get('webVpn'))
 except Exception:                                            # noqa: BLE001
     pass
 
-# 校园卡：token 与卡信息缓存在 .config/ycard.json，密码单独存 card-creds.json（DPAPI）
-CARD = ycard.YcardClient(cache_path=yktcore.CONFIG_DIR / 'ycard.json', log=yktcore.log)
-CARD_CRED_FILE = yktcore.CONFIG_DIR / 'card-creds.json'
-CARD_LOCK = threading.Lock()
+# 安大校园卡客户端：token 缓存在 .config/ycard.json，密码单独存 card-creds.json（DPAPI）
+CARD = ycard.YcardClient(cache_path=CRED_DIR / 'ycard.json', log=yktcore.log)
+CARD_LOCK = threading.RLock()
 
-# 学习通并发扫描优先扫教务当前正在上的课程
-try:
-    CX.signer.priority_names_fn = lambda: jwschedule.schedule_context(
-        JW.cached_payload(cached=True)).get('activeNames') or []
-except Exception:                                            # noqa: BLE001
-    pass
+
+def _sync_ahu_card_from_cas_cookie(cas_cookie: str) -> dict:
+    with CARD_LOCK:
+        saved_u, saved_p = read_card_creds()
+        try:
+            res = CARD.login_via_cas_cookie(cas_cookie, force=True)
+        except Exception as exc:                  # noqa: BLE001
+            if saved_u and saved_p:
+                yktcore.log(f'[校园卡] 智慧安大扫码同步未成功（{exc}），改用已保存的账号密码登录')
+                res = CARD.login(saved_u, saved_p, force=True)
+            else:
+                raise
+        if res.get('loggedIn'):
+            new_sno = str((res.get('profile') or {}).get('sno') or '').strip()
+            if (saved_u or saved_p) and (not new_sno or str(saved_u).strip() != new_sno):
+                clear_card_creds()
+        return res
+
+
+JW.set_ahu_cas_hook(_sync_ahu_card_from_cas_cookie)
+JW.set_ahu_creds_clear_hook(clear_ahu_creds)
+
 def _trigger_cx_fanout(source_uid: str, item: dict, sign_ctx: dict | None = None,
                        res: dict | None = None,
                        target_uids: list[str] | None = None,
@@ -3227,6 +3464,23 @@ def _num(v):
 
 
 def state_payload() -> dict:
+    sc = getattr(JW, 'school', 'hfut')
+    if sc != 'hfut':
+        return {
+            'status': (
+                '安徽大学模式 · 可使用教务 / 校园卡 / 在线课堂'
+                if sc == 'ahu'
+                else '免教务模式 · 可直接使用雨课堂 / 学习通'
+            ),
+            'error': '',
+            'username': '',
+            'loaded': True,
+            'noAccount': True,
+            'offline': False,
+            'cachedAt': '',
+            'net': {},
+            'courses': [],
+        }
     with STATE.lock:
         return {
             'status': STATE.status,
@@ -3292,9 +3546,9 @@ class Handler(BaseHTTPRequestHandler):
         except (UnicodeDecodeError, ValueError):
             return {}
 
-    # ------------------------------------------------------------- 校园卡
+    # ------------------------------------------------------------- 安大校园卡
     def _card_guard(self, fn):
-        """统一把 CardError 翻成 ``{ok:false, error, kind}``：前端只认这一层。"""
+        """统一把 CardError 翻成 {ok:false, error, kind}。"""
         try:
             payload = fn()
             if isinstance(payload, dict):
@@ -3308,7 +3562,6 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _card_login_with_saved(force: bool = False):
-        """有缓存 token 就直接用；没有/过期就拿存下来的密码重新登录。"""
         user, pwd = read_card_creds()
         if not CARD.logged_in or force:
             if not pwd:
@@ -3316,31 +3569,42 @@ class Handler(BaseHTTPRequestHandler):
             CARD.login(user, pwd, force=force)
         return user
 
-    def _card_overview(self, month: str = '', force: bool = False):
+    def _card_with_retry(self, fn):
+        """统一封装校园卡请求：token 过期时自动用本地凭据重登并重试一次。"""
+        with CARD_LOCK:
+            self._card_login_with_saved()
+            try:
+                return fn()
+            except ycard.CardError as exc:
+                if exc.kind != 'expired':
+                    raise
+                self._card_login_with_saved(force=True)
+                return fn()
+
+    def _card_overview(self, month: str = '', kind: str = ''):
         def run():
-            with CARD_LOCK:
-                self._card_login_with_saved(force=force)
+            now = time.localtime()
+            year, mon = now.tm_year, now.tm_mon
+            if month and len(month) >= 7:
                 try:
-                    info = CARD.card_info()
-                except ycard.CardError as exc:
-                    if exc.kind != 'expired':
-                        raise
-                    self._card_login_with_saved(force=True)
-                    info = CARD.card_info()
-                now = time.localtime()
-                year, mon = now.tm_year, now.tm_mon
-                if month and len(month) >= 7:
-                    try:
-                        year, mon = int(month[:4]), int(month[5:7])
-                    except ValueError:
-                        pass
-                time_from, time_to = ycard.month_range(year, mon)
+                    y0, m0 = int(month[:4]), int(month[5:7])
+                    if 2000 <= y0 <= 2100 and 1 <= m0 <= 12:
+                        year, mon = y0, m0
+                except ValueError:
+                    pass
+            time_from, time_to = ycard.month_range(year, mon)
+            kind_filter = kind if kind in ('1', '2') else None
+
+            def fetch_all():
+                info = CARD.card_info()
                 summary = CARD.turnover_count(time_from, time_to)
-                page = CARD.turnover(page=1, size=20, time_from=time_from, time_to=time_to)
+                page = CARD.turnover(page=1, size=20, time_from=time_from, time_to=time_to,
+                                     kind=kind_filter)
                 return {'ok': True, 'month': '%04d-%02d' % (year, mon),
                         'card': info, 'summary': summary,
                         'records': page['records'], 'total': page['total'],
                         'pages': page['pages']}
+            return self._card_with_retry(fetch_all)
         return run
 
     def _card_get(self, path: str):
@@ -3348,77 +3612,93 @@ class Handler(BaseHTTPRequestHandler):
             user, pwd = read_card_creds()
             self._json({'ok': True, 'loggedIn': CARD.logged_in,
                         'hasPassword': bool(pwd), 'username': user,
-                        'profile': dict(CARD.profile), 'expireAt': int(CARD.expire_at)})
+                        'profile': dict(CARD.profile), 'expireAt': int(CARD.expire_at),
+                        'school': JW.school, 'supported': JW.school == 'ahu'})
+            return
+        if JW.school != 'ahu':
+            self._json({'ok': False, 'error': '仅安徽大学模式支持校园卡查询', 'kind': 'unsupported'})
             return
         if path == '/api/card/overview':
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             month = (qs.get('month') or [''])[0]
-            force = '1' in (qs.get('force') or [])
-            self._card_guard(self._card_overview(month=month, force=force))
+            kind = (qs.get('type') or [''])[0]
+            self._card_guard(self._card_overview(month=month, kind=kind))
             return
         if path == '/api/card/records':
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             month = (qs.get('month') or [''])[0]
+            now = time.localtime()
+            year, mon = now.tm_year, now.tm_mon
+            if month and len(month) >= 7:
+                try:
+                    y0, m0 = int(month[:4]), int(month[5:7])
+                    if 2000 <= y0 <= 2100 and 1 <= m0 <= 12:
+                        year, mon = y0, m0
+                except ValueError:
+                    pass
+            time_from, time_to = ycard.month_range(year, mon)
+            try:
+                page_no = max(1, int((qs.get('page') or ['1'])[0]))
+            except ValueError:
+                page_no = 1
+            kind = (qs.get('type') or [''])[0]
 
             def run():
-                with CARD_LOCK:
-                    self._card_login_with_saved()
-                    now = time.localtime()
-                    year, mon = now.tm_year, now.tm_mon
-                    if month and len(month) >= 7:
-                        try:
-                            year, mon = int(month[:4]), int(month[5:7])
-                        except ValueError:
-                            pass
-                    time_from, time_to = ycard.month_range(year, mon)
-                    try:
-                        page_no = max(1, int((qs.get('page') or ['1'])[0]))
-                    except ValueError:
-                        page_no = 1
-                    kind = (qs.get('type') or [''])[0]
-                    return CARD.turnover(page=page_no, size=20, time_from=time_from,
-                                         time_to=time_to, kind=kind if kind in ('1', '2') else None)
+                return self._card_with_retry(
+                    lambda: CARD.turnover(page=page_no, size=20, time_from=time_from,
+                                          time_to=time_to, kind=kind if kind in ('1', '2') else None)
+                )
             self._card_guard(run)
             return
         self._json({'ok': False, 'error': 'unknown card endpoint'}, 404)
 
     def _card_post(self, path: str):
+        if path == '/api/card/logout':
+            with CARD_LOCK:
+                CARD.clear()
+                clear_card_creds()
+            self._json({'ok': True})
+            return
+        if JW.school != 'ahu':
+            self._json({'ok': False, 'error': '仅安徽大学模式支持校园卡登录', 'kind': 'unsupported'})
+            return
         if path == '/api/card/login':
             body = self._body()
 
             def run():
                 user = str(body.get('username') or '').strip()
                 pwd = str(body.get('password') or '')
-                if not pwd:
-                    _, pwd = read_card_creds()
+                saved_user, saved_pwd = read_card_creds()
                 if not user:
-                    user = read_card_creds()[0]
+                    user = saved_user
+                    if not pwd:
+                        pwd = saved_pwd
+                elif not pwd and user == saved_user:
+                    pwd = saved_pwd
                 if not user or not pwd:
                     raise ycard.CardError('要先填学号和智慧安大密码', 'credentials')
                 with CARD_LOCK:
                     CARD.login(user, pwd, force=True)
                     write_card_creds(user, pwd)
-                return self._card_overview()()
+                    return self._card_overview()()
             self._card_guard(run)
-            return
-        if path == '/api/card/logout':
-            with CARD_LOCK:
-                CARD.clear()
-            self._json({'ok': True})
             return
         self._json({'ok': False, 'error': 'unknown card endpoint'}, 404)
 
     def _jw_get(self, path: str):
-        """HFUT 教务系统 GET 路由（状态/缓存/通知公告）。"""
+        """双校教务系统 GET 路由（状态/缓存/通知公告）。"""
         if path == '/api/jw/state':
             payload = JW.cached_payload(cached=True)
             try:
-                cu, cp = read_creds()
+                cu, cp = read_active_jw_creds()
             except Exception:                            # noqa: BLE001
                 cu, cp = '', ''
             payload['savedUsername'] = cu or str(JW.username or '')
             payload['hasSavedPassword'] = bool(cp)
             self._json(payload)
+            return
+        if path == '/api/jw/ahu_qr/poll':
+            self._json(JW.ahu_qr_poll())
             return
         if path == '/api/jw/news':
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -3434,11 +3714,31 @@ class Handler(BaseHTTPRequestHandler):
         self._json({'ok': False, 'error': 'unknown jw endpoint'}, 404)
 
     def _jw_post(self, path: str):
-        """HFUT 教务系统 POST 路由（登录/课表刷新/WebVPN 链接转换）。"""
+        """双校教务系统 POST 路由（切校/登录/课表刷新/WebVPN 链接转换）。"""
         body = self._body()
+        if path == '/api/jw/school':
+            sc = jwapi.normalize_school(body.get('school'))
+            # write_settings 内部已同步 JW.set_school / STATE / 直播守护的切换副作用
+            write_settings({'jw': {'school': sc}})
+            payload = JW.cached_payload(cached=True)
+            try:
+                cu, cp = read_active_jw_creds()
+            except Exception:                            # noqa: BLE001
+                cu, cp = '', ''
+            payload['savedUsername'] = cu or str(JW.username or '')
+            payload['hasSavedPassword'] = bool(cp)
+            self._json({'ok': True, 'school': sc, 'capabilities': JW.capabilities(), 'state': payload})
+            return
+        if path == '/api/jw/ahu_qr/start':
+            mode = str(body.get('mode') or 'cas').strip().lower()
+            self._json(JW.ahu_qr_start(mode=mode))
+            return
+        if path == '/api/jw/ahu_qr/cancel':
+            self._json(JW.ahu_qr_cancel())
+            return
         if path == '/api/jw/login':
             use_vpn = body.get('useWebvpn')
-            if isinstance(use_vpn, bool):
+            if JW.school == 'hfut' and isinstance(use_vpn, bool):
                 write_settings({'jw': {'webVpn': use_vpn}})
             u = str(body.get('username') or '').strip()
             p = str(body.get('password') or '')
@@ -3446,17 +3746,21 @@ class Handler(BaseHTTPRequestHandler):
                 username=u,
                 password=p,
                 captcha=str(body.get('captcha') or '').strip(),
-                use_webvpn=use_vpn if isinstance(use_vpn, bool) else None,
+                use_webvpn=(use_vpn if (JW.school == 'hfut' and isinstance(use_vpn, bool)) else None),
                 force=bool(body.get('force')),
             )
-            # 仅在认证成功或需要继续提交验证码时保存凭据，避免输错密码覆盖原账号
-            if u and p and (res.get('ok') or res.get('needCaptcha')):
-                write_creds(u, p)
+            # 按当前学校写入各自独立的凭据文件，严禁跨校覆盖；
+            # 安大无人工图形验证码二次提交流程，仅登录成功时落盘，避免滑块失败覆盖旧凭据
+            if u and p:
+                if JW.school == 'ahu' and res.get('ok'):
+                    write_ahu_creds(u, p)
+                elif JW.school == 'hfut' and (res.get('ok') or res.get('needCaptcha')):
+                    write_creds(u, p)
             self._json(res)
             return
         if path == '/api/jw/timetable':
             use_vpn = body.get('useWebvpn')
-            if isinstance(use_vpn, bool):
+            if JW.school == 'hfut' and isinstance(use_vpn, bool):
                 write_settings({'jw': {'webVpn': use_vpn}})
                 JW.set_use_webvpn(use_vpn)
             sem_raw = body.get('semesterId')
@@ -3469,21 +3773,21 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == '/api/jw/exams':
             use_vpn = body.get('useWebvpn')
-            if isinstance(use_vpn, bool):
+            if JW.school == 'hfut' and isinstance(use_vpn, bool):
                 write_settings({'jw': {'webVpn': use_vpn}})
                 JW.set_use_webvpn(use_vpn)
             self._json(JW.fetch_exams(force=bool(body.get('force'))))
             return
         if path == '/api/jw/profile':
             use_vpn = body.get('useWebvpn')
-            if isinstance(use_vpn, bool):
+            if JW.school == 'hfut' and isinstance(use_vpn, bool):
                 write_settings({'jw': {'webVpn': use_vpn}})
                 JW.set_use_webvpn(use_vpn)
             self._json(JW.fetch_profile(force=bool(body.get('force'))))
             return
         if path == '/api/jw/program':
             use_vpn = body.get('useWebvpn')
-            if isinstance(use_vpn, bool):
+            if JW.school == 'hfut' and isinstance(use_vpn, bool):
                 write_settings({'jw': {'webVpn': use_vpn}})
                 JW.set_use_webvpn(use_vpn)
             self._json(JW.fetch_program_summary(force=bool(body.get('force'))))
@@ -5566,7 +5870,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/settings':
             cfg = read_settings()
             _enrich_location_memory_names(cfg)
-            self._json({'ok': True, 'settings': cfg})
+            self._json({
+                'ok': True,
+                'settings': cfg,
+                'capabilities': JW.capabilities(),
+                'hasExistingData': _has_existing_user_data(),
+            })
             return
         if path == '/api/settings/export':
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -5824,10 +6133,14 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError):
             ver = ''
         plat = 'android' if cloud.is_android() else 'windows'
+        try:
+            school = jwapi.normalize_school(getattr(JW, 'school', 'hfut'))
+        except Exception:                                  # noqa: BLE001
+            school = 'hfut'
         cfg_dir = yktcore.CONFIG_FILE.parent
         got = cloud.fetch_notices(cfg_dir, yktcore.request, force=bool(force))
         rids = cloud.read_ids(cfg_dir)
-        all_active = cloud.active_notices(got.get('notices') or [], plat, ver, rids)
+        all_active = cloud.active_notices(got.get('notices') or [], plat, ver, rids, school=school)
         shown = [n for n in all_active if not n.get('read')]
         self._json({'ok': True, 'notices': shown,
                     'allNotices': all_active,
@@ -6298,6 +6611,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == '/api/login':
+            if getattr(JW, 'school', 'hfut') != 'hfut':
+                self._json({'ok': False, 'error': '当前学校模式不启用合工大教室直播'})
+                return
             u = (body.get('username') or '').strip()
             p = body.get('password') or ''
             if not u or not p:
@@ -6330,6 +6646,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == '/api/streams':
+            if getattr(JW, 'school', 'hfut') != 'hfut':
+                self._json({'ok': False, 'error': '当前学校模式不启用合工大教室直播', 'streams': []})
+                return
             try:
                 api = STATE.ensure_api()
                 streams = get_streams(api, body.get('id') or '')
@@ -6339,6 +6658,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == '/api/play':
+            if getattr(JW, 'school', 'hfut') != 'hfut':
+                self._json({'ok': False, 'message': '当前学校模式不启用合工大教室直播'})
+                return
             # 已知校内不可达时秒回，不让用户干等超时
             with STATE.lock:
                 net = dict(STATE.net)
@@ -6542,9 +6864,13 @@ def _run_telemetry_ping(counts: dict | None = None, force: bool = False) -> dict
         cx_uid = ''
     jw_on = False
     try:
-        jw_on = bool(read_creds()[0])
+        jw_on = bool(read_active_jw_creds()[0])
     except Exception:                                      # noqa: BLE001
         jw_on = False
+    try:
+        jw_school = jwapi.normalize_school(getattr(JW, 'school', 'hfut'))
+    except Exception:                                      # noqa: BLE001
+        jw_school = 'hfut'
     use_counts = counts if isinstance(counts, dict) and counts else None
     if not use_counts:
         try:
@@ -6554,7 +6880,7 @@ def _run_telemetry_ping(counts: dict | None = None, force: bool = False) -> dict
     return cloud.send_ping(yktcore.CONFIG_FILE.parent, yktcore.request, ver,
                            ykt_uid=ykt_uid, cx_uid=cx_uid,
                            jw_logged_in=jw_on, counts=use_counts,
-                           force=force)
+                           force=force, jw_school=jw_school)
 
 
 _TELEMETRY_WAKE = threading.Event()

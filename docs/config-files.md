@@ -14,6 +14,12 @@
 | `cx-signed-<uid>.json` | `cxsign` | 每个账号独立的本地已签记录 | 中 | 可能重复显示已签活动 |
 | `cx-block-<uid>.json` | `cxapi` | 每个账号独立的风控冷却截止时间戳 | 中 | 可能立刻撞回风控墙 |
 | `cx-face-<uid>.jpg` | `cxapi.save_local_face` | 每个账号独立的人脸底图（读时兼容旧 `cx-face.jpg`） | 高 | 下次人脸签到重新现场拍一张 |
+| `jw-creds.json` | `server.write_creds` | 合工大统一身份认证学号与 DPAPI 加密密码 | **最高** | 教务与直播需重新登录 |
+| `jw-creds-ahu.json` | `server.write_ahu_creds` | 安大教务学号与 DPAPI 加密密码 | **最高** | 安大教务需重新登录 |
+| `card-creds.json` | `server.write_card_creds` | 智慧安大校园卡学号与 DPAPI 加密密码 | **最高** | 校园卡需重新绑定 |
+| `ycard.json` | `ycard.YcardClient` | 安大校园卡登录 token 与基础档案缓存 | 高 | 下次查询自动重登换取 token |
+| `jw-cache.json` / `jw-cache-ahu.json` | `jwapi` | 合工大 / 安大教务课表、考试与会话缓存 | 中 | 重新同步教务恢复 |
+| `jw-program.json` / `jw-program-ahu.json` | `jwapi` | 合工大 / 安大培养方案缓存 | 低 | 重新同步培养方案恢复 |
 | `session.json` | `hfutlive` | 校园直播会话缓存 | 中 | 下次看直播重新握手 |
 | `courses.json` | `server` | 课表缓存 | 中（含课程名、教师） | 重新拉一次 |
 | `settings.json` | `server.read/write_settings` | 界面设置（见下） | 低（含坐标，会暴露位置） | 回默认值 |
@@ -67,6 +73,8 @@ ai: {provider, protocol, baseUrl, model, apiKey}   AI 随堂题辅助（BYOK）
                                      protocol 为 openai / anthropic / gemini / openai-responses；
                                      apiKey 明文存本机，仅发往所填接口
 autoSign: {pollIntervalSec, webhookUrl} 兜底轮询间隔与推送地址
+jw: {school: hfut|ahu|none, webVpn: bool} 所属学校模式（hfut 合工大 / ahu 安大 / none 免教务）与校外 WebVPN
+onboarding: {done: bool, skipped: bool, version: int} 安卓首次启动引导状态（done/skipped 由引导结束时写入）
 ```
 
 契约提醒：

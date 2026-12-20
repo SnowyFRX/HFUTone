@@ -14,6 +14,9 @@ sys.path.insert(0, str(ROOT / 'src'))
 
 import server as sv
 
+# AHUTone 默认学校模式为安大，本用例验证合工大教室直播自动接画面链路
+sv.JW.set_school('hfut')
+
 fails = []
 
 

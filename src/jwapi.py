@@ -29,6 +29,7 @@ from pathlib import Path
 
 import cxcrypto as cc
 import jwcaptcha
+import qrencode
 import webvpn
 import yktcore as core
 
@@ -45,10 +46,46 @@ UNIAPP_RSA_PUB_B64 = (
 UNIAPP_JWT_TTL_SEC = 12 * 3600.0
 
 # ---------------------------------------------------------------- 学校档案
-# AHU 分支默认走安徽大学教务（jw.ahu.edu.cn，同为 EAMS 系，但登录方式是本站账号
-# 登录：GET /login-salt 取盐 -> SHA1(salt-password) -> POST /login(JSON)）。
-# 没有统一身份认证 CAS，也没有 WebVPN 网关，校内校外同一个地址。
+# 双校运行时切换：hfut（合肥工业大学） / ahu（安徽大学） / none（免教务纯课堂）
+VALID_SCHOOLS = ('hfut', 'ahu', 'none')
 SCHOOL = 'ahu'
+
+
+def normalize_school(school: str | None) -> str:
+    """归一化学校标识，非法值安全回退到 hfut。"""
+    sc = str(school or '').strip().lower()
+    return sc if sc in VALID_SCHOOLS else 'hfut'
+
+
+def school_capabilities(school: str | None) -> dict:
+    """返回指定学校模式下的完整功能能力开关，确保前后端字段严格对齐。"""
+    sc = normalize_school(school)
+    if sc == 'ahu':
+        return {
+            'hasJw': True,
+            'hasLive': False,
+            'hasCard': True,
+            'hasNews': False,
+            'hasWebvpn': False,
+            'hasUniapp': False,
+        }
+    if sc == 'none':
+        return {
+            'hasJw': False,
+            'hasLive': False,
+            'hasCard': False,
+            'hasNews': False,
+            'hasWebvpn': False,
+            'hasUniapp': False,
+        }
+    return {
+        'hasJw': True,
+        'hasLive': True,
+        'hasCard': False,
+        'hasNews': True,
+        'hasWebvpn': True,
+        'hasUniapp': True,
+    }
 AHU_JW_BASE = 'https://jw.ahu.edu.cn/student'
 
 PC_UA = (
@@ -330,7 +367,7 @@ def extract_week1_monday(data: dict) -> str:
 _AHU_WEEKDAY = {'一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '日': 7, '天': 7}
 # 安大课表页给的排课描述形如：2~11周 星期一 6~9节 磬苑校区 笃行北楼物理实验中心2 王敏
 _AHU_SEG_RE = re.compile(
-    r'([0-9,，~\-－—]+)周\s*'
+    r'([0-9,，~\-－—]+)\s*周?\s*(?:[（(]\s*([单双])\s*[)）]|([单双]))?\s*周?\s*'
     r'星期([一二三四五六日天])\s*'
     r'第?(\d+)\s*[~\-－—至]\s*(\d+)\s*节\s*'
     r'([^;；\n]*)'
@@ -401,7 +438,7 @@ def parse_ahu_lessons(data: dict, layout: list[dict] | None = None) -> list[dict
             m = _AHU_SEG_RE.search(seg)
             if not m:
                 continue
-            weeks_str, wd_cn, su_s, eu_s, tail = m.groups()
+            weeks_str, odd_cn, even_cn, wd_cn, su_s, eu_s, tail = m.groups()
             weekday = _AHU_WEEKDAY.get(wd_cn, 0)
             if not weekday:
                 continue
@@ -413,7 +450,7 @@ def parse_ahu_lessons(data: dict, layout: list[dict] | None = None) -> list[dict
                 if place.endswith(tn):
                     place = place[: -len(tn)].strip()
                     break
-            weeks = _ahu_parse_weeks(weeks_str)
+            weeks = _ahu_parse_weeks(weeks_str + (odd_cn or even_cn or ''))
             if not weeks:
                 continue
             st = str((unit_time.get(start_u) or {}).get('startTime') or '')
@@ -1350,17 +1387,38 @@ def parse_program_json(completion_data: dict | list | None,
 
 
 class JwClient:
-    """HFUT 教务系统客户端（线程安全，支持缓存与 3h 自动续期）。"""
+    """双校教务系统客户端（HFUT / AHU / none 运行时切换，线程安全，缓存严格隔离）。"""
 
     def __init__(self, cache_path: Path | None = None,
                  get_credentials=None,
-                 clock=time.time):
+                 clock=time.time,
+                 school: str = 'ahu'):
         self.lock = threading.RLock()
-        self._cache_path = cache_path or (core.CONFIG_DIR / 'jw-cache.json')
-        self._program_path = self._cache_path.with_name('jw-program.json')
+        self._custom_cache_path = cache_path
         self._get_credentials = get_credentials
         self._clock = clock
+        self.school = normalize_school(school)
+        self._cache_path, self._program_path = self._paths_for_school(self.school)
+        self._init_empty_state()
+        if self.school != 'none':
+            self._load_cache()
+            self._load_program_cache()
 
+    def _paths_for_school(self, school: str) -> tuple[Path, Path]:
+        sc = normalize_school(school)
+        if self._custom_cache_path is not None:
+            base = Path(self._custom_cache_path)
+            if sc == 'hfut':
+                return base, base.with_name('jw-program.json')
+            return (base.with_name(f'{base.stem}-{sc}{base.suffix}'),
+                    base.with_name(f'jw-program-{sc}.json'))
+        if sc == 'ahu':
+            return core.CONFIG_DIR / 'jw-cache-ahu.json', core.CONFIG_DIR / 'jw-program-ahu.json'
+        if sc == 'none':
+            return core.CONFIG_DIR / 'jw-cache-none.json', core.CONFIG_DIR / 'jw-program-none.json'
+        return core.CONFIG_DIR / 'jw-cache.json', core.CONFIG_DIR / 'jw-program.json'
+
+    def _init_empty_state(self) -> None:
         self.use_webvpn = False
         self._channel_checked_at = 0.0
         self.session_cookie = ''
@@ -1377,11 +1435,11 @@ class JwClient:
         self.layout_id = 0
         # 安大学期代号是教务自增 id（如 132），合工大是按年份编码的 4 位数，两者的默认值不能混用
         self.layout_name = ''
-        self.semester_id = guess_current_semester_id() if SCHOOL != 'ahu' else 0
+        self.semester_id = guess_current_semester_id() if self.school == 'hfut' else 0
         self.semester_name = ''
         self.week1_monday = ''
         self.semesters: list[dict] = (recent_semesters(self.semester_id)
-                                      if SCHOOL != 'ahu' else [])
+                                      if self.school == 'hfut' else [])
         self.layout: list[dict] = [dict(u) for u in DEFAULT_LAYOUT]
         self.courses: list[dict] = []
         self.exams: list[dict] = []
@@ -1395,14 +1453,39 @@ class JwClient:
         self._pending_cas: dict | None = None
         self._last_probe_ok: bool | None = None
         self._last_probe_at: float = 0.0
+        self._pending_account_check = False
+        self._prev_student_id = ''
+        self._qr_set_username = ''
+        if not hasattr(self, '_qr_lock'):
+            self._qr_lock = threading.Lock()
+            self._qr_state: dict = {'status': 'idle'}
+            self._qr_cancel: threading.Event | None = None
+            self._qr_seq = 0
+            self._on_ahu_cas_cookie = None
+            self._on_clear_ahu_creds = None
 
-        self._load_cache()
-        self._load_program_cache()
+    def capabilities(self) -> dict:
+        """返回当前学校模式下的能力开关。"""
+        return school_capabilities(self.school)
+
+    def set_school(self, school: str) -> dict:
+        """线程安全地切换学校模式并重载对应隔离缓存，严禁跨校串用数据。"""
+        sc = normalize_school(school)
+        self.ahu_qr_cancel()
+        with self.lock:
+            if sc != self.school:
+                self.school = sc
+                self._cache_path, self._program_path = self._paths_for_school(sc)
+                self._init_empty_state()
+                if sc != 'none':
+                    self._load_cache()
+                    self._load_program_cache()
+            return self.cached_payload(cached=True)
 
     # ------------------------------------------------------------ 缓存持久化
 
     def _load_cache(self) -> None:
-        if not self._cache_path.is_file():
+        if self.school == 'none' or not self._cache_path.is_file():
             return
         try:
             d = json.loads(self._cache_path.read_text('utf-8'))
@@ -1442,6 +1525,9 @@ class JwClient:
         self.uniapp_jwt_at = float(d.get('uniappJwtAt') or 0.0)
         self.username = str(d.get('username') or '')
         self.session_at = float(d.get('sessionAt') or 0.0)
+        self._pending_account_check = bool(d.get('pendingAccountCheck'))
+        self._prev_student_id = str(d.get('prevStudentId') or '')
+        self._qr_set_username = str(d.get('qrSetUsername') or '')
 
     def _atomic_write_text(self, path: Path, text: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1450,6 +1536,8 @@ class JwClient:
         os.replace(tmp, path)
 
     def _save_cache(self) -> None:
+        if self.school == 'none':
+            return
         try:
             self._atomic_write_text(self._cache_path, json.dumps({
                 'studentId': self.student_id,
@@ -1475,14 +1563,20 @@ class JwClient:
                 'uniappJwtAt': self.uniapp_jwt_at,
                 'username': self.username,
                 'sessionAt': self.session_at,
+                'pendingAccountCheck': bool(self._pending_account_check),
+                'prevStudentId': self._prev_student_id,
+                'qrSetUsername': self._qr_set_username,
             }, ensure_ascii=False, indent=2))
         except OSError:
             pass
 
     def _reset_user_data(self) -> None:
         """切换学号后清空旧账号的全部教务业务缓存，防止串号。"""
+        self.username = ''
         self.student_id = ''
+        self.person_id = ''
         self.biz_type_id = ''
+        self.semester_name = ''
         self.layout_id = 0
         self.layout_name = ''
         self.layout = [dict(u) for u in DEFAULT_LAYOUT]
@@ -1506,8 +1600,8 @@ class JwClient:
             pass
 
     def set_use_webvpn(self, flag: bool) -> None:
-        """线程安全地切换校内直连 / 校外 WebVPN 通道。安大没有 WebVPN，恒为直连。"""
-        if SCHOOL == 'ahu':
+        """线程安全地切换校内直连 / 校外 WebVPN 通道。非合工大模式恒为直连。"""
+        if self.school != 'hfut':
             return
         want = bool(flag)
         with self.lock:
@@ -1521,11 +1615,8 @@ class JwClient:
                     self._last_probe_at = 0.0
 
     def detect_channel(self, force: bool = False) -> bool:
-        """智能探测当前网络：直连 jxglstu.hfut.edu.cn:80 通则走校内直连，不通自动走校外 WebVPN。
-
-        安大没有 WebVPN 网关，校内校外同一个 HTTPS 地址，直接固定为直连。
-        """
-        if SCHOOL == 'ahu':
+        """智能探测当前网络：仅合工大模式区分校内直连与校外 WebVPN。"""
+        if self.school != 'hfut':
             return False
         now = self._clock()
         if not force and (now - self._channel_checked_at) < 180.0:
@@ -1551,7 +1642,7 @@ class JwClient:
             return self.use_webvpn
 
     def _base_url(self, use_webvpn: bool | None = None) -> str:
-        if SCHOOL == 'ahu':
+        if self.school == 'ahu':
             return AHU_JW_BASE
         flag = self.use_webvpn if use_webvpn is None else bool(use_webvpn)
         return webvpn.to_webvpn(JXGLSTU_BASE) if flag else JXGLSTU_BASE
@@ -1638,8 +1729,12 @@ class JwClient:
         if not cookie_hdr:
             self._invalidate_session()
             return False
-        path = (f'/for-std/course-table/info/{self.student_id}'
-                if self.student_id else '/for-std/course-table')
+        if self.school == 'ahu':
+            # 安大 EAMS 课表页不跳 info 页，统一探 /for-std/course-table
+            path = '/for-std/course-table'
+        else:
+            path = (f'/for-std/course-table/info/{self.student_id}'
+                    if self.student_id else '/for-std/course-table')
         opener, jar = self._make_opener(follow_redirects=False)
         try:
             code, resp, body, final_url = self._http(
@@ -1866,11 +1961,11 @@ class JwClient:
         合工大：优先尝试持久化 CAS TGC 免密免验证码续签；TGC 缺失或过期时走标准 AES+CAS 登录，密码用 AES-128-ECB + LOGIN_FLAVORING 加密，
         若 CAS 要求图形验证码且未提供 captcha，返回
         {'ok': False, 'needCaptcha': True, 'captchaImage': 'data:image/jpeg;base64,...'}。
-        若 CAS 要求图形验证码且未提供 captcha，返回
-        {'ok': False, 'needCaptcha': True, 'captchaImage': 'data:image/jpeg;base64,...'}。
         """
         with self.lock:
-            if SCHOOL == 'ahu':
+            if self.school == 'none':
+                return {'ok': False, 'disabled': True, 'error': '当前为免教务模式，未启用校内教务登录'}
+            if self.school == 'ahu':
                 return self._login_ahu(username=username, password=password,
                                        captcha=captcha, force=force)
             if use_webvpn is not None:
@@ -2085,6 +2180,8 @@ class JwClient:
             return None
 
     def _fallback_timetable_uniapp(self, target_sem: int) -> dict | None:
+        if self.school != 'hfut':
+            return None
         obj = self._uniapp_get(f'/eams-micro-server/api/v1/lesson/student/course-table/{target_sem}')
         if not obj:
             return None
@@ -2127,6 +2224,8 @@ class JwClient:
         return out
 
     def _fallback_exams_uniapp(self) -> dict | None:
+        if self.school != 'hfut':
+            return None
         obj = self._uniapp_get('/eams-micro-server/api/v1/exam/student/exam')
         if not obj or not isinstance(obj.get('data'), list):
             return None
@@ -2142,6 +2241,8 @@ class JwClient:
                 'updatedAt': self.exams_updated_at}
 
     def _fallback_profile_uniapp(self) -> dict | None:
+        if self.school != 'hfut':
+            return None
         obj = self._uniapp_get('/eams-micro-server/api/v1/student/base-info')
         if not obj:
             return None
@@ -2249,15 +2350,32 @@ class JwClient:
         try:
             code_h, _, body_h, final_h = self._http(
                 follow_opener, 'GET', f'{base}/home', headers={'Cookie': cookie_str})
-        except Exception:                           # noqa: BLE001
-            code_h, body_h, final_h = 0, b'', ''
-        if code_h and ('/login' in (final_h or '') or _looks_like_login_page(
-                body_h.decode('utf-8', 'replace'))):
+        except Exception as exc:                    # noqa: BLE001
+            return {'ok': False, 'error': f'教务会话复核失败（网络异常：{exc}），请稍后重试'}
+        if code_h == 0 or code_h >= 400:
+            return {'ok': False, 'error': f'教务会话复核失败（HTTP {code_h}），请稍后重试'}
+        if '/login' in (final_h or '') or _looks_like_login_page(
+                body_h.decode('utf-8', 'replace')):
             return {'ok': False, 'error': '教务返回登录成功，但会话未生效，请稍后重试'}
 
+        prev_sid = self._prev_student_id or self.student_id
         if self.username and username and self.username != username:
             core.log('[教务] 检测到切换学号，已清理旧账号缓存')
             self._reset_user_data()
+            self._prev_student_id = ''
+            self._pending_account_check = False
+            self._qr_set_username = ''
+        elif not self.username and prev_sid:
+            # 上一会话无 username（如微信直扫）：强制下次读元数据比对 student_id 防串号，并保留新学号
+            self._prev_student_id = prev_sid
+            self._pending_account_check = True
+            self._qr_set_username = username
+            self.student_id = ''
+            self.person_id = ''
+            self.biz_type_id = ''
+        elif self._pending_account_check:
+            # 此前扫码留有待校验标记，改走账密登录时同步保留新学号避免被空值抹空
+            self._qr_set_username = username
         self.username = username
         self.session_cookie = cookie_str
         self.webvpn_cookie = ''
@@ -2267,8 +2385,514 @@ class JwClient:
         self._last_probe_ok = True
         self._last_probe_at = now
         self._save_cache()
+        self.ahu_qr_cancel()
         core.log('[教务] 安大教务登录成功')
         return {'ok': True, 'studentId': self.student_id, 'useWebvpn': False}
+
+    # ------------------------------------------------------------ 安大教务扫码登录
+    # 通道 A（mode='cas'，默认主力）：智慧安大统一身份认证扫码（微信/钉钉）
+    #   GET jw.ahu.edu.cn/student/sso/login -> one.ahu.edu.cn/cas/login
+    #   -> 展示 adwmh.ahu.edu.cn/static/platelogin.html?uuid=...&service=...
+    #   -> 后台轮询 one.ahu.edu.cn/cas/checkQrCodeScan?uuid=...
+    #   -> 拿到 token 后 GET one.ahu.edu.cn/cas/qRCodeAction?service=...&token=...
+    #   -> 自动拿教务 SESSION，并顺手用同 jar 的 CASTGC 同步登录安大校园卡（一码双登）。
+    # 通道 B（mode='wechat'，备选）：教务系统自带微信开放平台扫码
+    #   GET jw.ahu.edu.cn/student/login -> 扣 wechatAppId / wechatRedirectRri / wechatState
+    #   -> 拉 open.weixin.qq.com/connect/qrconnect 二维码图
+    #   -> 后台长轮询 lp.open.weixin.qq.com/connect/l/qrconnect
+    #   -> 确认后回调 third-oauth/callback/wechat_open 拿教务 SESSION。
+
+    def set_ahu_cas_hook(self, callback) -> None:
+        """注册智慧安大 CAS 扫码成功回调，供 server 层顺手免密登录安大校园卡。"""
+        self._on_ahu_cas_cookie = callback
+
+    def set_ahu_creds_clear_hook(self, callback) -> None:
+        """注册安大保存账密清理回调：扫码切换到不同/未知学号时清理旧 jw-creds-ahu.json，防过期后静默切回旧号。"""
+        self._on_clear_ahu_creds = callback
+
+    def _clear_saved_ahu_creds_if_mismatch(self, new_username: str = '') -> None:
+        """当扫码会话无法证明与本机保存的安大账密为同一学号时，清理旧账密避免过期重登串号。"""
+        if self.school != 'ahu' or not callable(self._on_clear_ahu_creds):
+            return
+        saved_u, saved_p = '', ''
+        if callable(self._get_credentials):
+            try:
+                saved_u, saved_p = self._get_credentials()
+            except Exception:                     # noqa: BLE001
+                saved_u, saved_p = '', ''
+        saved_u = str(saved_u or '').strip()
+        nu = str(new_username or '').strip()
+        if (saved_u or saved_p) and (not nu or saved_u != nu):
+            try:
+                self._on_clear_ahu_creds()
+            except Exception as exc:              # noqa: BLE001
+                core.log(f'[教务] 清理旧安大凭据失败：{exc}')
+
+    def ahu_qr_cancel(self) -> dict:
+        """取消当前安大扫码会话并立即停止后台轮询线程。"""
+        with self._qr_lock:
+            self._qr_seq += 1
+            ev = self._qr_cancel
+            self._qr_cancel = None
+            self._qr_state = {'status': 'idle'}
+        if ev is not None:
+            ev.set()
+        return {'ok': True, 'status': 'idle'}
+
+    def ahu_qr_poll(self) -> dict:
+        """非阻塞读取当前安大扫码状态（< 1ms 返回）。"""
+        with self._qr_lock:
+            st = dict(self._qr_state)
+            expires = float(st.get('expiresAt') or 0.0)
+            if st.get('status') in ('waiting', 'scanned') and expires and self._clock() >= expires:
+                st['status'] = 'expired'
+                st['message'] = '二维码已过期，请点击刷新'
+                self._qr_state = dict(st)
+        st['ok'] = True
+        return st
+
+    def _set_qr_state(self, seq: int, **patch) -> bool:
+        with self._qr_lock:
+            if seq != self._qr_seq:
+                return False
+            self._qr_state.update(patch)
+            return True
+
+    def _qr_still_active(self, seq: int | None, cancel_ev: threading.Event | None) -> bool:
+        if cancel_ev is not None and cancel_ev.is_set():
+            return False
+        with self._qr_lock:
+            if seq is not None and seq != self._qr_seq:
+                return False
+        return self.school == 'ahu'
+
+    def _commit_ahu_qr_session(self, cookie_str: str, cas_cookie: str = '',
+                               seq: int | None = None,
+                               cancel_ev: threading.Event | None = None) -> dict:
+        """复核扫码拿到的教务 SESSION 并写入本机缓存；若带 CASTGC 则顺手触发校园卡同步。"""
+        if not self._qr_still_active(seq, cancel_ev):
+            return {'ok': False, 'cancelled': True, 'error': '扫码会话已取消'}
+        base = AHU_JW_BASE
+        follow_opener, _ = self._make_opener(follow_redirects=True)
+        try:
+            code_h, _, body_h, final_h = self._http(
+                follow_opener, 'GET', f'{base}/home', headers={'Cookie': cookie_str})
+        except Exception as exc:                  # noqa: BLE001
+            return {'ok': False, 'error': f'教务会话复核失败（网络异常：{exc}）'}
+        if code_h == 0 or code_h >= 400:
+            return {'ok': False, 'error': f'教务会话复核失败（HTTP {code_h}）'}
+        if '/login' in (final_h or '') or _looks_like_login_page(
+                body_h.decode('utf-8', 'replace')):
+            return {'ok': False, 'error': '扫码已完成但教务会话未生效，请重试'}
+
+        # 触发校园卡同步之前必须再次确认会话未被取消且仍处于安大模式，避免污染 ycard.json
+        if not self._qr_still_active(seq, cancel_ev):
+            return {'ok': False, 'cancelled': True, 'error': '扫码会话已取消'}
+
+        card_synced = False
+        card_sno = ''
+        card_name = ''
+        card_error = ''
+        if cas_cookie and callable(self._on_ahu_cas_cookie):
+            try:
+                cres = self._on_ahu_cas_cookie(cas_cookie) or {}
+                if cres.get('loggedIn'):
+                    card_synced = True
+                    prof = cres.get('profile') or {}
+                    card_sno = str(prof.get('sno') or '').strip()
+                    card_name = str(prof.get('name') or '').strip()
+            except Exception as exc:              # noqa: BLE001
+                card_error = str(exc)
+                core.log(f'[教务] 智慧安大扫码后自动同步校园卡未成功（不影响教务）：{exc}')
+
+        with self.lock:
+            if not self._qr_still_active(seq, cancel_ev):
+                return {'ok': False, 'cancelled': True, 'error': '扫码会话已取消'}
+            self._clear_saved_ahu_creds_if_mismatch(card_sno)
+            prev_sid = self._prev_student_id or self.student_id
+            if card_sno and self.username and self.username != card_sno:
+                core.log('[教务] 扫码检测到切换学号，已清理旧账号缓存')
+                self._reset_user_data()
+                self._prev_student_id = ''
+                self._pending_account_check = False
+                self._qr_set_username = ''
+            elif not (card_sno and self.username and self.username == card_sno):
+                # 无法确认是否同账号（如旧会话无 username、或微信直扫拿不到 sno）：
+                # 保留首个非空 prev_sid 并清掉元数据 ID，强制下次读课表页时比对 student_id 防串号
+                if prev_sid:
+                    self._prev_student_id = prev_sid
+                self._pending_account_check = True
+                self._qr_set_username = card_sno
+                self.student_id = ''
+                self.person_id = ''
+                self.biz_type_id = ''
+            if card_sno:
+                self.username = card_sno
+            self.session_cookie = cookie_str
+            self.webvpn_cookie = ''
+            self.use_webvpn = False
+            now = self._clock()
+            self.session_at = now
+            self._last_probe_ok = True
+            self._last_probe_at = now
+            self._save_cache()
+
+        core.log('[教务] 安大教务扫码登录成功' + ('（已一并同步校园卡）' if card_synced else ''))
+        return {
+            'ok': True,
+            'cardSynced': card_synced,
+            'cardError': card_error,
+            'username': card_sno,
+            'name': card_name,
+        }
+
+    def ahu_qr_start(self, mode: str = 'cas') -> dict:
+        """发起安大教务扫码会话（mode='cas' 智慧安大一码双登；mode='wechat' 教务微信直扫）。"""
+        if self.school != 'ahu':
+            return {'ok': False, 'error': '仅安徽大学模式支持教务扫码登录'}
+        m = 'wechat' if str(mode or '').strip().lower() == 'wechat' else 'cas'
+        with self._qr_lock:
+            self._qr_seq += 1
+            start_seq = self._qr_seq
+            prev_ev = self._qr_cancel
+            self._qr_cancel = None
+            self._qr_state = {'status': 'starting', 'mode': m}
+        if prev_ev is not None:
+            prev_ev.set()
+        if m == 'wechat':
+            return self._ahu_qr_start_wechat(start_seq)
+        return self._ahu_qr_start_cas(start_seq)
+
+    def _ahu_qr_start_cas(self, start_seq: int) -> dict:
+        """通道 A：智慧安大 CAS 扫码（微信/钉钉均可，支持单机复制链接，成功后自动同步校园卡）。"""
+        service_url = f'{AHU_JW_BASE}/sso/login'
+        opener, jar = self._make_opener(follow_redirects=False)
+        cas_login_url = (
+            'https://one.ahu.edu.cn/cas/login?service='
+            + urllib.parse.quote(service_url, safe='')
+        )
+        try:
+            code, hdrs, _body, _final = self._http(opener, 'GET', service_url, timeout=12)
+            loc = hdrs.get('Location') or hdrs.get('location') or ''
+            if code in (301, 302, 303, 307, 308) and 'one.ahu.edu.cn/cas/login' in loc:
+                cas_login_url = loc
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(loc).query)
+                if qs.get('service') and qs['service'][0]:
+                    service_url = qs['service'][0]
+            # 预热 CAS 会话 Cookie
+            self._http(opener, 'GET', cas_login_url, timeout=12)
+        except Exception as exc:                  # noqa: BLE001
+            return {'ok': False, 'error': f'无法连接智慧安大认证服务：{exc}'}
+
+        qr_uuid = str(uuid.uuid4())
+        qr_url = (
+            'https://adwmh.ahu.edu.cn/static/platelogin.html?uuid='
+            + urllib.parse.quote(qr_uuid, safe='')
+            + '&service='
+            + urllib.parse.quote(service_url, safe='')
+        )
+        try:
+            qr_image = qrencode.encode_data_uri(qr_url, scale=6, border=4)
+        except Exception as exc:                  # noqa: BLE001
+            return {'ok': False, 'error': f'生成二维码失败：{exc}'}
+
+        cancel_ev = threading.Event()
+        now = self._clock()
+        ttl = 180.0
+        with self._qr_lock:
+            if start_seq != self._qr_seq or self.school != 'ahu':
+                return {'ok': False, 'cancelled': True, 'error': '扫码会话已取消'}
+            if self._qr_cancel is not None:
+                self._qr_cancel.set()
+            self._qr_cancel = cancel_ev
+            self._qr_state = {
+                'mode': 'cas',
+                'status': 'waiting',
+                'qrImage': qr_image,
+                'qrUrl': qr_url,
+                'message': '请使用微信或钉钉扫码（成功后自动同步教务与校园卡）',
+                'cardSynced': False,
+                'expiresAt': now + ttl,
+            }
+
+        th = threading.Thread(
+            target=self._ahu_qr_worker_cas,
+            args=(start_seq, cancel_ev, jar, qr_uuid, service_url, now + ttl),
+            name=f'ahu-qr-cas-{start_seq}',
+            daemon=True,
+        )
+        th.start()
+        return {
+            'ok': True,
+            'mode': 'cas',
+            'status': 'waiting',
+            'qrImage': qr_image,
+            'qrUrl': qr_url,
+            'message': '请使用微信或钉钉扫码（成功后自动同步教务与校园卡）',
+            'ttl': int(ttl),
+        }
+
+    def _ahu_qr_worker_cas(self, seq: int, cancel_ev: threading.Event,
+                           jar: http.cookiejar.CookieJar, qr_uuid: str,
+                           service_url: str, deadline: float) -> None:
+        poll_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+        check_url = (
+            'https://one.ahu.edu.cn/cas/checkQrCodeScan?uuid='
+            + urllib.parse.quote(qr_uuid, safe='')
+            + '&jsonpcallback=cb'
+        )
+        token = ''
+        while not cancel_ev.is_set():
+            if self._clock() >= deadline:
+                self._set_qr_state(seq, status='expired', message='二维码已过期，请点击刷新')
+                return
+            try:
+                code, _h, body, _u = self._http(poll_opener, 'GET', check_url, timeout=10)
+                if code == 200:
+                    raw = body.decode('utf-8', 'replace').strip()
+                    m = re.match(r'^cb\((.*)\)\s*;?$', raw, re.S)
+                    val = (m.group(1) if m else raw).strip().strip('"\'')
+                    if val and val != '-1' and val.lower() != 'null':
+                        token = val
+                        break
+            except Exception:                     # noqa: BLE001
+                pass
+            cancel_ev.wait(2.0)
+
+        if cancel_ev.is_set() or not token:
+            return
+        if not self._set_qr_state(seq, status='confirming', message='扫码已确认，正在登录安大教务…'):
+            return
+
+        action_url = (
+            'https://one.ahu.edu.cn/cas/qRCodeAction?service='
+            + urllib.parse.quote(service_url, safe='')
+            + '&token='
+            + urllib.parse.quote(token, safe='')
+        )
+        try:
+            self._http(poll_opener, 'GET', action_url, timeout=20)
+        except Exception as exc:                  # noqa: BLE001
+            self._set_qr_state(seq, status='error', message=f'换取教务登录态失败：{exc}')
+            return
+
+        if not self._qr_still_active(seq, cancel_ev):
+            return
+
+        cookie_str = self._cookie_str_from_jar(jar, 'jw.ahu.edu.cn')
+        sess = self._extract_cookie_from_jar(jar, 'SESSION')
+        if sess and 'SESSION=' not in cookie_str:
+            cookie_str = (cookie_str + '; ' if cookie_str else '') + f'SESSION={sess}'
+        cas_cookie = self._cookie_str_from_jar(jar, 'one.ahu.edu.cn')
+        tgc = self._extract_cookie_from_jar(jar, 'CASTGC')
+        if tgc and 'CASTGC=' not in cas_cookie:
+            cas_cookie = (cas_cookie + '; ' if cas_cookie else '') + f'CASTGC={tgc}'
+        if not cas_cookie:
+            cas_cookie = self._cookie_str_from_jar(jar, 'ahu.edu.cn')
+        if not cookie_str:
+            self._set_qr_state(seq, status='error', message='智慧安大已完成认证，但未拿到教务会话，请重试')
+            return
+        if not cas_cookie:
+            core.log('[教务] 智慧安大扫码成功，但 Cookie 里没有可复用的 CAS 登录态')
+
+        res = self._commit_ahu_qr_session(cookie_str, cas_cookie=cas_cookie, seq=seq, cancel_ev=cancel_ev)
+        if res.get('cancelled'):
+            return
+        if not res.get('ok'):
+            self._set_qr_state(seq, status='error', message=res.get('error') or '登录复核失败')
+            return
+        synced = bool(res.get('cardSynced'))
+        self._set_qr_state(
+            seq,
+            status='ok',
+            cardSynced=synced,
+            cardError=res.get('cardError') or '',
+            username=res.get('username') or '',
+            message='登录成功！教务与校园卡已同步就绪' if synced else '安大教务登录成功',
+        )
+
+    def _ahu_qr_start_wechat(self, start_seq: int) -> dict:
+        """通道 B：教务系统自带微信开放平台扫码（支持实时「已扫码」提示）。"""
+        opener, jar = self._make_opener(follow_redirects=True)
+        try:
+            code, _h, body, _u = self._http(opener, 'GET', f'{AHU_JW_BASE}/login', timeout=15)
+        except Exception as exc:                  # noqa: BLE001
+            return {'ok': False, 'error': f'无法连接安大教务登录页：{exc}'}
+        if code != 200:
+            return {'ok': False, 'error': f'读取安大教务登录页失败（HTTP {code}）'}
+        html = body.decode('utf-8', 'replace')
+        m_app = re.search(r"wechatAppId\s*=\s*['\"]([^'\"]+)['\"]", html)
+        m_red = re.search(r"wechatRedirectRri\s*=\s*['\"]([^'\"]+)['\"]", html)
+        m_st = re.search(r"wechatState\s*=\s*['\"]([^'\"]+)['\"]", html)
+        if not (m_app and m_red and m_st):
+            return {'ok': False, 'error': '教务登录页未开放微信扫码入口，请改用「智慧安大扫码」'}
+        app_id, redir_uri, wx_state = m_app.group(1), m_red.group(1), m_st.group(1)
+
+        qr_page = (
+            'https://open.weixin.qq.com/connect/qrconnect?appid='
+            + urllib.parse.quote(app_id, safe='')
+            + '&scope=snsapi_login&redirect_uri='
+            + urllib.parse.quote(redir_uri, safe='')
+            + '&state='
+            + urllib.parse.quote(wx_state, safe='')
+            + '&login_type=jssdk&self_redirect=default'
+        )
+        wx_opener, _ = self._make_opener(follow_redirects=True)
+        try:
+            c2, _h2, b2, _u2 = self._http(wx_opener, 'GET', qr_page, timeout=15)
+            html2 = b2.decode('utf-8', 'replace')
+            m_uuid = re.search(r'/connect/qrcode/([A-Za-z0-9_-]+)', html2)
+            if c2 != 200 or not m_uuid:
+                return {'ok': False, 'error': '获取微信登录二维码失败，请改用「智慧安大扫码」'}
+            wx_uuid = m_uuid.group(1)
+            c3, h3, img_bytes, _u3 = self._http(
+                wx_opener, 'GET', f'https://open.weixin.qq.com/connect/qrcode/{wx_uuid}',
+                headers={'Referer': qr_page}, timeout=15)
+            if c3 != 200 or not img_bytes:
+                return {'ok': False, 'error': f'下载微信二维码图片失败（HTTP {c3}）'}
+        except Exception as exc:                  # noqa: BLE001
+            return {'ok': False, 'error': f'连接微信开放平台失败：{exc}'}
+
+        ctype = (h3.get('Content-Type') or h3.get('content-type') or 'image/jpeg').split(';', 1)[0].strip()
+        if not ctype.startswith('image/'):
+            ctype = 'image/jpeg'
+        qr_image = f'data:{ctype};base64,' + base64.b64encode(img_bytes).decode('ascii')
+
+        cancel_ev = threading.Event()
+        now = self._clock()
+        ttl = 240.0
+        with self._qr_lock:
+            if start_seq != self._qr_seq or self.school != 'ahu':
+                return {'ok': False, 'cancelled': True, 'error': '扫码会话已取消'}
+            if self._qr_cancel is not None:
+                self._qr_cancel.set()
+            self._qr_cancel = cancel_ev
+            self._qr_state = {
+                'mode': 'wechat',
+                'status': 'waiting',
+                'qrImage': qr_image,
+                'qrUrl': '',
+                'message': '请使用已绑定安大教务的微信扫一扫',
+                'cardSynced': False,
+                'expiresAt': now + ttl,
+            }
+
+        th = threading.Thread(
+            target=self._ahu_qr_worker_wechat,
+            args=(start_seq, cancel_ev, jar, wx_uuid, redir_uri, wx_state, now + ttl),
+            name=f'ahu-qr-wx-{start_seq}',
+            daemon=True,
+        )
+        th.start()
+        return {
+            'ok': True,
+            'mode': 'wechat',
+            'status': 'waiting',
+            'qrImage': qr_image,
+            'qrUrl': '',
+            'message': '请使用已绑定安大教务的微信扫一扫',
+            'ttl': int(ttl),
+        }
+
+    def _ahu_qr_worker_wechat(self, seq: int, cancel_ev: threading.Event,
+                              jar: http.cookiejar.CookieJar, wx_uuid: str,
+                              redir_uri: str, wx_state: str, deadline: float) -> None:
+        wx_opener, _ = self._make_opener(follow_redirects=True)
+        last_code = ''
+        wx_code = ''
+        consec_err = 0
+        while not cancel_ev.is_set():
+            if self._clock() >= deadline:
+                self._set_qr_state(seq, status='expired', message='微信二维码已过期，请点击刷新')
+                return
+            lp_url = (
+                'https://lp.open.weixin.qq.com/connect/l/qrconnect?uuid='
+                + urllib.parse.quote(wx_uuid, safe='')
+                + (f'&last={last_code}' if last_code else '')
+                + f'&_={int(self._clock() * 1000)}'
+            )
+            try:
+                c, _h, body, _u = self._http(wx_opener, 'GET', lp_url, timeout=28)
+                if cancel_ev.is_set():
+                    return
+                if c == 200:
+                    text = body.decode('utf-8', 'replace')
+                    m_err = re.search(r'wx_errcode\s*=\s*(\d+)', text)
+                    m_cd = re.search(r"wx_code\s*=\s*['\"]([^'\"]*)['\"]", text)
+                    err = m_err.group(1) if m_err else ''
+                    if err == '404':
+                        consec_err = 0
+                        last_code = '404'
+                        self._set_qr_state(seq, status='scanned', message='已扫码，请在微信中点击「确认登录」')
+                        continue
+                    if err == '405' and m_cd and m_cd.group(1):
+                        wx_code = m_cd.group(1)
+                        break
+                    if err == '403':
+                        self._set_qr_state(seq, status='cancelled', message='已在微信取消本次登录')
+                        return
+                    if err == '402':
+                        self._set_qr_state(seq, status='expired', message='微信二维码已过期，请点击刷新')
+                        return
+                    if err == '408':
+                        consec_err = 0
+                        continue
+                # 非 200（如 429/502/503）或异常响应体：强制退避，禁止零延迟空转
+                consec_err += 1
+                if consec_err >= 8:
+                    self._set_qr_state(seq, status='error', message='微信扫码服务响应异常，请点击刷新重试')
+                    return
+                cancel_ev.wait(2.0)
+            except Exception:                     # noqa: BLE001
+                consec_err += 1
+                if consec_err >= 8:
+                    self._set_qr_state(seq, status='error', message='微信扫码连接中断，请点击刷新重试')
+                    return
+                cancel_ev.wait(2.0)
+
+        if cancel_ev.is_set() or not wx_code:
+            return
+        if not self._set_qr_state(seq, status='confirming', message='微信已确认，正在进入安大教务…'):
+            return
+
+        cb_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+        sep = '&' if '?' in redir_uri else '?'
+        cb_url = (
+            f'{redir_uri}{sep}code={urllib.parse.quote(wx_code, safe="")}'
+            f'&state={urllib.parse.quote(wx_state, safe="")}'
+        )
+        try:
+            _c, _h, cb_body, cb_final = self._http(cb_opener, 'GET', cb_url, timeout=20)
+            cb_text = cb_body.decode('utf-8', 'replace')
+        except Exception as exc:                  # noqa: BLE001
+            self._set_qr_state(seq, status='error', message=f'微信登录回调失败：{exc}')
+            return
+
+        if not self._qr_still_active(seq, cancel_ev):
+            return
+
+        if ('bind' in (cb_final or '').lower()) or ('绑定' in cb_text and '/home' not in (cb_final or '')):
+            self._set_qr_state(
+                seq, status='error',
+                message='该微信尚未绑定安大教务账号，请改用「智慧安大扫码」或先在教务网页端绑定微信',
+            )
+            return
+
+        cookie_str = self._cookie_str_from_jar(jar, 'jw.ahu.edu.cn')
+        sess = self._extract_cookie_from_jar(jar, 'SESSION')
+        if sess and 'SESSION=' not in cookie_str:
+            cookie_str = (cookie_str + '; ' if cookie_str else '') + f'SESSION={sess}'
+        if not cookie_str:
+            self._set_qr_state(seq, status='error', message='未获取到安大教务登录态，请重试或改用「智慧安大扫码」')
+            return
+
+        res = self._commit_ahu_qr_session(cookie_str, seq=seq, cancel_ev=cancel_ev)
+        if res.get('cancelled'):
+            return
+        if not res.get('ok'):
+            self._set_qr_state(seq, status='error', message=res.get('error') or '登录复核失败')
+            return
+        self._set_qr_state(seq, status='ok', cardSynced=False, message='安大教务登录成功')
 
     # ------------------------------------------------------------ 安大滑块识别
 
@@ -2383,7 +3007,7 @@ class JwClient:
 
     def _ensure_student_meta(self) -> tuple[str, str]:
         """步① 跟随中间跳转并在 302 Location 剥 studentId；步② 解析 info 页拿 bizTypeId / timeTableLayoutId / 学期。"""
-        if SCHOOL == 'ahu':
+        if self.school == 'ahu':
             return self._ensure_student_meta_ahu()
         if not self.student_id:
             cur_path = '/for-std/course-table'
@@ -2441,36 +3065,42 @@ class JwClient:
             m_lay = re.search(r'timeTableLayoutId\s*[:=]\s*["\']?(\d+)', html)
             if m_lay:
                 self.layout_id = int(m_lay.group(1))
-            # 顺手尝试抠页面里的学期选项（不同学校学期代号编码不同，通用解析）
+            # 顺手尝试抠页面里的学期选项（合工大学期代号为 3~4 位且以 4 结尾）
             found_sems = re.findall(
-                r'<option[^>]*value=["\'](\d{2,6})["\'][^>]*>([^<]+)</option>', html)
+                r'<option[^>]*value=["\'](\d{3,4})["\'][^>]*>([^<]+)</option>', html)
             if found_sems:
                 parsed = []
                 for sid_s, label in found_sems:
                     name = label.strip()
-                    if sid_s.isdigit() and name:
+                    if sid_s.isdigit() and sid_s.endswith('4') and name:
                         parsed.append({'id': int(sid_s), 'name': name})
                 if parsed:
                     self.semesters = parsed
                     # 页面默认选中的那个就是当前学期；没有 selected 时取列表首项
                     m_sel = (
-                        re.search(r'<option[^>]*selected[^>]*value=["\'](\d{2,6})["\']', html)
-                        or re.search(r'<option[^>]*value=["\'](\d{2,6})["\'][^>]*selected', html)
+                        re.search(r'<option[^>]*selected[^>]*value=["\'](\d{3,4})["\']', html)
+                        or re.search(r'<option[^>]*value=["\'](\d{3,4})["\'][^>]*selected', html)
                     )
                     cur = m_sel.group(1) if m_sel else str(parsed[0]['id'])
                     hit = next((s for s in parsed if str(s['id']) == cur), parsed[0])
                     if not self.courses or int(hit['id']) == self.semester_id:
                         self.semester_id = int(hit['id'])
-                    self.semester_name = hit['name']
+                        self.semester_name = hit['name']
             if code2 >= 400 and not self.biz_type_id:
                 raise JwError(f'读取课表信息页失败（HTTP {code2}）')
         return self.student_id, self.biz_type_id
 
-    def _ensure_student_meta_ahu(self) -> tuple[str, str]:
+    def _ensure_student_meta_ahu(self, refresh_semesters: bool = False) -> tuple[str, str]:
         """安大 EAMS：课表页不跳 info 页，直接读页面内嵌变量拿 studentId/personId/学期/作息。"""
-        if self.student_id and self.person_id and self.biz_type_id and self.semesters:
+        has_meta = bool(self.student_id and self.person_id and self.biz_type_id and self.semesters)
+        if has_meta and not refresh_semesters:
             return self.student_id, self.biz_type_id
-        code, _, body, _ = self._jw_request('GET', '/for-std/course-table')
+        try:
+            code, _, body, _ = self._jw_request('GET', '/for-std/course-table')
+        except Exception:                         # noqa: BLE001
+            if has_meta:
+                return self.student_id, self.biz_type_id
+            raise
         html = body.decode('utf-8', 'replace')
         if _looks_like_login_page(html):
             self._invalidate_session()
@@ -2479,12 +3109,26 @@ class JwClient:
         m_ids = re.search(r'var\s+studentIds\s*=\s*\[([^\]]*)\]', html)
         ids = re.findall(r'\d+', m_ids.group(1)) if m_ids else []
         m_pid = re.search(r'var\s+personId\s*=\s*(\d+)', html)
-        if m_pid:
-            self.person_id = m_pid.group(1)
-        if ids:
-            self.student_id = ids[0]
-        if not self.student_id:
-            self.student_id = self.person_id
+        new_pid = m_pid.group(1) if m_pid else ''
+        new_sid = ids[0] if ids else new_pid
+        consumed_pending = False
+        if self._pending_account_check:
+            consumed_pending = True
+            prev_sid = self._prev_student_id
+            keep_username = self._qr_set_username
+            self._pending_account_check = False
+            self._prev_student_id = ''
+            self._qr_set_username = ''
+            if prev_sid and new_sid and prev_sid != new_sid:
+                core.log('[教务] 扫码检测到切换安大账号，已清理旧账号缓存')
+                self._reset_user_data()
+                self._clear_saved_ahu_creds_if_mismatch(keep_username)
+                if keep_username:
+                    self.username = keep_username
+        if new_pid:
+            self.person_id = new_pid
+        if new_sid:
+            self.student_id = new_sid
         if not self.student_id:
             if code >= 400:
                 raise JwError(f'读取课表页失败（HTTP {code}）')
@@ -2499,6 +3143,8 @@ class JwClient:
         if m_lay:
             self.layout_id = int(m_lay.group(1))
         self._parse_semesters_ahu(html)
+        if consumed_pending:
+            self._save_cache()
         return self.student_id, self.biz_type_id
 
     def _parse_semesters_ahu(self, html: str) -> None:
@@ -2535,18 +3181,22 @@ class JwClient:
         idx = html.find('currentSemester = {')
         if idx >= 0:
             seg = html[idx: idx + 8000]
-            m_code = re.search(r"'code':\s*'([^']*)'", seg)
-            m_name = re.search(r"'name':\s*'([^']*)'", seg)
+            m_code = re.search(r'["\']code["\']\s*:\s*["\']([^"\']*)["\']', seg)
+            m_name = re.search(r'["\']name["\']\s*:\s*["\']([^"\']*)["\']', seg)
             code_s = m_code.group(1) if m_code else ''
             name_s = m_name.group(1) if m_name else ''
             hit = next((s for s in (self.semesters or [])
                         if (code_s and str(s.get('code') or '') == code_s)
                         or (name_s and s.get('name') == name_s)), None)
             if hit:
-                self.semester_id = int(hit['id'])
-                self.semester_name = str(hit.get('name') or '')
-                if hit.get('startDate'):
-                    self.week1_monday = str(hit['startDate'])
+                for s_item in (self.semesters or []):
+                    s_item.pop('current', None)
+                hit['current'] = True
+                if not self.courses or int(hit['id']) == self.semester_id:
+                    self.semester_id = int(hit['id'])
+                    self.semester_name = str(hit.get('name') or '')
+                    if hit.get('startDate'):
+                        self.week1_monday = str(hit['startDate'])
 
     def fetch_layout(self, layout_id: int | None = None) -> list[dict]:
         """拉取分校区作息时间（ws/schedule-table/timetable-layout）。"""
@@ -2574,20 +3224,25 @@ class JwClient:
                         force: bool = False) -> dict:
         """执行完整四步链路拉取课表与作息时间，并写入本地缓存。"""
         with self.lock:
+            if self.school == 'none':
+                return {'ok': False, 'disabled': True, 'error': '当前为免教务模式，未启用课表同步'}
             # 安大学期代号由教务自增分配，不能用合工大的年份反推，未知时留 0 交给页面解析
-            if SCHOOL == 'ahu':
+            if self.school == 'ahu':
                 target_sem = int(semester_id or self.semester_id or 0)
             else:
                 target_sem = int(semester_id or self.semester_id or guess_current_semester_id())
-            if semester_id and int(semester_id) != self.semester_id:
-                hit = next((s for s in (self.semesters or []) if int(s.get('id') or 0) == int(semester_id)), None)
-                self.semester_name = str((hit or {}).get('name') or '')
-            if not force and self.courses and target_sem == self.semester_id and (self._clock() - self.updated_at) < 3600:
+            target_sem_name = ''
+            if semester_id:
+                hit_sem = next((s for s in (self.semesters or []) if int(s.get('id') or 0) == int(semester_id)), None)
+                target_sem_name = str((hit_sem or {}).get('name') or '')
+            if (not force and not self._pending_account_check
+                    and self.courses and target_sem == self.semester_id
+                    and (self._clock() - self.updated_at) < 3600):
                 return self.cached_payload(cached=True)
 
             try:
-                if SCHOOL == 'ahu':
-                    return self._fetch_timetable_ahu(target_sem)
+                if self.school == 'ahu':
+                    return self._fetch_timetable_ahu(target_sem, force=force)
                 sid, biz = self._ensure_student_meta()
                 # 步③ get-data 拿 lessonIds
                 qs = urllib.parse.urlencode({
@@ -2664,7 +3319,7 @@ class JwClient:
                     out = self.cached_payload(cached=False)
                     out.update({
                         'semesterId': target_sem,
-                        'semesterName': parse_semester(target_sem),
+                        'semesterName': target_sem_name or parse_semester(target_sem),
                         'week1Monday': w1,
                         'courses': courses,
                         'browsingOtherSemester': True,
@@ -2679,7 +3334,12 @@ class JwClient:
                 elif target_sem != self.semester_id or not courses:
                     # 切换到新学期且尚无课表时清空旧学期的 week1Monday，避免拿上学期开学日算周次
                     self.week1_monday = ''
+                prev_sem = self.semester_id
                 self.semester_id = target_sem
+                if target_sem_name:
+                    self.semester_name = target_sem_name
+                elif target_sem != prev_sem or not self.semester_name:
+                    self.semester_name = parse_semester(target_sem)
                 if not any(int(s.get('id') or 0) == target_sem for s in (self.semesters or [])):
                     self.semesters = list(self.semesters or []) + [{
                         'id': target_sem,
@@ -2698,12 +3358,18 @@ class JwClient:
                 fb = self._fallback_timetable_uniapp(target_sem)
                 if fb is not None:
                     return fb
-                hint = '（如在校外请打开「校外 WebVPN」开关）' if not self.use_webvpn else ''
+                hint = '（如在校外请打开「校外 WebVPN」开关）' if (self.school == 'hfut' and not self.use_webvpn) else ''
                 return {**self.cached_payload(cached=True), 'ok': False, 'error': f'{e}{hint}'}
 
-    def _fetch_timetable_ahu(self, target_sem: int) -> dict:
+    def _fetch_timetable_ahu(self, target_sem: int, force: bool = False) -> dict:
         """安大链路：get-data 直接返回带排课文本的 lessons，无需再走 datum。"""
-        sid, biz = self._ensure_student_meta()
+        has_current = any(s.get('current') for s in (self.semesters or []))
+        need_refresh_sem = (
+            (not has_current)
+            or (force and int(target_sem or 0) != int(self.semester_id or 0))
+            or (force and (self._clock() - self.updated_at) >= 12 * 3600)
+        )
+        sid, biz = self._ensure_student_meta_ahu(refresh_semesters=need_refresh_sem)
         if not target_sem:
             target_sem = int(self.semester_id or 0)
         if not target_sem:
@@ -2738,24 +3404,57 @@ class JwClient:
 
         hit = next((s for s in (self.semesters or [])
                     if int(s.get('id') or 0) == int(target_sem)), None)
-        self.semester_id = int(target_sem)
-        if hit:
-            self.semester_name = str(hit.get('name') or '')
-            if hit.get('startDate'):
-                self.week1_monday = str(hit['startDate'])
-        elif not self.semester_name:
-            self.semester_name = str(target_sem)
-        if not self.week1_monday:
+        sem_name = str((hit or {}).get('name') or '') or (
+            self.semester_name if int(target_sem) == int(self.semester_id or 0) else str(target_sem)
+        )
+        w1 = str((hit or {}).get('startDate') or '')
+        if not w1 and int(target_sem) == int(self.semester_id or 0):
+            w1 = self.week1_monday
+        if not w1:
             # 学期开学日缺失时，用 currentWeek 反推第 1 周周一
             try:
                 cw = int(data.get('currentWeek') or 0)
                 if cw > 0:
                     today = datetime.date.today()
                     mon = today - datetime.timedelta(days=today.weekday() + 7 * (cw - 1))
-                    self.week1_monday = mon.isoformat()
+                    w1 = mon.isoformat()
             except (TypeError, ValueError):
                 pass
 
+        cur_ahu_sem = next(
+            (int(s.get('id') or 0) for s in (self.semesters or []) if s.get('current')),
+            0,
+        )
+        if cur_ahu_sem > 0:
+            is_browsing_other = (
+                bool(self.courses)
+                and int(target_sem) != int(self.semester_id or 0)
+                and int(target_sem) != cur_ahu_sem
+            )
+        else:
+            # 旧缓存/未返回 currentSemester 时：浏览更早历史学期保持隔离，选更新学期允许推进主课表
+            is_browsing_other = (
+                bool(self.courses)
+                and int(target_sem) != int(self.semester_id or 0)
+                and int(target_sem) < int(self.semester_id or 0)
+            )
+        if is_browsing_other:
+            out = self.cached_payload(cached=False)
+            out.update({
+                'semesterId': int(target_sem),
+                'semesterName': sem_name,
+                'week1Monday': w1,
+                'courses': courses,
+                'browsingOtherSemester': True,
+                'homeSemesterId': self.semester_id,
+                'homeWeek1Monday': self.week1_monday,
+                'homeCourses': list(self.courses),
+            })
+            return out
+
+        self.semester_id = int(target_sem)
+        self.semester_name = sem_name
+        self.week1_monday = w1
         self.courses = courses
         self.updated_at = self._clock()
         self._save_cache()
@@ -2764,7 +3463,9 @@ class JwClient:
     def fetch_exams(self, force: bool = False) -> dict:
         """拉取考试安排（for-std/exam-arrange/info/{studentId}）并落盘缓存。"""
         with self.lock:
-            if not force and self.exams and (self._clock() - self.exams_updated_at) < 1800:
+            if self.school == 'none':
+                return {'ok': False, 'disabled': True, 'exams': [], 'error': '当前为免教务模式，未启用考试查询'}
+            if not force and not self._pending_account_check and self.exams and (self._clock() - self.exams_updated_at) < 1800:
                 return {'ok': True, 'cached': True,
                         'exams': refresh_exam_days(self.exams),
                         'updatedAt': self.exams_updated_at}
@@ -2776,12 +3477,10 @@ class JwClient:
                 text = body.decode('utf-8', 'replace')
                 if _looks_like_login_page(text):
                     self._invalidate_session()
-                    raise JwError('教务会话已失效，请重新登录统一身份认证')
-                parsed = (parse_exams_html_ahu(text) if SCHOOL == 'ahu'
+                    raise JwError('教务会话已失效，请重新登录教务账号')
+                parsed = (parse_exams_html_ahu(text) if self.school == 'ahu'
                           else parse_exams_html(text))
                 if not parsed and self.exams:
-                    # 解析不到不等于真的没有考试：会话失效页/改版页都可能解析为空，
-                    # 这时保留上一次的有效结果，别把缓存覆盖成 0 条。
                     return {'ok': False, 'cached': True,
                             'exams': refresh_exam_days(self.exams),
                             'error': '这次没解析到考试安排，已保留上次结果'}
@@ -2801,14 +3500,16 @@ class JwClient:
                 fb = self._fallback_exams_uniapp()
                 if fb is not None:
                     return fb
-                hint = '（如在校外请打开「校外 WebVPN」开关）' if not self.use_webvpn else ''
+                hint = '（如在校外请打开「校外 WebVPN」开关）' if (self.school == 'hfut' and not self.use_webvpn) else ''
                 return {'ok': False, 'cached': True,
                         'exams': refresh_exam_days(self.exams), 'error': f'{e}{hint}'}
 
     def fetch_profile(self, force: bool = False) -> dict:
         """拉取个人学籍档案（for-std/student-info/info/{studentId}）并落盘缓存。"""
         with self.lock:
-            if not force and self.profile and (self._clock() - self.profile_updated_at) < 86400:
+            if self.school == 'none':
+                return {'ok': False, 'disabled': True, 'profile': {}, 'error': '当前为免教务模式，未启用学籍档案'}
+            if not force and not self._pending_account_check and self.profile and (self._clock() - self.profile_updated_at) < 86400:
                 return {'ok': True, 'cached': True, 'profile': dict(self.profile), 'updatedAt': self.profile_updated_at}
             try:
                 sid, _ = self._ensure_student_meta()
@@ -2818,8 +3519,8 @@ class JwClient:
                 text = body.decode('utf-8', 'replace')
                 if _looks_like_login_page(text):
                     self._invalidate_session()
-                    raise JwError('教务会话已失效，请重新登录统一身份认证')
-                parsed = (parse_profile_html_ahu(text) if SCHOOL == 'ahu'
+                    raise JwError('教务会话已失效，请重新登录教务账号')
+                parsed = (parse_profile_html_ahu(text) if self.school == 'ahu'
                           else parse_profile_html(text))
                 if not parsed and self.profile:
                     return {'ok': False, 'cached': True, 'profile': dict(self.profile),
@@ -2837,7 +3538,7 @@ class JwClient:
                 fb = self._fallback_profile_uniapp()
                 if fb is not None:
                     return fb
-                hint = '（如在校外请打开「校外 WebVPN」开关）' if not self.use_webvpn else ''
+                hint = '（如在校外请打开「校外 WebVPN」开关）' if (self.school == 'hfut' and not self.use_webvpn) else ''
                 return {'ok': False, 'cached': True, 'profile': dict(self.profile), 'error': f'{e}{hint}'}
 
     def _load_program_cache(self) -> None:
@@ -2868,7 +3569,9 @@ class JwClient:
     def fetch_program_summary(self, force: bool = False) -> dict:
         """拉取培养方案完成度与大 JSON，拆分为轻量摘要落盘到独立文件 jw-program.json。"""
         with self.lock:
-            if not force and self.program_summary and (self._clock() - self.program_updated_at) < 86400:
+            if self.school == 'none':
+                return {'ok': False, 'disabled': True, 'program': {}, 'error': '当前为免教务模式，未启用培养方案'}
+            if not force and not self._pending_account_check and self.program_summary and (self._clock() - self.program_updated_at) < 86400:
                 return {'ok': True, 'cached': True, 'program': dict(self.program_summary),
                         'updatedAt': self.program_updated_at}
             try:
@@ -2906,12 +3609,14 @@ class JwClient:
             except JwError as e:
                 return {'ok': False, 'cached': True, 'program': dict(self.program_summary), 'error': str(e)}
             except Exception as e:
-                hint = '（如在校外请打开「校外 WebVPN」开关）' if not self.use_webvpn else ''
+                hint = '（如在校外请打开「校外 WebVPN」开关）' if (self.school == 'hfut' and not self.use_webvpn) else ''
                 return {'ok': False, 'cached': True, 'program': dict(self.program_summary), 'error': f'{e}{hint}'}
 
     def get_program_module(self, module_id: str) -> dict:
         """按模块 ID 懒加载单个培养方案模块下的课程列表。"""
         with self.lock:
+            if self.school == 'none':
+                return {'ok': True, 'moduleId': str(module_id or '').strip(), 'courses': []}
             mid = str(module_id or '').strip()
             if not self._program_modules:
                 self._load_program_cache()
@@ -2920,21 +3625,26 @@ class JwClient:
 
     def cached_payload(self, cached: bool = True) -> dict:
         with self.lock:
+            is_hfut = (self.school == 'hfut')
+            sem_name = self.semester_name or (parse_semester(self.semester_id) if (is_hfut and self.semester_id) else '')
+            sems = list(self.semesters) if self.semesters else (recent_semesters(self.semester_id) if (is_hfut and self.semester_id) else [])
             return {
                 'ok': True,
                 'cached': cached,
-                'loggedIn': self._session_valid(),
+                'school': self.school,
+                'capabilities': self.capabilities(),
+                'loggedIn': self._session_valid() if self.school != 'none' else False,
                 'sessionAlive': self._last_probe_ok,
                 'lastProbeAt': int(self._last_probe_at),
-                'hasTgc': bool(self.cas_tgc),
-                'uniappReady': bool(self.uniapp_jwt),
-                'useWebvpn': self.use_webvpn,
+                'hasTgc': bool(self.cas_tgc) if is_hfut else False,
+                'uniappReady': bool(self.uniapp_jwt) if is_hfut else False,
+                'useWebvpn': self.use_webvpn if is_hfut else False,
                 'studentId': self.student_id,
                 'bizTypeId': self.biz_type_id,
                 'semesterId': self.semester_id,
                 'week1Monday': self.week1_monday,
-                'semesterName': self.semester_name or parse_semester(self.semester_id),
-                'semesters': list(self.semesters or recent_semesters(self.semester_id)),
+                'semesterName': sem_name,
+                'semesters': sems,
                 'layout': list(self.layout or DEFAULT_LAYOUT),
                 'layoutId': self.layout_id,
                 'layoutName': self.layout_name or (

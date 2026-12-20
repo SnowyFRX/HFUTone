@@ -27,7 +27,7 @@ class DesTest(unittest.TestCase):
 
     def test_length_rule(self):
         # 每 4 个字符一段、每段 16 个 hex：n 个字符 -> ceil(n/4)*16 个 hex
-        for text in ('a', 'abc', 'abcd', 'abcde', '李德堃123'):
+        for text in ('a', 'abc', 'abcd', 'abcde', '测试123'):
             self.assertEqual(len(ycard.str_enc(text)), ((len(text) + 3) // 4) * 16, text)
 
     def test_empty(self):
@@ -37,7 +37,7 @@ class DesTest(unittest.TestCase):
 class ParseTest(unittest.TestCase):
     def test_card_info(self):
         payload = {'code': 0, 'success': True, 'msg': 'ok', 'data': {'card': [{
-            'name': '李德堃', 'sno': 'E125304010', 'account': '6200123456', 'cardtype': '学生卡',
+            'name': '测试同学', 'sno': 'E125304010', 'account': '6200123456', 'cardtype': '学生卡',
             'lostflag': 0, 'freezeflag': 0, 'acc_status': 1, 'expdate': '2029-09-01',
             'accinfo': [{'name': '主账户', 'type': '1', 'balance': 1731},
                         {'name': '热水', 'type': '2', 'balance': 0}],
@@ -45,13 +45,55 @@ class ParseTest(unittest.TestCase):
         info = ycard.parse_card_info(payload)
         self.assertEqual(info['balance'], 1731)
         self.assertEqual(info['balanceText'], '17.31')
-        self.assertEqual(info['name'], '李德堃')
+        self.assertEqual(info['name'], '测试同学')
         self.assertEqual(info['status'], '正常')
         self.assertEqual(len(info['accounts']), 2)
 
     def test_card_info_lost(self):
         payload = {'data': {'card': [{'name': 'x', 'lostflag': 1, 'accinfo': [{'balance': 0}]}]}}
         self.assertEqual(ycard.parse_card_info(payload)['status'], '已挂失')
+
+    def test_card_info_zero_balance_is_normal(self):
+        # acc_status=1 是正常状态；余额为 0 不能被误判成「未激活」
+        payload = {'data': {'card': [{'name': 'x', 'acc_status': 1, 'lostflag': 0,
+                                      'freezeflag': 0, 'accinfo': [{'balance': 0}]}]}}
+        self.assertEqual(ycard.parse_card_info(payload)['status'], '正常')
+
+
+class _FakeHdrs:
+    def __init__(self, lines):
+        self._lines = list(lines)
+
+    def get_all(self, name):
+        return list(self._lines) if name.lower() == 'set-cookie' else []
+
+
+class _FakeResp:
+    def __init__(self, lines):
+        self.headers = _FakeHdrs(lines)
+
+
+class JarTest(unittest.TestCase):
+    def test_domain_and_host_only_isolation(self):
+        jar = ycard._Jar()
+        jar.absorb(_FakeResp(['SESSION=one; Path=/', 'SHARED=2; Domain=.ahu.edu.cn; Path=/']),
+                   'https://one.ahu.edu.cn/cas/login')
+        jar.absorb(_FakeResp(['SESSION=two; Path=/']),
+                   'https://ycard.ahu.edu.cn/plat/')
+        one = jar.header_for('https://one.ahu.edu.cn/x')
+        card = jar.header_for('https://ycard.ahu.edu.cn/x')
+        self.assertIn('SESSION=one', one)
+        self.assertNotIn('SESSION=two', one)
+        self.assertIn('SESSION=two', card)
+        self.assertNotIn('SESSION=one', card)
+        self.assertIn('SHARED=2', one)
+        self.assertIn('SHARED=2', card)
+        sub = jar.header_for('https://sub.ahu.edu.cn/x')
+        self.assertIn('SHARED=2', sub)
+        self.assertNotIn('SESSION=', sub)
+        evil = jar.header_for('https://ahu.edu.cn.evil.com/x')
+        self.assertNotIn('SHARED=2', evil)
+        self.assertNotIn('SESSION=', evil)
 
     def test_turnover(self):
         payload = {'code': 0, 'success': True, 'data': {'total': 2, 'pages': 1, 'records': [

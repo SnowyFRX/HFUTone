@@ -1,7 +1,7 @@
 /* ============================================================================
-   card.js —— 校园卡：余额、收支汇总、账单流水
-   数据全部来自本机后端 /api/card/*（src/ycard.py 负责跟 ycard.ahu.edu.cn 通信）。
-   这里只做三件事：切视图、发请求、把结果画出来。
+   card.js —— 安大校园卡：余额、收支汇总、账单流水
+   数据全部来自本机后端 /api/card/*（仅在 school === 'ahu' 时开放入口）。
+   严格 ES5 兼容 Chromium 83 / 旧 Android WebView。
    ========================================================================== */
 (function () {
   'use strict';
@@ -16,19 +16,188 @@
     busy: false
   };
 
+  var cardAuthTab = 'qr';
+  var cardQrTimer = 0;
+  var cardQrSeq = 0;
+  var cardQrUrl = '';
+  var cardQrActive = false;
+  var cardQrPollInflight = false;
+
+  function copyCardText(txt, onOk, onErr) {
+    if (!txt) { return; }
+    function fallback() {
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = txt;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        var ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (ok) { if (onOk) { onOk(); } }
+        else if (onErr) { onErr(); }
+      } catch (_) {
+        if (onErr) { onErr(); }
+      }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(onOk, fallback);
+    } else {
+      fallback();
+    }
+  }
+
+  function stopCardQr(cancelServer) {
+    cardQrSeq++;
+    cardQrPollInflight = false;
+    if (cardQrTimer) { clearInterval(cardQrTimer); cardQrTimer = 0; }
+    if (cancelServer && cardQrActive) {
+      cardQrActive = false;
+      api('/api/jw/ahu_qr/cancel', {}).catch(function () {});
+    } else if (cancelServer) {
+      cardQrActive = false;
+    }
+  }
+
+  function setCardQrStatus(txt, tone) {
+    var el = $('cardQrStatus');
+    if (!el) { return; }
+    el.textContent = txt || '';
+    el.classList.toggle('is-ok', tone === 'ok');
+    el.classList.toggle('is-warn', tone === 'warn');
+  }
+
+  function setCardQrStale(on, label) {
+    var frame = $('cardQrFrame');
+    var stale = $('cardQrStale');
+    var txt = $('cardQrStaleText');
+    if (frame) { frame.classList.toggle('is-stale', !!on); }
+    if (stale) { stale.hidden = !on; }
+    if (txt && label) { txt.textContent = label; }
+  }
+
+  function setCardQrLoading(on, label) {
+    var ph = $('cardQrPh');
+    if (!ph) { return; }
+    ph.hidden = !on;
+    if (on) {
+      ph.innerHTML = '<span class="card-qr-spin" aria-hidden="true"></span><span>' + (label || '正在获取二维码…') + '</span>';
+    }
+  }
+
+  function syncCardAuthUi() {
+    var showQr = (cardAuthTab === 'qr');
+    var seg = $('cardAuthSeg');
+    if (seg) {
+      Array.prototype.forEach.call(seg.querySelectorAll('[data-card-auth]'), function (b) {
+        var on = b.getAttribute('data-card-auth') === cardAuthTab;
+        b.classList.toggle('is-on', on);
+        b.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+    }
+    if ($('cardQrPane')) { $('cardQrPane').hidden = !showQr; }
+    if ($('cardPwdPane')) { $('cardPwdPane').hidden = showQr; }
+  }
+
+  function pollCardQrOnce(mySeq) {
+    if (mySeq !== cardQrSeq || cardQrPollInflight) { return; }
+    cardQrPollInflight = true;
+    api('/api/jw/ahu_qr/poll').then(function (p) {
+      cardQrPollInflight = false;
+      if (mySeq !== cardQrSeq || !p) { return; }
+      var st = p.status || 'idle';
+      if (st === 'scanned') {
+        setCardQrStatus(p.message || '已扫码，请确认登录', 'ok');
+      } else if (st === 'confirming') {
+        setCardQrStatus('已确认，正在同步校园卡与教务…', 'ok');
+      } else if (st === 'ok') {
+        cardQrActive = false;
+        stopCardQr(false);
+        setCardQrStale(false);
+        if (p.username && $('cardUser')) { $('cardUser').value = p.username; }
+        if (p.cardSynced) {
+          setCardQrStatus('登录成功！正在加载校园卡余额与流水…', 'ok');
+          loadOverview();
+        } else {
+          setCardQrStale(true, '未拿到校园卡票据，点此重试');
+          var err = (p.cardError || '').replace(/\s+/g, ' ').trim();
+          setCardQrStatus('教务已登录，但校园卡同步未成功' + (err ? '：' + err : '，请点此重扫或切「账号密码」登录'), 'warn');
+        }
+      } else if (st === 'idle' || st === 'expired' || st === 'cancelled' || st === 'error') {
+        cardQrActive = false;
+        stopCardQr(false);
+        var staleLabel = st === 'expired' ? '已过期，点此刷新' : (st === 'cancelled' ? '已取消，点此刷新' : '已失效，点此刷新');
+        setCardQrStale(true, staleLabel);
+        setCardQrStatus(
+          st === 'idle' ? '二维码会话已失效，请点击刷新' : (p.message || '扫码未完成，请点击刷新重试'),
+          'warn'
+        );
+      }
+    }).catch(function () {
+      cardQrPollInflight = false;
+    });
+  }
+
+  function startCardQr() {
+    if (!isOpen()) { return; }
+    stopCardQr(false);
+    syncCardAuthUi();
+    var mySeq = ++cardQrSeq;
+    cardQrUrl = '';
+    var img = $('cardQrImg');
+    var copyBtn = $('cardQrCopy');
+    if (img) { img.hidden = true; img.removeAttribute('src'); }
+    setCardQrStale(false);
+    setCardQrLoading(true, '正在获取二维码…');
+    if (copyBtn) { copyBtn.hidden = true; }
+    setCardQrStatus('正在向智慧安大请求二维码…', '');
+    cardQrActive = true;
+
+    api('/api/jw/ahu_qr/start', { mode: 'cas' }).then(function (d) {
+      if (mySeq !== cardQrSeq) { return; }
+      if (!d || !d.ok || !d.qrImage) {
+        cardQrActive = false;
+        setCardQrLoading(false);
+        setCardQrStale(true, '获取失败，点此重试');
+        setCardQrStatus((d && d.error) || '获取二维码失败', 'warn');
+        return;
+      }
+      if (img) { img.src = d.qrImage; img.hidden = false; }
+      setCardQrLoading(false);
+      setCardQrStale(false);
+      cardQrUrl = d.qrUrl || '';
+      if (copyBtn) { copyBtn.hidden = !cardQrUrl; }
+      setCardQrStatus('请使用微信或钉钉扫码（成功后自动登录校园卡与教务）', '');
+
+      cardQrTimer = setInterval(function () {
+        if (mySeq !== cardQrSeq) { stopCardQr(false); return; }
+        pollCardQrOnce(mySeq);
+      }, 1500);
+    }).catch(function () {
+      if (mySeq !== cardQrSeq) { return; }
+      cardQrActive = false;
+      setCardQrLoading(false);
+      setCardQrStale(true, '网络异常，点此重试');
+      setCardQrStatus('连接本地服务失败，请重试', 'warn');
+    });
+  }
+
   function todayMonth() {
     var d = new Date();
     return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2);
   }
 
   function api(path, body) {
-    var opt = { headers: { 'Accept': 'application/json' } };
+    var opt = { headers: { 'Accept': 'application/json' }, cache: 'no-store' };
     if (body !== undefined) {
       opt.method = 'POST';
       opt.headers['Content-Type'] = 'application/json';
       opt.body = JSON.stringify(body || {});
     }
-    return fetch(path, opt).then(function (r) { return r.json(); });
+    return fetch(path, opt).then(function (r) {
+      return r.json().catch(function () { return { ok: false, error: 'HTTP ' + r.status }; });
+    });
   }
 
   function money(cents, sign) {
@@ -47,23 +216,31 @@
     if (lb) { lb.disabled = !!on; }
   }
 
-  function showLogin(message, okTone) {
+  function showLogin(message, okTone, keepTab) {
     var box = $('cardLogin');
     if (!box) { return; }
     box.hidden = false;
+    if ($('cardLogoutBtn')) { $('cardLogoutBtn').hidden = true; }
     var msg = $('cardLoginMsg');
     if (msg) {
       msg.textContent = message || '';
       msg.classList.toggle('ok', !!okTone);
     }
+    if (!keepTab) {
+      syncCardAuthUi();
+      if (cardAuthTab === 'qr' && !cardQrTimer && !cardQrActive && isOpen()) {
+        startCardQr();
+      }
+    }
   }
 
   function hideLogin() {
+    stopCardQr(true);
     var box = $('cardLogin');
     if (box) { box.hidden = true; }
+    if ($('cardLogoutBtn')) { $('cardLogoutBtn').hidden = false; }
   }
 
-  /** 余额做个 480ms 的滚动数字：换月/刷新时能看出「值变了」，也不用等动画结束才可用。 */
   function animateBalance(cents) {
     var el = $('cardBalance');
     if (!el) { return; }
@@ -84,20 +261,34 @@
     requestAnimationFrame(step);
   }
 
+  function escapeHtml(text) {
+    return String(text == null ? '' : text).replace(/[&<>"']/g, function (ch) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+    });
+  }
+
   function renderHero(card) {
     if (!card) { return; }
     animateBalance(Number(card.balance || 0));
-    $('cardOwner').textContent = (card.name || '校园卡') + (card.sno ? ' · ' + card.sno : '');
-    $('cardNo').textContent = card.cardNo ? ('卡号 ' + card.cardNo) : '—';
-    $('cardStatus').textContent = card.status || '正常';
-    $('cardType').textContent = card.cardType || '校园卡';
+    if ($('cardOwner')) {
+      $('cardOwner').textContent = (card.name || '校园卡') + (card.sno ? ' · ' + card.sno : '');
+    }
+    if ($('cardNo')) {
+      $('cardNo').textContent = card.cardNo ? ('卡号 ' + card.cardNo) : '—';
+    }
+    if ($('cardStatus')) {
+      $('cardStatus').textContent = card.status || '正常';
+    }
+    if ($('cardType')) {
+      $('cardType').textContent = card.cardType || '校园卡';
+    }
     var hero = $('cardHero');
     if (hero) {
-      hero.dataset.tone = card.status && card.status !== '正常' ? 'warn' : 'ok';
+      hero.setAttribute('data-tone', card.status && card.status !== '正常' ? 'warn' : 'ok');
     }
     var box = $('cardAccounts');
     if (box) {
-      var list = (card.accounts || []).filter(function (a) { return a.name; });
+      var list = (card.accounts || []).filter(function (a) { return a && a.name; });
       if (list.length > 1) {
         box.hidden = false;
         box.innerHTML = list.map(function (a) {
@@ -111,16 +302,10 @@
     }
   }
 
-  function escapeHtml(text) {
-    return String(text == null ? '' : text).replace(/[&<>"']/g, function (ch) {
-      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
-    });
-  }
-
   function renderSummary(summary, total) {
-    $('cardExpense').textContent = summary ? '¥' + summary.expenseText : '--';
-    $('cardIncome').textContent = summary ? '¥' + summary.incomeText : '--';
-    $('cardCount').textContent = (total === null || total === undefined) ? '--' : String(total);
+    if ($('cardExpense')) { $('cardExpense').textContent = summary ? '¥' + summary.expenseText : '--'; }
+    if ($('cardIncome')) { $('cardIncome').textContent = summary ? '¥' + summary.incomeText : '--'; }
+    if ($('cardCount')) { $('cardCount').textContent = (total === null || total === undefined) ? '--' : String(total); }
   }
 
   function billIcon(record) {
@@ -148,6 +333,7 @@
     if (!box) { return; }
     if (!append) {
       box.innerHTML = '';
+      box.removeAttribute('data-last-day');
     } else {
       var empty = box.querySelector('.card-empty');
       if (empty) { box.removeChild(empty); }
@@ -195,12 +381,13 @@
     btn.textContent = state.busy ? '加载中…' : '加载更多';
   }
 
-  function loadOverview(force) {
+  function loadOverview() {
     if (state.busy) { return; }
     setBusy(true);
     state.month = $('cardMonth') && $('cardMonth').value ? $('cardMonth').value : todayMonth();
     if ($('cardMonth') && !$('cardMonth').value) { $('cardMonth').value = state.month; }
-    var url = '/api/card/overview?month=' + encodeURIComponent(state.month) + (force ? '&force=1' : '');
+    var url = '/api/card/overview?month=' + encodeURIComponent(state.month) +
+      (state.type ? '&type=' + encodeURIComponent(state.type) : '');
     api(url).then(function (res) {
       setBusy(false);
       if (!res || !res.ok) {
@@ -225,6 +412,7 @@
     var kind = (res && res.kind) || 'error';
     var message = (res && res.error) || '读取失败';
     if (kind === 'credentials' || kind === 'auth' || kind === 'expired') {
+      if (state.loaded) { clearCardDom(); }
       showLogin(message);
       return;
     }
@@ -255,7 +443,6 @@
       } else {
         state.page = 1;
         state.pages = res.pages === undefined ? null : res.pages;
-        $('cardBills').removeAttribute('data-last-day');
         renderBills(res.records || [], false);
       }
       updateMoreButton();
@@ -266,23 +453,26 @@
   }
 
   function doLogin() {
-    var user = ($('cardUser').value || '').trim();
-    var pass = $('cardPass').value || '';
+    if (state.busy) { return; }
+    var user = ($('cardUser') && $('cardUser').value || '').trim();
+    var pass = ($('cardPass') && $('cardPass').value) || '';
     if (!pass) {
-      showLogin('先填智慧安大密码');
+      showLogin('先填智慧安大密码', false, true);
       return;
     }
     setBusy(true);
-    showLogin('正在登录智慧安大…', true);
+    showLogin('正在登录智慧安大…', true, true);
     api('/api/card/login', { username: user, password: pass }).then(function (res) {
       setBusy(false);
       if (!res || !res.ok) {
-        showLogin((res && res.error) || '登录失败');
+        showLogin((res && res.error) || '登录失败', false, true);
         return;
       }
-      $('cardPass').value = '';
+      if ($('cardPass')) { $('cardPass').value = ''; }
       hideLogin();
       state.loaded = true;
+      state.month = (res && res.month) || ($('cardMonth') && $('cardMonth').value) || todayMonth();
+      if ($('cardMonth')) { $('cardMonth').value = state.month; }
       state.page = 1;
       state.pages = res.pages === undefined ? null : res.pages;
       renderHero(res.card);
@@ -291,18 +481,20 @@
       updateMoreButton();
     }).catch(function (err) {
       setBusy(false);
-      showLogin('登录失败：' + err);
+      showLogin('登录失败：' + err, false, true);
     });
   }
 
-  // ------------------------------------------------------------------ 视图切换
   function openCard() {
     var view = $('viewCard');
     if (!view) { return; }
-    // 先把别的板块收干净：教务视图、设置/说明这类页内浮层
     if (document.body.classList.contains('mode-jw')) {
-      var jw = $('viewJw');
-      if (jw) { jw.hidden = true; }
+      if (window.HFUTJw && typeof window.HFUTJw.close === 'function') {
+        window.HFUTJw.close();
+      } else {
+        var jw = $('viewJw');
+        if (jw) { jw.hidden = true; }
+      }
     }
     document.body.classList.remove('mode-jw', 'mode-tt', 'mode-settings', 'mode-about', 'mode-fun');
     ['settingsBackdrop', 'aboutBackdrop', 'funReportBackdrop'].forEach(function (id) {
@@ -318,17 +510,18 @@
       api('/api/card/state').then(function (res) {
         if ($('cardUser') && res && res.username) { $('cardUser').value = res.username; }
         if (res && res.loggedIn) {
-          loadOverview(false);
+          loadOverview();
         } else if (res && res.hasPassword) {
-          loadOverview(false);   // 存过密码：后端会自己换 token
+          loadOverview();
         } else {
           showLogin('');
         }
-      }).catch(function () { loadOverview(false); });
+      }).catch(function () { loadOverview(); });
     }
   }
 
   function closeCard() {
+    stopCardQr(true);
     var view = $('viewCard');
     document.body.classList.remove('mode-card');
     if (view) { view.hidden = true; }
@@ -340,15 +533,126 @@
     return document.body.classList.contains('mode-card');
   }
 
+  function clearCardDom() {
+    state.loaded = false;
+    state.page = 1;
+    state.pages = null;
+    state.type = '';
+    if ($('cardBalance')) { $('cardBalance').textContent = '--'; }
+    if ($('cardOwner')) { $('cardOwner').textContent = '未登录'; }
+    if ($('cardNo')) { $('cardNo').textContent = '—'; }
+    if ($('cardStatus')) { $('cardStatus').textContent = '—'; }
+    if ($('cardType')) { $('cardType').textContent = '校园卡'; }
+    if ($('cardAccounts')) { $('cardAccounts').hidden = true; $('cardAccounts').innerHTML = ''; }
+    if ($('cardExpense')) { $('cardExpense').textContent = '--'; }
+    if ($('cardIncome')) { $('cardIncome').textContent = '--'; }
+    if ($('cardCount')) { $('cardCount').textContent = '--'; }
+    if ($('cardBills')) { $('cardBills').innerHTML = ''; }
+    if ($('cardMore')) { $('cardMore').hidden = true; }
+    if ($('cardPass')) { $('cardPass').value = ''; }
+    if ($('cardLoginMsg')) { $('cardLoginMsg').textContent = ''; }
+    if ($('cardLogoutBtn')) { $('cardLogoutBtn').hidden = true; }
+    var segEl = $('cardTypeSeg');
+    if (segEl) {
+      Array.prototype.forEach.call(segEl.querySelectorAll('button'), function (b) {
+        var isAll = !(b.getAttribute('data-type'));
+        b.classList.toggle('on', isAll);
+        b.setAttribute('aria-selected', isAll ? 'true' : 'false');
+      });
+    }
+  }
+
+  function resetCard() {
+    cardAuthTab = 'qr';
+    clearCardDom();
+    if ($('cardLogin')) { $('cardLogin').hidden = true; }
+    closeCard();
+  }
+
+  function doLogout() {
+    if (state.busy) { return; }
+    setBusy(true);
+    api('/api/card/logout', {}).then(function () {
+      setBusy(false);
+      clearCardDom();
+      showLogin('已退出校园卡账号，可重新登录或切换学号', true);
+    }).catch(function () {
+      setBusy(false);
+      clearCardDom();
+      showLogin('已退出校园卡账号');
+    });
+  }
+
   function boot() {
     var btn = $('btnCard');
     if (btn) {
       btn.addEventListener('click', function () { isOpen() ? closeCard() : openCard(); });
     }
+    var backBtn = $('cardBackBtn');
+    if (backBtn) {
+      backBtn.addEventListener('click', closeCard);
+    }
+    var logoutBtn = $('cardLogoutBtn');
+    if (logoutBtn) {
+      logoutBtn.addEventListener('click', doLogout);
+    }
     var refresh = $('cardRefresh');
-    if (refresh) { refresh.addEventListener('click', function () { loadOverview(true); }); }
+    if (refresh) { refresh.addEventListener('click', function () { loadOverview(); }); }
     var loginBtn = $('cardLoginBtn');
     if (loginBtn) { loginBtn.addEventListener('click', doLogin); }
+    var passEye = $('cardPassEye');
+    if (passEye) {
+      passEye.addEventListener('click', function () {
+        var inp = $('cardPass');
+        if (!inp) { return; }
+        inp.type = (inp.type === 'password') ? 'text' : 'password';
+      });
+    }
+    var authSeg = $('cardAuthSeg');
+    if (authSeg) {
+      authSeg.addEventListener('click', function (e) {
+        var b = e.target && e.target.closest ? e.target.closest('[data-card-auth]') : null;
+        if (!b) { return; }
+        var tab = b.getAttribute('data-card-auth') || 'qr';
+        if (tab === cardAuthTab) { return; }
+        cardAuthTab = tab;
+        syncCardAuthUi();
+        if (tab === 'qr') {
+          startCardQr();
+        } else {
+          stopCardQr(true);
+          if ($('cardPass')) { $('cardPass').focus(); }
+        }
+      });
+    }
+    var qrRefresh = $('cardQrRefresh');
+    if (qrRefresh) { qrRefresh.addEventListener('click', startCardQr); }
+    var qrFrame = $('cardQrFrame');
+    if (qrFrame) {
+      qrFrame.addEventListener('click', startCardQr);
+      qrFrame.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          startCardQr();
+        }
+      });
+    }
+    var qrCopy = $('cardQrCopy');
+    if (qrCopy) {
+      qrCopy.addEventListener('click', function () {
+        if (!cardQrUrl) { return; }
+        copyCardText(cardQrUrl, function () {
+          setCardQrStatus('已复制授权链接，去微信粘贴打开确认即可', 'ok');
+        }, function () {
+          setCardQrStatus('复制失败，请截屏二维码到微信扫一扫', 'warn');
+        });
+      });
+    }
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && cardQrTimer && isOpen()) {
+        pollCardQrOnce(cardQrSeq);
+      }
+    });
     var pass = $('cardPass');
     if (pass) {
       pass.addEventListener('keydown', function (e) { if (e.key === 'Enter') { doLogin(); } });
@@ -358,8 +662,16 @@
       month.value = todayMonth();
       month.addEventListener('change', function () {
         state.month = month.value || todayMonth();
-        $('cardBills').removeAttribute('data-last-day');
-        loadRecords(false);
+        state.type = '';
+        var segEl = $('cardTypeSeg');
+        if (segEl) {
+          Array.prototype.forEach.call(segEl.querySelectorAll('button'), function (b) {
+            var isAll = !(b.getAttribute('data-type'));
+            b.classList.toggle('on', isAll);
+            b.setAttribute('aria-selected', isAll ? 'true' : 'false');
+          });
+        }
+        loadOverview();
       });
     }
     var seg = $('cardTypeSeg');
@@ -373,22 +685,29 @@
           b.setAttribute('aria-selected', on ? 'true' : 'false');
         });
         state.type = target.getAttribute('data-type') || '';
-        $('cardBills').removeAttribute('data-last-day');
         loadRecords(false);
       });
     }
     var more = $('cardMore');
     if (more) { more.addEventListener('click', function () { loadRecords(true); }); }
 
-    // 安卓物理返回键：先关校园卡，再交给原来的层级处理
-    var prevBack = window.HFUTBack;
-    window.HFUTBack = function () {
-      if (isOpen()) { closeCard(); return true; }
-      return typeof prevBack === 'function' ? prevBack() : false;
-    };
+    /* 系统返回键统一由 mobile.js → jw.js（先关前景弹层再退 mode-card，并同步底部导航）接管 */
 
-    // 深链接：#card 直接打开校园卡（系统通知、桌面快捷方式都能用）
-    if (/card$/.test(location.hash || '')) { openCard(); }
+    function tryOpenFromHash() {
+      if (/card$/.test(location.hash || '') && document.body.classList.contains('has-card')) {
+        openCard();
+        return true;
+      }
+      return false;
+    }
+    if (!tryOpenFromHash() && /card$/.test(location.hash || '')) {
+      var onSchoolReady = function () {
+        if (tryOpenFromHash()) {
+          window.removeEventListener('hfut:school-change', onSchoolReady);
+        }
+      };
+      window.addEventListener('hfut:school-change', onSchoolReady);
+    }
   }
 
   if (document.readyState === 'loading') {
@@ -397,5 +716,11 @@
     boot();
   }
 
-  window.HFUTCard = { open: openCard, close: closeCard, reload: function () { loadOverview(true); } };
+  window.HFUTCard = {
+    open: openCard,
+    close: closeCard,
+    isOpen: isOpen,
+    reset: resetCard,
+    reload: function () { loadOverview(); }
+  };
 })();

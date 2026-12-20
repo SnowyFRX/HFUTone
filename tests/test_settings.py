@@ -111,6 +111,42 @@ check(res_imp['autoSign']['webhookUrl'] == 'https://example.com/hook', '脱敏�
 ok_bad, err_bad = server.import_settings({'unrelated': 1})
 check(ok_bad is False and bool(err_bad), '无效配置应拒绝导入')
 
+print('--- 学校模式与首次引导设置 ---')
+for sc in ('ahu', 'none', 'hfut'):
+    cfg = server.write_settings({'jw': {'school': sc}})
+    check(cfg['jw']['school'] == sc, f'jw.school={sc} 写入失败')
+    check(server.read_settings()['jw']['school'] == sc, f'jw.school={sc} 读回失败')
+cfg = server.write_settings({'jw': {'school': 'invalid_school'}})
+check(cfg['jw']['school'] == 'hfut', f'非法 jw.school 应归一化为 hfut，实际 {cfg["jw"]["school"]}')
+
+cfg = server.write_settings({'onboarding': {'done': True, 'skipped': False, 'version': 2}})
+check(cfg['onboarding'] == {'done': True, 'skipped': False, 'version': 2},
+      f'onboarding 写入失败：{cfg["onboarding"]}')
+cfg = server.write_settings({'onboarding': {'done': False, 'skipped': True, 'version': 3}})
+cfg = server.write_settings({'onboarding': {'done': 'yes', 'skipped': 1, 'version': -5}})
+check(cfg['onboarding']['done'] is False and cfg['onboarding']['skipped'] is True
+      and cfg['onboarding']['version'] == 1,
+      f'onboarding 非法值应被忽略并保留原值、version 夹到 1：{cfg["onboarding"]}')
+
+print('--- 全新安装老用户判定（device_uuid 不算已有数据）---')
+for _p in (tmp / 'jw-creds.json', tmp / 'jw-creds-ahu.json', tmp / 'card-creds.json',
+           tmp / 'cx.json', tmp / 'cx-accounts.json',
+           tmp / 'jw-cache.json', tmp / 'jw-cache-ahu.json'):
+    try:
+        _p.unlink()
+    except OSError:
+        pass
+(tmp / 'ykt.json').write_text(json.dumps({'device_uuid': 'abc123'}), 'utf-8')
+check(server._has_existing_user_data() is False, '只有 device_uuid 的 ykt.json 不该算老用户')
+(tmp / 'ykt.json').write_text(json.dumps({'device_uuid': 'abc123', 'cookie': 'enc:xx'}), 'utf-8')
+check(server._has_existing_user_data() is True, '带 cookie 的 ykt.json 才算老用户')
+(tmp / 'ykt.json').write_text(json.dumps({'device_uuid': 'abc123', 'checked': {'L1': '12-19'}}), 'utf-8')
+check(server._has_existing_user_data() is True, '带已签记录的 ykt.json 算老用户')
+try:
+    (tmp / 'ykt.json').unlink()
+except OSError:
+    pass
+
 print('--- 磁盘内容 ---')
 print(json.dumps(json.loads(server.SETTINGS_FILE.read_text('utf-8')),
                  ensure_ascii=False, indent=1))

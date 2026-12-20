@@ -3464,7 +3464,7 @@
       '# ' + courseTitle + ' · 随堂题解',
       '',
       '> 导出时间：' + ymd + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes())
-        + ' · 共 ' + items.length + ' 题（HFUTone 本地整理）',
+        + ' · 共 ' + items.length + ' 题（AHUTone 本地整理）',
       ''
     ];
     var confText = { high: '高', medium: '中', low: '低（建议复核）' };

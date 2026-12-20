@@ -1,0 +1,2007 @@
+/* ============================================================================
+   onboarding.css —— HFUTone 安卓首次启动全屏引导（1:1 还原 iOS / 澎湃OS 流体交互）
+   全量限定在 #hfutOnboarding 作用域内，隔离 app.css / mobile.css 全局按钮与表单样式；
+   兼容 Chromium 83 / Android WebView（无 dvh、inset、:has()、color-mix()）。
+   ========================================================================== */
+
+body.onboarding-open {
+  overflow: hidden !important;
+}
+
+#hfutOnboarding {
+  --canvas: #f7f6f2;
+  --surface: #ffffff;
+  --ink: #141416;
+  --on-dark: #ffffff;
+  --body: #636368;
+  --body-strong: #2c2c30;
+  --muted: #8e8e93;
+  --hairline: rgba(20, 20, 22, 0.075);
+  --hairline-strong: rgba(20, 20, 22, 0.14);
+
+  --accent: #d46b4b;
+  --accent-deep: #b85234;
+  --accent-soft: rgba(212, 107, 75, 0.12);
+  --live: #34a853;
+  --live-soft: rgba(52, 168, 83, 0.12);
+  --blue: #2f6fed;
+  --blue-soft: rgba(47, 111, 237, 0.11);
+  --warn: #d9822b;
+  --warn-soft: rgba(217, 130, 43, 0.12);
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "MiSans", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
+
+  --mo-ios-push: cubic-bezier(0.32, 0.72, 0, 1);
+  --mo-fluid: cubic-bezier(0.22, 1, 0.36, 1);
+  --mo-spring: cubic-bezier(0.22, 1.14, 0.36, 1);
+  --mo-overshoot: cubic-bezier(0.34, 1.48, 0.64, 1);
+
+  --card-shadow:
+    0 1px 2px rgba(20, 20, 22, 0.03),
+    0 10px 28px -14px rgba(20, 20, 22, 0.09);
+  --card-shadow-active:
+    0 2px 8px rgba(212, 107, 75, 0.10),
+    0 16px 34px -14px rgba(212, 107, 75, 0.26);
+
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 95;
+  width: 100%;
+  height: 100%;
+  background: var(--canvas);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 280ms var(--mo-fluid);
+}
+
+#hfutOnboarding.is-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+#hfutOnboarding.is-closing {
+  opacity: 0;
+  pointer-events: none;
+}
+
+#hfutOnboarding[hidden] {
+  display: none !important;
+}
+
+#hfutOnboarding * {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* 彻底隔离 app.css 全局 button / input 样式 */
+#hfutOnboarding button {
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  font-weight: inherit;
+  white-space: normal;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  box-shadow: none;
+  text-align: center;
+  cursor: pointer;
+}
+
+#hfutOnboarding button:hover:not(:disabled) {
+  background: transparent;
+  border-color: transparent;
+}
+
+#hfutOnboarding button[hidden],
+#hfutOnboarding [hidden] {
+  display: none !important;
+}
+
+#hfutOnboarding input {
+  margin: 0;
+  box-shadow: none;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+/* ===================================================== 澎湃OS 顶部柔光铺底 */
+#hfutOnboarding .alive-light {
+  position: absolute;
+  top: -120px;
+  left: -60px;
+  right: -60px;
+  height: 360px;
+  pointer-events: none;
+  z-index: 0;
+  background:
+    radial-gradient(ellipse 70% 60% at 50% 24%, rgba(212, 107, 75, 0.16) 0%, rgba(244, 198, 166, 0.09) 42%, transparent 74%),
+    radial-gradient(ellipse 55% 45% at 85% 32%, rgba(120, 165, 215, 0.10) 0%, transparent 70%);
+  transition: transform 640ms var(--mo-fluid), opacity 480ms ease;
+  will-change: transform;
+}
+
+/* ===================================================== iOS 顶栏导航 */
+#hfutOnboarding .ob-topbar {
+  position: relative;
+  z-index: 10;
+  min-height: 44px;
+  padding: calc(env(safe-area-inset-top, 0px) + 6px) 14px 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  transition: opacity 260ms var(--mo-fluid), transform 260ms var(--mo-fluid);
+}
+
+#hfutOnboarding .ob-topbar.is-hidden {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-6px);
+}
+
+#hfutOnboarding .ob-back-btn {
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 6px 8px 6px 4px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 160ms, transform 140ms var(--mo-spring);
+}
+
+#hfutOnboarding .ob-back-btn:active {
+  background: rgba(20, 20, 22, 0.06);
+  transform: scale(0.94);
+}
+
+#hfutOnboarding .ob-dots {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+#hfutOnboarding .ob-dot {
+  height: 5px;
+  width: 5px;
+  border-radius: 999px;
+  background: rgba(20, 20, 22, 0.14);
+  transition: width 380ms var(--mo-spring), background 240ms ease;
+}
+
+#hfutOnboarding .ob-dot.is-done {
+  background: rgba(212, 107, 75, 0.45);
+}
+
+#hfutOnboarding .ob-dot.is-active {
+  width: 22px;
+  background: var(--ink);
+}
+
+#hfutOnboarding .ob-skip-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  padding: 6px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: color 160ms, background 160ms, transform 140ms var(--mo-spring);
+}
+
+#hfutOnboarding .ob-skip-btn:hover:not(:disabled) {
+  color: var(--ink);
+  background: transparent;
+}
+
+#hfutOnboarding .ob-skip-btn:active {
+  background: rgba(20, 20, 22, 0.05);
+  transform: scale(0.94);
+}
+
+/* ===================================================== iOS Push/Pop 景深转场 */
+#hfutOnboarding .ob-viewport {
+  position: relative;
+  z-index: 2;
+  flex: 1;
+  overflow: hidden;
+}
+
+#hfutOnboarding .ob-pane {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 6px 20px 24px;
+  opacity: 0;
+  pointer-events: none;
+  transform: translate3d(100%, 0, 0);
+  transition:
+    transform 460ms var(--mo-ios-push),
+    opacity 360ms var(--mo-ios-push);
+  will-change: transform, opacity;
+  scrollbar-width: none;
+}
+
+#hfutOnboarding .ob-pane::-webkit-scrollbar {
+  display: none;
+}
+
+#hfutOnboarding .ob-pane.is-prev {
+  opacity: 0;
+  transform: translate3d(-24%, 0, 0) scale(0.94);
+}
+
+#hfutOnboarding .ob-pane.is-active {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translate3d(0, 0, 0) scale(1);
+}
+
+#hfutOnboarding .ob-pane .stagger {
+  opacity: 0;
+  transform: translate3d(0, 16px, 0);
+  transition:
+    opacity 380ms var(--mo-fluid),
+    transform 480ms var(--mo-spring);
+}
+
+#hfutOnboarding .ob-pane.is-active .stagger {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+
+#hfutOnboarding .ob-pane.is-active .stagger[data-i="1"] { transition-delay: 45ms; }
+#hfutOnboarding .ob-pane.is-active .stagger[data-i="2"] { transition-delay: 100ms; }
+#hfutOnboarding .ob-pane.is-active .stagger[data-i="3"] { transition-delay: 155ms; }
+#hfutOnboarding .ob-pane.is-active .stagger[data-i="4"] { transition-delay: 210ms; }
+#hfutOnboarding .ob-pane.is-active .stagger[data-i="5"] { transition-delay: 265ms; }
+
+#hfutOnboarding .ob-title {
+  margin: 4px 0 6px;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.22;
+  color: var(--ink);
+}
+
+#hfutOnboarding .ob-desc {
+  margin: 0 0 18px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--body);
+}
+
+/* iOS 分组标题 */
+#hfutOnboarding .grp-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 0 6px 7px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+/* ===================================================== Step 0 · 空间悬浮开屏（真实软件图标） */
+#hfutOnboarding .hero-wrap {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  text-align: center;
+  padding: 8px 0 10px;
+}
+
+#hfutOnboarding .hero-stage {
+  position: relative;
+  width: 100%;
+  max-width: 342px;
+  height: 318px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 4px;
+  perspective: 900px;
+}
+
+#hfutOnboarding .hero-squircle {
+  width: 88px;
+  height: 88px;
+  border-radius: 24px;
+  background: #ffffff;
+  position: relative;
+  z-index: 3;
+  overflow: hidden;
+  box-shadow:
+    0 24px 44px -14px rgba(20, 20, 22, 0.30),
+    0 8px 18px -8px rgba(212, 107, 75, 0.24),
+    0 0 0 1px rgba(20, 20, 22, 0.06);
+  transition: transform 320ms var(--mo-fluid);
+  will-change: transform;
+}
+
+#hfutOnboarding .hero-squircle img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+#hfutOnboarding .hero-squircle::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  border-radius: 24px;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.45) inset;
+  pointer-events: none;
+}
+
+#hfutOnboarding .float-card {
+  position: absolute;
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.94);
+  border-radius: 18px;
+  box-shadow:
+    0 14px 32px -12px rgba(20, 20, 22, 0.13),
+    0 1px 3px rgba(20, 20, 22, 0.04);
+  text-align: left;
+  transition: transform 380ms var(--mo-fluid), opacity 500ms var(--mo-fluid);
+  will-change: transform;
+}
+
+#hfutOnboarding .fc-sign {
+  top: 16px;
+  left: 4px;
+  padding: 9px 13px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  z-index: 4;
+  animation: obFloatSlowA 5.8s ease-in-out infinite;
+}
+
+#hfutOnboarding .fc-sign-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--live);
+  box-shadow: 0 0 0 4px rgba(52, 168, 83, 0.16);
+}
+
+#hfutOnboarding .fc-sign-txt {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+#hfutOnboarding .fc-card {
+  top: 48px;
+  right: 2px;
+  width: 118px;
+  padding: 11px 13px;
+  z-index: 4;
+  animation: obFloatSlowB 6.2s ease-in-out infinite;
+}
+
+#hfutOnboarding .fc-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+#hfutOnboarding .fc-money {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+#hfutOnboarding .fc-class {
+  bottom: 14px;
+  left: 8px;
+  width: 178px;
+  padding: 11px 14px;
+  z-index: 4;
+  animation: obFloatSlowC 6.6s ease-in-out infinite;
+}
+
+#hfutOnboarding .fc-k {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--accent-deep);
+  margin-bottom: 3px;
+}
+
+#hfutOnboarding .fc-v {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.25;
+}
+
+#hfutOnboarding .fc-s {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 3px;
+}
+
+@keyframes obFloatSlowA { 0%, 100% { margin-top: 0; } 50% { margin-top: -6px; } }
+@keyframes obFloatSlowB { 0%, 100% { margin-top: 0; } 50% { margin-top: 7px; } }
+@keyframes obFloatSlowC { 0%, 100% { margin-bottom: 0; } 50% { margin-bottom: 6px; } }
+
+#hfutOnboarding .hero-copy {
+  width: 100%;
+  padding: 0 6px 8px;
+}
+
+#hfutOnboarding .hero-title {
+  margin: 0 0 10px;
+  font-size: 29px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.2;
+  color: var(--ink);
+}
+
+#hfutOnboarding .hero-sub {
+  margin: 0;
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: var(--body);
+}
+
+/* ===================================================== Step 1 · 校徽选校卡 */
+#hfutOnboarding .school-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+#hfutOnboarding .school-card {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: 1.5px solid transparent;
+  background: var(--surface);
+  border-radius: 22px;
+  padding: 15px 16px;
+  cursor: pointer;
+  box-shadow: var(--card-shadow);
+  transition:
+    transform 200ms var(--mo-spring),
+    border-color 220ms ease,
+    box-shadow 260ms var(--mo-fluid);
+}
+
+#hfutOnboarding .school-card:hover:not(:disabled) {
+  background: var(--surface);
+  border-color: transparent;
+}
+
+#hfutOnboarding .school-card:active {
+  transform: scale(0.968);
+}
+
+#hfutOnboarding .school-card.is-selected,
+#hfutOnboarding .school-card.is-selected:hover:not(:disabled) {
+  border-color: var(--accent);
+  box-shadow: var(--card-shadow-active);
+  background: var(--surface);
+}
+
+#hfutOnboarding .school-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+#hfutOnboarding .school-id {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+}
+
+#hfutOnboarding .crest-wrap {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: #faf9f6;
+  border: 1px solid rgba(20, 20, 22, 0.07);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  overflow: hidden;
+  box-shadow: 0 4px 12px -6px rgba(20, 20, 22, 0.14);
+  transition: transform 280ms var(--mo-spring), border-color 220ms ease;
+}
+
+#hfutOnboarding .school-card.is-selected .crest-wrap {
+  transform: scale(1.05);
+  border-color: rgba(212, 107, 75, 0.35);
+  background: #ffffff;
+}
+
+#hfutOnboarding .crest-wrap img {
+  width: 40px;
+  height: 40px;
+  object-fit: contain;
+  display: block;
+}
+
+#hfutOnboarding .school-name {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.25;
+}
+
+#hfutOnboarding .school-sub {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 3px;
+}
+
+#hfutOnboarding .school-check {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(20, 20, 22, 0.16);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background 220ms ease, border-color 220ms ease, transform 300ms var(--mo-overshoot);
+}
+
+#hfutOnboarding .school-check svg {
+  opacity: 0;
+  transform: scale(0.4);
+  transition: opacity 180ms ease, transform 300ms var(--mo-overshoot);
+}
+
+#hfutOnboarding .school-card.is-selected .school-check {
+  background: var(--accent);
+  border-color: var(--accent);
+  transform: scale(1.06);
+}
+
+#hfutOnboarding .school-card.is-selected .school-check svg {
+  opacity: 1;
+  transform: scale(1);
+}
+
+#hfutOnboarding .school-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+  padding-top: 11px;
+  border-top: 1px solid var(--hairline);
+}
+
+#hfutOnboarding .mini-tag {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--body);
+  background: #f4f3ef;
+  padding: 3.5px 9px;
+  border-radius: 8px;
+}
+
+#hfutOnboarding .mini-tag.is-hi {
+  color: var(--accent-deep);
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+
+/* ===================================================== iOS Inset Grouped 表单与设置卡 */
+#hfutOnboarding .ob-card {
+  background: var(--surface);
+  border-radius: 22px;
+  padding: 15px 16px;
+  box-shadow: var(--card-shadow);
+  margin-bottom: 14px;
+}
+
+#hfutOnboarding .ob-card.is-flush {
+  padding: 0;
+  overflow: hidden;
+}
+
+#hfutOnboarding .card-school-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--hairline);
+  background: linear-gradient(180deg, #fcfbf9 0%, #ffffff 100%);
+}
+
+#hfutOnboarding .card-school-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+#hfutOnboarding .card-school-left img {
+  width: 28px;
+  height: 28px;
+  object-fit: contain;
+}
+
+#hfutOnboarding .card-school-left b {
+  display: block;
+  font-size: 14px;
+  color: var(--ink);
+}
+
+#hfutOnboarding .card-school-left span {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+#hfutOnboarding .ob-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-deep);
+}
+
+#hfutOnboarding .ob-badge.is-green {
+  background: var(--live-soft);
+  color: var(--live);
+}
+
+/* iOS 联通式表单行 */
+#hfutOnboarding .ios-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 16px;
+  min-height: 50px;
+  border-bottom: 1px solid var(--hairline);
+  position: relative;
+}
+
+#hfutOnboarding .ios-row:last-child {
+  border-bottom: none;
+}
+
+#hfutOnboarding .ios-row-label {
+  width: 68px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink);
+  flex-shrink: 0;
+}
+
+#hfutOnboarding .ios-inp {
+  flex: 1;
+  height: 48px;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 14.5px;
+  outline: none;
+  min-width: 0;
+  padding: 0;
+}
+
+#hfutOnboarding .ios-inp::placeholder {
+  color: #aeaeb2;
+}
+
+#hfutOnboarding .ob-cap-img {
+  height: 34px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  cursor: pointer;
+  flex-shrink: 0;
+  background: #f4f3ef;
+}
+
+#hfutOnboarding .eye-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  padding: 6px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+}
+
+#hfutOnboarding .eye-btn:active {
+  background: rgba(20, 20, 22, 0.05);
+}
+
+/* 设置图标块（iOS / 澎湃OS 风格圆角小底块） */
+#hfutOnboarding .icon-tile {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+#hfutOnboarding .icon-tile.is-coral { background: var(--accent-soft); color: var(--accent-deep); }
+#hfutOnboarding .icon-tile.is-green { background: var(--live-soft); color: var(--live); }
+#hfutOnboarding .icon-tile.is-blue { background: var(--blue-soft); color: var(--blue); }
+#hfutOnboarding .icon-tile.is-warn { background: var(--warn-soft); color: var(--warn); }
+#hfutOnboarding .icon-tile.is-ink { background: #f2f1ed; color: var(--ink); }
+
+#hfutOnboarding .row-switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--hairline);
+}
+
+#hfutOnboarding .row-switch:first-child { padding-top: 2px; }
+#hfutOnboarding .row-switch:last-child { border-bottom: none; padding-bottom: 2px; }
+
+#hfutOnboarding .row-main {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+#hfutOnboarding .row-copy b {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+#hfutOnboarding .row-copy em {
+  display: block;
+  font-style: normal;
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 2px;
+  line-height: 1.38;
+}
+
+/* iOS 开关 */
+#hfutOnboarding .sw {
+  display: inline-block;
+  position: relative;
+  width: 48px;
+  height: 28px;
+  border-radius: 999px;
+  border: none;
+  background: #e1e0dc;
+  cursor: pointer;
+  flex-shrink: 0;
+  padding: 0;
+  transition: background 240ms var(--mo-fluid);
+}
+
+#hfutOnboarding .sw:hover:not(:disabled) {
+  background: #e1e0dc;
+}
+
+#hfutOnboarding .sw::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+  transition: transform 300ms var(--mo-spring), width 180ms ease;
+}
+
+#hfutOnboarding .sw:active::after { width: 27px; }
+#hfutOnboarding .sw.is-on,
+#hfutOnboarding .sw.is-on:hover:not(:disabled) { background: var(--ink); }
+#hfutOnboarding .sw.is-on::after { transform: translateX(20px); }
+#hfutOnboarding .sw.is-on:active::after { transform: translateX(15px); }
+
+/* 流体分段胶囊 */
+#hfutOnboarding .seg-track {
+  position: relative;
+  display: flex;
+  background: #f2f1ed;
+  border-radius: 12px;
+  padding: 3px;
+  margin-top: 10px;
+}
+
+#hfutOnboarding .seg-pill {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  height: calc(100% - 6px);
+  border-radius: 9.5px;
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(20, 20, 22, 0.10), 0 0.5px 1px rgba(20, 20, 22, 0.06);
+  transition: transform 320ms var(--mo-spring), width 280ms var(--mo-fluid);
+  pointer-events: none;
+  z-index: 0;
+}
+
+#hfutOnboarding .seg-btn {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--body);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 7.5px 6px;
+  border-radius: 9.5px;
+  cursor: pointer;
+  transition: color 180ms ease;
+}
+
+#hfutOnboarding .seg-btn.is-on {
+  color: var(--ink);
+}
+
+#hfutOnboarding .inp-soft {
+  width: 100%;
+  height: 42px;
+  padding: 0 13px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  background: #f3f2ee;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 14px;
+  outline: none;
+  transition: border-color 180ms ease, background 180ms ease, box-shadow 180ms ease;
+}
+
+#hfutOnboarding .inp-soft:focus {
+  background: #ffffff;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(212, 107, 75, 0.14);
+}
+
+#hfutOnboarding .inp-soft::placeholder {
+  color: #a1a1a6;
+}
+
+#hfutOnboarding .campus-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 9px 0 8px;
+}
+
+#hfutOnboarding .campus-chip {
+  border: none;
+  background: #f2f1ed;
+  color: var(--body-strong);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 6px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: transform 150ms var(--mo-spring), background 180ms, color 180ms;
+}
+
+#hfutOnboarding .campus-chip:hover:not(:disabled) {
+  background: #f2f1ed;
+}
+
+#hfutOnboarding .campus-chip:active {
+  transform: scale(0.94);
+}
+
+#hfutOnboarding .campus-chip.is-on,
+#hfutOnboarding .campus-chip.is-on:hover:not(:disabled) {
+  background: var(--ink);
+  color: #fff;
+}
+
+/* 折叠卡（安大校园卡） */
+#hfutOnboarding .fold-card {
+  background: var(--surface);
+  border-radius: 22px;
+  box-shadow: var(--card-shadow);
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+
+#hfutOnboarding .fold-head {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 14px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  text-align: left;
+}
+
+#hfutOnboarding .fold-head-left {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+}
+
+#hfutOnboarding .fold-head-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+#hfutOnboarding .fold-head-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+#hfutOnboarding .fold-arrow {
+  color: var(--muted);
+  transition: transform 280ms var(--mo-fluid);
+  flex-shrink: 0;
+}
+
+#hfutOnboarding .fold-card.is-open .fold-arrow {
+  transform: rotate(180deg);
+}
+
+#hfutOnboarding .fold-body {
+  max-height: 0;
+  opacity: 0;
+  overflow: hidden;
+  padding: 0 16px;
+  transition: max-height 320ms var(--mo-fluid), opacity 240ms ease, padding 260ms var(--mo-fluid);
+}
+
+#hfutOnboarding .fold-card.is-open .fold-body {
+  max-height: 260px;
+  opacity: 1;
+  padding: 0 16px 15px;
+}
+
+#hfutOnboarding .verify-wrap {
+  padding: 12px 16px 15px;
+  background: #ffffff;
+}
+
+#hfutOnboarding .verify-btn {
+  width: 100%;
+  height: 43px;
+  border-radius: 13px;
+  border: none;
+  background: #f2f1ed;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 14px;
+  transition: transform 160ms var(--mo-spring), background 180ms, color 180ms;
+}
+
+#hfutOnboarding .verify-btn:hover:not(:disabled) {
+  background: #f2f1ed;
+}
+
+#hfutOnboarding .verify-btn:active {
+  transform: scale(0.97);
+}
+
+#hfutOnboarding .verify-btn.is-ok,
+#hfutOnboarding .verify-btn.is-ok:hover:not(:disabled) {
+  background: var(--live-soft);
+  color: var(--live);
+}
+
+#hfutOnboarding .spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgba(20, 20, 22, 0.18);
+  border-top-color: var(--ink);
+  border-radius: 50%;
+  animation: obSpin 650ms linear infinite;
+}
+
+@keyframes obSpin {
+  to { transform: rotate(360deg); }
+}
+
+/* ===================================================== Step 5 · 权限圆环自检 */
+#hfutOnboarding .perm-hero {
+  background: var(--surface);
+  border-radius: 22px;
+  padding: 15px 16px;
+  box-shadow: var(--card-shadow);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin-bottom: 13px;
+}
+
+#hfutOnboarding .perm-hero-left {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+}
+
+#hfutOnboarding .ring-wrap {
+  width: 44px;
+  height: 44px;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+#hfutOnboarding .ring-wrap svg {
+  transform: rotate(-90deg);
+}
+
+#hfutOnboarding .ring-bg {
+  stroke: rgba(20, 20, 22, 0.08);
+}
+
+#hfutOnboarding .ring-fg {
+  stroke: var(--warn);
+  stroke-linecap: round;
+  transition: stroke-dashoffset 480ms var(--mo-fluid), stroke 280ms ease;
+}
+
+#hfutOnboarding .ring-fg.is-full {
+  stroke: var(--live);
+}
+
+#hfutOnboarding .ring-num {
+  position: absolute;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+#hfutOnboarding .perm-hero-copy b {
+  display: block;
+  font-size: 14px;
+  color: var(--ink);
+}
+
+#hfutOnboarding .perm-hero-copy span {
+  display: block;
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+#hfutOnboarding .perm-all-btn {
+  border: none;
+  background: var(--accent-soft);
+  color: var(--accent-deep);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 6px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 150ms var(--mo-spring);
+}
+
+#hfutOnboarding .perm-all-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
+
+#hfutOnboarding .perm-all-btn:active {
+  transform: scale(0.94);
+}
+
+#hfutOnboarding .perm-card {
+  background: var(--surface);
+  border-radius: 20px;
+  padding: 13px 15px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+  box-shadow: var(--card-shadow);
+}
+
+#hfutOnboarding .perm-left {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+#hfutOnboarding .perm-left b {
+  display: block;
+  font-size: 14px;
+  color: var(--ink);
+}
+
+#hfutOnboarding .perm-left em {
+  display: block;
+  font-style: normal;
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 2px;
+  line-height: 1.35;
+}
+
+#hfutOnboarding .perm-act {
+  border: none;
+  background: #f2f1ed;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 8px 13px;
+  border-radius: 999px;
+  cursor: pointer;
+  flex-shrink: 0;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 150ms var(--mo-spring), background 220ms, color 220ms;
+}
+
+#hfutOnboarding .perm-act:hover:not(:disabled) {
+  background: #f2f1ed;
+}
+
+#hfutOnboarding .perm-act:active {
+  transform: scale(0.94);
+}
+
+#hfutOnboarding .perm-card.is-ok .perm-act,
+#hfutOnboarding .perm-card.is-ok .perm-act:hover:not(:disabled) {
+  background: var(--live-soft);
+  color: var(--live);
+}
+
+/* ===================================================== Step 3/4 折叠登录 & AI 预设 */
+#hfutOnboarding .login-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: 14px;
+  background: #f5f4f0;
+}
+
+#hfutOnboarding .login-hint-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex: 1;
+  min-width: 0;
+}
+
+#hfutOnboarding .login-hint-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+#hfutOnboarding .login-hint-copy b {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+#hfutOnboarding .login-hint-copy em {
+  display: block;
+  font-style: normal;
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 1px;
+  line-height: 1.38;
+}
+
+#hfutOnboarding .login-pill {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: rgba(28, 28, 28, 0.06);
+  color: var(--body-strong);
+  white-space: nowrap;
+}
+
+#hfutOnboarding .login-pill.is-ok {
+  background: rgba(52, 168, 83, 0.14);
+  color: #267b3d;
+}
+
+#hfutOnboarding .cx-fold {
+  margin-bottom: 10px;
+  border-radius: 14px;
+  background: #f5f4f0;
+  overflow: hidden;
+}
+
+#hfutOnboarding .cx-fold-head {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+}
+
+#hfutOnboarding .cx-fold-head > div:last-child {
+  flex-shrink: 0;
+}
+
+#hfutOnboarding .cx-fold-body {
+  padding: 0 12px 12px;
+  display: none;
+}
+
+#hfutOnboarding .cx-fold.is-open .cx-fold-body {
+  display: block;
+}
+
+#hfutOnboarding .cx-fold.is-open .cx-chev {
+  transform: rotate(180deg);
+}
+
+#hfutOnboarding .cx-chev {
+  transition: transform 0.28s var(--mo-fluid);
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+#hfutOnboarding .ai-preset-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  margin-bottom: 10px;
+  border-radius: 11px;
+  background: #f5f4f0;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+#hfutOnboarding .ai-preset-bar code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--body-strong);
+  background: rgba(28, 28, 28, 0.05);
+  padding: 1px 5px;
+  border-radius: 5px;
+}
+
+#hfutOnboarding .ai-field-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+#hfutOnboarding .ai-field-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  margin: 2px 0 -4px 2px;
+}
+
+#hfutOnboarding .ai-hint-note {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+  margin-top: 8px;
+}
+
+#hfutOnboarding .ai-none-note {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #f5f4f0;
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--muted);
+}
+
+/* ===================================================== Step 6 · 完成态 */
+#hfutOnboarding .next-tip {
+  width: 100%;
+  margin-top: 12px;
+  padding: 11px 13px;
+  border-radius: 16px;
+  background: rgba(204, 120, 92, 0.10);
+  border: 1px solid rgba(204, 120, 92, 0.20);
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  text-align: left;
+}
+
+#hfutOnboarding .next-tip svg {
+  flex-shrink: 0;
+  margin-top: 1px;
+  color: var(--accent-deep);
+}
+
+#hfutOnboarding .next-tip-text {
+  font-size: 12px;
+  line-height: 1.48;
+  color: #5e3829;
+}
+
+#hfutOnboarding .next-tip-text b {
+  color: #3d2116;
+  font-weight: 600;
+}
+
+@keyframes obShake {
+  0%, 100% { transform: translateX(0); }
+  22% { transform: translateX(-5px); }
+  48% { transform: translateX(5px); }
+  74% { transform: translateX(-3px); }
+}
+
+#hfutOnboarding .is-shake {
+  animation: obShake 0.34s var(--mo-fluid);
+}
+
+#hfutOnboarding .done-wrap {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+  padding: 6px 0 10px;
+}
+
+#hfutOnboarding .done-ring {
+  width: 72px;
+  height: 72px;
+  border-radius: 50%;
+  background: var(--live-soft);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 16px;
+  position: relative;
+}
+
+#hfutOnboarding .done-ring::after {
+  content: "";
+  position: absolute;
+  top: -6px;
+  left: -6px;
+  right: -6px;
+  bottom: -6px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(52, 168, 83, 0.25);
+  opacity: 0;
+  transform: scale(0.85);
+}
+
+#hfutOnboarding .ob-pane.is-active .done-ring::after {
+  animation: obDoneRipple 900ms var(--mo-fluid) 200ms forwards;
+}
+
+@keyframes obDoneRipple {
+  0% { opacity: 0.9; transform: scale(0.88); }
+  100% { opacity: 0; transform: scale(1.38); }
+}
+
+#hfutOnboarding .done-ring svg path {
+  stroke-dasharray: 42;
+  stroke-dashoffset: 42;
+}
+
+#hfutOnboarding .ob-pane.is-active .done-ring svg path {
+  animation: obDrawCheck 520ms var(--mo-fluid) 160ms forwards;
+}
+
+@keyframes obDrawCheck {
+  to { stroke-dashoffset: 0; }
+}
+
+#hfutOnboarding .done-summary {
+  width: 100%;
+  background: var(--surface);
+  border-radius: 20px;
+  padding: 13px 16px;
+  margin: 14px 0;
+  box-shadow: var(--card-shadow);
+  text-align: left;
+}
+
+#hfutOnboarding .done-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--hairline);
+}
+
+#hfutOnboarding .done-row:last-child {
+  border-bottom: none;
+}
+
+#hfutOnboarding .done-row span {
+  color: var(--muted);
+}
+
+#hfutOnboarding .done-row strong {
+  color: var(--ink);
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#hfutOnboarding .done-row strong img {
+  width: 17px;
+  height: 17px;
+  object-fit: contain;
+}
+
+#hfutOnboarding .nav-preview-box {
+  width: 100%;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid var(--hairline);
+  border-radius: 20px;
+  padding: 11px 10px 9px;
+}
+
+#hfutOnboarding .nav-preview-label {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-bottom: 9px;
+}
+
+#hfutOnboarding .mock-bottom-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-around;
+  background: #ffffff;
+  border-radius: 15px;
+  padding: 7px 4px;
+  box-shadow: 0 2px 10px -4px rgba(20, 20, 22, 0.08);
+}
+
+#hfutOnboarding .mock-nav-item {
+  flex: 1;
+  border: none;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 2px 0;
+  transition: color 180ms ease, transform 150ms var(--mo-spring);
+}
+
+#hfutOnboarding .mock-nav-item:active {
+  transform: scale(0.92);
+}
+
+#hfutOnboarding .mock-nav-item.is-hi {
+  color: var(--accent-deep);
+}
+
+#hfutOnboarding .mock-nav-pill {
+  width: 34px;
+  height: 22px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 220ms ease;
+}
+
+#hfutOnboarding .mock-nav-item.is-hi .mock-nav-pill {
+  background: var(--accent-soft);
+}
+
+/* ===================================================== 底部胶囊按钮 */
+#hfutOnboarding .ob-footer {
+  position: relative;
+  z-index: 10;
+  padding: 10px 20px calc(16px + env(safe-area-inset-bottom, 0px));
+  background: linear-gradient(180deg, rgba(247, 246, 242, 0) 0%, rgba(247, 246, 242, 0.94) 30%, #f7f6f2 100%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+#hfutOnboarding .btn-primary {
+  width: 100%;
+  height: 52px;
+  border-radius: 999px;
+  border: none;
+  background: var(--ink);
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 15.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  position: relative;
+  overflow: hidden;
+  padding: 0 20px;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.16) inset,
+    0 12px 26px -10px rgba(20, 20, 22, 0.42);
+  transition: transform 180ms var(--mo-spring), background 200ms ease, box-shadow 200ms ease;
+}
+
+#hfutOnboarding .btn-primary:hover:not(:disabled) {
+  background: var(--ink);
+}
+
+#hfutOnboarding .btn-primary::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -120%;
+  width: 58%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.16), transparent);
+  transform: skewX(-22deg);
+  animation: obBtnSheen 4.4s ease-in-out 1.2s infinite;
+}
+
+@keyframes obBtnSheen {
+  0%, 72%, 100% { left: -120%; }
+  92% { left: 160%; }
+}
+
+#hfutOnboarding .btn-primary:active {
+  transform: scale(0.96);
+}
+
+#hfutOnboarding .btn-primary.is-accent,
+#hfutOnboarding .btn-primary.is-accent:hover:not(:disabled) {
+  background: var(--accent);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.24) inset,
+    0 12px 26px -10px rgba(212, 107, 75, 0.56);
+}
+
+#hfutOnboarding .btn-sub-link {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  padding: 4px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: color 160ms, transform 140ms var(--mo-spring);
+}
+
+#hfutOnboarding .btn-sub-link:hover:not(:disabled) {
+  color: var(--ink);
+  background: transparent;
+}
+
+#hfutOnboarding .btn-sub-link:active {
+  transform: scale(0.95);
+}
+
+/* 顶部悬浮 Toast */
+#hfutOnboarding .ob-toast {
+  position: absolute;
+  top: calc(env(safe-area-inset-top, 0px) + 14px);
+  left: 50%;
+  transform: translate3d(-50%, -14px, 0) scale(0.9);
+  background: rgba(20, 20, 22, 0.92);
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 8px 16px;
+  border-radius: 999px;
+  z-index: 30;
+  opacity: 0;
+  pointer-events: none;
+  white-space: nowrap;
+  max-width: calc(100% - 32px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: 0 12px 28px -8px rgba(0, 0, 0, 0.36);
+  transition: opacity 220ms ease, transform 340ms var(--mo-spring);
+}
+
+#hfutOnboarding .ob-toast.is-show {
+  opacity: 1;
+  transform: translate3d(-50%, 0, 0) scale(1);
+}
+
+/* 雨课堂人机验证内嵌弹层 */
+#hfutOnboarding .ob-cap-sheet {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  background: rgba(20, 20, 22, 0.48);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+#hfutOnboarding .ob-cap-card {
+  background: #ffffff;
+  border-radius: 24px 24px 0 0;
+  padding: 14px 16px calc(16px + env(safe-area-inset-bottom, 0px));
+  box-shadow: 0 -14px 36px rgba(20, 20, 22, 0.22);
+}
+
+#hfutOnboarding .ob-cap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+#hfutOnboarding .ob-cap-head b {
+  font-size: 14.5px;
+  color: var(--ink);
+}
+
+#hfutOnboarding .ob-cap-close {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 6px 10px;
+  border-radius: 999px;
+  background: #f2f1ed;
+}
+
+#hfutOnboarding .ob-cap-close:hover:not(:disabled) {
+  background: #f2f1ed;
+}
+
+#hfutOnboarding .ob-cap-frame {
+  width: 100%;
+  height: 360px;
+  border: none;
+  border-radius: 14px;
+  background: #faf9f6;
+}
+
+/* Step 2 · 安大教务扫码登录（智慧安大一码双登 + 微信直扫切换） */
+#hfutOnboarding .ob-ahu-auth-wrap {
+  padding: 12px 14px 4px;
+}
+
+#hfutOnboarding .ob-ahu-auth-seg {
+  display: flex;
+  padding: 3px;
+  border-radius: 12px;
+  background: rgba(20, 20, 22, 0.055);
+  gap: 2px;
+}
+
+#hfutOnboarding .ob-ahu-auth-seg button {
+  flex: 1 1 0;
+  height: 34px;
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--body);
+  transition: background 180ms var(--mo-fluid), color 180ms ease, box-shadow 180ms ease;
+}
+
+#hfutOnboarding .ob-ahu-auth-seg button.is-on {
+  background: #ffffff;
+  color: var(--ink);
+  box-shadow: 0 1px 5px rgba(20, 20, 22, 0.11);
+}
+
+#hfutOnboarding .ob-ahu-qr-pane {
+  padding: 12px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 11px;
+}
+
+#hfutOnboarding .ob-ahu-qr-modes {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+#hfutOnboarding .ob-ahu-qr-modes button {
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--body);
+  background: #f3f2ee;
+  border: 1px solid transparent;
+  transition: background 160ms ease, color 160ms ease, border-color 160ms ease;
+}
+
+#hfutOnboarding .ob-ahu-qr-modes button.is-on {
+  background: var(--accent-soft);
+  color: var(--accent-deep);
+  border-color: rgba(212, 107, 75, 0.35);
+}
+
+#hfutOnboarding .ob-ahu-qr-frame {
+  position: relative;
+  width: 172px;
+  height: 172px;
+  padding: 10px;
+  border-radius: 16px;
+  background: #ffffff;
+  border: 1px solid var(--hairline-strong);
+  box-shadow:
+    0 2px 6px rgba(20, 20, 22, 0.04),
+    0 12px 26px -14px rgba(20, 20, 22, 0.18);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  cursor: pointer;
+  transition: transform 140ms var(--mo-fluid), border-color 160ms ease;
+}
+
+#hfutOnboarding .ob-ahu-qr-frame:focus-visible {
+  border-color: var(--accent);
+  outline: none;
+}
+
+#hfutOnboarding .ob-ahu-qr-frame:active {
+  transform: scale(0.975);
+}
+
+#hfutOnboarding .ob-ahu-qr-frame img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  image-rendering: -webkit-optimize-contrast;
+  image-rendering: crisp-edges;
+  image-rendering: pixelated;
+  transition: opacity 180ms ease;
+}
+
+#hfutOnboarding .ob-ahu-qr-frame.is-stale img {
+  opacity: 0.28;
+}
+
+#hfutOnboarding .ob-ahu-qr-ph {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+  padding: 8px;
+}
+
+#hfutOnboarding .ob-qr-spin {
+  width: 22px;
+  height: 22px;
+  margin-bottom: 8px;
+  border-radius: 50%;
+  border: 2px solid var(--hairline-strong);
+  border-top-color: var(--accent);
+  animation: obQrSpin 760ms linear infinite;
+}
+
+@keyframes obQrSpin {
+  to { transform: rotate(360deg); }
+}
+
+#hfutOnboarding .ob-ahu-qr-stale {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.84);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  padding: 10px;
+  text-align: center;
+}
+
+#hfutOnboarding .ob-ahu-qr-stale-icon {
+  width: 34px;
+  height: 34px;
+  line-height: 34px;
+  border-radius: 50%;
+  background: var(--ink);
+  color: #ffffff;
+  font-size: 16px;
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+
+#hfutOnboarding .ob-ahu-qr-stale-text {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+#hfutOnboarding .ob-ahu-qr-status {
+  margin: 0;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: #f5f4f0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  text-align: center;
+  line-height: 1.4;
+}
+
+#hfutOnboarding .ob-ahu-qr-status.is-ok {
+  background: var(--live-soft);
+  color: #217a3c;
+}
+
+#hfutOnboarding .ob-ahu-qr-status.is-warn {
+  background: var(--accent-soft);
+  color: var(--accent-deep);
+}
+
+#hfutOnboarding .ob-ahu-qr-tip {
+  margin: 0;
+  max-width: 280px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+  text-align: center;
+}
+
+#hfutOnboarding .ob-ahu-qr-acts {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  margin-top: 2px;
+}
+
+#hfutOnboarding .ob-ahu-qr-acts button {
+  min-height: 36px;
+  padding: 0 15px;
+  border-radius: 11px;
+  font-size: 12.5px;
+  font-weight: 600;
+  background: #f3f2ee;
+  color: var(--body-strong);
+  transition: transform 120ms ease, background 150ms ease;
+}
+
+#hfutOnboarding .ob-ahu-qr-acts button:active {
+  transform: scale(0.97);
+}
+
+#hfutOnboarding .ob-ahu-qr-acts button.is-primary {
+  background: var(--accent-soft);
+  color: var(--accent-deep);
+}
+
+#hfutOnboarding .ob-ahu-card-user {
+  margin-bottom: 8px;
+}
+
+#hfutOnboarding .ob-card-pass-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+#hfutOnboarding .ob-card-pass-wrap .inp-soft {
+  padding-right: 40px;
+}
+
+#hfutOnboarding .ob-card-pass-wrap .eye-btn {
+  position: absolute;
+  right: 6px;
+  width: 32px;
+  height: 32px;
+  color: var(--muted);
+}

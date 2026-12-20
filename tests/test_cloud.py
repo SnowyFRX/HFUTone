@@ -61,6 +61,28 @@ class CloudNoticesTest(unittest.TestCase):
         all_and = cloud.active_notices(notices, 'android', '3.1.1', read_ids=[], now=1800000000.0)
         self.assertIn('2026-12-13-01', [n['id'] for n in all_and])
 
+    def test_active_notices_filters_by_school(self):
+        notices = [
+            {'id': 'n-all', 'title': '全学校', 'level': 'info', 'content': 'a'},
+            {'id': 'n-hfut', 'title': '合工大专属', 'level': 'info', 'content': 'b', 'schools': ['hfut']},
+            {'id': 'n-ahu', 'title': '安大专属', 'level': 'urgent', 'content': 'c', 'schools': ['ahu']},
+            {'id': 'n-none', 'title': '免教务', 'level': 'info', 'content': 'd', 'schools': ['none']},
+        ]
+        now = 1800000000.0
+        hfut_ids = [n['id'] for n in cloud.active_notices(
+            notices, 'android', '3.2.7', read_ids=[], now=now, school='hfut')]
+        self.assertEqual(sorted(hfut_ids), ['n-all', 'n-hfut'])
+        ahu_ids = [n['id'] for n in cloud.active_notices(
+            notices, 'android', '3.2.7', read_ids=[], now=now, school='ahu')]
+        self.assertEqual(sorted(ahu_ids), ['n-ahu', 'n-all'])
+        none_ids = [n['id'] for n in cloud.active_notices(
+            notices, 'android', '3.2.7', read_ids=[], now=now, school='none')]
+        self.assertEqual(sorted(none_ids), ['n-all', 'n-none'])
+        # 旧调用方不传 school：按 hfut 处理，安大专属公告不应下发
+        legacy_ids = [n['id'] for n in cloud.visible_notices(
+            notices, 'android', '3.2.7', read_ids=[], now=now)]
+        self.assertEqual(sorted(legacy_ids), ['n-all', 'n-hfut'])
+
     def test_mark_read_many_persists_deduped(self):
         cloud.mark_read_many(self.tmp, ['n1', 'n2', 'n1', ''])
         self.assertEqual(cloud.read_ids(self.tmp), ['n1', 'n2'])
@@ -130,6 +152,47 @@ class CloudNoticesTest(unittest.TestCase):
         self.assertTrue(res3['ok'])
         self.assertEqual(len(sent), 2)
         self.assertEqual(sent[1]['daily_counts']['ykt_sign'], 2)
+
+    def test_send_ping_reports_jw_school_and_repings_when_school_changes(self):
+        sent = []
+
+        class _R:
+            status = 200
+
+        def fake_req(method, url, **kw):
+            sent.append(kw.get('data'))
+            return _R()
+
+        # 首次上报带学校模式
+        res1 = cloud.send_ping(self.tmp, fake_req, '3.2.7', ykt_uid='100',
+                               jw_logged_in=True, jw_school='hfut',
+                               counts={'ykt_sign': 0, 'cx_sign': 0, 'ai_ask': 0})
+        self.assertTrue(res1['ok'])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]['jw_school'], 'hfut')
+        self.assertTrue(sent[0]['jw_logged_in'])
+
+        # 同一天同登录态同学校同计数：跳过
+        res2 = cloud.send_ping(self.tmp, fake_req, '3.2.7', ykt_uid='100',
+                               jw_logged_in=True, jw_school='hfut',
+                               counts={'ykt_sign': 0, 'cx_sign': 0, 'ai_ask': 0})
+        self.assertEqual(res2.get('skipped'), 'already_pinged')
+        self.assertEqual(len(sent), 1)
+
+        # 当天切换学校（合工大 → 安大）：login_sig 变化必须补报
+        res3 = cloud.send_ping(self.tmp, fake_req, '3.2.7', ykt_uid='100',
+                               jw_logged_in=True, jw_school='ahu',
+                               counts={'ykt_sign': 0, 'cx_sign': 0, 'ai_ask': 0})
+        self.assertTrue(res3['ok'])
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[1]['jw_school'], 'ahu')
+
+        # 非法学校值安全降级为 None
+        res4 = cloud.send_ping(self.tmp, fake_req, '3.2.7', ykt_uid='100',
+                               jw_logged_in=False, jw_school='bogus',
+                               counts={'ykt_sign': 0, 'cx_sign': 0, 'ai_ask': 0}, force=True)
+        self.assertTrue(res4['ok'])
+        self.assertIsNone(sent[-1]['jw_school'])
 
 
 if __name__ == '__main__':
