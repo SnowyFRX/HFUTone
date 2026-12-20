@@ -3109,10 +3109,11 @@ CARD = ycard.YcardClient(cache_path=CRED_DIR / 'ycard.json', log=yktcore.log)
 CARD_LOCK = threading.RLock()
 
 
-def _sync_ahu_card_from_cas_cookie(cas_cookie: str) -> dict:
+def _sync_ahu_card(login) -> dict:
+    """扫码拿到校园卡登录态后的统一收尾：持锁登录，学号不一致时清理旧保存凭据。"""
     with CARD_LOCK:
         saved_u, saved_p = read_card_creds()
-        res = CARD.login_via_cas_cookie(cas_cookie, force=True)
+        res = login()
         if res.get('loggedIn'):
             new_sno = str((res.get('profile') or {}).get('sno') or '').strip()
             if (saved_u or saved_p) and (not new_sno or str(saved_u).strip() != new_sno):
@@ -3120,7 +3121,18 @@ def _sync_ahu_card_from_cas_cookie(cas_cookie: str) -> dict:
         return res
 
 
+def _sync_ahu_card_from_cas_cookie(cas_cookie: str) -> dict:
+    return _sync_ahu_card(lambda: CARD.login_via_cas_cookie(cas_cookie, force=True))
+
+
+def _sync_ahu_card_from_ticket(ticket: str, ycard_cookie: str = '') -> dict:
+    return _sync_ahu_card(
+        lambda: CARD.login_with_ticket(ticket, force=True, ycard_cookie=ycard_cookie)
+    )
+
+
 JW.set_ahu_cas_hook(_sync_ahu_card_from_cas_cookie)
+JW.set_ahu_card_ticket_hook(_sync_ahu_card_from_ticket)
 JW.set_ahu_creds_clear_hook(clear_ahu_creds)
 
 def _trigger_cx_fanout(source_uid: str, item: dict, sign_ctx: dict | None = None,
@@ -3598,7 +3610,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == '/api/jw/ahu_qr/start':
             mode = str(body.get('mode') or 'cas').strip().lower()
-            self._json(JW.ahu_qr_start(mode=mode))
+            target = str(body.get('target') or 'jw').strip().lower()
+            self._json(JW.ahu_qr_start(mode=mode, target=target))
             return
         if path == '/api/jw/ahu_qr/cancel':
             self._json(JW.ahu_qr_cancel())

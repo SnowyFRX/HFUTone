@@ -218,16 +218,16 @@ class _Jar:
 
     def header_for(self, url):
         host = (urllib.parse.urlsplit(url).hostname or '').lower()
-        picked = []
+        picked = {}
         for (domain, name), (value, host_only) in self.items.items():
             if not domain:
-                picked.append('%s=%s' % (name, value))
+                picked.setdefault(name, value)
             elif host_only:
                 if host == domain:
-                    picked.append('%s=%s' % (name, value))
+                    picked[name] = value
             elif host == domain or host.endswith('.' + domain):
-                picked.append('%s=%s' % (name, value))
-        return '; '.join(picked)
+                picked.setdefault(name, value)
+        return '; '.join('%s=%s' % (k, v) for k, v in picked.items())
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -346,7 +346,7 @@ def _cas_ticket(username, password, log=None):
             break
         nxt = urllib.parse.urljoin(final, location)
         match = re.search(r'[?&]ticket=([^&#]+)', nxt)
-        if match:
+        if match and '/cas/login/' not in nxt and '/cas/redirect/' not in nxt:
             return urllib.parse.unquote(match.group(1)), jar
         _code, final, headers, _text = _fetch(jar, nxt)
         location = headers.get('Location') if headers else None
@@ -444,6 +444,23 @@ class YcardClient:
         ticket, jar = _cas_ticket(username, password, self.log)
         return self._exchange_ticket(ticket, jar, fallback_sno=username)
 
+    def login_with_ticket(self, ticket, force=True, ycard_cookie=''):
+        """使用 ycard neusoftCas 回调签发的一次性 ticket 直接换取校园卡 bearer token。"""
+        tok = str(ticket or '').strip()
+        if not tok:
+            raise CardError('缺少校园卡一次性票据', 'auth')
+        if self.token and not force and time.time() < self.expire_at - 60:
+            return self.state()
+        jar = _Jar()
+        for part in str(ycard_cookie or '').split(';'):
+            if '=' not in part:
+                continue
+            k, v = part.strip().split('=', 1)
+            k, v = k.strip(), v.strip()
+            if k and v:
+                jar.items[('ycard.ahu.edu.cn', k)] = (v, True)
+        return self._exchange_ticket(tok, jar)
+
     def login_via_cas_cookie(self, cas_cookie, force=True):
         """复用智慧安大（one.ahu.edu.cn）已登录的 CAS Cookie（如扫码产出的 CASTGC）直接换取校园卡 token。"""
         raw = str(cas_cookie or '').strip()
@@ -459,19 +476,21 @@ class YcardClient:
             k = k.strip()
             v = v.strip()
             if k and v:
-                jar.items[('one.ahu.edu.cn', k)] = (v, False)
+                jar.items[('one.ahu.edu.cn', k)] = (v, True)
         url = BASE + '/berserker-auth/cas/redirect/neusoftCas?targetUrl=' + urllib.parse.quote(TARGET_URL, safe='')
-        for _ in range(12):
+        for _ in range(14):
             code, final, headers, _text = _fetch(jar, url)
             match = re.search(r'[?&]ticket=([^&#]+)', final)
-            if match:
+            if match and '/cas/login/' not in final and '/cas/redirect/' not in final:
                 return self._exchange_ticket(urllib.parse.unquote(match.group(1)), jar)
             location = headers.get('Location') if headers else None
             if not location:
                 break
             nxt = urllib.parse.urljoin(final, location)
             match2 = re.search(r'[?&]ticket=([^&#]+)', nxt)
-            if match2:
+            # 注意：one.ahu.edu.cn 先 302 到 /berserker-auth/cas/login/neusoftCas?...&ticket=ST-*，
+            # 必须继续跟进该回调让 ycard 校验 ST-* 后再 302 签发真正的非 ST-* 校园卡 ticket。
+            if match2 and '/cas/login/' not in nxt and '/cas/redirect/' not in nxt:
                 return self._exchange_ticket(urllib.parse.unquote(match2.group(1)), jar)
             url = nxt
         raise CardError('智慧安大扫码会话未下发校园卡票据', 'expired')

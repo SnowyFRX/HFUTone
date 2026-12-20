@@ -2,7 +2,6 @@ package com.hfutone.app;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.content.ContentValues;
@@ -92,35 +91,6 @@ public class MainActivity extends Activity {
     private PermissionRequest pendingWebPermission;
     private static final int REQ_CAMERA = 1002;
 
-    /**
-     * 电池白名单。
-     *
-     * 前台服务只能保证「系统愿意留你」时不被杀，国产 ROM 的省电策略照样能清掉整个
-     * 进程，签到守护就此静默失效——用户还以为它在跑。这里在首次冷启动弹一次系统
-     * 对话框；被拒后不再纠缠（记在 SharedPreferences），用户可随时去系统设置里改。
-     */
-    private void ensureBatteryWhitelist() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) { return; }
-        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-        if (pm == null || pm.isIgnoringBatteryOptimizations(getPackageName())) { return; }
-        SharedPreferences sp = getSharedPreferences("hfutone", MODE_PRIVATE);
-        if (sp.getBoolean("battery_asked", false)) { return; }
-        sp.edit().putBoolean("battery_asked", true).apply();
-        // 别把用户直接扔进系统设置：先用自己的弹窗说清楚要干什么，他点了才跳
-        web.postDelayed(this::showBatteryDialog, 900);
-    }
-
-    private void showBatteryDialog() {
-        if (isFinishing()) { return; }
-        new AlertDialog.Builder(this)
-                .setTitle("让签到守护活过息屏")
-                .setMessage("系统在息屏后会清理后台进程，签到守护会静默停止，你不会收到任何提示。\n\n"
-                        + "把 HFUTone 排除出电池优化能明显降低被清理的概率。点「去设置」后系统会问一次，选「允许」。")
-                .setPositiveButton("去设置", (d, w) -> openBatterySettings())
-                .setNegativeButton("以后再说", null)
-                .show();
-    }
-
     /** 跳到本应用「签到提醒」通道的通知设置页。
 
      Android 没有"请求悬浮通知"的 API：heads-up 开关归系统设置，应用只能把
@@ -146,7 +116,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 跳系统设置让用户把本应用从电池优化里排除。首次自动弹，设置页也能手动点。 */
+    /** 跳系统设置让用户把本应用从电池优化里排除（设置页 / hfutone://battery 深链调用）。 */
     private void openBatterySettings() {
         try {
             Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
@@ -887,13 +857,6 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void pollNow() {
             KeepAliveService.pollNow();
-        }
-
-        @JavascriptInterface
-        public void maybePromptBatteryWhitelist() {
-            MainActivity act = actRef.get();
-            if (act == null || act.isFinishing()) { return; }
-            act.runOnUiThread(act::ensureBatteryWhitelist);
         }
     }
 

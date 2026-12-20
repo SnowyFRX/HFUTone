@@ -87,6 +87,14 @@ def school_capabilities(school: str | None) -> dict:
         'hasUniapp': True,
     }
 AHU_JW_BASE = 'https://jw.ahu.edu.cn/student'
+# 与 src/ycard.py 的 BASE / TARGET_URL 保持一致：安大校园卡 neusoftCas 回调地址
+AHU_YCARD_BASE = 'https://ycard.ahu.edu.cn'
+AHU_YCARD_TARGET_URL = AHU_YCARD_BASE + '/plat/?name=loginTransit'
+
+
+def _is_ahu_ycard_ticket_url(url: str) -> bool:
+    """排除 CAS/neusoftCas 登录跳转上的临时 ST-* 票据，只认校园卡最终签发的一次性 ticket。"""
+    return '/cas/login/' not in url and '/cas/redirect/' not in url
 
 PC_UA = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
@@ -1461,6 +1469,7 @@ class JwClient:
             self._qr_cancel: threading.Event | None = None
             self._qr_seq = 0
             self._on_ahu_cas_cookie = None
+            self._on_ahu_card_ticket = None
             self._on_clear_ahu_creds = None
 
     def capabilities(self) -> dict:
@@ -1822,6 +1831,23 @@ class JwClient:
                 continue
             pairs.append(f'{c.name}={c.value}')
         return '; '.join(pairs)
+
+    def _cookie_str_for_host(self, jar, host: str) -> str:
+        """按 RFC 域名后缀匹配（兼容 Domain=.ahu.edu.cn 与主机级 one.ahu.edu.cn），同名 Cookie 主机级优先。"""
+        h = str(host or '').strip().lower()
+        seen: dict[str, str] = {}
+        host_only: dict[str, str] = {}
+        for c in jar:
+            raw = str(c.domain or '').strip().lower()
+            dom = raw.lstrip('.')
+            if dom and not (h == dom or h.endswith('.' + dom)):
+                continue
+            if raw.startswith('.'):
+                seen.setdefault(c.name, c.value)
+            else:
+                host_only[c.name] = c.value
+        seen.update(host_only)
+        return '; '.join(f'{k}={v}' for k, v in seen.items() if v)
 
     def _extract_tgc(self, jar, headers: dict | None = None) -> str:
         tgc = self._extract_cookie_from_jar(jar, 'TGC')
@@ -2405,6 +2431,10 @@ class JwClient:
         """注册智慧安大 CAS 扫码成功回调，供 server 层顺手免密登录安大校园卡。"""
         self._on_ahu_cas_cookie = callback
 
+    def set_ahu_card_ticket_hook(self, callback) -> None:
+        """注册校园卡直连扫码回调：用 neusoftCas 签发的一次性 ticket 直接换取校园卡 token。"""
+        self._on_ahu_card_ticket = callback
+
     def set_ahu_creds_clear_hook(self, callback) -> None:
         """注册安大保存账密清理回调：扫码切换到不同/未知学号时清理旧 jw-creds-ahu.json，防过期后静默切回旧号。"""
         self._on_clear_ahu_creds = callback
@@ -2467,7 +2497,8 @@ class JwClient:
 
     def _commit_ahu_qr_session(self, cookie_str: str, cas_cookie: str = '',
                                seq: int | None = None,
-                               cancel_ev: threading.Event | None = None) -> dict:
+                               cancel_ev: threading.Event | None = None,
+                               known_username: str = '') -> dict:
         """复核扫码拿到的教务 SESSION 并写入本机缓存；若带 CASTGC 则顺手触发校园卡同步。"""
         if not self._qr_still_active(seq, cancel_ev):
             return {'ok': False, 'cancelled': True, 'error': '扫码会话已取消'}
@@ -2489,7 +2520,7 @@ class JwClient:
             return {'ok': False, 'cancelled': True, 'error': '扫码会话已取消'}
 
         card_synced = False
-        card_sno = ''
+        card_sno = str(known_username or '').strip()
         card_name = ''
         if cas_cookie and callable(self._on_ahu_cas_cookie):
             try:
@@ -2542,43 +2573,81 @@ class JwClient:
             'name': card_name,
         }
 
-    def ahu_qr_start(self, mode: str = 'cas') -> dict:
-        """发起安大教务扫码会话（mode='cas' 智慧安大一码双登；mode='wechat' 教务微信直扫）。"""
+    def ahu_qr_start(self, mode: str = 'cas', target: str = 'jw') -> dict:
+        """发起安大教务/校园卡扫码会话。
+
+        mode='cas'：智慧安大统一认证扫码（target='jw' 默认直登教务并顺带校园卡；
+                   target='card' 直连校园卡 neusoftCas 保证拿卡票并顺带同步教务）。
+        mode='wechat'：教务自带微信开放平台扫码。
+        """
         if self.school != 'ahu':
             return {'ok': False, 'error': '仅安徽大学模式支持教务扫码登录'}
         m = 'wechat' if str(mode or '').strip().lower() == 'wechat' else 'cas'
+        tgt = 'card' if (m == 'cas' and str(target or '').strip().lower() == 'card') else 'jw'
         with self._qr_lock:
             self._qr_seq += 1
             start_seq = self._qr_seq
             prev_ev = self._qr_cancel
             self._qr_cancel = None
-            self._qr_state = {'status': 'starting', 'mode': m}
+            self._qr_state = {'status': 'starting', 'mode': m, 'target': tgt}
         if prev_ev is not None:
             prev_ev.set()
         if m == 'wechat':
             return self._ahu_qr_start_wechat(start_seq)
-        return self._ahu_qr_start_cas(start_seq)
+        return self._ahu_qr_start_cas(start_seq, target=tgt)
 
-    def _ahu_qr_start_cas(self, start_seq: int) -> dict:
-        """通道 A：智慧安大 CAS 扫码（微信/钉钉均可，支持单机复制链接，成功后自动同步校园卡）。"""
-        service_url = f'{AHU_JW_BASE}/sso/login'
+    def _ahu_qr_start_cas(self, start_seq: int, target: str = 'jw') -> dict:
+        """通道 A：智慧安大 CAS 扫码（微信/钉钉均可，支持单机复制链接，一码双登）。"""
         opener, jar = self._make_opener(follow_redirects=False)
-        cas_login_url = (
-            'https://one.ahu.edu.cn/cas/login?service='
-            + urllib.parse.quote(service_url, safe='')
-        )
-        try:
-            code, hdrs, _body, _final = self._http(opener, 'GET', service_url, timeout=12)
-            loc = hdrs.get('Location') or hdrs.get('location') or ''
-            if code in (301, 302, 303, 307, 308) and 'one.ahu.edu.cn/cas/login' in loc:
-                cas_login_url = loc
-                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(loc).query)
-                if qs.get('service') and qs['service'][0]:
-                    service_url = qs['service'][0]
-            # 预热 CAS 会话 Cookie
-            self._http(opener, 'GET', cas_login_url, timeout=12)
-        except Exception as exc:                  # noqa: BLE001
-            return {'ok': False, 'error': f'无法连接智慧安大认证服务：{exc}'}
+        if target == 'card':
+            # 从校园卡页发起：直接走 ycard 的 neusoftCas 获取目标 service，确保不依赖 CASTGC 也能拿到校园卡票据
+            target_q = urllib.parse.quote(AHU_YCARD_TARGET_URL, safe='')
+            ycard_redirect = (
+                AHU_YCARD_BASE + '/berserker-auth/cas/redirect/neusoftCas?targetUrl=' + target_q
+            )
+            service_url = (
+                AHU_YCARD_BASE + '/berserker-auth/cas/login/neusoftCas?redirectUrl=' + target_q
+            )
+            cas_login_url = (
+                'https://one.ahu.edu.cn/cas/login?service='
+                + urllib.parse.quote(service_url, safe='')
+            )
+            try:
+                cur = ycard_redirect
+                for _ in range(6):
+                    code, hdrs, _body, final = self._http(opener, 'GET', cur, timeout=12)
+                    loc = hdrs.get('Location') or hdrs.get('location') or ''
+                    if not loc or code // 100 != 3:
+                        break
+                    nxt = urllib.parse.urljoin(final, loc)
+                    if 'one.ahu.edu.cn/cas/login' in nxt:
+                        cas_login_url = nxt
+                        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(nxt).query)
+                        if qs.get('service') and qs['service'][0]:
+                            service_url = qs['service'][0]
+                        break
+                    cur = nxt
+                self._http(opener, 'GET', cas_login_url, timeout=12)
+            except Exception as exc:              # noqa: BLE001
+                return {'ok': False, 'error': f'无法连接智慧安大校园卡认证服务：{exc}'}
+        else:
+            service_url = f'{AHU_JW_BASE}/sso/login'
+            cas_login_url = (
+                'https://one.ahu.edu.cn/cas/login?service='
+                + urllib.parse.quote(service_url, safe='')
+            )
+            try:
+                code, hdrs, _body, _final = self._http(opener, 'GET', service_url, timeout=12)
+                loc = hdrs.get('Location') or hdrs.get('location') or ''
+                if code in (301, 302, 303, 307, 308) and 'one.ahu.edu.cn/cas/login' in loc:
+                    cas_login_url = loc
+                    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(loc).query)
+                    if qs.get('service') and qs['service'][0]:
+                        service_url = qs['service'][0]
+                # 预热 CAS 会话 Cookie
+                self._http(opener, 'GET', cas_login_url, timeout=12)
+            except Exception as exc:              # noqa: BLE001
+                return {'ok': False, 'error': f'无法连接智慧安大认证服务：{exc}'}
 
         qr_uuid = str(uuid.uuid4())
         qr_url = (
@@ -2595,6 +2664,11 @@ class JwClient:
         cancel_ev = threading.Event()
         now = self._clock()
         ttl = 180.0
+        hint_msg = (
+            '请使用微信或钉钉扫码（成功后自动登录校园卡与教务）'
+            if target == 'card'
+            else '请使用微信或钉钉扫码（成功后自动同步教务与校园卡）'
+        )
         with self._qr_lock:
             if start_seq != self._qr_seq or self.school != 'ahu':
                 return {'ok': False, 'cancelled': True, 'error': '扫码会话已取消'}
@@ -2603,17 +2677,18 @@ class JwClient:
             self._qr_cancel = cancel_ev
             self._qr_state = {
                 'mode': 'cas',
+                'target': target,
                 'status': 'waiting',
                 'qrImage': qr_image,
                 'qrUrl': qr_url,
-                'message': '请使用微信或钉钉扫码（成功后自动同步教务与校园卡）',
+                'message': hint_msg,
                 'cardSynced': False,
                 'expiresAt': now + ttl,
             }
 
         th = threading.Thread(
             target=self._ahu_qr_worker_cas,
-            args=(start_seq, cancel_ev, jar, qr_uuid, service_url, now + ttl),
+            args=(start_seq, cancel_ev, jar, qr_uuid, service_url, now + ttl, target),
             name=f'ahu-qr-cas-{start_seq}',
             daemon=True,
         )
@@ -2621,16 +2696,18 @@ class JwClient:
         return {
             'ok': True,
             'mode': 'cas',
+            'target': target,
             'status': 'waiting',
             'qrImage': qr_image,
             'qrUrl': qr_url,
-            'message': '请使用微信或钉钉扫码（成功后自动同步教务与校园卡）',
+            'message': hint_msg,
             'ttl': int(ttl),
         }
 
     def _ahu_qr_worker_cas(self, seq: int, cancel_ev: threading.Event,
                            jar: http.cookiejar.CookieJar, qr_uuid: str,
-                           service_url: str, deadline: float) -> None:
+                           service_url: str, deadline: float,
+                           target: str = 'jw') -> None:
         poll_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
         check_url = (
             'https://one.ahu.edu.cn/cas/checkQrCodeScan?uuid='
@@ -2657,7 +2734,8 @@ class JwClient:
 
         if cancel_ev.is_set() or not token:
             return
-        if not self._set_qr_state(seq, status='confirming', message='扫码已确认，正在登录安大教务…'):
+        confirm_msg = '扫码已确认，正在登录安大校园卡…' if target == 'card' else '扫码已确认，正在登录安大教务…'
+        if not self._set_qr_state(seq, status='confirming', message=confirm_msg):
             return
 
         action_url = (
@@ -2666,6 +2744,95 @@ class JwClient:
             + '&token='
             + urllib.parse.quote(token, safe='')
         )
+        if target == 'card':
+            # 直连校园卡：逐跳跟踪 qRCodeAction -> ycard/cas/login/neusoftCas?ticket=ST-* -> ycard/plat/?ticket=<SYN>
+            nr_opener = urllib.request.build_opener(
+                urllib.request.HTTPCookieProcessor(jar),
+                _NoRedirect(),
+            )
+            syn_ticket = ''
+            cur = action_url
+            try:
+                for _ in range(14):
+                    if not self._qr_still_active(seq, cancel_ev):
+                        return
+                    code, hdrs, _body, final = self._http(nr_opener, 'GET', cur, timeout=20)
+                    m_cur = re.search(r'[?&]ticket=([^&#]+)', final)
+                    if m_cur and _is_ahu_ycard_ticket_url(final):
+                        syn_ticket = urllib.parse.unquote(m_cur.group(1))
+                        break
+                    loc = hdrs.get('Location') or hdrs.get('location') or ''
+                    if not loc or code // 100 != 3:
+                        break
+                    nxt = urllib.parse.urljoin(final, loc)
+                    m_nxt = re.search(r'[?&]ticket=([^&#]+)', nxt)
+                    if m_nxt and _is_ahu_ycard_ticket_url(nxt):
+                        syn_ticket = urllib.parse.unquote(m_nxt.group(1))
+                        break
+                    cur = nxt
+            except Exception as exc:              # noqa: BLE001
+                self._set_qr_state(seq, status='error', message=f'换取校园卡登录态失败：{exc}')
+                return
+
+            if not self._qr_still_active(seq, cancel_ev):
+                return
+
+            card_synced = False
+            card_sno = ''
+            if syn_ticket and callable(self._on_ahu_card_ticket):
+                try:
+                    yc_cookie = self._cookie_str_for_host(jar, 'ycard.ahu.edu.cn')
+                    cres = self._on_ahu_card_ticket(syn_ticket, yc_cookie) or {}
+                    if cres.get('loggedIn'):
+                        card_synced = True
+                        prof = cres.get('profile') or {}
+                        card_sno = str(prof.get('sno') or '').strip()
+                except Exception as exc:          # noqa: BLE001
+                    core.log(f'[校园卡] 扫码票据换取令牌失败：{exc}')
+            if not card_synced:
+                # 兜底：若未直接抓到非 ST 票据但 jar 里已有 CASTGC，再走一次 cas_cookie 链路
+                cas_cookie = self._cookie_str_for_host(jar, 'one.ahu.edu.cn')
+                if cas_cookie and callable(self._on_ahu_cas_cookie):
+                    try:
+                        cres = self._on_ahu_cas_cookie(cas_cookie) or {}
+                        if cres.get('loggedIn'):
+                            card_synced = True
+                            prof = cres.get('profile') or {}
+                            card_sno = str(prof.get('sno') or '').strip()
+                    except Exception as exc:      # noqa: BLE001
+                        core.log(f'[校园卡] 扫码 CASTGC 兜底登录失败：{exc}')
+
+            if not self._qr_still_active(seq, cancel_ev):
+                return
+            if not card_synced:
+                self._set_qr_state(seq, status='error', message='未拿到校园卡登录票据，请点击刷新重试或改用账密登录')
+                return
+
+            # 校园卡已成功，顺手用同一 jar 的 CAS 会话尝试同步安大教务（失败不影响校园卡）
+            jw_synced = False
+            try:
+                self._http(poll_opener, 'GET', f'{AHU_JW_BASE}/sso/login', timeout=15)
+                jw_cookie = self._cookie_str_for_host(jar, 'jw.ahu.edu.cn')
+                if jw_cookie:
+                    jres = self._commit_ahu_qr_session(
+                        jw_cookie, cas_cookie='', seq=seq, cancel_ev=cancel_ev,
+                        known_username=card_sno,
+                    )
+                    if jres.get('ok'):
+                        jw_synced = True
+            except Exception as exc:              # noqa: BLE001
+                core.log(f'[校园卡] 扫码顺手同步教务未成功（不影响校园卡）：{exc}')
+
+            self._set_qr_state(
+                seq,
+                status='ok',
+                cardSynced=True,
+                jwSynced=jw_synced,
+                username=card_sno,
+                message='登录成功！校园卡与教务已同步就绪' if jw_synced else '安大校园卡登录成功',
+            )
+            return
+
         try:
             self._http(poll_opener, 'GET', action_url, timeout=20)
         except Exception as exc:                  # noqa: BLE001
@@ -2675,11 +2842,11 @@ class JwClient:
         if not self._qr_still_active(seq, cancel_ev):
             return
 
-        cookie_str = self._cookie_str_from_jar(jar, 'jw.ahu.edu.cn')
+        cookie_str = self._cookie_str_for_host(jar, 'jw.ahu.edu.cn')
         sess = self._extract_cookie_from_jar(jar, 'SESSION')
         if sess and 'SESSION=' not in cookie_str:
             cookie_str = (cookie_str + '; ' if cookie_str else '') + f'SESSION={sess}'
-        cas_cookie = self._cookie_str_from_jar(jar, 'one.ahu.edu.cn')
+        cas_cookie = self._cookie_str_for_host(jar, 'one.ahu.edu.cn')
         if not cookie_str:
             self._set_qr_state(seq, status='error', message='智慧安大已完成认证，但未拿到教务会话，请重试')
             return
@@ -2695,6 +2862,7 @@ class JwClient:
             seq,
             status='ok',
             cardSynced=synced,
+            jwSynced=True,
             username=res.get('username') or '',
             message='登录成功！教务与校园卡已同步就绪' if synced else '安大教务登录成功',
         )

@@ -117,7 +117,7 @@
         setCardQrStale(false);
         if (p.username && $('cardUser')) { $('cardUser').value = p.username; }
         if (p.cardSynced) {
-          setCardQrStatus('登录成功！正在加载校园卡余额与流水…', 'ok');
+          setCardQrStatus(p.message || '登录成功！正在加载校园卡余额与流水…', 'ok');
           loadOverview();
         } else {
           setCardQrStale(true, '未拿到校园卡票据，点此重试');
@@ -153,7 +153,7 @@
     setCardQrStatus('正在向智慧安大请求二维码…', '');
     cardQrActive = true;
 
-    api('/api/jw/ahu_qr/start', { mode: 'cas' }).then(function (d) {
+    api('/api/jw/ahu_qr/start', { mode: 'cas', target: 'card' }).then(function (d) {
       if (mySeq !== cardQrSeq) { return; }
       if (!d || !d.ok || !d.qrImage) {
         cardQrActive = false;
@@ -167,7 +167,7 @@
       setCardQrStale(false);
       cardQrUrl = d.qrUrl || '';
       if (copyBtn) { copyBtn.hidden = !cardQrUrl; }
-      setCardQrStatus('请使用微信或钉钉扫码（成功后自动登录校园卡与教务）', '');
+      setCardQrStatus(d.message || '请使用微信或钉钉扫码（成功后自动登录校园卡与教务）', '');
 
       cardQrTimer = setInterval(function () {
         if (mySeq !== cardQrSeq) { stopCardQr(false); return; }

@@ -522,6 +522,121 @@ class TestAhuQrLogin(unittest.TestCase):
             self.assertEqual(cli3.courses, [])
             self.assertEqual(cli3.username, '')
 
+    def test_cas_qr_target_card_direct_without_castgc(self):
+        """校园卡页直连扫码（target='card'）：即使 qRCodeAction 不种 CASTGC，也能两跳拿 Synjones ticket 登录校园卡。"""
+        with tempfile.TemporaryDirectory() as td:
+            cli = self._make_client(Path(td), school='ahu')
+            ticket_calls = []
+
+            def fake_ticket_hook(syn_ticket: str, ycard_cookie: str = ''):
+                ticket_calls.append((syn_ticket, ycard_cookie))
+                return {'loggedIn': True, 'profile': {'sno': 'E88888888', 'name': '卡主'}}
+
+            cli.set_ahu_card_ticket_hook(fake_ticket_hook)
+
+            def fake_http(opener, method, url, data=None, headers=None, timeout=20):
+                jar = None
+                for h in getattr(opener, 'handlers', []):
+                    if hasattr(h, 'cookiejar'):
+                        jar = h.cookiejar
+                        break
+                if '/berserker-auth/cas/redirect/neusoftCas' in url:
+                    return 302, {'Location': 'https://ycard.ahu.edu.cn/berserker-auth/cas/login/neusoftCas?redirectUrl=https%3A%2F%2Fycard.ahu.edu.cn%2Fplat%2F%3Fname%3DloginTransit'}, b'', url
+                if '/berserker-auth/cas/login/neusoftCas' in url and 'ticket=' not in url:
+                    return 302, {'Location': 'https://one.ahu.edu.cn/cas/login?service=https%3A%2F%2Fycard.ahu.edu.cn%2Fberserker-auth%2Fcas%2Flogin%2FneusoftCas%3FredirectUrl%3Dhttps%253A%252F%252Fycard.ahu.edu.cn%252Fplat%252F%253Fname%253DloginTransit'}, b'', url
+                if 'one.ahu.edu.cn/cas/login' in url:
+                    return 200, {}, b'<html>cas</html>', url
+                if 'checkQrCodeScan' in url:
+                    return 200, {}, b'cb("QR_CARD_TOK")', url
+                if 'qRCodeAction' in url:
+                    # 模拟不发 CASTGC，直接 302 到 ycard neusoftCas 带 CAS ST-* 票据
+                    return 302, {'Location': 'https://ycard.ahu.edu.cn/berserker-auth/cas/login/neusoftCas?redirectUrl=https%3A%2F%2Fycard.ahu.edu.cn%2Fplat%2F%3Fname%3DloginTransit&ticket=ST-CAS-ONLY'}, b'', url
+                if '/berserker-auth/cas/login/neusoftCas' in url and 'ticket=ST-CAS-ONLY' in url:
+                    if jar is not None:
+                        jar.set_cookie(http.cookiejar.Cookie(
+                            0, 'YCARD_STICKY', 'node1', None, False,
+                            'ycard.ahu.edu.cn', False, False, '/', True, False,
+                            None, False, None, None, {},
+                        ))
+                    return 302, {'Location': 'https://ycard.ahu.edu.cn/plat/?name=loginTransit&ticket=SYN-CARD-OK'}, b'', url
+                if url.endswith('/sso/login'):
+                    # 无 CASTGC 时顺手同步教务拿不到 SESSION，但不影响校园卡成功
+                    return 200, {}, b'<html>cas login</html>', 'https://one.ahu.edu.cn/cas/login'
+                raise AssertionError(f'unexpected url: {url}')
+
+            cli._http = fake_http
+            res = cli.ahu_qr_start('cas', target='card')
+            self.assertTrue(res.get('ok'))
+            self.assertEqual(res.get('target'), 'card')
+            self.assertIn('neusoftCas', res.get('qrUrl') or '')
+
+            deadline = time.time() + 5.0
+            st = {}
+            while time.time() < deadline:
+                st = cli.ahu_qr_poll()
+                if st.get('status') in ('ok', 'error', 'expired'):
+                    break
+                time.sleep(0.05)
+
+            self.assertEqual(st.get('status'), 'ok', st)
+            self.assertTrue(st.get('cardSynced'))
+            self.assertEqual(st.get('username'), 'E88888888')
+            self.assertEqual(len(ticket_calls), 1)
+            self.assertEqual(ticket_calls[0][0], 'SYN-CARD-OK')
+            self.assertIn('YCARD_STICKY=node1', ticket_calls[0][1])
+            cli.ahu_qr_cancel()
+
+    def test_cas_qr_parent_domain_castgc_cookie_extracted(self):
+        """父域 Domain=.ahu.edu.cn 上的 CASTGC 也必须被提取并交给校园卡同步回调。"""
+        with tempfile.TemporaryDirectory() as td:
+            cli = self._make_client(Path(td), school='ahu')
+            hook_called = []
+            cli.set_ahu_cas_hook(lambda c: hook_called.append(c) or {'loggedIn': True, 'profile': {'sno': 'E999', 'name': '父域测试'}})
+
+            def fake_http(opener, method, url, data=None, headers=None, timeout=20):
+                jar = None
+                for h in getattr(opener, 'handlers', []):
+                    if hasattr(h, 'cookiejar'):
+                        jar = h.cookiejar
+                        break
+                if url.endswith('/sso/login'):
+                    return 302, {'Location': 'https://one.ahu.edu.cn/cas/login?service=https%3A%2F%2Fjw.ahu.edu.cn%2Fstudent%2Fsso%2Flogin'}, b'', url
+                if 'one.ahu.edu.cn/cas/login' in url:
+                    return 200, {}, b'<html>cas</html>', url
+                if 'checkQrCodeScan' in url:
+                    return 200, {}, b'cb("QR_PARENT_DOM")', url
+                if 'qRCodeAction' in url:
+                    if jar is not None:
+                        jar.set_cookie(http.cookiejar.Cookie(
+                            0, 'SESSION', 'AHU_SESS_PD', None, False,
+                            'jw.ahu.edu.cn', False, False, '/', True, False,
+                            None, False, None, None, {},
+                        ))
+                        jar.set_cookie(http.cookiejar.Cookie(
+                            0, 'CASTGC', 'TGT-PARENT-DOM', None, False,
+                            '.ahu.edu.cn', True, True, '/', True, False,
+                            None, False, None, None, {},
+                        ))
+                    return 200, {}, b'<html>home</html>', 'https://jw.ahu.edu.cn/student/home'
+                if url.endswith('/home'):
+                    return 200, {}, b'<html>home</html>', url
+                raise AssertionError(f'unexpected url: {url}')
+
+            cli._http = fake_http
+            res = cli.ahu_qr_start('cas', target='jw')
+            self.assertTrue(res.get('ok'))
+            deadline = time.time() + 5.0
+            st = {}
+            while time.time() < deadline:
+                st = cli.ahu_qr_poll()
+                if st.get('status') in ('ok', 'error', 'expired'):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(st.get('status'), 'ok', st)
+            self.assertTrue(st.get('cardSynced'))
+            self.assertTrue(hook_called and 'CASTGC=TGT-PARENT-DOM' in hook_called[0])
+            cli.ahu_qr_cancel()
+
 
 class TestYcardEnhancements(unittest.TestCase):
     def test_turnover_rejects_success_false(self):
@@ -562,6 +677,40 @@ class TestYcardEnhancements(unittest.TestCase):
             self.assertTrue(st.get('loggedIn'))
             self.assertEqual(cli.token, 'CARD_BEARER_1')
             self.assertEqual(cli.profile.get('sno'), 'E12345678')
+
+    def test_login_via_cas_cookie_two_stage_neusoft_cas(self):
+        """真实两跳链路：one.ahu.edu.cn 发 ST-* 给 neusoftCas，必须继续跟进拿到非 ST-* 校园卡票据再换 token。"""
+        with tempfile.TemporaryDirectory() as td:
+            cli = ycard.YcardClient(cache_path=Path(td) / 'ycard.json')
+
+            def fake_fetch(jar, url, data=None, headers=None, method=None, follow=False):
+                if '/berserker-auth/cas/redirect/neusoftCas' in url:
+                    # 不能把 one.ahu.edu.cn 的 JSESSIONID/CASTGC 泄漏到 ycard 域名
+                    self.assertEqual(jar.header_for(url), '')
+                    return 302, url, {'Location': 'https://ycard.ahu.edu.cn/berserker-auth/cas/login/neusoftCas?redirectUrl=https%3A%2F%2Fycard.ahu.edu.cn%2Fplat%2F%3Fname%3DloginTransit'}, ''
+                if '/berserker-auth/cas/login/neusoftCas' in url and 'ticket=' not in url:
+                    return 302, url, {'Location': 'https://one.ahu.edu.cn/cas/login?service=https%3A%2F%2Fycard.ahu.edu.cn%2Fberserker-auth%2Fcas%2Flogin%2FneusoftCas%3FredirectUrl%3Dhttps%253A%252F%252Fycard.ahu.edu.cn%252Fplat%252F%253Fname%253DloginTransit'}, ''
+                if 'one.ahu.edu.cn/cas/login' in url:
+                    ck = jar.header_for(url)
+                    self.assertEqual(ck.count('CASTGC=TGT-2HOP'), 1)
+                    return 302, url, {'Location': 'https://ycard.ahu.edu.cn/berserker-auth/cas/login/neusoftCas?redirectUrl=https%3A%2F%2Fycard.ahu.edu.cn%2Fplat%2F%3Fname%3DloginTransit&ticket=ST-CAS-STEP1'}, ''
+                if '/berserker-auth/cas/login/neusoftCas' in url and 'ticket=ST-CAS-STEP1' in url:
+                    return 302, url, {'Location': 'https://ycard.ahu.edu.cn/plat/?name=loginTransit&ticket=SYN-REAL-STEP2'}, ''
+                if 'oauth/token' in url:
+                    self.assertEqual(data['username'], 'SYN-REAL-STEP2')
+                    return 200, url, {}, json.dumps({
+                        'access_token': 'CARD_BEARER_2HOP',
+                        'expires_in': 3600,
+                        'sno': 'E22222222',
+                        'name': '两跳同学',
+                    })
+                raise AssertionError(f'unexpected url: {url}')
+
+            with mock.patch.object(ycard, '_fetch', side_effect=fake_fetch):
+                st = cli.login_via_cas_cookie('CASTGC=TGT-2HOP; JSESSIONID=CAS_ONLY')
+            self.assertTrue(st.get('loggedIn'))
+            self.assertEqual(cli.token, 'CARD_BEARER_2HOP')
+            self.assertEqual(cli.profile.get('sno'), 'E22222222')
 
 
 if __name__ == '__main__':
