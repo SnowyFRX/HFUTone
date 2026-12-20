@@ -1083,6 +1083,8 @@
       if (modal) {
         if (modal.id === 'yktAppBackdrop' && $('yktAppCancel')) {
           $('yktAppCancel').click();
+        } else if (modal.id === 'cardPayBackdrop' && window.HFUTCard && typeof window.HFUTCard.closePay === 'function') {
+          window.HFUTCard.closePay();
         } else {
           modal.classList.remove('open');
         }

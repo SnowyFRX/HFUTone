@@ -22,6 +22,11 @@
   var cardQrUrl = '';
   var cardQrActive = false;
   var cardQrPollInflight = false;
+  var cardPaySeq = 0;
+  var cardPayTick = 0;
+  var cardPayAdvance = 0;
+  var cardPayDeadline = 0;
+  var cardPayResumeFn = null;
 
   function copyCardText(txt, onOk, onErr) {
     if (!txt) { return; }
@@ -46,6 +51,175 @@
     } else {
       fallback();
     }
+  }
+
+  function setCardPayEntry(on) {
+    var box = $('cardPayEntry');
+    if (box) { box.hidden = !(on && isAndroidCardPay()); }
+  }
+
+  function stopCardPayTimers() {
+    cardPaySeq++;
+    cardPayDeadline = 0;
+    cardPayResumeFn = null;
+    if (cardPayTick) { clearInterval(cardPayTick); cardPayTick = 0; }
+    if (cardPayAdvance) { clearTimeout(cardPayAdvance); cardPayAdvance = 0; }
+  }
+
+  function closeCardPay() {
+    stopCardPayTimers();
+    var bd = $('cardPayBackdrop');
+    if (bd) { bd.classList.remove('open'); }
+    var img = $('cardPayImg');
+    if (img) { img.hidden = true; img.removeAttribute('src'); }
+  }
+
+  function isAndroidCardPay() {
+    return !!(document.body && document.body.classList.contains('is-android'));
+  }
+
+  function maskCardAccount(acc) {
+    var s = String(acc || '').trim();
+    if (!s) { return '校园卡'; }
+    if (s.length <= 6) { return s; }
+    return s.slice(0, 3) + '****' + s.slice(-4);
+  }
+
+  function setCardPayProg(pct, ending) {
+    var bar = $('cardPayProgBar');
+    if (!bar) { return; }
+    var p = Math.max(0, Math.min(100, Number(pct) || 0));
+    bar.style.width = p.toFixed(1) + '%';
+    bar.classList.toggle('is-ending', !!ending);
+  }
+
+  function cardPayFail(msg) {
+    var img = $('cardPayImg');
+    var loading = $('cardPayLoading');
+    var status = $('cardPayStatus');
+    if (img) { img.hidden = true; img.removeAttribute('src'); }
+    setCardPayProg(0, false);
+    if (loading) { loading.hidden = false; loading.textContent = '付款码暂不可用，点此重试'; }
+    if (status) {
+      status.textContent = msg || '付款码生成失败';
+      status.classList.remove('is-ok');
+      status.classList.add('is-warn');
+    }
+  }
+
+  function loadCardPay() {
+    stopCardPayTimers();
+    var mySeq = cardPaySeq;
+    var img = $('cardPayImg');
+    var loading = $('cardPayLoading');
+    var status = $('cardPayStatus');
+    var meta = $('cardPayMeta');
+    if (img) { img.hidden = true; img.removeAttribute('src'); }
+    setCardPayProg(100, false);
+    if (loading) {
+      loading.hidden = false;
+      loading.innerHTML = '<span class="card-qr-spin" aria-hidden="true"></span><span>正在生成付款码…</span>';
+    }
+    if (status) { status.textContent = ''; status.classList.remove('is-ok', 'is-warn'); }
+    if (meta) { meta.textContent = ''; }
+    api('/api/card/paycode').then(function (d) {
+      if (mySeq !== cardPaySeq) { return; }
+      if (!d || !d.ok) {
+        if (d && (d.kind === 'credentials' || d.kind === 'auth' || d.kind === 'expired')) {
+          closeCardPay();
+          handleError(d);
+          return;
+        }
+        cardPayFail((d && d.error) || '付款码生成失败');
+        return;
+      }
+      var imgs = d.qrImages && d.qrImages.length ? d.qrImages : (d.qrImage ? [d.qrImage] : []);
+      var okImgs = imgs.filter(function (x) { return !!x; });
+      if (!okImgs.length) {
+        cardPayFail('付款码二维码生成失败');
+        return;
+      }
+      var step = Number(d.expires || 60);
+      if (!isFinite(step) || step <= 0) { step = 60; }
+      var ttl = $('cardPayTtl');
+      if (ttl) { ttl.textContent = String(Math.round(step)); }
+      if (meta) {
+        meta.textContent = (d.name ? d.name + ' · ' : '')
+          + '卡号 ' + maskCardAccount(d.account || d.payacc)
+          + ' · 每 ' + Math.round(step) + ' 秒换码';
+      }
+      var idx = 0;
+      var deadline = 0;
+      function paint() {
+        if (mySeq !== cardPaySeq) { return; }
+        if (img) { img.src = okImgs[idx]; img.hidden = false; }
+        if (loading) { loading.hidden = true; }
+        deadline = Date.now() + step * 1000;
+        cardPayDeadline = deadline;
+        var left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+        setCardPayProg(100, false);
+        if (status) {
+          status.textContent = '请出示给扫码设备 · ' + left + ' 秒后自动更新';
+          status.classList.remove('is-warn');
+          status.classList.add('is-ok');
+        }
+      }
+      function tick() {
+        if (mySeq !== cardPaySeq) { return; }
+        var remainMs = Math.max(0, deadline - Date.now());
+        var left = Math.ceil(remainMs / 1000);
+        setCardPayProg((remainMs / (step * 1000)) * 100, left <= 10);
+        if (status) {
+          status.textContent = left > 0
+            ? '请出示给扫码设备 · ' + left + ' 秒后自动更新'
+            : '正在更新付款码…';
+        }
+      }
+      function scheduleNext() {
+        if (cardPayAdvance) { clearTimeout(cardPayAdvance); cardPayAdvance = 0; }
+        cardPayAdvance = setTimeout(advance, step * 1000);
+      }
+      function advance() {
+        if (mySeq !== cardPaySeq) { return; }
+        idx++;
+        if (idx < okImgs.length) {
+          paint();
+          scheduleNext();
+        } else {
+          loadCardPay();
+        }
+      }
+      cardPayResumeFn = function () {
+        if (mySeq !== cardPaySeq) { return; }
+        var now = Date.now();
+        if (cardPayDeadline && now >= cardPayDeadline) {
+          var skipped = Math.floor((now - cardPayDeadline) / (step * 1000)) + 1;
+          idx += skipped;
+          if (idx < okImgs.length) {
+            paint();
+            scheduleNext();
+          } else {
+            loadCardPay();
+          }
+        } else {
+          tick();
+        }
+      };
+      paint();
+      cardPayTick = setInterval(tick, 1000);
+      scheduleNext();
+    }).catch(function () {
+      if (mySeq !== cardPaySeq) { return; }
+      cardPayFail('连接本地服务失败，请重试');
+    });
+  }
+
+  function openCardPay() {
+    if (!isAndroidCardPay()) { return; }
+    var bd = $('cardPayBackdrop');
+    if (!bd) { return; }
+    bd.classList.add('open');
+    loadCardPay();
   }
 
   function stopCardQr(cancelServer) {
@@ -218,6 +392,8 @@
   function showLogin(message, okTone, keepTab) {
     var box = $('cardLogin');
     if (!box) { return; }
+    setCardPayEntry(false);
+    closeCardPay();
     box.hidden = false;
     if ($('cardLogoutBtn')) { $('cardLogoutBtn').hidden = true; }
     var msg = $('cardLoginMsg');
@@ -235,6 +411,7 @@
 
   function hideLogin() {
     stopCardQr(true);
+    setCardPayEntry(true);
     var box = $('cardLogin');
     if (box) { box.hidden = true; }
     if ($('cardLogoutBtn')) { $('cardLogoutBtn').hidden = false; }
@@ -521,6 +698,7 @@
 
   function closeCard() {
     stopCardQr(true);
+    closeCardPay();
     var view = $('viewCard');
     document.body.classList.remove('mode-card');
     if (view) { view.hidden = true; }
@@ -533,6 +711,8 @@
   }
 
   function clearCardDom() {
+    setCardPayEntry(false);
+    closeCardPay();
     state.loaded = false;
     state.page = 1;
     state.pages = null;
@@ -597,6 +777,33 @@
     }
     var refresh = $('cardRefresh');
     if (refresh) { refresh.addEventListener('click', function () { loadOverview(); }); }
+    var payBtn = $('cardPayBtn');
+    if (payBtn) { payBtn.addEventListener('click', openCardPay); }
+    var payClose = $('cardPayClose');
+    if (payClose) { payClose.addEventListener('click', closeCardPay); }
+    var payRefresh = $('cardPayRefresh');
+    if (payRefresh) { payRefresh.addEventListener('click', loadCardPay); }
+    var payFrame = $('cardPayFrame');
+    if (payFrame) {
+      payFrame.addEventListener('click', loadCardPay);
+      payFrame.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          loadCardPay();
+        }
+      });
+    }
+    var payBackdrop = $('cardPayBackdrop');
+    if (payBackdrop) {
+      payBackdrop.addEventListener('click', function (e) {
+        if (e.target === payBackdrop) { closeCardPay(); }
+      });
+    }
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && payBackdrop && payBackdrop.classList.contains('open')) {
+        closeCardPay();
+      }
+    });
     var loginBtn = $('cardLoginBtn');
     if (loginBtn) { loginBtn.addEventListener('click', doLogin); }
     var passEye = $('cardPassEye');
@@ -648,8 +855,12 @@
       });
     }
     document.addEventListener('visibilitychange', function () {
-      if (!document.hidden && cardQrTimer && isOpen()) {
+      if (document.hidden) { return; }
+      if (cardQrTimer && isOpen()) {
         pollCardQrOnce(cardQrSeq);
+      }
+      if (payBackdrop && payBackdrop.classList.contains('open') && cardPayResumeFn) {
+        cardPayResumeFn();
       }
     });
     var pass = $('cardPass');
@@ -718,6 +929,7 @@
   window.HFUTCard = {
     open: openCard,
     close: closeCard,
+    closePay: closeCardPay,
     isOpen: isOpen,
     reset: resetCard,
     reload: function () { loadOverview(); }

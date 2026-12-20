@@ -643,6 +643,27 @@
         <div class="card-hero-accounts" id="cardAccounts" hidden></div>
       </article>
 
+      <section class="card-pay-entry" id="cardPayEntry" hidden>
+        <button type="button" class="card-pay-open" id="cardPayBtn">
+          <span class="card-pay-open-icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="7" height="7" rx="1.5"/>
+              <rect x="14" y="3" width="7" height="7" rx="1.5"/>
+              <rect x="3" y="14" width="7" height="7" rx="1.5"/>
+              <rect x="14" y="14" width="3" height="3" rx="0.5"/>
+              <line x1="20" y1="14" x2="20" y2="17"/>
+              <line x1="14" y1="20" x2="17" y2="20"/>
+              <line x1="20" y1="20" x2="20.01" y2="20"/>
+            </svg>
+          </span>
+          <span class="card-pay-open-text">
+            <b>校园卡付款码</b>
+            <em>向食堂 / 超市 / 校内商户扫码机出示</em>
+          </span>
+          <span class="card-pay-open-arrow" aria-hidden="true">›</span>
+        </button>
+      </section>
+
       <section class="card-login" id="cardLogin" hidden>
         <h3 class="card-login-title">登录智慧安大（校园卡）</h3>
         <p class="card-login-tip">通过<b>智慧安大（one.ahu.edu.cn）</b>统一身份认证登录，推荐直接扫码（免输密码，且同步安大教务）。</p>
@@ -742,6 +763,35 @@
     </button>
   </div>
 
+</div>
+
+<!-- 安大校园卡 · 付款码（与其它根级弹层同级，避免被 .app 的 stacking context 压住） -->
+<div class="backdrop card-pay-backdrop" id="cardPayBackdrop" role="dialog" aria-modal="true" aria-labelledby="cardPayTitle">
+  <div class="sheet card-pay-sheet">
+    <div class="card-pay-sheet-head">
+      <h2 id="cardPayTitle">校园卡付款码</h2>
+      <button type="button" class="card-pay-close" id="cardPayClose" aria-label="关闭付款码">×</button>
+    </div>
+    <p class="card-pay-lead">仅限本人当面出示 · 约每 <span id="cardPayTtl">60</span> 秒自动换码</p>
+    <div class="card-pay-stage">
+      <div class="card-pay-qr-frame" id="cardPayFrame" role="button" tabindex="0" aria-label="点击刷新付款码" title="点击刷新付款码">
+        <img id="cardPayImg" alt="校园卡付款码" hidden>
+        <div class="card-pay-qr-loading" id="cardPayLoading">
+          <span class="card-qr-spin" aria-hidden="true"></span>
+          <span>正在生成付款码…</span>
+        </div>
+      </div>
+      <div class="card-pay-prog" aria-hidden="true">
+        <div class="card-pay-prog-bar" id="cardPayProgBar"></div>
+      </div>
+    </div>
+    <p class="card-pay-status" id="cardPayStatus" role="status" aria-live="polite"></p>
+    <p class="card-pay-meta" id="cardPayMeta"></p>
+    <div class="card-pay-actions">
+      <button type="button" class="is-primary" id="cardPayRefresh">手动刷新</button>
+      <a class="card-pay-official" href="https://ycard.ahu.edu.cn/plat/?name=loginTransit" target="_blank" rel="noopener">官方页面</a>
+    </div>
+  </div>
 </div>
 
 <!-- 雨课堂 · App 登录（方案 A：拿 App 体系的凭据，动态码签到就不用扫码） -->

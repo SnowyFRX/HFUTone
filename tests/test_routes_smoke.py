@@ -106,6 +106,7 @@ GET_ROUTES = (
     '/api/cx/scan?force=0&fast=1',
     '/api/ykt/state',
     '/api/card/state',
+    '/api/card/paycode',
     '/api/diag/text?sections=header,events',
 )
 for path in GET_ROUTES:
@@ -226,6 +227,9 @@ check(c_co == 200 and json.loads(t_co).get('kind') in ('credentials', 'expired',
 c_cr, t_cr = req('GET', '/api/card/records?month=2026-12&page=1')
 check(c_cr == 200 and json.loads(t_cr).get('kind') in ('credentials', 'expired', None),
       f'GET /api/card/records 无凭据不 500（HTTP {c_cr}）')
+c_cp, t_cp = req('GET', '/api/card/paycode')
+check(c_cp == 200 and json.loads(t_cp).get('kind') in ('credentials', 'expired', None),
+      f'GET /api/card/paycode 无凭据不 500（HTTP {c_cp}）')
 c_sw2, t_sw2 = req('POST', '/api/jw/school', {'school': 'hfut'})
 check(c_sw2 == 200 and json.loads(t_sw2).get('school') == 'hfut', '切回 hfut 成功')
 

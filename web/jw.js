@@ -1896,7 +1896,8 @@
       ['cxFaceBackdrop', 'cxFaceCancel'],
       ['settingsBackdrop', 'settingsDone'],
       ['aboutBackdrop', 'aboutClose'],
-      ['funReportBackdrop', 'funRepClose']
+      ['funReportBackdrop', 'funRepClose'],
+      ['cardPayBackdrop', 'cardPayClose']
     ];
     for (var i = 0; i < overlays.length; i++) {
       var id = overlays[i][0];
@@ -2049,6 +2050,9 @@
     }
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape') {
+        // 付款码弹层打开时 Esc 只关弹层（card.js 监听），别连卡片页一起退出
+        var payBd = $('cardPayBackdrop');
+        if (payBd && payBd.classList.contains('open')) { return; }
         if (document.body.classList.contains('mode-jw')) { closeJw(); }
         if (document.body.classList.contains('mode-card') && window.HFUTCard && typeof window.HFUTCard.close === 'function') {
           window.HFUTCard.close();
