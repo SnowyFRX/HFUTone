@@ -722,11 +722,11 @@
           <strong class="card-stat-value expense" id="cardExpense">--</strong>
         </div>
         <div class="card-stat">
-          <span class="card-stat-label">本月入账</span>
+          <span class="card-stat-label">本月充值</span>
           <strong class="card-stat-value income" id="cardIncome">--</strong>
         </div>
         <div class="card-stat">
-          <span class="card-stat-label">流水笔数</span>
+          <span class="card-stat-label">交易笔数</span>
           <strong class="card-stat-value" id="cardCount">--</strong>
         </div>
       </section>
@@ -737,8 +737,8 @@
           <div class="card-bills-tools">
             <div class="card-seg" id="cardTypeSeg" role="tablist" aria-label="筛选收支">
               <button type="button" class="on" data-type="" role="tab" aria-selected="true">全部</button>
-              <button type="button" data-type="2" role="tab" aria-selected="false">支出</button>
-              <button type="button" data-type="1" role="tab" aria-selected="false">入账</button>
+              <button type="button" data-type="2" role="tab" aria-selected="false">消费</button>
+              <button type="button" data-type="1" role="tab" aria-selected="false">充值</button>
             </div>
             <input type="month" class="card-month" id="cardMonth" aria-label="选择月份">
           </div>
@@ -746,6 +746,21 @@
         <div class="card-bills-list" id="cardBills"></div>
         <div class="card-bills-more">
           <button type="button" id="cardMore" hidden>加载更多</button>
+        </div>
+      </section>
+
+      <section class="card-links">
+        <p class="card-links-title">官方入口（充值 / 挂失 / 电费网费都在里面）</p>
+        <div class="card-links-grid">
+          <a class="card-link" href="https://ycard.ahu.edu.cn/plat-pc/serviceclassification" target="_blank" rel="noopener">
+            <b>自助服务门户</b><span>充值 · 挂失 · 改密 · 查询</span>
+          </a>
+          <a class="card-link" href="https://ycard.ahu.edu.cn/charge-app/" target="_blank" rel="noopener">
+            <b>电费 / 网费</b><span>宿舍电费充值与用量</span>
+          </a>
+          <a class="card-link" href="https://one.ahu.edu.cn/" target="_blank" rel="noopener">
+            <b>智慧安大</b><span>统一身份认证与门户</span>
+          </a>
         </div>
       </section>
     </div>
