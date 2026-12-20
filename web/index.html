@@ -665,6 +665,17 @@
         <div class="card-hero-accounts" id="cardAccounts" hidden></div>
       </article>
 
+      <section class="card-pay-entry" id="cardPayEntry" hidden>
+        <button type="button" class="card-pay-open" id="cardPayBtn">
+          <span class="card-pay-open-icon" aria-hidden="true">▦</span>
+          <span class="card-pay-open-text">
+            <b>付款码</b>
+            <em>向食堂 / 超市 / 校内商户出示校园卡支付二维码</em>
+          </span>
+          <span class="card-pay-open-arrow" aria-hidden="true">›</span>
+        </button>
+      </section>
+
       <section class="card-login" id="cardLogin" hidden>
         <h3 class="card-login-title">登录智慧安大（校园卡）</h3>
         <p class="card-login-tip">通过<b>智慧安大（one.ahu.edu.cn）</b>统一身份认证登录，推荐直接扫码（免输密码，且同步安大教务）。</p>
@@ -765,6 +776,26 @@
       </section>
     </div>
   </section>
+
+  <div class="backdrop card-pay-backdrop" id="cardPayBackdrop" role="dialog" aria-modal="true" aria-labelledby="cardPayTitle">
+    <div class="sheet card-pay-sheet">
+      <div class="card-pay-sheet-head">
+        <h2 id="cardPayTitle">校园卡付款码</h2>
+        <button type="button" class="card-pay-close" id="cardPayClose" aria-label="关闭付款码">×</button>
+      </div>
+      <p class="card-pay-lead">在食堂、超市或校内商户扫码机前出示，约每 <span id="cardPayTtl">60</span> 秒自动换码；请勿截屏转发。</p>
+      <div class="card-pay-qr-frame" id="cardPayFrame">
+        <img id="cardPayImg" alt="校园卡付款码" hidden>
+        <div class="card-pay-qr-loading" id="cardPayLoading">正在生成付款码…</div>
+      </div>
+      <p class="card-pay-status" id="cardPayStatus" role="status" aria-live="polite"></p>
+      <p class="card-pay-meta" id="cardPayMeta"></p>
+      <div class="card-pay-actions">
+        <button type="button" id="cardPayRefresh">手动刷新</button>
+        <a class="card-pay-official" href="https://ycard.ahu.edu.cn/plat/?name=loginTransit" target="_blank" rel="noopener">官方页面</a>
+      </div>
+    </div>
+  </div>
 
   <div class="foot" data-enter style="--d:3">
     <div class="fun-class-prog" id="funClassProg" hidden>

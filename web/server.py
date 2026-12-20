@@ -55,7 +55,7 @@ import jwapi                                                        # noqa: E402
 import ycard                                                        # noqa: E402
 import jwnews                                                       # noqa: E402
 import jwschedule                                                   # noqa: E402
-import ycard                                                        # noqa: E402
+import qrencode                                                     # noqa: E402
 import aihelper                                                     # noqa: E402
 import aicache                                                      # noqa: E402
 import streamhub                                                    # noqa: E402
@@ -3648,6 +3648,23 @@ class Handler(BaseHTTPRequestHandler):
                     lambda: CARD.turnover(page=page_no, size=20, time_from=time_from,
                                           time_to=time_to, kind=kind if kind in ('1', '2') else None)
                 )
+            self._card_guard(run)
+            return
+        if path == '/api/card/paycode':
+            def run():
+                out = self._card_with_retry(lambda: CARD.pay_code())
+                images = []
+                for code in (out.get('codes') or [])[:10]:
+                    try:
+                        images.append(qrencode.encode_data_uri(str(code), scale=7, border=4))
+                    except Exception as exc:                  # noqa: BLE001
+                        yktcore.log(f'[校园卡] 付款码二维码生成失败：{exc}')
+                        images.append('')
+                out['qrImage'] = images[0] if images else ''
+                out['qrImages'] = images
+                if not out['qrImage']:
+                    raise ycard.CardError('付款码二维码生成失败', 'error')
+                return out
             self._card_guard(run)
             return
         self._json({'ok': False, 'error': 'unknown card endpoint'}, 404)

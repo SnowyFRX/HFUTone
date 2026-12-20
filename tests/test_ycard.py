@@ -129,6 +129,59 @@ class JarTest(unittest.TestCase):
         self.assertEqual(ycard.month_range(2026, 2)[1], '2026-03-01 00:00:00')
 
 
+class PayCodeTest(unittest.TestCase):
+    def test_parse_pay_info(self):
+        payload = {'code': 200, 'data': [
+            {'id': 1, 'code': 'CARD', 'account': '6200123456', 'payacc': '###',
+             'paytype': '1', 'status': 1, 'db_balance': 1000, 'unsettle_amount': 31},
+            {'id': 2, 'code': 'BANKCARD', 'account': 'B1', 'payacc': 'B1',
+             'paytype': '1', 'status': 0},
+        ]}
+        out = ycard.parse_pay_info(payload)
+        self.assertEqual(len(out['accounts']), 2)
+        first = out['accounts'][0]
+        self.assertTrue(first['usable'])
+        self.assertEqual(first['balance'], 1031)
+        self.assertEqual(first['account'], '6200123456')
+        self.assertFalse(out['accounts'][1]['usable'])
+
+    def test_parse_pay_code(self):
+        out = ycard.parse_pay_code({
+            'code': 200,
+            'data': {'barcode': ['281234567890123456', '281234567890123457'], 'expires': 30},
+        })
+        self.assertEqual(out['codes'][0], '281234567890123456')
+        self.assertEqual(len(out['codes']), 2)
+        self.assertEqual(out['expires'], 30)
+
+    def test_parse_pay_code_empty(self):
+        with self.assertRaises(ycard.CardError):
+            ycard.parse_pay_code({'code': 200, 'data': {'barcode': [], 'errmsg': '未开通'}})
+
+    def test_pay_code_prefers_card_account(self):
+        client = ycard.YcardClient()
+        calls = []
+
+        def fake_api(path, query=None, method='GET'):
+            calls.append((path, query))
+            if 'codebarPayinfo' in path:
+                return {'code': 200, 'data': [
+                    {'id': 1, 'code': 'ACCOUNT', 'account': 'A1', 'payacc': 'A1',
+                     'paytype': '1', 'status': 1},
+                    {'id': 2, 'code': 'CARD', 'account': '6200123456', 'payacc': '###',
+                     'paytype': '1', 'status': 1, 'db_balance': 500},
+                ]}
+            return {'code': 200, 'data': {'barcode': ['281234567890123456'], 'expires': 60}}
+
+        client._api = fake_api
+        out = client.pay_code()
+        self.assertEqual(out['account'], '6200123456')
+        self.assertEqual(out['codes'], ['281234567890123456'])
+        self.assertEqual(calls[1][0], '/berserker-app/ykt/tsm/batchGetBarCodeGet')
+        self.assertEqual(calls[1][1]['account'], '6200123456')
+        self.assertEqual(calls[1][1]['payacc'], '###')
+
+
 class LiveTest(unittest.TestCase):
     """真机联调：CARD_USER / CARD_PASS 存在时才跑（CI 上自动跳过）。"""
 

@@ -570,6 +570,36 @@ class YcardClient:
         self._check_ok(payload, '查月度汇总')
         return parse_turnover_count(payload)
 
+    # -- 付款码 -------------------------------------------------------------
+    def pay_info(self):
+        payload = self._api('/berserker-app/ykt/tsm/codebarPayinfo',
+                            {'synAccessSource': 'h5'})
+        self._check_ok(payload, '查付款码账户')
+        return parse_pay_info(payload)
+
+    def pay_code(self, account=None, payacc=None, paytype=None):
+        """获取校园卡付款码（与官方 H5 的 codebarPayinfo + batchGetBarCodeGet 一致）。"""
+        chosen = {}
+        if not account:
+            info = self.pay_info()
+            usable = [a for a in (info.get('accounts') or []) if a.get('usable')]
+            if not usable:
+                raise CardError('当前账户暂未开通校园卡付款码', 'server')
+            chosen = next((a for a in usable if a.get('code') == 'CARD'), usable[0])
+            account = chosen.get('account')
+            payacc = chosen.get('payacc')
+            paytype = chosen.get('paytype')
+        if not account:
+            raise CardError('付款码账户信息缺少卡号', 'protocol')
+        query = {'account': str(account), 'payacc': str(payacc or '###'),
+                 'paytype': str(paytype or '1'), 'synAccessSource': 'h5'}
+        payload = self._api('/berserker-app/ykt/tsm/batchGetBarCodeGet', query)
+        out = parse_pay_code(payload)
+        out.update({'account': str(account), 'payacc': str(payacc or '###'),
+                    'paytype': str(paytype or '1'),
+                    'name': str(chosen.get('name') or self.profile.get('name') or '')})
+        return out
+
     def state(self):
         return {'loggedIn': self.logged_in,
                 'expireAt': int(self.expire_at),
@@ -647,6 +677,65 @@ def parse_turnover_count(payload):
     income = _cents(data.get('income'))
     return {'ok': True, 'expense': expense, 'income': income,
             'expenseText': '%.2f' % (expense / 100.0), 'incomeText': '%.2f' % (income / 100.0)}
+
+
+def _status_on(value):
+    if isinstance(value, str):
+        return value.strip().lower() not in ('', '0', 'false', 'null', 'none')
+    if isinstance(value, (int, float)):
+        return value != 0
+    return bool(value)
+
+
+def parse_pay_info(payload):
+    """整理 codebarPayinfo 返回的可用付款账户列表。"""
+    data = (payload or {}).get('data') or []
+    if isinstance(data, dict):
+        data = data.get('records') or data.get('list') or []
+    accounts = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        code = str(item.get('code') or '')
+        balance = None
+        if code == 'CARD':
+            balance = _cents(item.get('db_balance')) + _cents(item.get('unsettle_amount'))
+        elif code == 'ACCOUNT':
+            balance = _cents(item.get('accinfo_balance'))
+        accounts.append({
+            'id': str(item.get('id') or ''),
+            'code': code,
+            'name': str(item.get('name') or item.get('_acc_name') or ''),
+            'account': str(item.get('account') or ''),
+            'payacc': str(item.get('payacc') or '###'),
+            'paytype': str(item.get('paytype') or '1'),
+            'status': item.get('status'),
+            'usable': _status_on(item.get('status')),
+            'balance': balance,
+        })
+    return {'ok': True, 'accounts': accounts}
+
+
+def parse_pay_code(payload):
+    """解析 batchGetBarCodeGet：返回一组可依次轮换的付款码和单码有效秒数。"""
+    payload = payload if isinstance(payload, dict) else {}
+    code = payload.get('code')
+    ok_code = payload.get('success') is True or code in (None, 0, '0', 200, '200')
+    data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
+    raw = data.get('barcode') or []
+    if isinstance(raw, str):
+        raw = [raw]
+    codes = [str(x).strip() for x in raw if str(x).strip()]
+    if not ok_code or not codes:
+        msg = (data.get('errmsg') or data.get('msg') or payload.get('msg')
+               or payload.get('message') or '未返回付款码')
+        raise CardError('付款码生成失败：%s' % msg, 'server')
+    try:
+        expires = int(data.get('expires') or 60)
+    except (TypeError, ValueError):
+        expires = 60
+    expires = max(1, min(expires, 300))
+    return {'ok': True, 'codes': codes[:10], 'expires': expires}
 
 
 def month_range(year, month):
