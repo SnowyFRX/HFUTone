@@ -100,8 +100,8 @@ print('--- 5. force=True 无视缓存 ---')
 sig4.scan(force=True)
 check(len(sig4.batches) == n1 + 1, 'force 会重新扫')
 
-print('--- 6. server.py POST /api/cx/scan 透传 fast + place/search 正确定义 city ---')
-server_src = (Path(__file__).resolve().parent.parent / 'web' / 'server.py').read_text('utf-8')
+print('--- 6. routes/cx.py POST /api/cx/scan 透传 fast + place/search 正确定义 city ---')
+server_src = (Path(__file__).resolve().parent.parent / 'web' / 'routes' / 'cx.py').read_text('utf-8')
 check("fast=bool(body.get('fast'" in server_src, 'POST /api/cx/scan 透传 fast 参数')
 import ast
 tree = ast.parse(server_src)

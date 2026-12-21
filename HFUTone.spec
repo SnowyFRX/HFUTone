@@ -42,7 +42,7 @@ a = Analysis(                  # noqa: F821
         # ffmpeg：网页里没有 H.264 解码器，PPT 流得靠它抽成 JPEG 帧
         (str(ROOT / 'vendor' / 'ffmpeg' / 'ffmpeg.exe'), 'vendor/ffmpeg'),
     ] + [(str(ROOT / 'assets' / 'hfutlive-hd.png'), 'assets')],
-    hiddenimports=['server', 'hfutlive', 'yktcore', 'yktapi', 'yktws',
+    hiddenimports=['server', 'routes', 'routes.card', 'routes.jw', 'routes.cx', 'routes.ykt', 'hfutlive', 'yktcore', 'yktapi', 'yktws',
                    'yktapplogin', 'yktqr', 'hfutplay', 'streamhub', 'wsserve',
                    'cxapi', 'cxsign', 'cxcrypto', 'cxdes', 'cxchat', 'cxim', 'autosign',
                    'jwapi', 'jwschedule', 'jwnews', 'jwcaptcha', 'qrencode', 'ycard', 'aihelper', 'aicache', 'updater', 'diag',

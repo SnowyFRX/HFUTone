@@ -488,7 +488,7 @@ test('ppt-guard.js / mobile.js / ykt.css / mobile.css 后台直播截码雷达�
 });
 
 test('校园卡付款码静态回归：接口、二维码、入口与返回键/Esc 层级', () => {
-  const serverSrc = fs.readFileSync(path.join(ROOT, 'web', 'server.py'), 'utf8');
+  const cardRouteSrc = fs.readFileSync(path.join(ROOT, 'web', 'routes', 'card.py'), 'utf8');
   const ycardSrc = fs.readFileSync(path.join(ROOT, 'src', 'ycard.py'), 'utf8');
   const cardSrc = fs.readFileSync(path.join(WEB, 'card.js'), 'utf8');
   const htmlSrc = fs.readFileSync(path.join(WEB, 'index.html'), 'utf8');
@@ -498,8 +498,8 @@ test('校园卡付款码静态回归：接口、二维码、入口与返回键/E
   assert.match(ycardSrc, /def pay_code\(/, 'ycard.py 应提供 pay_code()');
   assert.match(ycardSrc, /\/berserker-app\/ykt\/tsm\/codebarPayinfo/, '应先走 codebarPayinfo 查付款账户');
   assert.match(ycardSrc, /\/berserker-app\/ykt\/tsm\/batchGetBarCodeGet/, '应走 batchGetBarCodeGet 取付款码');
-  assert.match(serverSrc, /path == '\/api\/card\/paycode'/, 'server.py 应提供 /api/card/paycode');
-  assert.match(serverSrc, /qrencode\.encode_data_uri\(str\(code\)/, '服务端应把付款码编码为二维码 data URI');
+  assert.match(cardRouteSrc, /path == '\/api\/card\/paycode'/, 'routes/card.py 应提供 /api/card/paycode');
+  assert.match(cardRouteSrc, /qrencode\.encode_data_uri\(str\(code\)/, '服务端应把付款码编码为二维码 data URI');
   assert.match(htmlSrc, /id="cardPayEntry"/, '卡片页应有付款码入口');
   assert.match(htmlSrc, /id="cardPayBackdrop"/, '应有付款码弹层');
   assert.match(cardSrc, /api\('\/api\/card\/paycode'\)/, 'card.js 应请求 /api/card/paycode');

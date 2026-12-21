@@ -115,9 +115,9 @@ python tools/namecheck.py
 
 - **提交、推送、移动 tag 之前必须先问过用户**，得到明确同意再执行。不要自己
   commit / push / `git tag -f`。
-- **提交信息一律统一写四个字：`优化改动`**。不要标题、不要正文、不要版本号、不要前缀。
+- **提交信息使用 Conventional Commits 简洁中文格式**：`<type>: <摘要>`，如 `feat:`、`fix:`、`refactor:`、`docs:`、`test:`、`chore:`，一两句话说清改动目的。
 - 入库前确认没有 `.config/`（含 cookie、登录日志）、`dist/`、`vendor/ffmpeg/`。
-- 常用：`git add -A && git commit -m "优化改动"`，不要 `--amend` 已经推送过的提交。
+- 常用：`git add -A && git commit -m "fix: ..."`，不要 `--amend` 已经推送过的提交。
 
 ## 教务与 CI 实测避坑
 

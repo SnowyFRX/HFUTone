@@ -86,7 +86,7 @@ def check(path: Path) -> list[str]:
 
 
 def main() -> int:
-    roots = [Path('src'), Path('web'), Path('tools'), Path('tests')]
+    roots = [Path('src'), Path('web'), Path('web/routes'), Path('tools'), Path('tests')]
     files: list[Path] = []
     for r in roots:
         if r.is_dir():

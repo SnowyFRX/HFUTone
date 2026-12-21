@@ -81,7 +81,7 @@ android {
 /** 把桌面版 web/ 同步成 assets/web/（Sync 避免残留临时目录被反复打包进 APK） */
 tasks.register('copyWebAssets', Sync) {
     from(rootProject.file('../web')) {
-        exclude '__pycache__/**', 'tmp*/**', '.tmp-*'
+        exclude '**/__pycache__/**', 'routes/**', 'tmp*/**', '.tmp-*'
     }
     into new File(webOut, 'webassets/web')
     // 前端资源指纹：按「所有 css/js 内容」算一个哈希写进 index.html 的 ?v=。

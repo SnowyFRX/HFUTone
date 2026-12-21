@@ -33,7 +33,7 @@ a = Analysis(                  # noqa: F821
     ] + [
         (str(ROOT / 'vendor' / 'ffmpeg' / 'ffmpeg.exe'), 'vendor/ffmpeg'),
     ] + [(str(ROOT / 'assets' / 'hfutlive-hd.png'), 'assets')],
-    hiddenimports=['server', 'hfutlive', 'yktcore', 'yktapi', 'yktws',
+    hiddenimports=['server', 'routes', 'routes.card', 'routes.jw', 'routes.cx', 'routes.ykt', 'hfutlive', 'yktcore', 'yktapi', 'yktws',
                    'yktapplogin', 'yktqr', 'hfutplay', 'streamhub', 'wsserve',
                    'cxapi', 'cxsign', 'cxcrypto', 'cxdes', 'cxchat', 'cxim', 'autosign',
                    'jwapi', 'jwschedule', 'jwnews', 'jwcaptcha', 'qrencode', 'ycard', 'aihelper', 'aicache', 'updater', 'diag',
