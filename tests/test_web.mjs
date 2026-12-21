@@ -509,3 +509,10 @@ test('校园卡付款码静态回归：接口、二维码、入口与返回键/E
   assert.match(jwSrc, /cardPayBackdrop[\s\S]{0,80}payBd\.classList\.contains\('open'\)[\s\S]{0,40}return;/,
     'Esc 在付款码弹层打开时不得直接退出卡片页');
 });
+
+test('select-enhance 程序化赋值同步按钮文案：重启后设置下拉不再显示默认第一项', () => {
+  const src = fs.readFileSync(path.join(WEB, 'select-enhance.js'), 'utf8');
+  assert.match(src, /Object\.defineProperty\(sel,\s*prop/, '应拦截实例 value/selectedIndex 赋值并同步显示');
+  assert.match(src, /\['value',\s*'selectedIndex'\]/, '应同时覆盖 value 与 selectedIndex');
+  assert.match(src, /desc\.set\.call\(sel,\s*v\);\s*sync\(\);/, '原生 setter 执行后必须调用 sync()');
+});

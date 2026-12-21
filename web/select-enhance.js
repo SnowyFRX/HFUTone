@@ -101,6 +101,24 @@
       wrap.hidden = !!sel.hidden;
     }
 
+    // 程序化回填：fillSettings 等地方直接 sel.value = 'ai_answer' 不触发 change，
+    // 按钮文案会一直停在初始第一项（表现就是重启后设置显示回默认）。
+    // 拦截实例上的 value / selectedIndex 赋值，调完原生 setter 后立刻同步显示。
+    var selProto = window.HTMLSelectElement && HTMLSelectElement.prototype;
+    ['value', 'selectedIndex'].forEach(function (prop) {
+      var desc = (selProto && Object.getOwnPropertyDescriptor(selProto, prop))
+        || Object.getOwnPropertyDescriptor(sel, prop);
+      if (!desc || !desc.get || !desc.set) { return; }
+      try {
+        Object.defineProperty(sel, prop, {
+          configurable: true,
+          enumerable: desc.enumerable,
+          get: function () { return desc.get.call(sel); },
+          set: function (v) { desc.set.call(sel, v); sync(); }
+        });
+      } catch (e) { /* 老内核不支持实例覆盖时退回 change/MutationObserver 同步 */ }
+    });
+
     btn.addEventListener('click', function () { openSheet(sel, sync); });
     sel.addEventListener('change', sync);
     // 动态填充 option、切换 hidden 都要跟着更新按钮文案
