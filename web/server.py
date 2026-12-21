@@ -8,13 +8,11 @@ from __future__ import annotations
 import base64
 import json
 import os
-import secrets
 import socket
 import sys
 import subprocess
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
 import time
 import traceback
 import urllib.parse
@@ -44,7 +42,6 @@ import cxinteract                                                   # noqa: E402
 import cxpool                                                       # noqa: E402
 import cxchat                                                       # noqa: E402
 import cxim                                                         # noqa: E402
-import yktapplogin                                                  # noqa: E402
 import yktqr                                                        # noqa: E402
 import autosign                                                     # noqa: E402
 import updater                                                      # noqa: E402
@@ -3463,11 +3460,6 @@ class Handler(BaseHTTPRequestHandler):
                     raise
                 self._card_login_with_saved(force=True)
                 return fn()
-
-    def _card_overview(self, month: str = '', kind: str = ''):
-        return card_routes.make_overview_runner(
-            month=month, kind=kind, card=CARD, card_with_retry=self._card_with_retry,
-        )
 
     def _card_get(self, path: str):
         card_routes.handle_get(
