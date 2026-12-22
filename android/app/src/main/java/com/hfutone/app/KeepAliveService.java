@@ -1,5 +1,6 @@
 package com.hfutone.app;
 
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -20,6 +21,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Log;
 import android.widget.RemoteViews;
 
@@ -32,6 +34,11 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Calendar;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 前台保活服务。
@@ -76,17 +83,55 @@ public class KeepAliveService extends Service {
     private static final long TICK_SCREEN_OFF_MS = 45000;
     private static final long TICK_IDLE_MS = 60000;
     private static final long MAX_BURST_LOCK_MS = 360000;
+    private static final long MAX_CONNECT_LOCK_MS = 30000;
+    /** 上课窗口单次申请 25 分钟保活锁，由 45s 本地 tick + 10 分钟闹钟双重续约（即使遭遇 15 分钟 Doze 限流仍早于锁到期） */
+    private static final long CLASS_GUARD_LOCK_MS = 1500000;
+    private static final String ACTION_ALARM_WAKE = "com.hfutone.app.ACTION_ALARM_WAKE";
+    private static final int ALARM_REQ_CODE = 2001;
 
     private static volatile KeepAliveService instance;
+    private static volatile boolean appForeground = false;
+    private static volatile boolean netOnline = true;
+    /** 单线程串行上报前后台/网络状态，确保 onLost 与 onAvailable 严格按序送达后端不乱序覆盖 */
+    private static final ExecutorService LIFECYCLE_EXEC = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "hfutone-lifecycle");
+            t.setDaemon(true);
+            return t;
+        }
+    });
     private static final Object BURST_LOCK = new Object();
+    private static final Object CONNECT_LOCK = new Object();
+    private static final Object CLASS_LOCK = new Object();
+    private final AtomicLong fetchSeq = new AtomicLong(0L);
+    private volatile long lastAppliedSeq = 0L;
+    private volatile int fetchFailCount = 0;
+    private volatile long fetchFailFirstAt = 0L;
+    private final java.util.concurrent.atomic.AtomicBoolean rebootingPython =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private volatile long lastRebootAt = 0L;
     private PowerManager.WakeLock burstWakeLock;
     private WifiManager.WifiLock burstWifiLock;
     private Runnable burstReleaseRunnable;
+    private PowerManager.WakeLock connectWakeLock;
+    private WifiManager.WifiLock connectWifiLock;
+    private Runnable connectReleaseRunnable;
+    private PowerManager.WakeLock classGuardWakeLock;
+    private WifiManager.WifiLock classGuardWifiLock;
+    private Runnable classGuardReleaseRunnable;
     private Handler handler;
     private NotificationManager nm;
     private volatile boolean screenOn = true;
     private volatile boolean guardActive = false;
     private volatile boolean sleeping = false;
+    private volatile boolean inClassWindow = false;
+    private volatile boolean hasSchedule = false;
+    private volatile boolean autoQuizPending = false;
+    private volatile boolean cxAutoOn = false;
+    private volatile boolean imOnline = false;
+    private volatile int nextWindowSec = 0;
+    private volatile long activeNetId = 0L;
     private BroadcastReceiver screenReceiver;
     private ConnectivityManager.NetworkCallback netCallback;
     /** 上次看到的事件 id；-1 表示还没初始化（第一次只记起点，不补弹历史） */
@@ -172,11 +217,15 @@ public class KeepAliveService extends Service {
                 String act = intent.getAction();
                 if (Intent.ACTION_SCREEN_ON.equals(act)) {
                     screenOn = true;
+                    cancelWakeAlarm();
+                    syncClassGuardLock();
                     fetchState();
                     scheduleTick();
                 } else if (Intent.ACTION_SCREEN_OFF.equals(act)) {
                     screenOn = false;
+                    syncClassGuardLock();
                     scheduleTick();
+                    scheduleWakeAlarm();
                 }
             }
         };
@@ -196,7 +245,19 @@ public class KeepAliveService extends Service {
                     netCallback = new ConnectivityManager.NetworkCallback() {
                         @Override
                         public void onAvailable(Network network) {
-                            postLifecycle(null, Boolean.TRUE);
+                            long nid = 0L;
+                            if (network != null) {
+                                nid = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                                        ? network.getNetworkHandle()
+                                        : network.hashCode();
+                            }
+                            boolean switched = (activeNetId != 0L && nid != 0L && activeNetId != nid) || !netOnline;
+                            if (nid != 0L) { activeNetId = nid; }
+                            netOnline = true;
+                            if (switched) {
+                                acquireConnectLocksInternal(20000L);
+                            }
+                            postLifecycle(null, Boolean.TRUE, switched, switched);
                         }
                         @Override
                         public void onLost(Network network) {
@@ -207,7 +268,8 @@ public class KeepAliveService extends Service {
                                 stillOnline = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
                             } catch (Throwable ignored) {}
                             if (!stillOnline) {
-                                postLifecycle(null, Boolean.FALSE);
+                                netOnline = false;
+                                postLifecycle(null, Boolean.FALSE, false, false);
                             }
                         }
                     };
@@ -338,17 +400,292 @@ public class KeepAliveService extends Service {
         });
     }
 
-    /** 异步向本地 Python 服务上报前后台与网络通断状态。 */
+    /**
+     * IM 建连/重连短暂保活锁（供 Python BackendIMClient 与 Alarm/网络切换调用）：
+     * 仅在登录/握手/Provision 几秒窗口内持锁（硬上限 30s），连上瞬间立即释放，
+     * 防止用户点开 App 立刻息屏或早上 07:00 醒来建连时被 Android Doze 中途冻结。
+     */
+    public static void setConnectWakeLock(final boolean active, final long maxDurationMs) {
+        final KeepAliveService svc = instance;
+        if (svc == null) { return; }
+        if (active) {
+            long safeMs = Math.max(5000L, Math.min(maxDurationMs > 0 ? maxDurationMs : 25000L, MAX_CONNECT_LOCK_MS));
+            svc.acquireConnectLocksInternal(safeMs);
+        } else {
+            svc.releaseConnectLocksInternal();
+        }
+    }
+
+    private void acquireConnectLocksInternal(final long timeoutMs) {
+        synchronized (CONNECT_LOCK) {
+            try {
+                if (connectWakeLock == null) {
+                    PowerManager pm = (PowerManager) getApplicationContext().getSystemService(POWER_SERVICE);
+                    if (pm != null) {
+                        connectWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HFUTone:ImConnect");
+                        connectWakeLock.setReferenceCounted(false);
+                    }
+                }
+                if (connectWakeLock != null) {
+                    connectWakeLock.acquire(timeoutMs);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "申请建连 WakeLock 失败：" + t);
+            }
+            try {
+                if (connectWifiLock == null) {
+                    WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+                    if (wm != null) {
+                        int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                                ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                                : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                        connectWifiLock = wm.createWifiLock(mode, "HFUTone:ImConnectWifi");
+                        connectWifiLock.setReferenceCounted(false);
+                    }
+                }
+                if (connectWifiLock != null && !connectWifiLock.isHeld()) {
+                    connectWifiLock.acquire();
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "申请建连 WifiLock 失败：" + t);
+            }
+            if (handler != null) {
+                if (connectReleaseRunnable != null) {
+                    handler.removeCallbacks(connectReleaseRunnable);
+                }
+                connectReleaseRunnable = new Runnable() {
+                    @Override
+                    public void run() {
+                        releaseConnectLocksInternal();
+                    }
+                };
+                handler.postDelayed(connectReleaseRunnable, timeoutMs);
+            }
+        }
+    }
+
+    private void releaseConnectLocksInternal() {
+        synchronized (CONNECT_LOCK) {
+            if (handler != null && connectReleaseRunnable != null) {
+                handler.removeCallbacks(connectReleaseRunnable);
+                connectReleaseRunnable = null;
+            }
+            try {
+                if (connectWakeLock != null && connectWakeLock.isHeld()) {
+                    connectWakeLock.release();
+                }
+            } catch (Throwable ignored) {}
+            try {
+                if (connectWifiLock != null && connectWifiLock.isHeld()) {
+                    connectWifiLock.release();
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * 上课窗口 / 待提交随堂练习期间的限时息屏保活锁：
+     * 仅在息屏 + 非夜间休眠 + (处于课表上课窗口 或 有待交随堂练习) 时按 25 分钟滑动持有，
+     * 下课、亮屏或关守护瞬间立即释放；夜晚睡眠与课间空闲完全零锁持有。
+     */
+    private void syncClassGuardLock() {
+        boolean need = !screenOn && guardActive && !sleeping && (inClassWindow || autoQuizPending);
+        synchronized (CLASS_LOCK) {
+            if (!need) {
+                releaseClassGuardLocked();
+                return;
+            }
+            try {
+                if (classGuardWakeLock == null) {
+                    PowerManager pm = (PowerManager) getApplicationContext().getSystemService(POWER_SERVICE);
+                    if (pm != null) {
+                        classGuardWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HFUTone:ClassGuard");
+                        classGuardWakeLock.setReferenceCounted(false);
+                    }
+                }
+                if (classGuardWakeLock != null) {
+                    classGuardWakeLock.acquire(CLASS_GUARD_LOCK_MS);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "申请上课窗口 WakeLock 失败：" + t);
+            }
+            try {
+                if (classGuardWifiLock == null) {
+                    WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+                    if (wm != null) {
+                        int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                                ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                                : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                        classGuardWifiLock = wm.createWifiLock(mode, "HFUTone:ClassGuardWifi");
+                        classGuardWifiLock.setReferenceCounted(false);
+                    }
+                }
+                if (classGuardWifiLock != null && !classGuardWifiLock.isHeld()) {
+                    classGuardWifiLock.acquire();
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "申请上课窗口 WifiLock 失败：" + t);
+            }
+            if (handler != null) {
+                if (classGuardReleaseRunnable != null) {
+                    handler.removeCallbacks(classGuardReleaseRunnable);
+                }
+                classGuardReleaseRunnable = new Runnable() {
+                    @Override
+                    public void run() {
+                        synchronized (CLASS_LOCK) {
+                            releaseClassGuardLocked();
+                        }
+                    }
+                };
+                handler.postDelayed(classGuardReleaseRunnable, CLASS_GUARD_LOCK_MS);
+            }
+        }
+    }
+
+    private void releaseClassGuardLocked() {
+        if (handler != null && classGuardReleaseRunnable != null) {
+            handler.removeCallbacks(classGuardReleaseRunnable);
+            classGuardReleaseRunnable = null;
+        }
+        try {
+            if (classGuardWakeLock != null && classGuardWakeLock.isHeld()) {
+                classGuardWakeLock.release();
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (classGuardWifiLock != null && classGuardWifiLock.isHeld()) {
+                classGuardWifiLock.release();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private PendingIntent wakeAlarmPendingIntent() {
+        Intent it = new Intent(this, KeepAliveService.class);
+        it.setAction(ACTION_ALARM_WAKE);
+        int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                ? PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                : PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return PendingIntent.getForegroundService(this, ALARM_REQ_CODE, it, flags);
+        }
+        return PendingIntent.getService(this, ALARM_REQ_CODE, it, flags);
+    }
+
+    private long millisUntilMorningWake() {
+        Calendar now = Calendar.getInstance();
+        Calendar wake = (Calendar) now.clone();
+        wake.set(Calendar.HOUR_OF_DAY, 7);
+        wake.set(Calendar.MINUTE, 0);
+        wake.set(Calendar.SECOND, 5);
+        wake.set(Calendar.MILLISECOND, 0);
+        if (!wake.after(now)) {
+            wake.add(Calendar.DAY_OF_YEAR, 1);
+        }
+        long diff = wake.getTimeInMillis() - now.getTimeInMillis();
+        return Math.max(60_000L, diff);
+    }
+
+    /**
+     * Doze 穿透唤醒闹钟（Handler.postDelayed 在深度休眠下会停摆，AlarmManager 是唯一可靠硬件唤醒源）：
+     *   - 亮屏或未开守护：取消闹钟（0 开销）；
+     *   - 夜间休眠（23:30–07:00）：全夜仅定 1 次 07:00:05 精准闹钟，整夜零唤醒省电、早七准时苏醒连 IM；
+     *   - 上课窗口 / 待交随堂题：每 10 分钟兜底续约 25 分钟保活锁（期间 CPU 在线由 45s tick 持续续约）；
+     *   - 白天 IM 未连上：90 秒拉起自愈重连；
+     *   - 白天课间空闲：卡准下节课开课窗口（如 07:45）或每 5 分钟轻检一次。
+     */
+    private void scheduleWakeAlarm() {
+        if (screenOn || !guardActive) {
+            cancelWakeAlarm();
+            return;
+        }
+        long delayMs;
+        if (sleeping) {
+            delayMs = millisUntilMorningWake();
+        } else if (inClassWindow || autoQuizPending) {
+            delayMs = 600_000L;
+        } else if (cxAutoOn && !imOnline) {
+            delayMs = 90_000L;
+        } else if (hasSchedule && nextWindowSec > 0) {
+            delayMs = Math.max(30_000L, Math.min(nextWindowSec * 1000L, 300_000L));
+        } else {
+            delayMs = 180_000L;
+        }
+        armAlarm(delayMs);
+    }
+
+    /** 以 elapsedRealtime 注册一次性唤醒闹钟（同一 PendingIntent 自动覆盖旧闹钟）。 */
+    private void armAlarm(long delayMs) {
+        try {
+            AlarmManager am = (AlarmManager) getSystemService(ALARM_SERVICE);
+            if (am == null) { return; }
+            PendingIntent pi = wakeAlarmPendingIntent();
+            long triggerAt = SystemClock.elapsedRealtime() + delayMs;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (am.canScheduleExactAlarms()) {
+                    am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                } else {
+                    am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            } else {
+                am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "注册息屏唤醒闹钟失败（尝试降级为非精准闹钟）：" + t);
+            // 精准闹钟权限被 ROM/用户撤销（SecurityException）时，降级用非精准闹钟，宁可晚几分钟也不能整条闹钟链消失
+            try {
+                AlarmManager am2 = (AlarmManager) getSystemService(ALARM_SERVICE);
+                if (am2 != null) {
+                    long triggerAt2 = SystemClock.elapsedRealtime() + delayMs;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        am2.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt2, wakeAlarmPendingIntent());
+                    } else {
+                        am2.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt2, wakeAlarmPendingIntent());
+                    }
+                }
+            } catch (Throwable t2) {
+                Log.w(TAG, "降级闹钟仍失败：" + t2);
+            }
+        }
+    }
+
+    private void cancelWakeAlarm() {
+        try {
+            AlarmManager am = (AlarmManager) getSystemService(ALARM_SERVICE);
+            if (am != null) {
+                am.cancel(wakeAlarmPendingIntent());
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /** Python 服务冷启动完成后由 MainActivity 与 ensurePython 调用：补发启动期间可能丢失的前后台与联网状态，并立即拉取胶囊状态。 */
+    public static void onPythonReady() {
+        postLifecycle(appForeground, netOnline, false, true);
+        pollNow();
+    }
+
+    /** 串行异步向本地 Python 服务上报前后台与网络通断状态（单线程队列保序）。 */
     public static void postLifecycle(final Boolean foreground, final Boolean online) {
+        postLifecycle(foreground, online, false, false);
+    }
+
+    public static void postLifecycle(final Boolean foreground, final Boolean online,
+                                     final boolean networkChanged, final boolean wake) {
+        if (foreground != null) { appForeground = foreground; }
+        if (online != null) { netOnline = online; }
         final String base = Boot.url();
         if (base.isEmpty()) { return; }
-        new Thread(new Runnable() {
+        LIFECYCLE_EXEC.execute(new Runnable() {
             @Override
             public void run() {
                 try {
                     JSONObject body = new JSONObject();
                     if (foreground != null) { body.put("foreground", foreground); }
                     if (online != null) { body.put("online", online); }
+                    if (networkChanged) { body.put("networkChanged", true); }
+                    if (wake) { body.put("wake", true); }
                     HttpURLConnection c = (HttpURLConnection) new URL(base + "api/app/lifecycle").openConnection();
                     c.setConnectTimeout(2000);
                     c.setReadTimeout(3000);
@@ -365,7 +702,7 @@ public class KeepAliveService extends Service {
                     // 后端还没就绪或正在重启时忽略
                 }
             }
-        }, "hfutone-lifecycle").start();
+        });
     }
 
     @Override
@@ -388,7 +725,22 @@ public class KeepAliveService extends Service {
             Log.e(TAG, "startForeground 异常：" + t);
         }
 
-        ensurePython();
+        boolean isAlarmWake = intent != null && ACTION_ALARM_WAKE.equals(intent.getAction());
+        if (isAlarmWake) {
+            // Doze 闹钟唤醒：先给 20s 建连锁，确保 Python 苏醒后有足够 CPU+网络窗口拉起 IM / 交题
+            acquireConnectLocksInternal(20000L);
+            // 闹钟是一次性的：先无条件续一个 120s 兜底闹钟，防止本次状态读取失败（Python 未就绪/冷启动）导致闹钟链断裂；
+            // 读取成功后 applyState 会按真实状态覆盖它。
+            if (!screenOn) { armAlarm(120_000L); }
+            if (Boot.url().isEmpty()) {
+                ensurePython();
+            } else {
+                postLifecycle(null, null, false, true);
+                fetchState();
+            }
+        } else {
+            ensurePython();
+        }
         scheduleTick();
         // 被系统杀掉后自动重建，保证上课期间不静默退出
         return START_STICKY;
@@ -474,32 +826,95 @@ public class KeepAliveService extends Service {
      * 就变成错误状态，用户会以为守护挂了。
      */
     private void fetchState() {
-        String base = Boot.url();
+        final String base = Boot.url();
         if (base.isEmpty()) { return; }
+        final long seq = fetchSeq.incrementAndGet();
         new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
                     String body = httpGet(base + "api/autosign/state");
                     JSONObject o = new JSONObject(body);
-                    applyState(o);
+                    fetchFailCount = 0;
+                    fetchFailFirstAt = 0L;
+                    applyState(o, seq);
                 } catch (Throwable t) {
-                    Log.w(TAG, "读守护状态失败：" + t);
+                    int fails = ++fetchFailCount;
+                    if (fetchFailFirstAt == 0L) { fetchFailFirstAt = SystemClock.elapsedRealtime(); }
+                    Log.w(TAG, "读守护状态失败（第 " + fails + " 次）：" + t);
+                    // 息屏下闹钟链不能因读取失败而中断
+                    if (!screenOn) { armAlarm(120_000L); }
+                    // 既要连续 3 次失败，又要持续 >= 60s 才判定假死：避免 Python 瞬时繁忙（直播解码/GIL 争用）被误杀重启
+                    if (fails >= 3 && (SystemClock.elapsedRealtime() - fetchFailFirstAt) >= 60_000L) {
+                        handleLocalServerUnresponsive();
+                    }
                 }
             }
         }, "hfutone-island").start();
     }
 
+    /** 连续 3 次无法访问本地 Python 服务时：立即更新胶囊异常提示，并按 120s 冷却自愈重启 HTTP 服务。 */
+    private void handleLocalServerUnresponsive() {
+        if (handler != null && nm != null) {
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    title = "签到守护异常";
+                    detail = "本地服务无响应，正在自动恢复…";
+                    tail = "";
+                    dot = R.drawable.island_dot_err;
+                    try {
+                        nm.notify(NOTIFY_ID, buildNotification());
+                    } catch (Throwable ignored) {}
+                }
+            });
+        }
+        if (!rebootingPython.compareAndSet(false, true)) {
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        if (lastRebootAt > 0L && (now - lastRebootAt) < 120_000L) {
+            rebootingPython.set(false);
+            return;
+        }
+        lastRebootAt = now;
+        acquireConnectLocksInternal(25000L);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Boot.reboot(getApplicationContext());
+                    fetchFailCount = 0;
+                    fetchFailFirstAt = 0L;
+                    Log.i(TAG, "守护服务自愈重启成功 " + Boot.url());
+                    onPythonReady();
+                } catch (Throwable t) {
+                    Log.e(TAG, "守护服务自愈重启失败", t);
+                } finally {
+                    rebootingPython.set(false);
+                }
+            }
+        }, "hfutone-service-reboot").start();
+    }
+
     /** 把状态拼成一行文案。字段见 src/autosign.py 的 status_payload()。 */
-    private void applyState(JSONObject o) {
+    private synchronized void applyState(JSONObject o, final long seq) {
+        if (seq < lastAppliedSeq) { return; }
+        lastAppliedSeq = seq;
         boolean running = o.optBoolean("running", false);
         boolean cx = o.optBoolean("cxAutoSign", false);
+        boolean cxQuiz = o.optBoolean("cxAutoQuiz", false);
         boolean ykt = o.optBoolean("yktAutoSign", false);
         boolean im = o.optBoolean("imConnected", false);
+        String imState = o.optString("imState", "").trim();
+        String imDetail = o.optString("imDetail", "").trim();
         boolean isSleep = o.optBoolean("sleeping", false);
         boolean remindersActive = o.optBoolean("remindersActive", false);
+        boolean inWin = o.optBoolean("inWindow", false);
+        boolean hasSch = o.optBoolean("hasSchedule", false);
+        boolean quizPend = o.optBoolean("autoQuizPending", false);
+        int nextWin = o.optInt("nextWindowSec", 0);
         String schedLabel = o.optString("scheduleLabel", "").trim();
-        int eff = o.optInt("effectiveCxPollSec", 180);
         JSONObject st = o.optJSONObject("stats");
         int signed = st == null ? 0 : st.optInt("signed", 0);
         int need = st == null ? 0 : st.optInt("needAction", 0);
@@ -508,8 +923,33 @@ public class KeepAliveService extends Service {
         JSONArray lqList = lq == null ? null : lq.optJSONArray("list");
         JSONObject lqFirst = (lqList != null && lqList.length() > 0) ? lqList.optJSONObject(0) : null;
 
-        guardActive = running && (cx || ykt || remindersActive);
+        boolean cxGuard = cx || cxQuiz;
+        guardActive = running && (cxGuard || ykt || remindersActive);
         sleeping = isSleep;
+        inClassWindow = inWin;
+        hasSchedule = hasSch;
+        autoQuizPending = quizPend;
+        cxAutoOn = cxGuard;
+        imOnline = im;
+        nextWindowSec = nextWin;
+        syncClassGuardLock();
+        scheduleWakeAlarm();
+
+        final String imLabel;
+        final int imDot;
+        if (im) {
+            imLabel = "IM 在线";
+            imDot = R.drawable.island_dot_ok;
+        } else if ("paused".equals(imState)) {
+            imLabel = imDetail.isEmpty() ? "后台暂停" : imDetail;
+            imDot = R.drawable.island_dot_idle;
+        } else if ("idle".equals(imState)) {
+            imLabel = imDetail.isEmpty() ? "学习通未登录" : imDetail;
+            imDot = R.drawable.island_dot_idle;
+        } else {
+            imLabel = "IM 重连中";
+            imDot = R.drawable.island_dot_err;
+        }
 
         final String t;
         final String d;
@@ -524,24 +964,25 @@ public class KeepAliveService extends Service {
                     + " PPT 画面" + (frames > 0 ? (" · 已扫 " + frames + " 帧") : "");
             tl = "自动识码";
             dt = R.drawable.island_dot_ok;
-        } else if (running && isSleep && (cx || ykt || remindersActive)) {
+        } else if (running && isSleep && (cxGuard || ykt || remindersActive)) {
             t = "签到守护 · 夜间休眠";
             d = "23:30–07:00 暂停心跳省电 · 早上自动恢复";
             tl = signed > 0 ? ("已签 " + signed) : "";
             dt = R.drawable.island_dot_idle;
-        } else if (running && (cx || ykt)) {
+        } else if (running && (cxGuard || ykt)) {
             t = schedLabel.isEmpty() ? "签到守护中" : ("签到守护中 · " + schedLabel);
-            if (cx && ykt) {
-                d = "学习通 + 雨课堂 · " + (im ? "IM 在线" : ("兜底 " + eff + "s"));
+            if (cxGuard && ykt) {
+                d = "学习通 + 雨课堂 · " + imLabel;
             } else if (cx) {
-                d = "学习通守护 · " + (im ? "IM 在线" : ("IM 重连 · 兜底 " + eff + "s"));
+                d = "学习通守护 · " + imLabel;
+            } else if (cxQuiz) {
+                d = "随堂练习守护 · " + imLabel;
             } else {
                 d = "雨课堂守护中" + (schedLabel.isEmpty() ? " · 自动监测课堂" : (" · " + schedLabel));
             }
             tl = need > 0 ? (need + " 待办") : (signed > 0 ? ("已签 " + signed) : "");
-            // 仅开启雨课堂时不走学习通 IM，不应误亮红点
-            dt = cx ? (im ? R.drawable.island_dot_ok : R.drawable.island_dot_err)
-                    : R.drawable.island_dot_ok;
+            // 仅开启雨课堂时不走学习通 IM，不应误亮红点；IM 正常暂停/未登录用中性灰点
+            dt = cxGuard ? imDot : R.drawable.island_dot_ok;
         } else if (running && remindersActive) {
             t = "课表与考前提醒中";
             d = "本地离线守护 · 按教务课表准时提醒";
@@ -784,12 +1225,15 @@ public class KeepAliveService extends Service {
 
     /** 进程重建后（没有 Activity）也要把 HTTP 服务起起来，否则签到守护是断的。 */
     private void ensurePython() {
+        // 冷启动给 25s 短暂建连锁：即使用户点开 App 后 1 秒立刻息屏，也能完整走完 Python 启动与 IM 首连
+        acquireConnectLocksInternal(25000L);
         new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
                     Boot.ensure(getApplicationContext());
                     Log.i(TAG, "守护服务：Python 服务就绪 " + Boot.url());
+                    onPythonReady();
                 } catch (Throwable t) {
                     Log.e(TAG, "守护服务：Python 启动失败", t);
                 }
@@ -800,8 +1244,15 @@ public class KeepAliveService extends Service {
     @Override
     public void onDestroy() {
         if (instance == this) { instance = null; }
+        cancelWakeAlarm();
         releaseBurstLocksInternal();
-        if (handler != null) { handler.removeCallbacks(ticker); }
+        releaseConnectLocksInternal();
+        synchronized (CLASS_LOCK) {
+            releaseClassGuardLocked();
+        }
+        if (handler != null) {
+            handler.removeCallbacksAndMessages(null);
+        }
         if (screenReceiver != null) {
             try { unregisterReceiver(screenReceiver); } catch (Throwable ignored) {}
             screenReceiver = null;

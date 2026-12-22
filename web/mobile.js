@@ -218,7 +218,7 @@
   /* ---------- 同步守护摘要条与 KPI ---------- */
   window.HFUTMobileSyncGuard = function (d) {
     if (!d) { return; }
-    var active = !!(d.cxAutoSign || d.yktAutoSign);
+    var active = !!(d.cxAutoSign || d.cxAutoQuiz || d.yktAutoSign);
     var st = d.stats || {};
     var need = Number(st.needAction || 0);
     var lq = d.liveQr || {};

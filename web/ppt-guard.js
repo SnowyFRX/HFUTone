@@ -96,7 +96,7 @@
     var quickBtn = $('autoSignQuickBtn');
     var liveQrBox = $('autoSignLiveQr');
     var readyHint = $('setLiveQrReadyHint');
-    var active = !!(d.cxAutoSign || d.yktAutoSign);
+    var active = !!(d.cxAutoSign || d.cxAutoQuiz || d.yktAutoSign);
     var st = d.stats || {};
     var lq = d.liveQr || {};
     var lqList = Array.isArray(lq.list) ? lq.list : [];
@@ -181,12 +181,19 @@
       // 不能再显示「兜底 N 秒」，否则守护页说在兜底、实际一个请求都不发。
       var pollingOn = d.cxPollingEnabled !== false;
       var effSec = d.effectiveCxPollSec || d.pollIntervalSec || 180;
+      var cxLabel = d.cxAutoSign ? '开' : (d.cxAutoQuiz ? '仅自动交题' : '关');
+      var imLabel;
+      if (d.imConnected) {
+        imLabel = '后端IM在线' + (pollingOn ? (' · 兜底 ' + effSec + 's') : ' · 零轮询');
+      } else if (d.imState === 'paused' || d.imState === 'idle') {
+        imLabel = d.imDetail || (d.imState === 'paused' ? '后台暂停' : '学习通未登录');
+      } else {
+        imLabel = 'IM重连中' + (pollingOn ? (' · 降级 ' + effSec + 's') : ' · 等重连');
+      }
       var parts = [
-        '学习通：' + (d.cxAutoSign ? '开' : '关'),
+        '学习通：' + cxLabel,
         '雨课堂：' + (d.yktAutoSign ? '开' : '关'),
-        d.imConnected
-          ? ('后端IM在线' + (pollingOn ? (' · 兜底 ' + effSec + 's') : ' · 零轮询'))
-          : ('IM重连中' + (pollingOn ? (' · 降级 ' + effSec + 's') : ' · 等重连')),
+        imLabel,
         '累计已签 ' + (st.signed || 0)
       ];
       if (d.scheduleLabel) { parts.push(d.scheduleLabel); }

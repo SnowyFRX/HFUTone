@@ -272,6 +272,212 @@ check(cli_dedup._remember_msg_id('m4', limit=3) is False, '最近消息 m4 仍�
 check(cli_dedup._remember_msg_id('m2', limit=3) is False, '窗口内消息 m2 仍应被去重')
 check(cli_dedup._remember_msg_id('m0', limit=3) is True, '最老消息 m0 已被 FIFO 淘汰')
 
+print('--- 7. Provision 超时防假死 / Token 缓存 / 切网立刻断开 ---')
+
+
+class _SilentProvisionWS:
+    """模拟服务端持续下发 SockJS 'h' 心跳帧但永远不回 Provision 回执。"""
+
+    def __init__(self, host, port, path, timeout=10.0):
+        self.inbox = ['o', 'h', 'h', 'h']
+        self.closed = False
+
+    def connect(self):
+        pass
+
+    def send_text(self, text: str):
+        pass
+
+    def recv_text(self):
+        if self.inbox:
+            return self.inbox.pop(0)
+        return 'h'
+
+    def close(self):
+        self.closed = True
+
+
+orig_ws2 = cxim.SimpleWebSocket
+orig_prov_t = cxim.PROVISION_TIMEOUT
+cxim.SimpleWebSocket = _SilentProvisionWS
+cxim.PROVISION_TIMEOUT = 0.05
+try:
+    cli_hang = cxim.BackendIMClient(
+        get_cx_state=lambda: type('_Cx', (), {'logged_in': True})(),
+        on_activities=lambda acts, rt, account_uid='': None,
+    )
+    timed_out = False
+    try:
+        import time as _t
+        _orig_recv = _SilentProvisionWS.recv_text
+
+        def _slow_h(self):
+            if self.inbox:
+                return self.inbox.pop(0)
+            _t.sleep(0.03)
+            return 'h'
+
+        _SilentProvisionWS.recv_text = _slow_h
+        try:
+            cli_hang._session_once('10086', 'tok', [])
+        finally:
+            _SilentProvisionWS.recv_text = _orig_recv
+    except ConnectionError as exc:
+        timed_out = 'Provision' in str(exc)
+    check(timed_out, '收到 SockJS h 心跳但无 Provision 回执时，必须在硬超时后断连重试')
+finally:
+    cxim.SimpleWebSocket = orig_ws2
+    cxim.PROVISION_TIMEOUT = orig_prov_t
+
+# 验证切网 notify_network_changed 立即关闭旧连接并置位重置退避
+cli_net = cxim.BackendIMClient(get_cx_state=lambda: None, on_activities=lambda a, r: None)
+closed_flag = [False]
+cli_net._ws = type('_W', (), {'close': lambda self: closed_flag.__setitem__(0, True)})()
+cli_net.notify_network_changed()
+check(closed_flag[0] is True and cli_net._reset_backoff is True,
+      'notify_network_changed 立即关闭旧网卡 socket 并重置退避')
+
+# 验证 on_connecting 回调在 Provision 成功瞬间立刻释放短暂建连锁（严格校验 [True, False] 顺序）
+conn_events = []
+cxim.SimpleWebSocket = _ws_factory
+try:
+    cli_cb = cxim.BackendIMClient(
+        get_cx_state=lambda: type('_Cx', (), {'logged_in': True})(),
+        on_activities=lambda acts, rt, account_uid='': None,
+        on_connecting=lambda active: conn_events.append(bool(active)),
+    )
+    cli_cb._notify_connecting(True)
+    try:
+        cli_cb._session_once('10086', 'replay_tok', [])
+    except ConnectionError:
+        pass
+finally:
+    cxim.SimpleWebSocket = orig_ws2
+check(conn_events == [True, False], 'Provision 成功后立刻回调 on_connecting(False) 释放短暂建连锁（精确序列 [True, False]）')
+
+# 验证 Provision 超时也失效 token 缓存（不仅限 Provision 失败）
+cli_tok = cxim.BackendIMClient(
+    get_cx_state=lambda: type('_Cx', (), {
+        'logged_in': True,
+        'signer': type('_S', (), {'api': type('_A', (), {
+            'uid': 'u1',
+            'store': type('_St', (), {'get_user': lambda self: {'imAccount': {'userName': 'im1', 'password': 'p1'}}})(),
+        })()})(),
+    })(),
+    on_activities=lambda a, r: None,
+)
+cli_tok._cached_token = 'OLD_BAD_TOK'
+cli_tok._cached_token_uid = 'im1'
+cli_tok._cached_token_exp = __import__('time').time() + 3600
+cxim.SimpleWebSocket = _SilentProvisionWS
+orig_prov_t2 = cxim.PROVISION_TIMEOUT
+cxim.PROVISION_TIMEOUT = 0.03
+orig_slow = _SilentProvisionWS.recv_text
+
+
+def _slow_h2(self):
+    if self.inbox:
+        return self.inbox.pop(0)
+    __import__('time').sleep(0.02)
+    return 'h'
+
+
+_SilentProvisionWS.recv_text = _slow_h2
+try:
+    # 跑一轮：遇到 Provision 鉴权回执超时时必须清空缓存 token
+    def _stop_after_one(active: bool):
+        if not active:
+            cli_tok._stop.set()
+
+    cli_tok._on_connecting = _stop_after_one
+    cli_tok._run_loop()
+finally:
+    _SilentProvisionWS.recv_text = orig_slow
+    cxim.SimpleWebSocket = orig_ws2
+    cxim.PROVISION_TIMEOUT = orig_prov_t2
+check(cli_tok._cached_token == '', 'Provision 超时时必须作废缓存的环信 access_token')
+
+# 验证 notify_policy_changed 仅在 allow 由 False -> True 时重置退避，常规 True -> True 不清退避
+allow_flag = [True]
+cli_pol = cxim.BackendIMClient(
+    get_cx_state=lambda: None,
+    on_activities=lambda a, r: None,
+    should_connect=lambda: (allow_flag[0], ''),
+)
+cli_pol._reset_backoff = False
+cli_pol.notify_policy_changed()
+check(cli_pol._reset_backoff is False, 'notify_policy_changed 在 allow 持续为 True 时不反复重置退避')
+allow_flag[0] = False
+cli_pol.notify_policy_changed()
+allow_flag[0] = True
+cli_pol.notify_policy_changed()
+check(cli_pol._reset_backoff is True, 'notify_policy_changed 在 allow 由 False -> True 恢复时重置退避')
+
+# 验证群列表为空时也受 5 分钟 _last_groups_fetch_at 节流，不绕过冷却高频重拉
+cli_grp = cxim.BackendIMClient(
+    get_cx_state=lambda: type('_Cx', (), {'logged_in': True})(),
+    on_activities=lambda a, r: None,
+)
+roam_spawns = []
+cli_grp._pull_roaming_bg = lambda *args, **kwargs: roam_spawns.append(args)
+cxim.SimpleWebSocket = _ws_factory
+try:
+    for _ in range(2):
+        try:
+            cli_grp._session_once('10086', 'replay_tok', [])
+        except ConnectionError:
+            pass
+finally:
+    cxim.SimpleWebSocket = orig_ws2
+check(len(roam_spawns) == 1, '群列表为空时受 5 分钟节流约束，连续重连只拉一次而非绕过冷却')
+
+print('--- 8. Token 缓存复用 / 切号清空 / ensure_connected 踢僵死 / status_payload 新字段 ---')
+import time as _time8
+login_calls = []
+orig_login_ex = getattr(cxim.cxchat, 'login_ex', None)
+cxim.cxchat.login_ex = lambda u, p: (login_calls.append(u) or ('TOK_%d' % len(login_calls), 86400, ''))
+try:
+    cli_cache = cxim.BackendIMClient(get_cx_state=lambda: None, on_activities=lambda a, r: None)
+    t1, _ = cli_cache._get_token('im1', 'pw')
+    t2, _ = cli_cache._get_token('im1', 'pw')
+    check(t1 == t2 and len(login_calls) == 1, '有效期内重连复用缓存 token，不重复 /token 往返')
+    cli_cache._groups_count = 7
+    cli_cache.reset_for_account_switch()
+    t3, _ = cli_cache._get_token('im1', 'pw')
+    check(len(login_calls) == 2 and t3 != t1, '切号后缓存 token 被清空并重新登录')
+    cli_cache._groups_count = 7
+    cli_cache.notify_login_changed()
+    check(cli_cache._groups_count == 0, 'notify_login_changed 同步清空旧群数')
+finally:
+    if orig_login_ex is not None:
+        cxim.cxchat.login_ex = orig_login_ex
+
+cli_kick = cxim.BackendIMClient(get_cx_state=lambda: None, on_activities=lambda a, r: None)
+kicked = [False]
+cli_kick._ws = type('_W', (), {'close': lambda self: kicked.__setitem__(0, True)})()
+cli_kick._state = 'connecting'
+cli_kick._connecting_since = _time8.time() - 10
+cli_kick.ensure_connected()
+check(kicked[0] is False and cli_kick._reset_backoff is True, 'connecting 不足 25s 不打断握手但重置退避')
+cli_kick._connecting_since = _time8.time() - 30
+cli_kick.ensure_connected()
+check(kicked[0] is True, 'connecting 超过 25s 判定僵死并主动关闭 socket')
+
+eng2 = autosign.AutoSignEngine(
+    get_settings=lambda: {'cx': {'autoSign': False, 'autoQuiz': True}, 'ykt': {'autoSign': False},
+                          'autoSign': {'pollIntervalSec': 180}},
+    get_cx=lambda: None,
+    get_ykt=lambda: None,
+    im_status_fn=lambda: {'connected': False, 'state': 'paused', 'detail': '后台省电暂停', 'error': ''},
+    has_pending_quiz=lambda: True,
+)
+pl = eng2.status_payload()
+check(pl.get('cxAutoQuiz') is True and pl.get('imState') == 'paused'
+      and pl.get('imDetail') == '后台省电暂停' and pl.get('autoQuizPending') is True,
+      'status_payload 暴露 cxAutoQuiz / imState / imDetail / autoQuizPending')
+check('hasSchedule' in pl and 'inWindow' in pl and 'nextWindowSec' in pl,
+      'status_payload 暴露 hasSchedule / inWindow / nextWindowSec 供安卓闹钟调度')
+
 if fails:
     print(f'\n共 {len(fails)} 项失败')
     raise SystemExit(1)

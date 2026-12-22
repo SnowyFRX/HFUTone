@@ -244,6 +244,8 @@ class AutoSignEngine:
         on_event: Callable[[dict], None] | None = None,
         live_qr_ready_fn: Callable[[], dict] | None = None,
         cx_identity_fn: Callable[[], tuple[str, int]] | None = None,
+        on_im_wake: Callable[[], None] | None = None,
+        has_pending_quiz: Callable[[], bool] | None = None,
     ):
         self._get_settings = get_settings
         self._get_cx = get_cx
@@ -253,6 +255,8 @@ class AutoSignEngine:
         self._on_event = on_event
         self._live_qr_ready_fn = live_qr_ready_fn
         self._cx_identity_fn = cx_identity_fn
+        self._on_im_wake = on_im_wake
+        self._has_pending_quiz = has_pending_quiz
         self._webhook_sender = webhook_sender
         self._clock = clock
         self._rng = rng
@@ -267,6 +271,8 @@ class AutoSignEngine:
         # IM 断线计时：连续不可用超过 5 分钟提醒一次（之后自动签到全靠它）
         self._im_down_since = 0.0
         self._im_down_notified = False
+        self._last_im_kick = 0.0
+        self._was_sleeping = False
         # 上次「封禁解除」的时间点：用来在解封后 10 分钟内保持低频
         self._last_unblock_at = 0.0
         self._was_blocked = False
@@ -3863,14 +3869,19 @@ class AutoSignEngine:
         factor = self._rng(0.85, 1.15)
         return max(10.0, base * factor)
 
-    def _im_connected(self) -> bool:
+    def _im_status(self) -> tuple[bool, dict]:
+        """统一读取后端 IM 状态快照；未挂载状态函数时按在线处理。"""
         if self._im_status_fn is None:
-            return True
+            return True, {}
         try:
             st = self._im_status_fn() or {}
-            return bool(st.get('connected'))
+            return bool(st.get('connected')), st if isinstance(st, dict) else {}
         except Exception:                                # noqa: BLE001
-            return False
+            return False, {}
+
+    def _im_connected(self) -> bool:
+        ok, _st = self._im_status()
+        return ok
 
     def wake_ykt_questions(self) -> None:
         """立刻唤醒 _poll_loop 去拉课件与随堂题。
@@ -4319,45 +4330,65 @@ class AutoSignEngine:
                     core.log(f'[教务提醒] 检查异常：{exc}')
             if offline or sleeping:
                 # 断网/休眠时 IM 断开是正常的，不提醒；同时清计时
+                self._was_sleeping = bool(sleeping)
                 self._im_down_since = 0.0
                 self._im_down_notified = False
+                self._last_im_kick = 0.0
                 self._wake.wait(timeout=60.0)
                 continue
+
+            # 刚退出夜间休眠（例如 07:00 醒来）：立刻踢醒后端 IM 建连，不等 30s 休眠周期
+            if self._was_sleeping:
+                self._was_sleeping = False
+                if self._on_im_wake is not None:
+                    try:
+                        self._on_im_wake()
+                    except Exception:                # noqa: BLE001
+                        pass
 
             # IM 连续不可用超过 5 分钟：自动签到完全依赖它，必须让用户知道。
             # 但必须先确认学习通真的登录了 —— 未登录时 IM 本来就是断的，
             # 不判这一下会每隔 5 分钟误报一条「实时通道未连接」。
+            cx_need_im = cx_on or bool((cfg.get('cx') or {}).get('autoQuiz'))
             cx_logged = False
-            if cx_on:
+            if cx_need_im:
                 try:
                     cx_logged = bool(getattr(self._get_cx(), 'logged_in', False))
                 except Exception:                    # noqa: BLE001
                     cx_logged = False
             cx_blocked = 0.0
-            if cx_on and cx_logged:
+            if cx_need_im and cx_logged:
                 try:
                     cx_blocked = cxapi.blocked_until()
                 except Exception:                    # noqa: BLE001
                     cx_blocked = 0.0
-            if cx_on and cx_logged and not cx_blocked:
-                im_ok = False
-                try:
-                    im_ok = bool(self._im_connected())
-                except Exception:                    # noqa: BLE001
-                    im_ok = False
+            if cx_need_im and cx_logged and not cx_blocked:
+                im_ok, im_st = self._im_status()
                 if im_ok:
                     self._im_down_since = 0.0
                     self._im_down_notified = False
+                    self._last_im_kick = 0.0
                 else:
                     if not self._im_down_since:
                         self._im_down_since = now
-                    elif (now - self._im_down_since) >= IM_DOWN_NOTIFY_SEC \
-                            and not self._im_down_notified:
-                        self._im_down_notified = True
-                        self._record('system', 'notice', '学习通实时通道未连接',
-                                     'IM 已连续 5 分钟未连上，签到将依赖手动刷新。'
-                                     '到「守护」页可看连接状态。',
-                                     trigger='IM 守护', notify=True, ref_id='cx-im-down')
+                    else:
+                        down_sec = now - self._im_down_since
+                        # 断连超过 60s（及此后每 90s）主动踢一次自愈重连，打破退避或僵死握手
+                        if (down_sec >= 60.0 and self._on_im_wake is not None
+                                and (now - self._last_im_kick) >= 90.0):
+                            self._last_im_kick = now
+                            try:
+                                self._on_im_wake()
+                            except Exception:        # noqa: BLE001
+                                pass
+                        if down_sec >= IM_DOWN_NOTIFY_SEC and not self._im_down_notified:
+                            self._im_down_notified = True
+                            reason_s = str(im_st.get('error') or im_st.get('detail') or '').strip()
+                            suffix = f'（当前状态：{reason_s[:60]}）' if reason_s else ''
+                            self._record('system', 'notice', '学习通实时通道未连接',
+                                         f'IM 已连续 5 分钟未连上{suffix}，正在自动重连。'
+                                         '到「守护」页可看连接状态。',
+                                         trigger='IM 守护', notify=True, ref_id='cx-im-down')
 
             # 教务 SESSION 真实探活：防前端假在线（仅在联网且非休眠时执行）
             if self._get_jw_raw is not None and now >= self._next_jw_probe:
@@ -4471,7 +4502,7 @@ class AutoSignEngine:
 
     def status_payload(self) -> dict:
         cfg = self._cfg()
-        im_ok = self._im_connected()
+        im_ok, im_st_snap = self._im_status()
         sleeping = self.is_sleeping(cfg)
         sched = self._jw_context() if (self._get_jw is not None and not self._last_sched_ctx) else dict(self._last_sched_ctx or {})
         acfg = cfg.get('autoSign') or {}
@@ -4516,10 +4547,18 @@ class AutoSignEngine:
                     live_qr_ready.update(extra_ready)
             except Exception:                            # noqa: BLE001
                 pass
+        quiz_pending = bool(self._q_pending)
+        if not quiz_pending and self._has_pending_quiz is not None:
+            try:
+                quiz_pending = bool(self._has_pending_quiz())
+            except Exception:                            # noqa: BLE001
+                pass
+        next_win = sched.get('nextWindowSec')
         return {
             'ok': True,
             'running': running,
             'cxAutoSign': self._cx_enabled(cfg),
+            'cxAutoQuiz': bool((cfg.get('cx') or {}).get('autoQuiz')),
             'yktAutoSign': self._ykt_enabled(cfg),
             'remindersActive': reminders_active,
             'nightSleep': self._night_sleep_enabled(cfg),
@@ -4527,11 +4566,18 @@ class AutoSignEngine:
             'scheduleSmartPoll': smart_on,
             'scheduleMode': sched.get('mode') or 'unknown',
             'scheduleLabel': sched.get('label') if smart_on else '',
+            'hasSchedule': bool(sched.get('hasSchedule')),
+            'inWindow': bool(sched.get('inWindow')),
+            'nextWindowSec': int(next_win) if isinstance(next_win, (int, float)) and next_win > 0 else 0,
+            'autoQuizPending': quiz_pending,
             'pollIntervalSec': self._poll_interval(cfg),
             # 已取消自动轮询：这个值仅供展示，前端要显示「已停用」而不是「每 N 秒兜底」
             'effectiveCxPollSec': int(self._effective_cx_interval(cfg)),
             'cxPollingEnabled': False,
             'imConnected': im_ok,
+            'imState': str(im_st_snap.get('state') or ''),
+            'imDetail': str(im_st_snap.get('detail') or ''),
+            'imError': str(im_st_snap.get('error') or ''),
             'webhookConfigured': bool(self._webhook_url(cfg)),
             'imQueued': self._im_queue.qsize(),
             'lastCxPoll': int(self._last_cx_poll),

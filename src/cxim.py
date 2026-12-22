@@ -56,6 +56,7 @@ OS_TYPE_OTHER = 16
 HEARTBEAT_INTERVAL = 25.0
 HEARTBEAT_ACTIVE_SYNC_INTERVAL = 55.0
 HEARTBEAT_ACK_TIMEOUT = 15.0
+PROVISION_TIMEOUT = 15.0
 RX_IDLE_TIMEOUT = 50.0
 SIGN_ATYPES = (2, 74, 54)
 INTERACTION_ATYPES = (42, 43, 14, 11, 5)
@@ -492,6 +493,13 @@ class SimpleWebSocket:
         try:
             raw.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            # Linux/Android 默认 TCP_KEEPIDLE 高达 2 小时，压到 30s 让内核更快感知 NAT 断流
+            if hasattr(socket, 'TCP_KEEPIDLE'):
+                raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30)
+            if hasattr(socket, 'TCP_KEEPINTVL'):
+                raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
+            if hasattr(socket, 'TCP_KEEPCNT'):
+                raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
         except OSError:
             pass
         ctx = ssl.create_default_context()
@@ -615,6 +623,10 @@ class SimpleWebSocket:
         self._sock = None
         if s is not None:
             try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
                 s.close()
             except OSError:
                 pass
@@ -720,12 +732,14 @@ class BackendIMClient:
         should_connect: Callable[[], tuple[bool, str]] | None = None,
         priority_courses_fn: Callable[[], list[str]] | None = None,
         on_interaction: Callable[[dict, str], None] | None = None,
+        on_connecting: Callable[[bool], None] | None = None,
     ):
         self._get_cx = get_cx_state
         self._on_activities = on_activities
         self._should_connect = should_connect
         self._priority_courses_fn = priority_courses_fn
         self._on_interaction = on_interaction
+        self._on_connecting = on_connecting
         self._account_uid = ''
 
         self.lock = threading.RLock()
@@ -742,11 +756,20 @@ class BackendIMClient:
         self._received = 0
         self._last_heartbeat = 0.0
         self._last_message = 0.0
+        self._connecting_since = 0.0
+        self._provisioned_at = 0.0
+        self._reset_backoff = False
+        self._last_allow = True
+        self._cached_token = ''
+        self._cached_token_uid = ''
+        self._cached_token_exp = 0.0
+        self._cached_groups: list[dict] = []
         self._seen_msg_ids: OrderedDict[str, None] = OrderedDict()
         self._roaming_done_uid = ''
         # 漫游补录节流（秒）：每次重连都拉太贵（20 个群 × 1 请求），
         # 5 分钟内只拉一次；断线期间漏的群消息靠这次补回来。
         self._last_roaming_at = 0.0
+        self._last_groups_fetch_at = 0.0
         # groupId -> 最近一次收到该群消息的时间戳。
         # 环信 joined_chatgroups 不返回「群最近消息时间」，只能自己记：
         # 漫游时按这个排序，只拉最活跃的 10 个群（20 个太多，且多数是死群）。
@@ -780,6 +803,13 @@ class BackendIMClient:
             # 换账号要重置漫游节流：否则新账号会继承上一个账号的 5 分钟冷却，
             # 断线期间的群消息补不回来。
             self._last_roaming_at = 0.0
+            self._last_groups_fetch_at = 0.0
+            self._cached_token = ''
+            self._cached_token_uid = ''
+            self._cached_token_exp = 0.0
+            self._cached_groups = []
+            self._groups_count = 0
+            self._reset_backoff = True
         ws = self._ws
         if ws is not None:
             ws.close()
@@ -790,6 +820,13 @@ class BackendIMClient:
         with self.lock:
             self._roaming_done_uid = ''
             self._last_roaming_at = 0.0
+            self._last_groups_fetch_at = 0.0
+            self._cached_token = ''
+            self._cached_token_uid = ''
+            self._cached_token_exp = 0.0
+            self._cached_groups = []
+            self._groups_count = 0
+            self._reset_backoff = True
             self._seen_msg_ids.clear()
             self._group_last_active.clear()
             self._account_uid = ''
@@ -803,6 +840,7 @@ class BackendIMClient:
 
     def notify_policy_changed(self) -> None:
         """前后台切换、网络通断或夜间休眠状态变化时唤醒守护线程。"""
+        allow = True
         if self._should_connect is not None:
             try:
                 allow, _ = self._should_connect()
@@ -812,15 +850,65 @@ class BackendIMClient:
                 ws = self._ws
                 if ws is not None:
                     ws.close()
+        with self.lock:
+            prev_allow = self._last_allow
+            self._last_allow = bool(allow)
+            # 仅在策略由禁止切换为允许（例如 07:00 退出休眠、断网恢复、重新开启自动签到）时重置退避，
+            # 避免常规 lifecycle 心跳在服务端异常期间反复把退避打回 2 秒。
+            if (not prev_allow) and allow:
+                self._reset_backoff = True
         self._wake.set()
+
+    def notify_network_changed(self) -> None:
+        """Wi-Fi/5G 切换或网络恢复：立即掐掉旧网卡上的半开死连接并重置退避重连。"""
+        with self.lock:
+            self._reset_backoff = True
+        ws = self._ws
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:                            # noqa: BLE001
+                pass
+        self._wake.set()
+
+    def ensure_connected(self) -> None:
+        """若当前未连接（或卡在建连态超过 25s），立刻打断退避/僵死连接并重试。"""
+        kick_ws = None
+        with self.lock:
+            if self._connected:
+                return
+            self._reset_backoff = True
+            if (self._state == 'connecting' and self._connecting_since
+                    and (time.time() - self._connecting_since) >= 25.0):
+                kick_ws = self._ws
+        if kick_ws is not None:
+            try:
+                kick_ws.close()
+            except Exception:                            # noqa: BLE001
+                pass
+        self._wake.set()
+
+    def _notify_connecting(self, active: bool) -> None:
+        cb = self._on_connecting
+        if cb is None:
+            return
+        try:
+            cb(bool(active))
+        except Exception:                                # noqa: BLE001
+            pass
 
     def _allow_now(self) -> tuple[bool, str]:
         if self._should_connect is None:
+            with self.lock:
+                self._last_allow = True
             return True, ''
         try:
-            return self._should_connect()
+            allow, reason = self._should_connect()
         except Exception:                                # noqa: BLE001
-            return True, ''
+            allow, reason = True, ''
+        with self.lock:
+            self._last_allow = bool(allow)
+        return allow, reason
 
     def _set_state(self, connected: bool, state: str, detail: str, error: str = '') -> None:
         with self.lock:
@@ -860,70 +948,114 @@ class BackendIMClient:
         b64 = base64.b64encode(raw).decode('ascii')
         ws.send_text(json.dumps([b64]))
 
+    def _get_token(self, uid: str, pwd: str) -> tuple[str, str]:
+        """优先复用有效期内缓存的环信 access_token，避免网络抖动重连时多一次 /token 往返。"""
+        now = time.time()
+        with self.lock:
+            if (self._cached_token and self._cached_token_uid == uid
+                    and now < self._cached_token_exp - 300.0):
+                return self._cached_token, ''
+        try:
+            if hasattr(cxchat, 'login_ex'):
+                token, exp_sec, lerr = cxchat.login_ex(uid, pwd)
+            else:
+                token, lerr = cxchat.login(uid, pwd)
+                exp_sec = 0
+        except Exception as exc:                         # noqa: BLE001
+            return '', str(exc)[:120]
+        if token:
+            ttl = float(exp_sec) if exp_sec and exp_sec > 600 else 12 * 3600.0
+            with self.lock:
+                self._cached_token = token
+                self._cached_token_uid = uid
+                self._cached_token_exp = time.time() + min(ttl, 48 * 3600.0)
+        return token, lerr
+
+    def _invalidate_token(self) -> None:
+        with self.lock:
+            self._cached_token = ''
+            self._cached_token_uid = ''
+            self._cached_token_exp = 0.0
+
     def _run_loop(self) -> None:
-        backoff = 3.0
-        # 启动后稍等 2 秒让状态对象初始化完成
-        self._wake.wait(timeout=2.0)
+        backoff = 2.0
+        # 仅短暂让出 0.2s 供启动收尾，避免用户打开 App 立刻息屏时错失首连窗口
+        self._wake.wait(timeout=0.2)
 
         while not self._stop.is_set():
             self._wake.clear()
+            with self.lock:
+                if self._reset_backoff:
+                    backoff = 2.0
+                    self._reset_backoff = False
             allow, reason = self._allow_now()
             if not allow:
                 self._set_state(False, 'paused', reason or '省电暂停')
+                backoff = 2.0
                 self._wake.wait(timeout=30.0)
                 continue
             uid, pwd, err = self._credentials()
             if err:
                 self._set_state(False, 'idle', err)
+                backoff = 2.0
                 self._wake.wait(timeout=15.0)
                 continue
 
-            self._set_state(False, 'connecting', '正在登录环信…')
+            with self.lock:
+                self._connecting_since = time.time()
+                self._provisioned_at = 0.0
+            self._set_state(False, 'connecting', '正在连接环信…')
+            self._notify_connecting(True)
             try:
-                token, lerr = cxchat.login(uid, pwd)
-            except Exception as exc:                     # noqa: BLE001
-                token, lerr = '', str(exc)[:120]
-
-            if not token:
-                self._set_state(False, 'backoff', f'环信登录失败，{int(backoff)}s 后重试', lerr)
-                core.log(f'[后端IM] 环信登录失败：{lerr}')
-                self._wake.wait(timeout=backoff)
-                backoff = min(60.0, backoff * 2)
-                continue
-
-            # 顺便拿一下群列表用于漫游补录
-            groups: list[dict] = []
-            try:
-                groups = cxchat.joined_groups(token, uid)
-                with self.lock:
-                    self._groups_count = len(groups)
-            except Exception:                            # noqa: BLE001
-                pass
-
-            try:
-                ok_session = self._session_once(uid, token, groups)
-                if ok_session:
-                    backoff = 3.0
+                token, lerr = self._get_token(uid, pwd)
+                if not token:
+                    self._set_state(False, 'backoff', f'环信登录失败，{int(backoff)}s 后重试', lerr)
+                    core.log(f'[后端IM] 环信登录失败：{lerr}')
+                else:
+                    # 不在建连前同步阻塞拉 joined_groups（最多省掉 20 秒首连延迟）：
+                    # 先直接建立 WebSocket + Provision，鉴权就绪后再由后台漫游线程补拉群列表。
+                    with self.lock:
+                        cached_groups = list(self._cached_groups)
+                    ok_session = self._session_once(uid, token, cached_groups)
+                    if ok_session:
+                        backoff = 2.0
             except Exception as exc:                     # noqa: BLE001
                 msg = str(exc)[:120]
+                # 已稳定在线 >= 60s 后才断线（如 Wi-Fi 抖动）：这是「新故障」而不是「连续失败」，退避从头开始，
+                # 否则跨越数小时的多次断线会把退避累加到 30s 上限。
+                with self.lock:
+                    stable_for = (time.time() - self._provisioned_at) if self._provisioned_at else 0.0
+                if stable_for >= 60.0:
+                    backoff = 2.0
+                # 无论是 Provision 明确报错、Provision 超时沉默，还是 SockJS 拒绝，都立刻作废缓存 token，
+                # 避免服务端因旧 token 失效而静默丢包时被坏 token 卡死长达 12~48 小时。
+                if ('Provision' in msg) or ('SockJS 拒绝' in msg):
+                    self._invalidate_token()
                 core.log(f'[后端IM] 连接断开：{msg}')
                 self._set_state(False, 'backoff', f'连接断开，{int(backoff)}s 后重连', msg)
             finally:
+                self._notify_connecting(False)
                 ws = self._ws
                 self._ws = None
                 if ws is not None:
                     ws.close()
                 with self.lock:
                     self._connected = False
+                    self._connecting_since = 0.0
 
             if self._stop.is_set():
                 break
+            with self.lock:
+                if self._reset_backoff:
+                    backoff = 2.0
+                    self._reset_backoff = False
             self._wake.wait(timeout=backoff)
-            backoff = min(60.0, backoff * 2)
+            backoff = min(30.0, backoff * 2)
 
-    def _session_once(self, uid: str, token: str, groups: list[dict]) -> bool:
+    def _session_once(self, uid: str, token: str,
+                      groups: list[dict] | None = None) -> bool:
         """执行一次完整的 SockJS-WebSocket 建连 -> Provision -> 实时监听循环。"""
-        ws = SimpleWebSocket(WS_HOST, WS_PORT, _sockjs_path(), timeout=15.0)
+        ws = SimpleWebSocket(WS_HOST, WS_PORT, _sockjs_path(), timeout=12.0)
         self._ws = ws
         ws.connect()
 
@@ -945,6 +1077,7 @@ class BackendIMClient:
         # 发送 MSYNC Provision 鉴权
         prov_bytes, _res = encode_provision(uid, token)
         self._send_pb(ws, prov_bytes)
+        prov_sent_at = time.time()
 
         provisioned = False
         first_unread_done = False
@@ -985,6 +1118,10 @@ class BackendIMClient:
 
             frame = ws.recv_text()
             now = time.time()
+            # 硬超时保护：即使服务端持续发 SockJS 'h' 心跳帧，Provision 15s 未回执也必须断连重试，
+            # 绝不能永久卡死在 connected=False！
+            if not provisioned and (now - prov_sent_at) >= PROVISION_TIMEOUT:
+                raise ConnectionError(f'Provision 鉴权回执超时（{int(PROVISION_TIMEOUT)}s）')
             if frame is None:
                 # 协议层去冗余：持续收到服务端 'h'/业务帧时拉长上行探活到 55s（保活 NAT + 防漏推），
                 # 一旦连续 25s 无任何下行立即主动探活，保持 15s 假活快检不退化。
@@ -1050,31 +1187,30 @@ class BackendIMClient:
                         )
                     provisioned = True
                     last_hb = now
+                    # 建连鉴权成功：立刻释放安卓短暂建连 WakeLock，恢复零锁待机
+                    self._notify_connecting(False)
                     with self.lock:
                         self._last_heartbeat = now
-                    self._set_state(
-                        True, 'connected',
-                        f'实时在线（{self._groups_count} 群 · 秒签）',
-                    )
-                    core.log(f'[后端IM] 环信长连接已就绪（{self._groups_count} 个群）')
-                    # 鉴权成功后立刻拉未读 + 发统计重建 + 后台补一次漫游历史
+                        self._connecting_since = 0.0
+                        self._provisioned_at = now
+                        gcnt = self._groups_count
+                    detail = f'实时在线（{gcnt} 群 · 秒签）' if gcnt else '实时在线（秒签）'
+                    self._set_state(True, 'connected', detail)
+                    core.log(f'[后端IM] 环信长连接已就绪（{gcnt} 个群）')
+                    # 鉴权成功后立刻拉未读 + 发统计重建 + 后台补拉群列表与漫游历史
                     self._send_pb(ws, encode_unread())
                     hb_waiting_since = now
                     self._send_pb(ws, encode_rebuild())
                     now_roam = time.time()
-                    if groups and (now_roam - self._last_roaming_at) >= 300:
+                    need_roam = (now_roam - self._last_roaming_at) >= 300.0
+                    need_groups = (not groups) and (now_roam - self._last_groups_fetch_at) >= 300.0
+                    if need_roam or need_groups:
                         self._last_roaming_at = now_roam
+                        self._last_groups_fetch_at = now_roam
                         self._roaming_done_uid = uid
-                        # 课表优先 + 活跃度排序：今天有课的班级群强制置顶进前 10，
-                        # 其余按最近收到消息时间排序（新学期零历史消息的课也不会漏补）。
-                        ranked = self._rank_groups(groups)
-                        # P2-7（2026-12-17 第二轮审查）：把 account_uid 作为参数
-                        # 在启动线程时冻结，而不是让子线程自己读 self._account_uid。
-                        # 否则切号恰好发生在 start() 与子线程入口之间时，
-                        # 回调会带空 uid → _cx_identity_ok('') 放行 → 串进新号。
                         threading.Thread(
                             target=self._pull_roaming_bg,
-                            args=(token, uid, ranked, str(self._account_uid or '')),
+                            args=(token, uid, list(groups or []), str(self._account_uid or '')),
                             name='cx-im-roam',
                             daemon=True,
                         ).start()
@@ -1220,6 +1356,24 @@ class BackendIMClient:
         if not account_uid:
             account_uid = str(self._account_uid or '')
         try:
+            # 异步补拉群列表（绝不阻塞 WebSocket 建连），并更新在线状态文案
+            fetched: list[dict] = []
+            try:
+                fetched = cxchat.joined_groups(token, uid) or []
+            except Exception as exc:                     # noqa: BLE001
+                core.log(f'[后端IM] 异步拉取群列表异常：{exc}')
+                fetched = []
+            if fetched:
+                groups = fetched
+                with self.lock:
+                    if not account_uid or account_uid == str(self._account_uid or ''):
+                        self._cached_groups = list(fetched)
+                        self._groups_count = len(fetched)
+                        if self._connected:
+                            self._detail = f'实时在线（{self._groups_count} 群 · 秒签）'
+            if not groups:
+                return
+            ranked = self._rank_groups(groups)
             cb = None
             if self._on_interaction:
                 def cb(inter):
@@ -1230,7 +1384,7 @@ class BackendIMClient:
                     if mid and not self._remember_msg_id(mid):
                         return
                     self._on_interaction(inter, account_uid)
-            acts = fetch_roaming_activities(token, uid, groups, on_interaction=cb)
+            acts = fetch_roaming_activities(token, uid, ranked, on_interaction=cb)
             if acts:
                 with self.lock:
                     self._received += len(acts)

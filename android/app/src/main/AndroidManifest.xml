@@ -4,8 +4,11 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <!-- 按需突发锁：平时 0 持有；仅在后台 LiveQrWatcher 实时拉取 RTMP 关键帧识码的几十秒窗口内带超时持有，防止息屏 Doze 冻结 socket 与硬解 -->
+    <!-- 按需突发锁：平时 0 持有；仅在后台 LiveQrWatcher / IM 建连 / 上课窗口内带硬超时持有，防止息屏 Doze 冻结 socket 与硬解 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 精准唤醒闹钟：确保夜间休眠 07:00:05 准时苏醒与上课窗口息屏保活不被 Doze 推迟 9-15 分钟 -->
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <!-- specialUse 而不是 dataSync：Android 14 起 dataSync 前台服务 24 小时内
          累计只能跑 6 小时，超过就被 onTimeout 停掉，正好毁掉下午的课。 -->

@@ -27,6 +27,7 @@ public final class Boot {
     private static final String TAG = "HFUTone";
     private static final Object LOCK = new Object();
     private static int port = 0;
+    private static boolean assetsCopied = false;
 
     private Boot() {
     }
@@ -55,10 +56,14 @@ public final class Boot {
                 configDir.mkdirs();
             }
 
-            // assets 里的文件不能用 open() 读，必须整棵复制到可读可写的私有目录
-            long t0 = System.currentTimeMillis();
-            copyAssetDir(app, "web", webDir);
-            Log.i(TAG, "assets/web 解压完成 " + (System.currentTimeMillis() - t0) + "ms -> " + webDir);
+            // assets 里的文件不能用 open() 读，必须整棵复制到可读可写的私有目录；
+            // 进程内只复制一次，自愈重启（Boot.reboot）走快速路径不重复解压
+            if (!assetsCopied || !webDir.isDirectory()) {
+                long t0 = System.currentTimeMillis();
+                copyAssetDir(app, "web", webDir);
+                assetsCopied = true;
+                Log.i(TAG, "assets/web 解压完成 " + (System.currentTimeMillis() - t0) + "ms -> " + webDir);
+            }
 
             int p = Python.getInstance()
                     .getModule("android_boot")
@@ -72,6 +77,19 @@ public final class Boot {
 
     public static String url() {
         return port == 0 ? "" : "http://127.0.0.1:" + port + "/";
+    }
+
+    /** 本地 HTTP 服务假死时自愈重启：先安全关闭旧 server 并清空端口缓存，再重新拉起。 */
+    public static int reboot(Context ctx) throws IOException {
+        synchronized (LOCK) {
+            try {
+                Python.getInstance().getModule("android_boot").callAttr("shutdown");
+            } catch (Throwable t) {
+                Log.w(TAG, "关闭旧 Python 服务异常（继续重启）：" + t);
+            }
+            port = 0;
+            return ensure(ctx);
+        }
     }
 
     /** 把 assets 下的一个目录整棵复制出来。 */

@@ -48,7 +48,8 @@ def _json_or_text(raw: str):
         return None
 
 
-def _call(method: str, url: str, token: str = '', body: dict | None = None) -> dict | list | None:
+def _call_ex(method: str, url: str, token: str = '',
+             body: dict | None = None) -> tuple[dict | list | None, str]:
     headers = {'Accept': 'application/json'}
     if token:
         headers['Authorization'] = 'Bearer ' + token
@@ -64,26 +65,48 @@ def _call(method: str, url: str, token: str = '', body: dict | None = None) -> d
         msg = ''
         if isinstance(data, dict):
             msg = str(data.get('error_description') or data.get('error') or '')
+        if not msg:
+            if r.status == 28:
+                msg = '网络超时'
+            elif r.status < 100:
+                msg = '网络不可达'
+            else:
+                msg = f'HTTP {r.status}'
         core.log(f'[群聊] HTTP {r.status} {method} {url[-40:]} {msg}')
-        return {'__error__': msg or f'HTTP {r.status}'} if False else None
+        return None, msg
+    return data, ''
+
+
+def _call(method: str, url: str, token: str = '', body: dict | None = None) -> dict | list | None:
+    data, _err = _call_ex(method, url, token=token, body=body)
     return data
+
+
+def login_ex(username: str, password: str) -> tuple[str, int, str]:
+    """换 access_token。返回 (token, expires_in_sec, 错误)。"""
+    u = (username or '').strip()
+    p = password or ''
+    if not u or not p:
+        return '', 0, '没有 IM 账号（重新登录一次学习通即可拿到）'
+    data, err = _call_ex('POST', f'{BASE}/token',
+                         body={'grant_type': 'password', 'username': u, 'password': p})
+    if not isinstance(data, dict):
+        return '', 0, f'环信登录失败（{err or "没有返回"}）'
+    tok = str(data.get('access_token') or '')
+    if not tok:
+        return '', 0, str(data.get('error_description') or data.get('error') or '环信登录失败')
+    try:
+        exp = int(data.get('expires_in') or 0)
+    except (TypeError, ValueError):
+        exp = 0
+    core.log(f'[群聊] 环信已登录 user={u[:3]}***')
+    return tok, exp, ''
 
 
 def login(username: str, password: str) -> tuple[str, str]:
     """换 access_token。返回 (token, 错误)。"""
-    u = (username or '').strip()
-    p = password or ''
-    if not u or not p:
-        return '', '没有 IM 账号（重新登录一次学习通即可拿到）'
-    data = _call('POST', f'{BASE}/token',
-                 body={'grant_type': 'password', 'username': u, 'password': p})
-    if not isinstance(data, dict):
-        return '', '环信登录失败（没有返回）'
-    tok = str(data.get('access_token') or '')
-    if not tok:
-        return '', str(data.get('error_description') or data.get('error') or '环信登录失败')
-    core.log(f'[群聊] 环信已登录 user={u[:3]}***')
-    return tok, ''
+    tok, _exp, err = login_ex(username, password)
+    return tok, err
 
 
 def joined_groups(token: str, username: str) -> list[dict]:

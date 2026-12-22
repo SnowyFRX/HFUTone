@@ -573,6 +573,7 @@ public class MainActivity extends Activity {
             public void run() {
                 try {
                     Boot.ensure(MainActivity.this);
+                    KeepAliveService.onPythonReady();
                     final String url = Boot.url();
                     if (url == null || url.isEmpty()) {
                         throw new IllegalStateException("本地服务端口为空");
@@ -763,11 +764,17 @@ public class MainActivity extends Activity {
         KeepAliveService.postLifecycle(Boolean.TRUE, null);
         KeepAliveService.pollNow();
         if (web != null) {
+            String u = Boot.url();
             if (pageLoaded) {
-                web.evaluateJavascript(
-                        "window.HFUTRefreshPerms && window.HFUTRefreshPerms()", null);
+                if (!u.isEmpty() && !loadedBootUrl.isEmpty() && !u.equals(loadedBootUrl)) {
+                    // 自愈重启后监听端口若顺延（如 8765 -> 8766），回前台自动重载到新端口
+                    clearHistoryOnLoad = true;
+                    loadLocalApp(u);
+                } else {
+                    web.evaluateJavascript(
+                            "window.HFUTRefreshPerms && window.HFUTRefreshPerms()", null);
+                }
             } else if (!booting) {
-                String u = Boot.url();
                 if (!u.isEmpty() && loadedBootUrl.isEmpty()) {
                     loadLocalApp(u);
                 }

@@ -638,6 +638,16 @@ def _on_live_qr_watch_state(active: bool, max_duration_sec: float) -> None:
             pass
 
 
+def _on_im_connecting(active: bool) -> None:
+    """IM 建连/重连短暂保活回调：仅在握手建连的几秒内申请短暂 WakeLock+WifiLock，连上瞬间释放。"""
+    cls = _android_service_cls()
+    if cls is not None:
+        try:
+            cls.setConnectWakeLock(bool(active), 25000)
+        except Exception:                                        # noqa: BLE001
+            pass
+
+
 def _live_qr_ready_payload() -> dict:
     try:
         if getattr(JW, 'school', 'hfut') != 'hfut':
@@ -2978,10 +2988,10 @@ _LAST_NET_PROBE = 0.0
 
 
 def _probe_network() -> bool:
-    """轻量探测业务域名与外网；只用于纠正前端漏报的联网状态。"""
-    for host in ('mobilelearn.chaoxing.com', 'im-api-v2.easemob.com', 'www.baidu.com'):
+    """轻量探测业务域名与外网；只用于纠正前端漏报的联网状态（最坏 <=2.1s，不阻塞生命周期接口）。"""
+    for host in ('a1-vip6.easecdn.com', 'mobilelearn.chaoxing.com', 'www.baidu.com'):
         try:
-            with socket.create_connection((host, 443), timeout=1.5):
+            with socket.create_connection((host, 443), timeout=0.7):
                 return True
         except OSError:
             continue
@@ -3016,7 +3026,8 @@ def _cx_im_should_connect() -> tuple[bool, str]:
     if 'AUTOSIGN' in globals() and AUTOSIGN.is_sleeping(cfg):
         return False, '夜间休眠（07:00 恢复）'
     if not _POWER_STATE.get('foreground', True):
-        if not bool((cfg.get('cx') or {}).get('autoSign')):
+        cx_cfg = cfg.get('cx') or {}
+        if not bool(cx_cfg.get('autoSign')) and not bool(cx_cfg.get('autoQuiz')):
             return False, '后台省电暂停'
     return True, ''
 
@@ -3037,9 +3048,12 @@ def _on_autosign_location_used(item: dict, used_loc: dict) -> None:
     write_settings({'cx': {'locationMemory': {cid: entry}}})
 
 
-def _set_power_state(foreground=None, online=None) -> dict:
+def _set_power_state(foreground=None, online=None,
+                     network_changed: bool = False,
+                     wake: bool = False) -> dict:
     global _LAST_NET_PROBE
     prev_fg = bool(_POWER_STATE['foreground'])
+    prev_on = bool(_POWER_STATE['online'])
     if isinstance(foreground, bool):
         _POWER_STATE['foreground'] = foreground
     if isinstance(online, bool):
@@ -3048,7 +3062,13 @@ def _set_power_state(foreground=None, online=None) -> dict:
             # 刚报断网时先给 30 秒宽限，别被主动探测立刻改回在线
             _LAST_NET_PROBE = time.time()
     try:
-        CX_IM.notify_policy_changed()
+        if network_changed or ((not prev_on) and _POWER_STATE['online']):
+            CX_IM.notify_network_changed()
+        elif wake or ((not prev_fg) and _POWER_STATE['foreground']):
+            CX_IM.notify_policy_changed()
+            CX_IM.ensure_connected()
+        else:
+            CX_IM.notify_policy_changed()
     except Exception:                                  # noqa: BLE001
         pass
     try:
@@ -3089,6 +3109,7 @@ CX_IM = cxim.BackendIMClient(
     should_connect=_cx_im_should_connect,
     priority_courses_fn=_today_priority_courses,
     on_interaction=_on_backend_im_interaction,
+    on_connecting=_on_im_connecting,
 )
 
 try:
@@ -3330,6 +3351,8 @@ AUTOSIGN = autosign.AutoSignEngine(
     on_event=lambda _ev: (_notify_android_poll(), _poke_telemetry_sync()),
     live_qr_ready_fn=_live_qr_ready_payload,
     cx_identity_fn=lambda: (CX_POOL.active_uid() if CX_POOL else '', CX_POOL.epoch if CX_POOL else 0),
+    on_im_wake=CX_IM.ensure_connected,
+    has_pending_quiz=lambda: bool(_AUTO_QUIZ_EVENTS),
 )
 
 
@@ -3916,9 +3939,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/app/lifecycle':
             fg = body.get('foreground') if isinstance(body, dict) else None
             on = body.get('online') if isinstance(body, dict) else None
+            net_chg = bool(body.get('networkChanged')) if isinstance(body, dict) else False
+            wake = bool(body.get('wake')) if isinstance(body, dict) else False
             st = _set_power_state(
                 foreground=fg if isinstance(fg, bool) else None,
                 online=on if isinstance(on, bool) else None,
+                network_changed=net_chg,
+                wake=wake,
             )
             self._json({'ok': True, **st})
             return

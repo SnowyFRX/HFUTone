@@ -66,12 +66,20 @@ def boot(config_dir: str, web_dir: str = '', port: int = 0) -> int:
 def shutdown() -> None:
     srv = _state.get('srv')
     if srv is not None:
+        # 带 3s 上限异步调用 shutdown：防止 serve_forever 线程极端挂死时卡住原生自愈线程
+        t = threading.Thread(target=srv.shutdown, name='hfut-http-stop', daemon=True)
         try:
-            srv.shutdown()
+            t.start()
+            t.join(timeout=3.0)
         except Exception:                            # noqa: BLE001
             pass
-        _state['srv'] = None
-        _state['port'] = 0
+        try:
+            srv.server_close()
+        except Exception:                            # noqa: BLE001
+            pass
+    # 无论旧 server 是否还在，都必须清空缓存，否则 Boot.reboot 后 boot() 会因 port!=0 直接返回旧端口而不重启
+    _state['srv'] = None
+    _state['port'] = 0
 
 
 def info() -> dict:
