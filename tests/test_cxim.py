@@ -478,6 +478,50 @@ check(pl.get('cxAutoQuiz') is True and pl.get('imState') == 'paused'
 check('hasSchedule' in pl and 'inWindow' in pl and 'nextWindowSec' in pl,
       'status_payload 暴露 hasSchedule / inWindow / nextWindowSec 供安卓闹钟调度')
 
+print('--- 9. 漫游历史签到 2 小时窗口过滤与 ts_hint 兜底 ---')
+import base64 as _b64
+
+def _build_sign_meta(aid_str: str, cname: str, title: str) -> bytes:
+    att = json.dumps({
+        'attachmentType': 15,
+        'att_chat_course': {
+            'aid': aid_str, 'atype': 2, 'atypeName': title, 'title': title,
+            'url': f'https://mobilelearn.chaoxing.com/newsign/preSign?activePrimaryId={aid_str}',
+            'courseInfo': {'courseid': '100', 'classid': '200', 'coursename': cname},
+        },
+    }, ensure_ascii=False)
+    kv = cxim._pb_str(1, 'attachment') + cxim._pb_varint(2, 8) + cxim._pb_str(6, att)
+    body = cxim._pb_varint(1, 2) + cxim._pb_bytes(5, kv)
+    return cxim._pb_varint(1, 1001) + cxim._pb_varint(5, 1) + cxim._pb_bytes(6, body)
+
+_now_ms9 = int(_time8.time() * 1000)
+_meta_fresh = _build_sign_meta('ROAM_FRESH', '概率论', '手势签到')
+_meta_old = _build_sign_meta('ROAM_OLD', '电工与电子技术B', '20261211课堂签到')
+act_hint = cxim.decode_meta_to_activity(_meta_fresh, ts_hint=_now_ms9 - 60_000)
+check(act_hint is not None and act_hint.get('msgTime') == _now_ms9 - 60_000,
+      'decode_meta_to_activity 在 Meta 缺时间戳时应回落到 ts_hint')
+
+orig_req9 = cxim.core.request
+def _fake_roam_req(method, url, **kw):
+    payload = {
+        'data': {
+            'msgs': [
+                {'msg': _b64.b64encode(_meta_fresh).decode(), 'time': _now_ms9 - 300_000},
+                {'msg': _b64.b64encode(_meta_old).decode(), 'time': _now_ms9 - 5 * 86400 * 1000},
+            ]
+        }
+    }
+    return type('_R', (), {'status': 200, 'body': json.dumps(payload)})()
+
+cxim.core.request = _fake_roam_req
+try:
+    roam_res = cxim.fetch_roaming_activities('tok', 'uid1', [{'groupId': 'g1'}])
+    roam_ids = [x['activeId'] for x in roam_res]
+    check(roam_ids == ['ROAM_FRESH'],
+          f'漫游拉取应只保留 2 小时内签到并过滤几天前旧历史（实际 {roam_ids}）')
+finally:
+    cxim.core.request = orig_req9
+
 if fails:
     print(f'\n共 {len(fails)} 项失败')
     raise SystemExit(1)

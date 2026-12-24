@@ -23,7 +23,6 @@
 }
 .android-brand-mark,
 .android-guard-pill,
-.android-notice-btn,
 .android-refresh-btn,
 .android-class-left,
 .android-live-card,
@@ -193,8 +192,6 @@ html.is-android .workspace,
 body.is-android .workspace,
 html.is-android .notice,
 body.is-android .notice,
-html.is-android #cloudBar,
-body.is-android #cloudBar,
 html.is-android .foot,
 body.is-android .foot,
 html.is-android .app > .bar,
@@ -319,7 +316,6 @@ body.is-android .head-actions {
 body.is-android #btnOpenFunReport {
   display: none !important;
 }
-body.is-android #androidNoticeBtn,
 body.is-android #androidRefreshBtn {
   display: inline-flex !important;
   align-items: center;
@@ -340,31 +336,8 @@ body.is-android #androidRefreshBtn {
   cursor: pointer;
   transition: transform 0.14s ease;
 }
-body.is-android #androidNoticeBtn:active,
 body.is-android #androidRefreshBtn:active { transform: scale(0.93); }
-body.is-android #androidNoticeBtn svg,
 body.is-android #androidRefreshBtn svg { width: 17px; height: 17px; }
-body.is-android .android-notice-dot {
-  position: absolute;
-  top: 3px;
-  right: 3px;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--m-red);
-  border: 1.5px solid var(--m-surface);
-  box-shadow: 0 0 0 1px rgba(194, 60, 60, 0.22);
-  pointer-events: none;
-}
-body.is-android .android-notice-dot.is-urgent {
-  animation: androidNoticePulse 1.8s ease-out infinite;
-}
-body.is-android .android-notice-dot[hidden] { display: none !important; }
-@keyframes androidNoticePulse {
-  0%   { box-shadow: 0 0 0 0 rgba(194, 60, 60, 0.55); }
-  70%  { box-shadow: 0 0 0 6px rgba(194, 60, 60, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(194, 60, 60, 0); }
-}
 body.is-android #androidRefreshBtn.is-spinning svg {
   animation: androidRefreshSpin 620ms cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -1478,71 +1451,6 @@ body.is-android .backdrop:not(.inline-subpage) .sheet-actions button {
   font-size: 14px !important;
 }
 
-/* ---------- 公告列表底抽屉：原生高阻尼弹性上滑 ---------- */
-body.is-android #cloudBackdrop {
-  transition: opacity 240ms ease;
-}
-body.is-android #cloudBackdrop .cloud-list-sheet {
-  transform: translate3d(0, 100%, 0);
-  opacity: 0.92;
-  will-change: transform, opacity;
-  transition: transform 340ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease;
-}
-body.is-android #cloudBackdrop.open .cloud-list-sheet {
-  transform: translate3d(0, 0, 0);
-  opacity: 1;
-}
-
-/* ---------- 紧急公告中心弹窗（安卓端保持居中，类似更新弹窗） ---------- */
-body.is-android #cloudUrgentBackdrop {
-  display: flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  padding: 18px !important;
-  background: rgba(17, 17, 16, 0.56) !important;
-  z-index: 80 !important;
-  transition: opacity 240ms ease;
-}
-body.is-android #cloudUrgentBackdrop .cloud-urgent-sheet {
-  width: min(420px, calc(100vw - 32px)) !important;
-  max-width: 420px !important;
-  max-height: var(--kb-sheet-max, 80vh) !important;
-  margin: auto !important;
-  border-radius: 20px !important;
-  padding: 0 !important;
-  background:
-    radial-gradient(120% 58% at 14% -8%, rgba(204, 120, 92, 0.18), transparent 62%),
-    linear-gradient(180deg, #fbf9f4 0%, #ffffff 100%) !important;
-  box-shadow:
-    0 24px 60px -12px rgba(20, 18, 14, 0.34),
-    0 4px 16px -4px rgba(20, 18, 14, 0.12) !important;
-  transform: translate3d(0, 22px, 0) scale(0.88);
-  opacity: 0;
-  will-change: transform, opacity;
-  transition: transform 380ms cubic-bezier(0.34, 1.32, 0.64, 1), opacity 240ms ease;
-}
-body.is-android #cloudUrgentBackdrop.open .cloud-urgent-sheet {
-  transform: translate3d(0, 0, 0) scale(1);
-  opacity: 1;
-}
-body.is-android #cloudUrgentBackdrop.is-critical .cloud-urgent-sheet {
-  background:
-    radial-gradient(120% 58% at 14% -8%, rgba(194, 60, 60, 0.18), transparent 62%),
-    linear-gradient(180deg, #fdf8f7 0%, #ffffff 100%) !important;
-}
-body.is-android #cloudUrgentBackdrop .cloud-urgent-sheet::before {
-  display: none !important;
-}
-body.is-android #cloudUrgentBackdrop .cloud-urgent-hero {
-  padding: 18px 18px 12px !important;
-}
-body.is-android #cloudUrgentBackdrop .cloud-urgent-body-wrap {
-  padding: 0 18px 12px !important;
-}
-body.is-android #cloudUrgentBackdrop .cloud-urgent-actions {
-  padding: 12px 18px 16px !important;
-}
-
 /* ---------- 沉浸式全屏刷脸核验页（保持完整保留） ---------- */
 body.is-android #cxFaceBackdrop {
   padding: 0 !important;
@@ -1765,9 +1673,6 @@ body.is-android .side-panels > .ykt-panel {
   body.is-android .android-nav-btn.is-active .android-nav-pill,
   body.is-android .android-nav-btn.is-active .android-nav-pill svg,
   body.is-android .android-live-body:not([hidden]),
-  body.is-android .android-notice-dot.is-urgent,
-  #cloudUrgentBackdrop.open .cloud-urgent-orb,
-  #cloudUrgentBackdrop.open .cloud-urgent-body,
   .scan-dot,
   .scan-stage-wrap.is-scanning::before,
   .scan-stage-wrap.is-scanning .scan-frame,

@@ -13,9 +13,11 @@ from __future__ import annotations
 import base64
 import json
 import re
+import struct
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 import aicache
 
@@ -371,17 +373,23 @@ def _delta_from_event(protocol: str, data: str) -> str:
 def _build_payload(protocol: str, *, model: str, system_prompt: str,
                    prompt_text: str, image_bytes: bytes | None = None,
                    image_mime: str = 'image/jpeg',
+                   extra_images: list[tuple[bytes, str]] | None = None,
                    max_tokens: int = 360, temperature: float = 0.2,
                    stream: bool = False, reasoning_effort: str = '') -> dict:
     proto = normalize_protocol(protocol)
-    b64 = base64.b64encode(image_bytes).decode('ascii') if image_bytes else ''
+    imgs: list[tuple[str, str]] = []
+    if image_bytes:
+        imgs.append((base64.b64encode(image_bytes).decode('ascii'), image_mime or 'image/jpeg'))
+    for eb, em in (extra_images or []):
+        if eb:
+            imgs.append((base64.b64encode(eb).decode('ascii'), em or 'image/jpeg'))
 
     if proto == 'anthropic':
-        if b64:
+        if imgs:
             content: str | list = [
-                {'type': 'image', 'source': {'type': 'base64', 'media_type': image_mime, 'data': b64}},
-                {'type': 'text', 'text': prompt_text},
-            ]
+                {'type': 'image', 'source': {'type': 'base64', 'media_type': m, 'data': d}}
+                for d, m in imgs
+            ] + [{'type': 'text', 'text': prompt_text}]
         else:
             content = prompt_text
         payload: dict = {
@@ -407,8 +415,8 @@ def _build_payload(protocol: str, *, model: str, system_prompt: str,
 
     if proto == 'gemini':
         parts: list[dict] = [{'text': prompt_text}]
-        if b64:
-            parts.append({'inlineData': {'mimeType': image_mime, 'data': b64}})
+        for d, m in imgs:
+            parts.append({'inlineData': {'mimeType': m, 'data': d}})
         gen_cfg: dict = {
             'maxOutputTokens': max_tokens,
             'temperature': temperature,
@@ -427,12 +435,12 @@ def _build_payload(protocol: str, *, model: str, system_prompt: str,
         return payload
 
     if proto == 'openai-responses':
-        if b64:
+        if imgs:
             inp: str | list = [{
                 'role': 'user',
-                'content': [
-                    {'type': 'input_text', 'text': prompt_text},
-                    {'type': 'input_image', 'image_url': f'data:{image_mime};base64,{b64}'},
+                'content': [{'type': 'input_text', 'text': prompt_text}] + [
+                    {'type': 'input_image', 'image_url': f'data:{m};base64,{d}'}
+                    for d, m in imgs
                 ],
             }]
         else:
@@ -455,10 +463,10 @@ def _build_payload(protocol: str, *, model: str, system_prompt: str,
         return payload
 
     # 默认 openai chat completions
-    if b64:
-        user_content: str | list = [
-            {'type': 'text', 'text': prompt_text},
-            {'type': 'image_url', 'image_url': {'url': f'data:{image_mime};base64,{b64}'}},
+    if imgs:
+        user_content: str | list = [{'type': 'text', 'text': prompt_text}] + [
+            {'type': 'image_url', 'image_url': {'url': f'data:{m};base64,{d}'}}
+            for d, m in imgs
         ]
     else:
         user_content = prompt_text
@@ -709,8 +717,33 @@ def list_models(cfg: dict, get_fn=_get_json) -> dict:
     return {'ok': True, 'models': uniq, 'count': len(uniq), 'protocol': proto}
 
 
-def test_connection(cfg: dict, post_fn=_post_json) -> dict:
-    """用最小 token 请求测试 AI 接口连通性。"""
+def _make_probe_png(size: int = 32) -> bytes:
+    """生成一张合法的 32×32 纯白 PNG（约 110 字节），满足 Qwen-VL / Anthropic 等 >=28px 最小尺寸要求。"""
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack('>I', len(data))
+            + tag
+            + data
+            + struct.pack('>I', zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack('>IIBBBBB', size, size, 8, 2, 0, 0, 0)
+    raw_scanlines = b''.join(b'\x00' + b'\xff\xff\xff' * size for _ in range(size))
+    idat = zlib.compress(raw_scanlines, 9)
+    return (
+        b'\x89PNG\r\n\x1a\n'
+        + _chunk(b'IHDR', ihdr)
+        + _chunk(b'IDAT', idat)
+        + _chunk(b'IEND', b'')
+    )
+
+
+_VISION_PROBE_PNG = _make_probe_png(32)
+
+
+def test_connection(cfg: dict, post_fn=_post_json,
+                    check_vision: bool = True) -> dict:
+    """用最小 token 请求测试 AI 接口连通性，并顺带用极小 32×32 PNG 探测当前模型/网关是否支持看图。"""
     proto = normalize_protocol((cfg or {}).get('protocol'))
     base = str((cfg or {}).get('baseUrl') or '').strip()
     model = str((cfg or {}).get('model') or '').strip()
@@ -733,7 +766,42 @@ def test_connection(cfg: dict, post_fn=_post_json) -> dict:
         msg = err or f'接口返回 HTTP {code}'
         return error_result(classify_error(code, msg), msg, model=model, protocol=proto)
     reply = _extract_reply(proto, body)
-    return {'ok': True, 'reply': reply or '连接成功', 'model': model, 'protocol': proto}
+
+    vision: bool | None = None
+    vision_note = ''
+    if check_vision:
+        v_payload = _build_payload(
+            proto,
+            model=model,
+            system_prompt='',
+            prompt_text='看图只回复一个字：白',
+            image_bytes=_VISION_PROBE_PNG,
+            image_mime='image/png',
+            max_tokens=32,
+            temperature=0,
+        )
+        v_code, _v_body, v_err = _call_post(post_fn, url, key, v_payload, timeout=15, protocol=proto)
+        if not v_err and v_code == 200:
+            vision = True
+            vision_note = '支持看图（可识别公式/题图）'
+        else:
+            v_msg = v_err or f'HTTP {v_code}'
+            v_kind = classify_error(v_code, v_msg)
+            if v_kind in ('vision_unsupported', 'bad_request') or v_code in (400, 415, 422):
+                vision = False
+                vision_note = '不支持看图（遇公式/图片题将暂停自动提交并提醒）'
+            else:
+                vision = None
+                vision_note = f'看图探测暂未确认（{v_msg[:40]}）'
+
+    return {
+        'ok': True,
+        'reply': reply or '连接成功',
+        'model': model,
+        'protocol': proto,
+        'vision': vision,
+        'visionNote': vision_note,
+    }
 
 
 def _compose_prompt(type_name: str, body: str, options, context_text: str,
@@ -1023,19 +1091,363 @@ _AI_SELF_EXPOSE_RE = re.compile(
 )
 
 
+_LATEX_SYMBOLS = {
+    # 希腊字母（大小写）
+    'Phi': 'Φ', 'phi': 'φ', 'varphi': 'φ',
+    'Alpha': 'Α', 'alpha': 'α', 'Beta': 'Β', 'beta': 'β',
+    'Gamma': 'Γ', 'gamma': 'γ', 'Delta': 'Δ', 'delta': 'δ',
+    'epsilon': 'ε', 'varepsilon': 'ε', 'zeta': 'ζ', 'eta': 'η',
+    'Theta': 'Θ', 'theta': 'θ', 'vartheta': 'θ', 'iota': 'ι',
+    'kappa': 'κ', 'Lambda': 'Λ', 'lambda': 'λ', 'mu': 'μ',
+    'nu': 'ν', 'Xi': 'Ξ', 'xi': 'ξ', 'Pi': 'Π', 'pi': 'π',
+    'rho': 'ρ', 'varrho': 'ρ', 'Sigma': 'Σ', 'sigma': 'σ', 'varsigma': 'σ',
+    'tau': 'τ', 'Upsilon': 'Υ', 'upsilon': 'υ', 'chi': 'χ',
+    'Psi': 'Ψ', 'psi': 'ψ', 'Omega': 'Ω', 'omega': 'ω',
+    # 运算 / 关系 / 集合 / 逻辑 / 微积分符号
+    'approx': '≈', 'le': '≤', 'leq': '≤', 'leqslant': '≤',
+    'ge': '≥', 'geq': '≥', 'geqslant': '≥', 'ne': '≠', 'neq': '≠',
+    'equiv': '≡', 'sim': '~', 'simeq': '≃', 'cong': '≅', 'propto': '∝',
+    'pm': '±', 'mp': '∓', 'times': '×', 'div': '÷', 'cdot': '·', 'ast': '*',
+    'infty': '∞', 'partial': '∂', 'nabla': '∇',
+    'sum': '∑', 'prod': '∏', 'int': '∫', 'iint': '∬', 'oint': '∮',
+    'to': '→', 'rightarrow': '→', 'leftarrow': '←', 'leftrightarrow': '↔',
+    'Rightarrow': '⇒', 'implies': '⇒', 'Leftarrow': '⇐', 'Leftrightarrow': '⇔', 'iff': '⇔',
+    'in': '∈', 'notin': '∉', 'subset': '⊂', 'subseteq': '⊆', 'supset': '⊃', 'supseteq': '⊇',
+    'cup': '∪', 'cap': '∩', 'emptyset': '∅', 'varnothing': '∅',
+    'forall': '∀', 'exists': '∃', 'neg': '¬', 'land': '∧', 'lor': '∨',
+    'therefore': '∴', 'because': '∵', 'angle': '∠', 'perp': '⊥', 'parallel': '∥',
+    'circ': '°', 'degree': '°', 'prime': '′',
+    'ldots': '…', 'cdots': '…', 'dots': '…',
+    'sin': 'sin', 'cos': 'cos', 'tan': 'tan', 'cot': 'cot',
+    'sinh': 'sinh', 'cosh': 'cosh', 'tanh': 'tanh',
+    'sec': 'sec', 'csc': 'csc', 'arcsin': 'arcsin', 'arccos': 'arccos', 'arctan': 'arctan',
+    'ln': 'ln', 'log': 'log', 'exp': 'exp', 'lim': 'lim', 'max': 'max', 'min': 'min',
+    'det': 'det', 'mod': 'mod', 'bmod': 'mod', 'pmod': 'mod',
+    'ni': '∋', 'langle': '⟨', 'rangle': '⟩', 'lceil': '⌈', 'rceil': '⌉', 'lfloor': '⌊', 'rfloor': '⌋',
+    'top': '⊤', 'bot': '⊥', 'triangle': '△',
+    'nleq': '≰', 'ngeq': '≱', 'nless': '≮', 'ngtr': '≯',
+    'nsim': '≁', 'ncong': '≇', 'nparallel': '∦', 'nmid': '∤',
+    'nleftarrow': '↚', 'nrightarrow': '↛', 'nLeftarrow': '⇍', 'nRightarrow': '⇏',
+    'flat': '♭', 'natural': '♮', 'sharp': '♯',
+}
+
+_LATEX_STRUCT_CMDS = frozenset({
+    'frac', 'dfrac', 'tfrac', 'sqrt', 'binom', 'dbinom', 'tbinom',
+    'bar', 'overline', 'hat', 'tilde', 'vec',
+    'boxed', 'not', 'begin', 'end', 'boldsymbol', 'bm', 'color',
+    'left', 'right', 'big', 'Big', 'bigg', 'Bigg', 'bigl', 'bigr', 'Bigl', 'Bigr',
+    'displaystyle', 'textstyle', 'limits', 'nolimits',
+    'text', 'textrm', 'textbf', 'textit', 'mathrm', 'mathbf', 'mathit', 'mathbb',
+    'mathcal', 'mathsf', 'mathtt', 'operatorname', 'quad', 'qquad',
+})
+_ALL_LATEX_CMDS = frozenset(_LATEX_SYMBOLS.keys()) | _LATEX_STRUCT_CMDS
+
+_VISION_ERR_RE = re.compile(
+    r'image|vision|multimodal|media|picture|image_url|inline_data|content_part|'
+    r'图片|视觉|多模态|看图|不支持图',
+    re.IGNORECASE,
+)
+
+
+def _is_vision_rejection(code: int, msg: str, kind: str) -> bool:
+    if kind == 'vision_unsupported':
+        return True
+    if code in (400, 415, 422) and _VISION_ERR_RE.search(str(msg or '')):
+        return True
+    return False
+
+_LATEX_CMD_RE = re.compile(
+    r'\\(' + '|'.join(sorted(_LATEX_SYMBOLS.keys(), key=len, reverse=True)) + r')(?![A-Za-z])'
+)
+_LATEX_NOOP_RE = re.compile(
+    r'\\(?:left|right|big|Big|bigg|Bigg|bigl|bigr|Bigl|Bigr|displaystyle|textstyle|limits|nolimits)(?![A-Za-z])'
+)
+_LATEX_WRAP_RE = re.compile(
+    r'\\(?:text|textrm|textbf|textit|mathrm|mathbf|mathit|mathbb|mathcal|mathsf|mathtt|operatorname|boxed|boldsymbol|bm)\s*\{([^{}]*)\}'
+)
+
+
+def _read_braced(s: str, pos: int) -> tuple[str, int] | None:
+    """从 pos 处跳过空白并读取一组平衡花括号 {...} 内的文本，返回 (内容, 结束下标)。"""
+    n = len(s)
+    while pos < n and s[pos] in ' \t':
+        pos += 1
+    if pos >= n or s[pos] != '{':
+        return None
+    depth = 0
+    start = pos + 1
+    i = pos
+    while i < n:
+        ch = s[i]
+        if ch == '\\' and i + 1 < n:
+            i += 2
+            continue
+        if ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth == 0:
+                return s[start:i], i + 1
+        i += 1
+    return None
+
+
+def _needs_frac_parens(expr: str) -> bool:
+    """仅当表达式在最外层（括号深度为 0）含二元运算符或空白时加括号，避免 (a)+(b)/c 歧义。"""
+    t = expr.strip()
+    if not t:
+        return False
+    depth = 0
+    for i, ch in enumerate(t):
+        if ch in '([{':
+            depth += 1
+        elif ch in ')]}':
+            depth = max(0, depth - 1)
+        elif depth == 0 and i > 0 and ch in '+-*/×÷ \t':
+            return True
+    return False
+
+
+def _replace_latex_frac_sqrt(s: str) -> str:
+    """把嵌套的 \\frac{a}{b}、\\sqrt{x}、\\binom{n}{k} 与 \\bar/\\overline/\\hat/\\tilde/\\vec 展开成自然纯文本。"""
+    for _ in range(12):
+        changed = False
+        # \frac / \dfrac / \tfrac
+        m = re.search(r'\\[dt]?frac(?![A-Za-z])', s)
+        if m:
+            a_res = _read_braced(s, m.end())
+            if a_res:
+                b_res = _read_braced(s, a_res[1])
+                if b_res:
+                    a_txt = a_res[0].strip()
+                    b_txt = b_res[0].strip()
+                    a_out = f'({a_txt})' if _needs_frac_parens(a_txt) else a_txt
+                    b_out = f'({b_txt})' if _needs_frac_parens(b_txt) else b_txt
+                    s = s[:m.start()] + f'{a_out}/{b_out}' + s[b_res[1]:]
+                    changed = True
+        # \binom{n}{k} -> C(n,k)
+        mb = re.search(r'\\[dt]?binom(?![A-Za-z])', s)
+        if mb:
+            n_res = _read_braced(s, mb.end())
+            if n_res:
+                k_res = _read_braced(s, n_res[1])
+                if k_res:
+                    s = s[:mb.start()] + f'C({n_res[0].strip()},{k_res[0].strip()})' + s[k_res[1]:]
+                    changed = True
+        # \sqrt[n]{x} 或 \sqrt{x}
+        ms = re.search(r'\\sqrt(?:\[([^\[\]]+)\])?(?![A-Za-z])', s)
+        if ms:
+            x_res = _read_braced(s, ms.end())
+            if x_res:
+                inner = x_res[0].strip()
+                root_n = (ms.group(1) or '').strip()
+                if root_n and root_n != '2':
+                    base = f'({inner})' if len(inner) > 1 else inner
+                    rep = f'{base}^(1/{root_n})'
+                else:
+                    rep = f'√({inner})' if len(inner) > 1 and not re.match(r'^\w+$', inner) else f'√{inner}'
+                s = s[:ms.start()] + rep + s[x_res[1]:]
+                changed = True
+        # \bar{X} / \overline{X} / \hat{X} / \tilde{X} / \vec{X}
+        md = re.search(r'\\(bar|overline|hat|tilde|vec)(?![A-Za-z])', s)
+        if md:
+            d_res = _read_braced(s, md.end())
+            if d_res:
+                inner = _LATEX_CMD_RE.sub(lambda mm: _LATEX_SYMBOLS[mm.group(1)], d_res[0].strip())
+                cmd = md.group(1)
+                if cmd == 'vec':
+                    rep = inner
+                else:
+                    comb = {'hat': '\u0302', 'tilde': '\u0303'}.get(cmd, '\u0304')
+                    rep = (inner + comb) if len(inner) == 1 else ''.join(ch + comb if ch.strip() else ch for ch in inner)
+                s = s[:md.start()] + rep + s[d_res[1]:]
+                changed = True
+        if not changed:
+            break
+    return s
+
+
+def _escape_json_latex_backslashes(raw_arr: str) -> str:
+    """扫描 JSON 字符串字面量，将漏双转义的 LaTeX 命令反斜杠补为 \\\\，彻底避免 \\tan/\\frac/\\beta 被吞成控制字符或报 Invalid escape。"""
+    out: list[str] = []
+    in_str = False
+    i = 0
+    n = len(raw_arr)
+    while i < n:
+        ch = raw_arr[i]
+        if not in_str:
+            out.append(ch)
+            if ch == '"':
+                in_str = True
+            i += 1
+            continue
+        if ch == '"':
+            out.append(ch)
+            in_str = False
+            i += 1
+            continue
+        if ch != '\\':
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            out.append('\\\\')
+            i += 1
+            continue
+        nxt = raw_arr[i + 1]
+        # 合法的双反斜杠、引号、斜杠原样保留
+        if nxt in ('\\', '"', '/'):
+            out.append(ch)
+            out.append(nxt)
+            i += 2
+            continue
+        # 合法的 \uXXXX Unicode 转义原样保留
+        if nxt == 'u' and i + 5 < n and all(c in '0123456789abcdefABCDEF' for c in raw_arr[i + 2:i + 6]):
+            out.append(raw_arr[i:i + 6])
+            i += 6
+            continue
+        if nxt.isalpha():
+            j = i + 1
+            while j < n and raw_arr[j].isalpha():
+                j += 1
+            word = raw_arr[i + 1:j]
+            # 命中完整 LaTeX 命令表，或首字母本身就不是合法 JSON 转义字符（bfnrt）：补双反斜杠
+            if word in _ALL_LATEX_CMDS or nxt not in 'bfnrt':
+                out.append('\\\\')
+                out.append(word)
+                i = j
+                continue
+            # 否则保留标准 JSON 转义（\b \f \n \r \t）
+            out.append(ch)
+            out.append(nxt)
+            i += 2
+            continue
+        # 其他非字母（\{ \} \( \) \[ \] \% \, \; \! \ ）在 JSON 中一律非法，补双反斜杠
+        out.append('\\\\')
+        out.append(nxt)
+        i += 2
+    return ''.join(out)
+
+
+def _safe_loads_json_array(raw_arr: str) -> list | None:
+    """解析 AI 输出的 JSON 字符串数组；兼容模型漏双转义 LaTeX 反斜杠（如 ["\\tan(1)", "\\Phi(1)", "\\frac{1}{2}"]）。"""
+    fixed = _escape_json_latex_backslashes(raw_arr)
+    for cand in (fixed, raw_arr):
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, list):
+                return obj
+        except ValueError:
+            continue
+    return None
+
+
+def _extract_json_array(raw: str, expected_len: int = 0) -> list | None:
+    """从 AI 回复中稳健提取 JSON 数组，避免贪婪正则被前缀/后缀中的方括号（如 [注]）干扰。"""
+    direct = _safe_loads_json_array(raw)
+    if isinstance(direct, list):
+        return direct
+    decoder = json.JSONDecoder()
+    found: list[list] = []
+    pos = 0
+    while True:
+        idx = raw.find('[', pos)
+        if idx < 0:
+            break
+        sub = raw[idx:]
+        matched = None
+        for cand in (_escape_json_latex_backslashes(sub), sub):
+            try:
+                obj, _ = decoder.raw_decode(cand)
+                if isinstance(obj, list):
+                    matched = obj
+                    break
+            except ValueError:
+                continue
+        if matched is not None:
+            if expected_len and len(matched) == expected_len:
+                return matched
+            found.append(matched)
+        pos = idx + 1
+    return found[-1] if found else None
+
+
+def clean_math_latex(text: str) -> str:
+    """将 AI 输出中的 LaTeX 公式（如 $\\Phi(1)$、\\frac{1}{2}、\\le）转成自然 Unicode 纯文本（Φ(1)、1/2、≤）。
+
+    学习通简答/填空输入框是纯文本，不渲染 LaTeX；同时小心保留正常代码、货币金额（如 $100）和中文标点。
+    """
+    s = str(text or '')
+    if not s:
+        return ''
+    # 无任何 LaTeX 特征直接原样返回，零副作用
+    if '\\' not in s and '$' not in s and '^{' not in s and '_{' not in s:
+        return s
+    # 1) 剥离 \(...\)、\[...\]、$$...$$ 与行内 $...$（避开 $100元 和 $200元 这类价格写法）
+    s = re.sub(r'\\\(([\s\S]*?)\\\)', r'\1', s)
+    s = re.sub(r'\\\[([\s\S]*?)\\\]', r'\1', s)
+    s = re.sub(r'\$\$([\s\S]*?)\$\$', r'\1', s)
+
+    def _unwrap_inline_dollar(m):
+        inner = m.group(1)
+        # 含中文且不含反斜杠时，极可能是两处价格 $100元 和 $200元 误配对，原样保留
+        if '\\' not in inner and re.search(r'[\u4e00-\u9fff]', inner):
+            return m.group(0)
+        return inner
+
+    s = re.sub(
+        r'\$(?!\s)([^$\r\n]+?)(?<!\s)\$(?![A-Za-z0-9_])',
+        _unwrap_inline_dollar,
+        s,
+    )
+    # 2) 剥离缩放/排版控制符与 \text{...}/\mathrm{...} 包裹
+    s = _LATEX_NOOP_RE.sub('', s)
+    s = re.sub(r'\\(?:quad|qquad|[,;!])\s*', ' ', s)
+    s = s.replace(r'\ ', ' ')
+    for _ in range(4):
+        nxt = _LATEX_WRAP_RE.sub(r'\1', s)
+        if nxt == s:
+            break
+        s = nxt
+    # 3) 处理 \frac 和 \sqrt
+    s = _replace_latex_frac_sqrt(s)
+    # 4) 处理常见转义符号（\{ \} \%）、\not= 与希腊字母/数学运算符
+    s = s.replace(r'\{', '{').replace(r'\}', '}').replace(r'\%', '%')
+    s = re.sub(r'\\not\s*=', '≠', s)
+    s = re.sub(r'\^\s*\\circ(?![A-Za-z])', '°', s)
+    s = _LATEX_CMD_RE.sub(lambda m: _LATEX_SYMBOLS[m.group(1)], s)
+    # 5) 清理单段上/下标花括号：x^{2} -> x^2、e^{-\lambda} -> e^(-λ)、X_{1} -> X_1
+    def _clean_script(m):
+        op, body = m.group(1), m.group(2).strip()
+        if not body:
+            return ''
+        if re.match(r'^[A-Za-z0-9.]+$', body):
+            return f'{op}{body}'
+        return f'{op}({body})'
+    s = re.sub(r'([_^])\{([^{}]+)\}', _clean_script, s)
+    # 6) 收敛函数名与左括号间多余空格（如 "Φ (1)" -> "Φ(1)"）和连续空格
+    s = re.sub(r'([ΦφΨψΓΔΘΛΞΠΣΩ])\s+\(', r'\1(', s)
+    s = re.sub(r'[ \t]{2,}', ' ', s)
+    return s.strip()
+
+
 def answer_subjective(cfg: dict | None, *,
                       question: str,
                       reference: str = '',
                       course_name: str = '',
+                      image_bytes: bytes | None = None,
+                      image_mime: str = 'image/jpeg',
+                      extra_images: list[tuple[bytes, str]] | None = None,
                       post_fn=_post_json) -> dict:
-    """学习通简答题专用：未配置 AI 直接返回 config 错误；有参考答案时自然改写，无参考答案时简明作答。"""
+    """学习通简答题专用：未配置 AI 直接返回 config 错误；支持附带题干图片识图作答。"""
     if not is_configured(cfg):
         return error_result('config', '未配置 AI 接口或 API Key')
     q_txt = str(question or '').strip()
     ref_txt = str(reference or '').strip()
     if ref_txt and _PLACEHOLDER_REF_RE.match(ref_txt):
         ref_txt = ''
-    if not q_txt and not ref_txt:
+    has_img = bool(image_bytes or extra_images)
+    if not q_txt and not ref_txt and not has_img:
         return error_result('bad_request', '简答题题干为空')
 
     proto = normalize_protocol((cfg or {}).get('protocol'))
@@ -1050,6 +1462,9 @@ def answer_subjective(cfg: dict | None, *,
         '请直接输出作答正文：严禁自称AI、人工智能、大模型或助手，严禁输出任何开场白、免责声明、'
         '“作为课堂简答题/可以回答”等元话语、Markdown 标题或代码块，'
         '不要用“答：”开头，语言自然简洁，1 到 3 句话讲清要点即可。'
+        '严禁使用任何 LaTeX 语法或 $...$、\\(...\\) 等公式定界符；所有数学符号必须直接写标准 Unicode 纯文本'
+        '（例如写 Φ(1)、≤、≥、≈、±、×、∞、π、μ、σ、λ、1/2、x^2，绝不写 \\Phi(1)、\\le、\\frac{1}{2}）。'
+        '如果题目附带了图片（含公式、图表或题干截图），请结合图片与文字完整理解题意后再作答。'
         '如果题目询问学生个人情况/隐私、课堂现场实时信息（如座位、小组分工、刚才老师口述内容），'
         '或无法以普通学生身份合理作答，请只输出 [[SKIP]]，不要编造或解释。'
     )
@@ -1058,6 +1473,8 @@ def answer_subjective(cfg: dict | None, *,
         parts.append(f'【课程】{course_name}')
     if q_txt:
         parts.append(f'【简答题】{q_txt[:1500]}')
+    elif has_img:
+        parts.append('【简答题】题干见附带图片，请识别图片中的公式/文字并直接作答。')
     if ref_txt:
         parts.append(f'【参考要点】{ref_txt[:1200]}')
         parts.append('请保留核心要点，用自然的学生作答口吻适当换种表述写出答案。')
@@ -1069,7 +1486,9 @@ def answer_subjective(cfg: dict | None, *,
         model=model,
         system_prompt=sys_prompt,
         prompt_text='\n'.join(parts),
-        image_bytes=None,
+        image_bytes=image_bytes,
+        image_mime=image_mime or 'image/jpeg',
+        extra_images=extra_images,
         max_tokens=1024,
         temperature=0.4,
         reasoning_effort=effort,
@@ -1077,10 +1496,14 @@ def answer_subjective(cfg: dict | None, *,
     code, resp, err = _call_post_retry(post_fn, url, key, payload, timeout=45, protocol=proto)
     if err or code != 200:
         msg = err or f'AI 接口返回 HTTP {code}'
-        return error_result(classify_error(code, msg), msg, model=model, protocol=proto)
+        kind = classify_error(code, msg)
+        if has_img and _is_vision_rejection(code, msg, kind):
+            kind = 'vision_unsupported'
+        return error_result(kind, msg, model=model, protocol=proto)
     ans = str(_extract_reply(proto, resp) or '').strip()
     ans = re.sub(r'^```[a-zA-Z]*\s*|\s*```$', '', ans).strip()
     ans = re.sub(r'^(?:答|参考答案|作答)[:：]\s*', '', ans).strip()
+    ans = clean_math_latex(ans)
     if not ans:
         return error_result('empty', 'AI 返回内容为空', model=model, protocol=proto)
     if _SKIP_TOKEN_RE.search(ans):
@@ -1088,3 +1511,116 @@ def answer_subjective(cfg: dict | None, *,
     if _AI_SELF_EXPOSE_RE.search(ans):
         return error_result('unsafe_reply', 'AI 回复疑似暴露身份或拒答，已拦截防误交', model=model, protocol=proto)
     return {'ok': True, 'answer': ans[:1200], 'model': model, 'protocol': proto}
+
+
+def answer_fill_blanks(cfg: dict | None, *,
+                       question: str,
+                       blank_count: int = 1,
+                       reference_blanks: list[str] | None = None,
+                       course_name: str = '',
+                       image_bytes: bytes | None = None,
+                       image_mime: str = 'image/jpeg',
+                       extra_images: list[tuple[bytes, str]] | None = None,
+                       post_fn=_post_json) -> dict:
+    """学习通填空题专用：按空位数量严格返回 JSON 数组，支持附带题干图片识图、防自爆与 [[SKIP]] 跳过。"""
+    if not is_configured(cfg):
+        return error_result('config', '未配置 AI 接口或 API Key')
+    n = max(1, min(int(blank_count or 1), 20))
+    q_txt = str(question or '').strip()
+    refs = [
+        ('' if x is None else str(x)).replace('\xa0', ' ').strip()
+        for x in (reference_blanks or [])
+    ]
+    refs = ['' if _PLACEHOLDER_REF_RE.match(x) else x for x in refs]
+    has_img = bool(image_bytes or extra_images)
+    if not q_txt and not any(refs) and not has_img:
+        return error_result('bad_request', '填空题题干为空')
+
+    proto = normalize_protocol((cfg or {}).get('protocol'))
+    effort = normalize_effort((cfg or {}).get('reasoningEffort'))
+    base = str((cfg or {}).get('baseUrl') or '').strip()
+    model = str((cfg or {}).get('model') or '').strip()
+    key = str((cfg or {}).get('apiKey') or '').strip()
+    url = _endpoint(base, proto, model)
+
+    sys_prompt = (
+        '你是正在上大学课程的学生，需要完成随堂填空题。'
+        f'本题共有 {n} 个空，请严格只输出一个 JSON 字符串数组，长度必须恰好为 {n}，'
+        '按顺序对应第 1 空到第 N 空的简短精准答案（例如 ["0.42"] 或 ["Φ(1)", "1/2"]）。'
+        '不要输出任何解释、标号、前缀或 Markdown 代码块；不要包含多余空格。'
+        '严禁使用任何 LaTeX 语法或 $...$ 定界符；数学符号一律直接用标准 Unicode 纯文本'
+        '（如 Φ(1)、≤、≥、≈、±、∞、π、μ、σ、λ、1/2、√2，绝不写 \\Phi(1)、\\frac{1}{2}）。'
+        '如果题目附带了图片（含数学公式、电路图或题干截图），请仔细识别图片内容并结合文字作答。'
+        '如果题目缺少关键条件（如课堂口述内容、个人信息或看不清的公式），'
+        '或你无法确定全部空的准确答案，请只输出 [[SKIP]]，不要编造。'
+    )
+    parts = []
+    if course_name:
+        parts.append(f'【课程】{course_name}')
+    if q_txt:
+        parts.append(f'【填空题（共 {n} 空）】{q_txt[:1500]}')
+    elif has_img:
+        parts.append(f'【填空题（共 {n} 空）】题干见附带图片，请识别图片中的公式/文字并按顺序填写全部 {n} 个空。')
+    if any(refs):
+        parts.append('【已有参考线索】' + json.dumps(refs[:n], ensure_ascii=False))
+    parts.append(f'请严格输出长度为 {n} 的 JSON 字符串数组；若无法确定请只输出 [[SKIP]]。')
+
+    payload = _build_payload(
+        proto,
+        model=model,
+        system_prompt=sys_prompt,
+        prompt_text='\n'.join(parts),
+        image_bytes=image_bytes,
+        image_mime=image_mime or 'image/jpeg',
+        extra_images=extra_images,
+        max_tokens=512,
+        temperature=0.1,
+        reasoning_effort=effort,
+    )
+    code, resp, err = _call_post_retry(post_fn, url, key, payload, timeout=45, protocol=proto)
+    if err or code != 200:
+        msg = err or f'AI 接口返回 HTTP {code}'
+        kind = classify_error(code, msg)
+        if has_img and _is_vision_rejection(code, msg, kind):
+            kind = 'vision_unsupported'
+        return error_result(kind, msg, model=model, protocol=proto)
+    raw = str(_extract_reply(proto, resp) or '').strip()
+    raw = re.sub(r'^```[a-zA-Z]*\s*|\s*```$', '', raw).strip()
+    if not raw:
+        return error_result('empty', 'AI 返回内容为空', model=model, protocol=proto)
+    if _SKIP_TOKEN_RE.search(raw):
+        return error_result('skip', '填空题缺少条件或无法确定，AI 已主动跳过', model=model, protocol=proto)
+    if _AI_SELF_EXPOSE_RE.search(raw):
+        return error_result('unsafe_reply', 'AI 回复疑似暴露身份或拒答，已拦截防误交', model=model, protocol=proto)
+
+    parsed: list[str] | None = None
+    obj = _extract_json_array(raw, expected_len=n)
+    if isinstance(obj, list):
+        parsed = [('' if x is None else str(x)).replace('\xa0', ' ').strip() for x in obj]
+    if parsed is None:
+        if n == 1:
+            one = re.sub(r'^(?:答案|参考答案|第1空)[:：]\s*', '', raw).strip().strip('"\' ')
+            parsed = [one.replace('\xa0', ' ').strip()]
+        else:
+            lines = [
+                re.sub(r'^(?:第?\s*\d+\s*空?[.、:：\s]+)', '', ln.strip())
+                for ln in raw.splitlines()
+                if ln.strip()
+            ]
+            if len(lines) == n:
+                parsed = [ln.replace('\xa0', ' ').strip() for ln in lines]
+
+    if not parsed or len(parsed) != n or not all(parsed):
+        return error_result(
+            'bad_reply',
+            f'AI 返回空位数量不匹配（期望 {n} 空）',
+            model=model,
+            protocol=proto,
+        )
+    for item in parsed:
+        if _SKIP_TOKEN_RE.search(item) or _AI_SELF_EXPOSE_RE.search(item) or _PLACEHOLDER_REF_RE.match(item):
+            return error_result('unsafe_reply', 'AI 填空答案含占位或拒答内容，已拦截防误交', model=model, protocol=proto)
+    cleaned_blanks = [clean_math_latex(x)[:300] for x in parsed]
+    if not all(cleaned_blanks):
+        return error_result('bad_reply', 'AI 填空答案清洗后为空', model=model, protocol=proto)
+    return {'ok': True, 'blanks': cleaned_blanks, 'model': model, 'protocol': proto}

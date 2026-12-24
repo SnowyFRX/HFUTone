@@ -397,11 +397,16 @@ def _decode_meta_course_att(meta_bytes: bytes) -> tuple[int, dict[str, Any] | No
     return msg_id, course_att, msg_time
 
 
-def decode_meta_to_activity(meta_bytes: bytes) -> dict[str, Any] | None:
-    """把一条 easemob.pb.Meta（ns=1 CHAT）解码为学习通签到活动，非签到返回 None。"""
+def decode_meta_to_activity(meta_bytes: bytes, ts_hint: Any = 0) -> dict[str, Any] | None:
+    """把一条 easemob.pb.Meta（ns=1 CHAT）解码为学习通签到活动，非签到返回 None。
+
+    ts_hint：漫游接口条目上的 time 字段，Meta 里没有时间戳时兜底。
+    """
     msg_id, course_att, msg_time = _decode_meta_course_att(meta_bytes)
     if not course_att:
         return None
+    if not msg_time:
+        msg_time = _norm_msg_time(ts_hint)
     aid = str(course_att.get('aid') or '').strip()
     if not aid:
         return None
@@ -636,8 +641,13 @@ class SimpleWebSocket:
 # 3. 漫游历史消息拉取（纯 Python，不依赖 WebView）
 # ============================================================================
 
+# 漫游历史签到只补扫最近 2 小时内的活动，避免几天/几周前的旧班级群签到在首次连上 IM 时灌屏
+ROAMING_SIGN_MAX_AGE_SEC = 2 * 3600
+
+
 def fetch_roaming_activities(token: str, uid: str, groups: list[dict],
-                             max_groups: int = 10, on_interaction=None) -> list[dict]:
+                             max_groups: int = 10, on_interaction=None,
+                             max_age_sec: int = ROAMING_SIGN_MAX_AGE_SEC) -> list[dict]:
     """用环信 messageroaming 接口拉取各班级群最近历史消息并解出签到活动。
 
     顺带发现课堂互动（42/43/14/11）时通过 on_interaction(inter) 回调交给调用方，
@@ -651,6 +661,8 @@ def fetch_roaming_activities(token: str, uid: str, groups: list[dict],
         'Accept': 'application/json',
         'Authorization': 'Bearer ' + token,
     }
+    now_ms = int(time.time() * 1000)
+    max_age_ms = max(0, int(max_age_sec or 0)) * 1000
 
     def _one_group(g: dict) -> list[dict]:
         gid = str(g.get('groupId') or '').strip()
@@ -672,19 +684,22 @@ def fetch_roaming_activities(token: str, uid: str, groups: list[dict],
             raw_b64 = entry.get('msg') if isinstance(entry, dict) else ''
             if not raw_b64:
                 continue
+            ts_hint = (entry.get('time') or 0) if isinstance(entry, dict) else 0
             try:
                 raw_meta = base64.b64decode(raw_b64)
-                act = decode_meta_to_activity(raw_meta)
+                act = decode_meta_to_activity(raw_meta, ts_hint=ts_hint)
             except Exception:                            # noqa: BLE001
                 raw_meta = b''
                 act = None
             if act:
+                msg_t = int(act.get('msgTime') or 0)
+                if max_age_ms > 0 and msg_t > 0 and (now_ms - msg_t) > max_age_ms:
+                    continue
                 found.append(act)
                 continue
             if raw_meta and on_interaction:
                 try:
-                    inter = decode_meta_to_interaction(
-                        raw_meta, ts_hint=(entry.get('time') or 0))
+                    inter = decode_meta_to_interaction(raw_meta, ts_hint=ts_hint)
                 except Exception:                        # noqa: BLE001
                     inter = None
                 if inter and inter.get('msgTime'):

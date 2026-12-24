@@ -17,6 +17,7 @@
   var SEEN_KEY = 'hfutone.seenUpdateVer';
   var pollTimer = 0;
   var currentInfo = null;
+  var dlStarting = false;
 
   function safeHttps(url) {
     var s = String(url || '').trim();
@@ -114,6 +115,39 @@
     pollTimer = 0;
   }
 
+  function selectedMirror() {
+    var sel = $('updateMirrorSelect');
+    return sel ? String(sel.value || '').trim() : '';
+  }
+
+  function populateMirrors(list) {
+    var sel = $('updateMirrorSelect');
+    if (!sel) { return; }
+    var prev = String(sel.value || '');
+    var items = (list && list.length) ? list : [
+      { id: 'gh-proxy', label: 'gh-proxy 镜像' },
+      { id: 'ghfast', label: 'ghfast 镜像' },
+      { id: 'ghproxy-net', label: 'ghproxy.net 镜像' },
+      { id: 'github', label: 'GitHub 直连' }
+    ];
+    while (sel.firstChild) { sel.removeChild(sel.firstChild); }
+    var autoOpt = document.createElement('option');
+    autoOpt.value = '';
+    autoOpt.textContent = '自动测速（推荐）';
+    sel.appendChild(autoOpt);
+    var matched = false;
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      if (!it || !it.id) { continue; }
+      var opt = document.createElement('option');
+      opt.value = String(it.id);
+      opt.textContent = String(it.label || it.id);
+      if (opt.value === prev) { matched = true; }
+      sel.appendChild(opt);
+    }
+    sel.value = matched ? prev : '';
+  }
+
   function renderDownloadState(st) {
     var orb = $('updateOrb');
     var dlBox = $('updateDlBox');
@@ -125,6 +159,10 @@
     var actionBtn = $('updateActionBtn');
     var cancelBtn = $('updateCancelDl');
     var relLink = $('updateReleaseLink');
+    var mirLink = $('updateMirrorLink');
+    var redlBtn = $('updateRedownloadBtn');
+    var recheckBtn = $('updateRecheckBtn');
+    var mirSel = $('updateMirrorSelect');
     if (!actionBtn) { return; }
 
     var info = currentInfo || {};
@@ -146,6 +184,22 @@
       } else {
         relLink.hidden = true;
       }
+    }
+    if (mirLink) {
+      var mHref = safeHttps(info.mirrorUrl);
+      if (mHref) {
+        mirLink.href = mHref;
+        mirLink.hidden = false;
+      } else {
+        mirLink.hidden = true;
+      }
+    }
+    if (mirSel) { mirSel.disabled = (state === 'downloading'); }
+    if (recheckBtn && !recheckBtn.dataset.busy) {
+      recheckBtn.disabled = (state === 'downloading');
+    }
+    if (redlBtn) {
+      redlBtn.hidden = !(state === 'ready' || state === 'error');
     }
 
     if (state === 'downloading') {
@@ -263,13 +317,14 @@
       assetTag.hidden = false;
     }
     renderChangelog($('updateChangelog'), currentInfo.changelog, currentInfo.notes);
+    populateMirrors(currentInfo.mirrors);
     renderDownloadState(currentInfo.download || {});
     if (currentInfo.download && currentInfo.download.state === 'downloading') {
       startPoll();
     }
     // 弹到最前：关掉静态弹层（设置/说明/战报…）。人工流程已在入口拦住，
     // 这里再加一层白名单，防止将来新增的弹层被误关。
-    var KEEP = { cxFaceBackdrop: 1, cxCapBackdrop: 1, yktAppBackdrop: 1, cxInputBackdrop: 1, cloudUrgentBackdrop: 1 };
+    var KEEP = { cxFaceBackdrop: 1, cxCapBackdrop: 1, yktAppBackdrop: 1, cxInputBackdrop: 1 };
     var others = document.querySelectorAll('.backdrop.open');
     for (var i = 0; i < others.length; i++) {
       if (others[i] === bd) { continue; }
@@ -337,6 +392,41 @@
     }
   }
 
+  function startDownloadReq(forceRedownload) {
+    if (dlStarting || !currentInfo || !currentInfo.latest) { return; }
+    dlStarting = true;
+    var actBtn = $('updateActionBtn');
+    var redlBtn = $('updateRedownloadBtn');
+    if (actBtn) { actBtn.disabled = true; }
+    if (redlBtn) { redlBtn.disabled = true; }
+    var payload = {
+      version: currentInfo.latest,
+      force: !!forceRedownload,
+      mirror: selectedMirror()
+    };
+    fetch('/api/update/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json(); })
+      .then(function (d) {
+        dlStarting = false;
+        if (redlBtn) { redlBtn.disabled = false; }
+        if (!d || !d.ok) {
+          renderDownloadState({ state: 'error', error: (d && d.error) || '启动下载失败' });
+          return;
+        }
+        currentInfo.download = d;
+        renderDownloadState(d);
+        if (d.state === 'downloading') { startPoll(); }
+      })
+      .catch(function () {
+        dlStarting = false;
+        if (redlBtn) { redlBtn.disabled = false; }
+        renderDownloadState({ state: 'error', error: '网络请求失败' });
+      });
+  }
+
   function triggerAction() {
     if (!currentInfo || !currentInfo.latest) { return; }
     var st = (currentInfo.download && currentInfo.download.version === currentInfo.latest)
@@ -360,23 +450,58 @@
         .catch(function () {});
       return;
     }
-    fetch('/api/update/download', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ version: currentInfo.latest })
-    }).then(function (r) { return r.json(); })
-      .then(function (d) {
-        if (!d || !d.ok) {
-          renderDownloadState({ state: 'error', error: (d && d.error) || '启动下载失败' });
-          return;
-        }
-        currentInfo.download = d;
-        renderDownloadState(d);
-        if (d.state === 'downloading') { startPoll(); }
-      })
-      .catch(function () {
-        renderDownloadState({ state: 'error', error: '网络请求失败' });
-      });
+    startDownloadReq(false);
+  }
+
+  function triggerRedownload() {
+    if (!currentInfo || !currentInfo.latest) { return; }
+    startDownloadReq(true);
+  }
+
+  function triggerRecheck() {
+    var btn = $('updateRecheckBtn');
+    var prevVer = (currentInfo && currentInfo.latest) ? String(currentInfo.latest) : '';
+    if (btn) {
+      btn.dataset.busy = '1';
+      btn.disabled = true;
+      btn.textContent = '检查中…';
+    }
+    check(true, false, true).then(function (d) {
+      if (btn) {
+        delete btn.dataset.busy;
+        btn.disabled = false;
+        btn.textContent = '重新检查';
+      }
+      var dlBox = $('updateDlBox');
+      var dlStatus = $('updateDlStatus');
+      var meta = $('updateDlMeta');
+      if (!d || !d.ok) {
+        if (dlBox) { dlBox.hidden = false; }
+        if (dlStatus) { dlStatus.textContent = '重新检查失败'; }
+        if (meta) { meta.textContent = (d && (d.detail || d.error)) || '请检查网络后重试'; }
+        return;
+      }
+      if (!d.hasNew) {
+        closeModal(false);
+        return;
+      }
+      openModal();
+      if (prevVer && String(d.latest) !== prevVer) {
+        if (dlBox) { dlBox.hidden = false; }
+        if (dlStatus) { dlStatus.textContent = '已发现更新版本 v' + d.latest; }
+        if (meta) { meta.textContent = '已从 v' + prevVer + ' 切换至最新版本，可直接下载'; }
+      } else if (!d.download || d.download.state === 'idle') {
+        if (dlBox) { dlBox.hidden = false; }
+        if (dlStatus) { dlStatus.textContent = '已是最新可下载版本'; }
+        if (meta) { meta.textContent = '当前远端最新为 v' + d.latest; }
+      }
+    }).catch(function () {
+      if (btn) {
+        delete btn.dataset.busy;
+        btn.disabled = false;
+        btn.textContent = '重新检查';
+      }
+    });
   }
 
   function triggerCancel() {
@@ -406,18 +531,22 @@
     if (act) { act.addEventListener('click', triggerAction); }
     var cancel = $('updateCancelDl');
     if (cancel) { cancel.addEventListener('click', triggerCancel); }
+    var recheck = $('updateRecheckBtn');
+    if (recheck) { recheck.addEventListener('click', triggerRecheck); }
+    var redl = $('updateRedownloadBtn');
+    if (redl) { redl.addEventListener('click', triggerRedownload); }
     var openBtn = $('btnOpenUpdateModal');
     if (openBtn) { openBtn.addEventListener('click', openModal); }
   }
 
-  function check(force, openOnNew) {
+  function check(force, openOnNew, skipAutoPrompt) {
     var url = '/api/update/check' + (force ? '?force=1' : '');
     return fetch(url, { cache: 'no-store' })
       .then(function (r) { return r.json(); })
       .then(function (d) {
         if (d && d.ok) {
           // 启动检测一律允许自动弹：同一版本只弹一次，靠 SEEN_KEY 去重
-          applyResult(d, { openModal: !!openOnNew, autoPrompt: true });
+          applyResult(d, { openModal: !!openOnNew, autoPrompt: !skipAutoPrompt });
         }
         return d;
       });

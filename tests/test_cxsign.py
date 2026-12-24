@@ -380,6 +380,46 @@ finally:
     api.sign_code = orig_sc
     cx.CxFace = orig_face_cls2
 
+print('--- 10. active_info 缺失时不误标「可直接签」且 clear_runtime_cache 彻底清空 ---')
+orig_ai10 = api.active_info
+api.active_info = lambda aid: {}
+try:
+    gest_item = s._describe(
+        {'courseId': 'C1', 'classId': 'K1', 'cpi': '', 'name': '概率论与数理统计'},
+        {'activeId': 'A-gest-noinfo', 'name': '手势签到', 'desc': '', 'url': '',
+         'startTime': 0, 'endTime': 0, 'signType': '', 'status': 0,
+         'msgTime': 1700000123000},
+    )
+    check(gest_item.get('signType') == 'pattern' and gest_item.get('canAuto') is False
+          and '手势' in (gest_item.get('missing') or []),
+          f'active_info 缺失时手势签到应按标题推断类型且绝不标 canAuto=True: {gest_item}')
+    check(gest_item.get('infoOk') is False and gest_item.get('startTime') == 1700000123000,
+          'active_info 缺失时应标 infoOk=False 并回落到 msgTime')
+    qr_noinfo = s._describe(
+        {'courseId': 'C1', 'classId': 'K1', 'cpi': '', 'name': '乐'},
+        {'activeId': 'A-qr-noinfo', 'name': '二维码签到', 'desc': '', 'url': '',
+         'startTime': 0, 'endTime': 0, 'signType': '', 'status': 0},
+    )
+    check(qr_noinfo.get('signType') == 'qrcode' and qr_noinfo.get('canAuto') is False,
+          f'active_info 缺失时二维码签到不应标 canAuto=True: {qr_noinfo}')
+    norm_noinfo = s._describe(
+        {'courseId': 'C1', 'classId': 'K1', 'cpi': '', 'name': '电工'},
+        {'activeId': 'A-norm-noinfo', 'name': '20261211课堂签到', 'desc': '', 'url': '',
+         'startTime': 0, 'endTime': 0, 'signType': '', 'status': 0},
+    )
+    check(norm_noinfo.get('canAuto') is False,
+          f'active_info 缺失且无 signType 的未知群聊签到不得误标 canAuto=True: {norm_noinfo}')
+finally:
+    api.active_info = orig_ai10
+
+s.upsert_im_sign({'activeId': 'A-clear-test', 'courseName': '测试课', 'name': '签到'})
+check(any(x.get('activeId') == 'A-clear-test' for x in s._snapshot()['signs']),
+      'upsert_im_sign 写入内存快照')
+s.clear_runtime_cache()
+snap_after = s._snapshot()
+check(not snap_after['signs'] and not snap_after['courses'],
+      'clear_runtime_cache 登出后彻底清空 _last_signs 与 _cache')
+
 if fails:
     print(f'\n共 {len(fails)} 项失败')
     raise SystemExit(1)

@@ -169,7 +169,7 @@ class CxPool:
         return self._epoch
 
     def primary_uid(self) -> str:
-        """返回持久化的 primary_uid（用于 cloud.py 匿名统计 cx_hash 稳定去重，新增/删除账号均不漂移）。"""
+        """返回持久化的 primary_uid（主账号稳定标识，新增/删除副号均不漂移）。"""
         with self._lock:
             return str(self._meta.get("primary_uid") or "")
 

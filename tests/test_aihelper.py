@@ -173,6 +173,98 @@ class AIHelperTest(unittest.TestCase):
             r = aihelper.test_connection({'protocol': proto, 'baseUrl': base, 'model': model, 'apiKey': 'k'}, post_fn=fake_post)
             self.assertTrue(r['ok'], proto)
             self.assertEqual(r['reply'], '正常')
+            self.assertIs(r['vision'], True, proto)
+
+    def test_connection_vision_probe_states(self):
+        # 校验内置探测图是合法 >=32x32 PNG
+        png = aihelper._VISION_PROBE_PNG
+        self.assertTrue(png.startswith(b'\x89PNG\r\n\x1a\n'))
+        w = int.from_bytes(png[16:20], 'big')
+        h = int.from_bytes(png[20:24], 'big')
+        self.assertGreaterEqual(w, 32)
+        self.assertGreaterEqual(h, 32)
+
+        cfg = {'protocol': 'openai', 'baseUrl': 'https://api.example.com/v1', 'model': 'deepseek-chat', 'apiKey': 'k'}
+
+        # 1) 文本 200、看图 400 -> ok=True 且 vision=False
+        def _text_only_post(url, key, payload, timeout=15, protocol='openai'):
+            msgs = payload.get('messages') or []
+            if msgs and isinstance(msgs[-1].get('content'), list):
+                return 400, {}, 'image_url is not supported by this model'
+            return 200, {'choices': [{'message': {'content': '正常'}}]}, ''
+
+        r_no_vis = aihelper.test_connection(cfg, post_fn=_text_only_post)
+        self.assertTrue(r_no_vis['ok'])
+        self.assertIs(r_no_vis['vision'], False)
+        self.assertIn('不支持看图', r_no_vis['visionNote'])
+
+        # 2) 文本 200、看图限流 429 -> ok=True 且 vision=None（不误报不支持）
+        def _rate_limit_vis(url, key, payload, timeout=15, protocol='openai'):
+            msgs = payload.get('messages') or []
+            if msgs and isinstance(msgs[-1].get('content'), list):
+                return 429, {}, 'Too Many Requests'
+            return 200, {'choices': [{'message': {'content': '正常'}}]}, ''
+
+        r_unk = aihelper.test_connection(cfg, post_fn=_rate_limit_vis)
+        self.assertTrue(r_unk['ok'])
+        self.assertIsNone(r_unk['vision'])
+
+    def test_clean_math_latex_and_quiz_answers(self):
+        # 常见 LaTeX 数学符号/分式/根号/上下标全部自动转自然纯文本
+        self.assertEqual(aihelper.clean_math_latex(r'$\Phi(1)$'), 'Φ(1)')
+        self.assertEqual(aihelper.clean_math_latex(r'\(\Phi(1)\)'), 'Φ(1)')
+        self.assertEqual(
+            aihelper.clean_math_latex(r'P\{X \le 13\} \approx \Phi\left(\frac{13-10}{3}\right) = \Phi(1)'),
+            'P{X ≤ 13} ≈ Φ((13-10)/3) = Φ(1)',
+        )
+        self.assertEqual(aihelper.clean_math_latex(r'\frac{1}{2} \pm \sqrt{2} + \mu - \sigma^{2}'), '1/2 ± √2 + μ - σ^2')
+        self.assertEqual(aihelper.clean_math_latex(r'x \in [-\infty, +\infty), \alpha \ne \beta'), 'x ∈ [-∞, +∞), α ≠ β')
+        # 普通文本、代码变量 $a+$b 与多处货币价格不受影响
+        self.assertEqual(aihelper.clean_math_latex('价格 $100 元，正常中文。'), '价格 $100 元，正常中文。')
+        self.assertEqual(aihelper.clean_math_latex('费用 $100元 和 $200元'), '费用 $100元 和 $200元')
+        self.assertEqual(aihelper.clean_math_latex('$a+$b'), '$a+$b')
+        # 顶层加减括号保护：\frac{(a)+(b)}{c} -> ((a)+(b))/c
+        self.assertEqual(aihelper.clean_math_latex(r'\frac{(a)+(b)}{c}'), '((a)+(b))/c')
+        # 概率统计常用 \bar / \hat / \binom
+        self.assertEqual(aihelper.clean_math_latex(r'$\bar{X} + \hat{\theta} + \binom{n}{k}$'), 'X\u0304 + θ\u0302 + C(n,k)')
+
+        cfg = {'protocol': 'openai', 'baseUrl': 'https://api.example.com/v1', 'model': 'm', 'apiKey': 'k'}
+        r_s = aihelper.answer_subjective(
+            cfg, question='设 X~B(100,0.1)',
+            post_fn=lambda u, k, p, timeout=45, protocol='openai': (
+                200, {'choices': [{'message': {'content': r'$\Phi(1)$'}}]}, ''
+            ),
+        )
+        self.assertTrue(r_s['ok'])
+        self.assertEqual(r_s['answer'], 'Φ(1)')
+
+        # 覆盖 JSON 中未双转义的 \Phi / \frac / \tan / \tanh / \vec / \bmod / \top / \not= / \triangle / \boxed / \nleq
+        r_b = aihelper.answer_fill_blanks(
+            cfg, question='八空', blank_count=8,
+            post_fn=lambda u, k, p, timeout=45, protocol='openai': (
+                200, {'choices': [{'message': {'content': r'["$\Phi(1)$", "\frac{1}{2}", "\tan(1)", "\top", "\not=", "\triangle ABC", "\boxed{2}", "\nleq"]'}}]}, ''
+            ),
+        )
+        self.assertTrue(r_b['ok'])
+        self.assertEqual(r_b['blanks'], ['Φ(1)', '1/2', 'tan(1)', '⊤', '≠', '△ ABC', '2', '≰'])
+
+        # 带图 400 非视觉报错（如模型名无效）不得误报 vision_unsupported
+        r_bad_model = aihelper.answer_subjective(
+            cfg, question='测试', image_bytes=b'\x89PNG\r\n\x1a\n', image_mime='image/png',
+            post_fn=lambda u, k, p, timeout=45, protocol='openai': (400, {}, 'invalid model name: foo'),
+        )
+        self.assertFalse(r_bad_model['ok'])
+        self.assertEqual(r_bad_model['kind'], 'bad_request')
+
+        # 数值 0 不能被真值判断吞掉
+        r_zero = aihelper.answer_fill_blanks(
+            cfg, question='0+0=___', blank_count=1,
+            post_fn=lambda u, k, p, timeout=45, protocol='openai': (
+                200, {'choices': [{'message': {'content': '[0]'}}]}, ''
+            ),
+        )
+        self.assertTrue(r_zero['ok'])
+        self.assertEqual(r_zero['blanks'], ['0'])
 
     def test_cache_shared(self):
         import aicache
@@ -547,6 +639,25 @@ class ThinkingEffortTest(unittest.TestCase):
         self.assertNotIn('置信度', reason)
         self.assertEqual(aihelper.extract_confidence('置信度：高'), 'high')
         self.assertEqual(aihelper.extract_confidence('置信度: 中'), 'medium')
+
+    def test_fill_blanks_extract_json_array_with_brackets_and_extra_images(self):
+        """前后夹带 [注]/[完] 等方括号说明时仍能正确提取 JSON 数组，且仅传 extra_images 不误判空题干。"""
+        base_url = aihelper.PRESETS['deepseek']['baseUrl']
+        cfg = {'protocol': 'openai', 'baseUrl': base_url, 'model': 'm', 'apiKey': 'k'}
+
+        def fake_post(url, key, payload, timeout=45, protocol='openai'):
+            return 200, {'choices': [{'message': {'content': r'[注] ["\Phi(1)", "\frac{1}{2}"] [完]'}}]}, ''
+
+        res = aihelper.answer_fill_blanks(
+            cfg,
+            question='',
+            blank_count=2,
+            image_bytes=None,
+            extra_images=[(b'\x89PNG\r\n\x1a\n', 'image/png')],
+            post_fn=fake_post,
+        )
+        self.assertTrue(res['ok'], res)
+        self.assertEqual(res['blanks'], ['Φ(1)', '1/2'])
 
 
 if __name__ == '__main__':

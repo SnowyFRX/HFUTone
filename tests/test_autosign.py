@@ -429,8 +429,13 @@ try:
     for delta in (257, 258, 259):
         now_box[0] = base + delta
         ai_engine.poll_ykt_questions_once()
+    pre_notice = [e for e in ai_engine._events
+                  if e.get('status') == 'notice' and e.get('refId') == 'P3'
+                  and e.get('trigger') == 'AI 自动答题预告']
     final_notice = [e for e in ai_engine._events
-                    if e.get('status') == 'notice' and e.get('refId') == 'P3']
+                    if e.get('status') == 'notice' and e.get('refId') == 'P3'
+                    and e.get('trigger') != 'AI 自动答题预告']
+    check(len(pre_notice) == 1, '排程进入倒计时应发一次即将自动提交预告')
     check(len(final_notice) == 1, 'AI 连续失败后发一次人工提醒')
     check(len(ai_api.submitted) == 1, 'AI 失败不提交')
     autosign.AI_ANSWER_RETRY = _orig_backoff
@@ -740,6 +745,70 @@ sf_api.responses['L_SF2'] = {'ok': True, 'status': 'checked', 'detail': '签到�
 sf_engine.poll_ykt_once()
 check(sf_api.kwargs_calls[-1].get('scan_free_first') is False,
       f'关闭时应传 False（实际 {sf_api.kwargs_calls[-1]}）')
+
+print('--- 16. 自动提交第一时间预告（限时/不限时去重 + <=5s 跳过） ---')
+pre_api = AiYktApi()
+pre_state = FakeYktState(pre_api)
+pre_state.lessons = [{'lessonId': 'Q_PRE', 'courseId': 'C_PRE', 'name': '信号与系统', 'checkedAt': '服务器'}]
+pre_engine = autosign.AutoSignEngine(
+    get_settings=lambda: settings_state,
+    get_cx=lambda: cx_state,
+    get_ykt=lambda: pre_state,
+    webhook_sender=lambda *a, **k: True,
+    clock=lambda: now_box[0],
+    rng=lambda a, b: 1.0,
+)
+_orig_ai_16 = autosign.aihelper.explain_question
+try:
+    autosign.aihelper.explain_question = lambda cfg, **kw: {
+        'ok': True, 'suggested': 'B', 'explanation': '选 B', 'estMinutes': 3,
+    }
+    # 1) 限时题 rem > 5s：首次排程立即推 1 条预告，二次轮询严格去重
+    pre_api.questions_resp['Q_PRE'] = [{
+        'problemId': 'PRE_TIMED', 'problemType': 1, 'typeName': '单选',
+        'body': '预告测试题', 'options': [{'key': 'A', 'value': '甲'}, {'key': 'B', 'value': '乙'}],
+        'dt': base + 9000, 'limitSec': 120, 'extendSec': 0,
+        'unlimited': False, 'closed': False, 'answered': False,
+    }]
+    now_box[0] = base + 9005
+    pre_engine.poll_ykt_questions_once()
+    pre_engine.poll_ykt_questions_once()
+    timed_pre = [e for e in pre_engine._events
+                 if e.get('refId') == 'PRE_TIMED' and e.get('trigger') == 'AI 自动答题预告']
+    check(len(timed_pre) == 1 and '即将于' in timed_pre[0].get('detail', ''),
+          f'限时题排程应只推一次即将自动提交预告（实际 {len(timed_pre)} 条）')
+
+    # 2) 限时题 rem <= 5s：跳过预告，防与结果通知连弹
+    pre_engine._q_track['PRE_SOON'] = {
+        'notified': False, 'answered': False, 'attempts': 0,
+        'next_try': 0.0, 'found_at': base + 9000,
+    }
+    emitted_soon = pre_engine._notify_scheduled_submit(
+        'PRE_SOON', '信号与系统', '单选', base + 9004, base + 9000, 'B')
+    check(emitted_soon is False, '距离提交 <= 5 秒应跳过预告通知')
+
+    # 3) 不限时题 ai 模式：排程时已知答案，预告文案带出「预计选 B」且去重
+    settings_state['ykt']['unlimitedMode'] = 'ai'
+    pre_api.questions_resp['Q_PRE'] = [{
+        'problemId': 'PRE_UNLIM', 'problemType': 1, 'typeName': '单选',
+        'body': '不限时预告题', 'options': [{'key': 'A', 'value': '甲'}, {'key': 'B', 'value': '乙'}],
+        'dt': base + 9500, 'limitSec': 0, 'extendSec': 0,
+        'unlimited': True, 'closed': False, 'answered': False,
+    }]
+    now_box[0] = base + 9505
+    pre_engine.poll_ykt_questions_once()
+    pre_engine.poll_ykt_questions_once()
+    unlim_pre = [e for e in pre_engine._events
+                 if e.get('refId') == 'PRE_UNLIM' and e.get('trigger') == 'AI 自动答题预告']
+    check(len(unlim_pre) == 1 and '预计选 B' in unlim_pre[0].get('detail', ''),
+          f'不限时 AI 题预告应带出预计选项且去重（实际 {unlim_pre}）')
+    check(autosign._resolve_notice_title('AI 自动答题预告') == '随堂题提醒',
+          '雨课堂自动答题预告应归类为随堂题提醒')
+    check(autosign._resolve_notice_title('随堂练习自动交题预告') == '随堂题提醒',
+          '学习通自动交题预告应归类为随堂题提醒')
+finally:
+    settings_state['ykt']['unlimitedMode'] = 'notice'
+    autosign.aihelper.explain_question = _orig_ai_16
 
 if fails:
     print(f'\n共 {len(fails)} 项失败')

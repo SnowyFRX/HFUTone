@@ -33,18 +33,21 @@ import yktcore as core
 
 SOURCES = (
     # 国内校园网 / 运营商线路下 cdn.jsdelivr.net 与 github.com 经常丢包或 DNS 污染，
-    # 因此优先走 Fastly 节点与国内 GitHub raw 加速镜像，再并行竞速 cdn.jsdelivr.net / @latest / atom。
+    # 因此优先走 Fastly 节点与多路国内 GitHub raw 加速镜像，再并行竞速 cdn.jsdelivr.net /
+    # raw.githubusercontent.com / @latest / atom。
     # @main 反映最新分支版本（发版后 purge 即刷新），@latest 与 atom 反映已发 tag/release。
     ('fastly-main', 'https://fastly.jsdelivr.net/gh/SnowyFRX/HFUTone@main/web/version.json'),
     ('gh-proxy-main', 'https://gh-proxy.com/https://raw.githubusercontent.com/SnowyFRX/HFUTone/main/web/version.json'),
     ('ghfast-main', 'https://ghfast.top/https://raw.githubusercontent.com/SnowyFRX/HFUTone/main/web/version.json'),
+    ('ghproxy-net-main', 'https://ghproxy.net/https://raw.githubusercontent.com/SnowyFRX/HFUTone/main/web/version.json'),
     ('jsdelivr-main', 'https://cdn.jsdelivr.net/gh/SnowyFRX/HFUTone@main/web/version.json'),
+    ('github-raw-main', 'https://raw.githubusercontent.com/SnowyFRX/HFUTone/main/web/version.json'),
     ('fastly-latest', 'https://fastly.jsdelivr.net/gh/SnowyFRX/HFUTone@latest/web/version.json'),
     ('jsdelivr', 'https://cdn.jsdelivr.net/gh/SnowyFRX/HFUTone@latest/web/version.json'),
     ('atom', 'https://github.com/SnowyFRX/HFUTone/releases.atom'),
 )
 TIMEOUT = 5
-ATOM_TIMEOUT = 3               # atom 仅作兜底，国内直连不通时别让手动检查干等
+ATOM_TIMEOUT = 5               # atom 兜底给足 5 秒，避免刚发版时 CDN 滞后而 atom 还没回来就被截断
 CHANGELOG_TIMEOUT = 5
 TTL = 30 * 60
 REPO = 'https://github.com/SnowyFRX/HFUTone'
@@ -103,6 +106,8 @@ _VER_RE = re.compile(r'^[0-9A-Za-z._-]{1,32}$')
 
 _dl_lock = threading.RLock()
 _dl_cancel = threading.Event()
+_dl_gen = 0
+_dl_active_cancel: threading.Event | None = None
 _dl_state: dict = {
     'state': 'idle',           # idle / downloading / ready / error / cancelled
     'version': '',
@@ -230,11 +235,40 @@ def local_version(web_dir: Path) -> dict:
         return {'version': '', 'code': 0}
 
 
-def _fetch_with_reason(name: str, url: str) -> tuple[dict | None, str]:
+_MIRROR_LABELS = {
+    'gh-proxy': 'gh-proxy 镜像',
+    'ghfast': 'ghfast 镜像',
+    'ghproxy-net': 'ghproxy.net 镜像',
+    'llkk': 'llkk 镜像',
+    'moeyy': 'moeyy 镜像',
+    'ghproxy': 'ghproxy 镜像',
+    'github': 'GitHub 直连',
+}
+
+
+def mirror_options(use_remote: bool = False) -> list[dict]:
+    """返回可供前端选择的下载线路列表。"""
+    mirrors = _load_remote_mirrors() if use_remote else list(DOWNLOAD_MIRRORS)
+    return [
+        {'id': m, 'label': _MIRROR_LABELS.get(m, m)}
+        for m, _ in mirrors
+    ]
+
+
+def _fetch_with_reason(name: str, url: str,
+                       nocache: bool = False) -> tuple[dict | None, str]:
     accept = 'application/atom+xml' if name == 'atom' else 'application/json'
     to = ATOM_TIMEOUT if name == 'atom' else TIMEOUT
-    r = core.request('GET', url, timeout=to, tag='update', follow=True,
-                     extra_headers={'Accept': accept})
+    extra = {'Accept': accept}
+    req_url = url
+    if nocache:
+        extra['Cache-Control'] = 'no-cache'
+        extra['Pragma'] = 'no-cache'
+        if 'raw.githubusercontent.com' in url:
+            sep = '&' if '?' in url else '?'
+            req_url = f'{url}{sep}_t={int(time.time())}'
+    r = core.request('GET', req_url, timeout=to, tag='update', follow=True,
+                     extra_headers=extra)
     if r.status == 28:
         return None, '超时'
     if r.status == 0:
@@ -325,11 +359,23 @@ def check(web_dir: Path, force: bool = False) -> dict:
                 out = dict(cached)
                 out['cached'] = True
                 out.setdefault('platform', plat)
-                out.setdefault('assetName', asset_name(out.get('latest') or cur['version'], plat))
+                latest_c = out.get('latest') or cur['version']
+                out.setdefault('assetName', asset_name(latest_c, plat))
+                cands_c = download_candidates(latest_c, plat)
+                out.setdefault('mirrorUrl', cands_c[0][1] if cands_c else '')
+                out.setdefault('mirrors', mirror_options(use_remote=False))
                 out['download'] = download_status()
                 return out
         except (OSError, ValueError):
             pass
+
+    if force:
+        # 手动强制刷新时顺带清掉测速缓存与镜像拉取失败冷却，确保不同网络切换后立即重新探测
+        with _speed_lock:
+            _speed_cache.clear()
+        with _mirror_lock:
+            global _mirror_fail_until
+            _mirror_fail_until = 0.0
 
     errors: list[str] = []
     seen: list[tuple[str, dict]] = []
@@ -341,7 +387,7 @@ def check(web_dir: Path, force: bool = False) -> dict:
     def _probe(item: tuple[str, str]):
         nm, u = item
         try:
-            g, why = _fetch_with_reason(nm, u)
+            g, why = _fetch_with_reason(nm, u, nocache=force)
             return nm, g, '' if g else f'{nm}:{why or "无数据"}'
         except Exception as exc:                           # noqa: BLE001
             return nm, None, f'{nm}:{str(exc)[:40]}'
@@ -409,7 +455,32 @@ def check(web_dir: Path, force: bool = False) -> dict:
     changelog = ''
     if has_new:
         changelog = fetch_changelog(latest_ver) or notes
+        # 若检测到比已缓存/已下载但未安装版本更新的版本（如 3.3.3 ready -> 3.3.4 发布），
+        # 自动清理旧版本的非下载中状态，绝不让旧版 ready 锁死界面。
+        with _dl_lock:
+            dl_ver = str(_dl_state.get('version') or '')
+            dl_st = str(_dl_state.get('state') or 'idle')
+            if dl_ver and dl_st != 'downloading' and ver_tuple(latest_ver) > ver_tuple(dl_ver):
+                old_path = Path(str(_dl_state.get('path') or ''))
+                expected_name = asset_name(dl_ver, plat)
+                safe_dirs = {core.CONFIG_DIR / 'updates'}
+                if plat != 'android':
+                    safe_dirs.add(Path.home() / 'Downloads')
+                if old_path.name == expected_name and old_path.parent in safe_dirs:
+                    for p in (old_path, old_path.with_suffix(old_path.suffix + '.part'),
+                              old_path.with_suffix(old_path.suffix + '.part.meta')):
+                        try:
+                            if p.is_file():
+                                p.unlink()
+                        except OSError:
+                            pass
+                _dl_state.update(
+                    state='idle', version='', platform=plat, assetName='',
+                    downloaded=0, total=0, percent=0, speed=0,
+                    mirror='', path='', error='',
+                )
 
+    cands = download_candidates(latest_ver, plat)
     out = {
         'ok': True,
         'current': cur['version'],
@@ -417,6 +488,8 @@ def check(web_dir: Path, force: bool = False) -> dict:
         'hasNew': has_new,
         'stale': stale,
         'release': got.get('release') or f'{REPO}/releases/tag/v{latest_ver}',
+        'mirrorUrl': cands[0][1] if cands else '',
+        'mirrors': mirror_options(use_remote=False),
         'notes': notes,
         'changelog': changelog,
         'platform': plat,
@@ -482,9 +555,33 @@ def download_status() -> dict:
         return dict(_dl_state)
 
 
-def _set_dl(**kw) -> None:
+def _set_dl(gen: int | None = None, **kw) -> bool:
     with _dl_lock:
+        if gen is not None and gen != _dl_gen:
+            return False
         _dl_state.update(kw)
+        return True
+
+
+def _is_current_gen(gen: int | None) -> bool:
+    """仅当任务仍属当前代次（未被新任务替换）时才允许删改共享 .part/.meta 文件。"""
+    if gen is None:
+        return True
+    with _dl_lock:
+        return gen == _dl_gen
+
+
+def _is_cancelled(cancel_ev: threading.Event | None = None,
+                  gen: int | None = None) -> bool:
+    if cancel_ev is not None and cancel_ev.is_set():
+        return True
+    if cancel_ev is None and _dl_cancel.is_set():
+        return True
+    if gen is not None:
+        with _dl_lock:
+            if gen != _dl_gen:
+                return True
+    return False
 
 
 def _cleanup_old_updates(directory: Path, keep_name: str) -> None:
@@ -610,7 +707,9 @@ def _fetch_expected_sha256(ver: str, plat: str,
 
 
 def _stream_urllib(url: str, part: Path, mirror: str,
-                   resume: int = 0) -> tuple[bool, str]:
+                   resume: int = 0,
+                   cancel_ev: threading.Event | None = None,
+                   gen: int | None = None) -> tuple[bool, str]:
     """流式下载；支持 Range 续传，连续 8 秒平均低于 120KB/s 就主动放弃换源。"""
     headers = {
         'User-Agent': 'HFUTone-Updater/1.0',
@@ -647,7 +746,7 @@ def _stream_urllib(url: str, part: Path, mirror: str,
         mode = 'ab' if offset else 'wb'
         with part.open(mode) as out:
             while True:
-                if _dl_cancel.is_set():
+                if _is_cancelled(cancel_ev, gen):
                     return False, '已取消'
                 chunk = resp.read(65536)
                 if not chunk:
@@ -663,7 +762,7 @@ def _stream_urllib(url: str, part: Path, mirror: str,
                     dt = max(0.05, now - last_tick)
                     spd = int((downloaded - last_bytes) / dt)
                     pct = int(downloaded * 100 / total) if total > 0 else 0
-                    _set_dl(downloaded=downloaded, total=total,
+                    _set_dl(gen=gen, downloaded=downloaded, total=total,
                             percent=min(99, pct), speed=spd, mirror=mirror)
                     last_tick = now
                     last_bytes = downloaded
@@ -680,7 +779,9 @@ def _stream_urllib(url: str, part: Path, mirror: str,
     return True, ''
 
 
-def _stream_curl(url: str, part: Path, mirror: str) -> tuple[bool, str]:
+def _stream_curl(url: str, part: Path, mirror: str,
+                 cancel_ev: threading.Event | None = None,
+                 gen: int | None = None) -> tuple[bool, str]:
     """兜底下载：本机 Python 缺少 _ssl 时改走系统 curl 流式落盘，并轮询文件大小回报进度。"""
     cmd = [
         'curl', '-sSL', '--fail', '-C', '-', '--connect-timeout', '12',
@@ -696,7 +797,7 @@ def _stream_curl(url: str, part: Path, mirror: str) -> tuple[bool, str]:
     last_bytes = 0
     last_tick = time.monotonic()
     while proc.poll() is None:
-        if _dl_cancel.is_set():
+        if _is_cancelled(cancel_ev, gen):
             proc.terminate()
             try:
                 proc.wait(timeout=3)
@@ -711,7 +812,7 @@ def _stream_curl(url: str, part: Path, mirror: str) -> tuple[bool, str]:
         if now - last_tick >= 0.35:
             dt = max(0.05, now - last_tick)
             spd = int(max(0, cur - last_bytes) / dt)
-            _set_dl(downloaded=cur, speed=spd, mirror=mirror)
+            _set_dl(gen=gen, downloaded=cur, speed=spd, mirror=mirror)
             last_tick = now
             last_bytes = cur
         time.sleep(0.2)
@@ -771,12 +872,17 @@ def _probe_release_asset(ver: str, plat: str) -> bool | None:
         except Exception:                                  # noqa: BLE001
             return None
 
-    tasks = [_check_raw] + [lambda u=u: _probe_asset_mirror(u) for u in mirrors]
-    seen_404 = False
+    tasks: list[tuple[str, object]] = [('raw', _check_raw)] + [
+        (f'mirror-{idx}', lambda u=u: _probe_asset_mirror(u))
+        for idx, u in enumerate(mirrors)
+    ]
+    raw_404 = False
+    mirror_404 = 0
     pool = ThreadPoolExecutor(max_workers=len(tasks))
-    futs = [pool.submit(fn) for fn in tasks]
+    futs = {pool.submit(fn): tag for tag, fn in tasks}
     try:
         for fut in as_completed(futs, timeout=4.5):
+            tag = futs[fut]
             try:
                 res = fut.result()
             except Exception:                              # noqa: BLE001
@@ -784,12 +890,17 @@ def _probe_release_asset(ver: str, plat: str) -> bool | None:
             if res is True:
                 return True
             if res is False:
-                seen_404 = True
+                if tag == 'raw':
+                    raw_404 = True
+                else:
+                    mirror_404 += 1
     except TimeoutError:
         pass
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
-    return False if seen_404 else None
+    # 仅在 GitHub 源站明确 404 或至少 2 个独立镜像一致返回 404 时才判定尚未发布；
+    # 防止单个故障/缓存滞后的镜像 404 把刚发布的新版误杀并回退到旧版本。
+    return False if (raw_404 or mirror_404 >= 2) else None
 
 
 def _probe_mirror_detail(item: tuple[str, str]) -> dict:
@@ -976,7 +1087,9 @@ def _save_chunk_meta(meta_path: Path, ver: str, total: int,
 
 def _download_chunked(ver: str, part: Path, total_size: int,
                       range_mirrors: list[dict],
-                      expected_sha256: str = '') -> tuple[bool, str, bool]:
+                      expected_sha256: str = '',
+                      cancel_ev: threading.Event | None = None,
+                      gen: int | None = None) -> tuple[bool, str, bool]:
     """多源并发 Range 分片下载（跨镜像调度 + 慢片熔断 + 尾片竞速 + 分片级断点续传）。
 
     返回 (ok, error_msg, has_saved_chunks)。
@@ -1074,7 +1187,7 @@ def _download_chunked(ver: str, part: Path, total_size: int,
         )
         downloaded = min(total_size, done_bytes + fly_bytes)
         pct = min(99, int(downloaded * 100 / total_size)) if total_size > 0 else 0
-        _set_dl(downloaded=downloaded, total=total_size,
+        _set_dl(gen=gen, downloaded=downloaded, total=total_size,
                 percent=pct, speed=spd, mirror=_active_label())
 
     def _has_other_healthy_mirror(cur_name: str, now: float) -> bool:
@@ -1161,7 +1274,7 @@ def _download_chunked(ver: str, part: Path, total_size: int,
                     return False, b'', f'镜像文件大小不一致（{cr_total}!={total_size}）', 0.0
 
                 while len(buf) < expected_len:
-                    if _dl_cancel.is_set() or att['abort'].is_set():
+                    if _is_cancelled(cancel_ev, gen) or att['abort'].is_set():
                         return False, b'', '已取消', 0.0
                     want = min(65536, expected_len - len(buf))
                     piece = resp.read(want)
@@ -1195,7 +1308,7 @@ def _download_chunked(ver: str, part: Path, total_size: int,
             return False, b'', str(exc)[:100], 0.0
 
     def _worker_loop() -> None:
-        while not _dl_cancel.is_set():
+        while not _is_cancelled(cancel_ev, gen):
             with state_lock:
                 if fatal_err or len(done_set) >= num_chunks:
                     return
@@ -1210,7 +1323,7 @@ def _download_chunked(ver: str, part: Path, total_size: int,
             cid, m, att = task
             ok, data, err, spd = _fetch_one_chunk(cid, m, att)
 
-            if ok and not _dl_cancel.is_set():
+            if ok and not _is_cancelled(cancel_ev, gen):
                 start, _ = _chunk_bounds(cid)
                 written = False
                 with file_lock:
@@ -1263,7 +1376,7 @@ def _download_chunked(ver: str, part: Path, total_size: int,
                         in_flight[cid].remove(att)
                         if not in_flight[cid]:
                             in_flight.pop(cid, None)
-                    if _dl_cancel.is_set() or cid in done_set:
+                    if _is_cancelled(cancel_ev, gen) or cid in done_set:
                         continue
                     # 记录镜像失败/降权
                     if '404' in err:
@@ -1299,12 +1412,13 @@ def _download_chunked(ver: str, part: Path, total_size: int,
     for t in threads:
         t.join()
 
-    if _dl_cancel.is_set():
-        for p in (part, meta_path):
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
+    if _is_cancelled(cancel_ev, gen):
+        if _is_current_gen(gen):
+            for p in (part, meta_path):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return False, '已取消', False
 
     if fatal_err or len(done_set) < num_chunks:
@@ -1338,7 +1452,10 @@ def _download_chunked(ver: str, part: Path, total_size: int,
     return True, '', True
 
 
-def _download_worker(ver: str, plat: str, dest: Path) -> None:
+def _download_worker(ver: str, plat: str, dest: Path,
+                     gen: int | None = None,
+                     cancel_ev: threading.Event | None = None,
+                     preferred_mirror: str = '') -> None:
     part = dest.with_suffix(dest.suffix + '.part')
     meta_path = part.with_suffix(part.suffix + '.meta')
     # 残留的非分片 .part 只有在文件头是 ZIP 时才允许续传；错误页残留直接丢掉
@@ -1349,33 +1466,51 @@ def _download_worker(ver: str, plat: str, dest: Path) -> None:
             pass
     last_err = '所有下载源均不可用'
     not_found_hits = 0
-    _set_dl(state='downloading', mirror='', downloaded=0, total=0,
-            percent=0, speed=0, error='')
+    _set_dl(gen=gen, state='downloading', mirror=preferred_mirror,
+            downloaded=0, total=0, percent=0, speed=0, error='')
 
     ranked = _rank_mirrors_detailed(ver, plat, use_remote=True)
-    if _dl_cancel.is_set():
-        _set_dl(state='cancelled', speed=0, error='已取消')
+    if preferred_mirror:
+        # 用户手动指定线路时把该线路排到首位，同时保留其他线路兜底
+        picked = [d for d in ranked if d.get('mirror') == preferred_mirror]
+        others = [d for d in ranked if d.get('mirror') != preferred_mirror]
+        if not picked:
+            for use_remote in (True, False):
+                for m_name, m_url in download_candidates(ver, plat, use_remote=use_remote):
+                    if m_name == preferred_mirror:
+                        picked = [{'mirror': m_name, 'url': m_url, 'speed': 0.0,
+                                   'supports_range': False, 'total': 0, 'error': ''}]
+                        break
+                if picked:
+                    break
+        if picked:
+            ranked = picked + others
+
+    if _is_cancelled(cancel_ev, gen):
+        _set_dl(gen=gen, state='cancelled', speed=0, error='已取消')
         return
     expected_sha256 = _fetch_expected_sha256(ver, plat, ranked)
-    if _dl_cancel.is_set():
-        _set_dl(state='cancelled', speed=0, error='已取消')
+    if _is_cancelled(cancel_ev, gen):
+        _set_dl(gen=gen, state='cancelled', speed=0, error='已取消')
         return
     if expected_sha256:
         core.log(f'[更新] 已获取期望校验和 {dest.name}: {expected_sha256[:12]}…')
 
-    # 优先走多源并发分片下载（有任意镜像支持 206 Range 且体积 >= _CHUNK_MIN_TOTAL）
-    range_mirrors = [
+    # 自动模式下优先走多源并发分片下载；若用户手动指定了单一线路，先尝试该线路单流（更可控）
+    range_mirrors = [] if preferred_mirror else [
         d for d in ranked
         if d.get('supports_range') and int(d.get('total') or 0) >= _CHUNK_MIN_TOTAL
     ]
     if range_mirrors:
         target_total = int(range_mirrors[0]['total'])
         consistent = [d for d in range_mirrors if int(d.get('total') or 0) == target_total]
-        ok, err, had_chunks = _download_chunked(
-            ver, part, target_total, consistent, expected_sha256=expected_sha256,
+        ok, err, _had_chunks = _download_chunked(
+            ver, part, target_total, consistent,
+            expected_sha256=expected_sha256,
+            cancel_ev=cancel_ev, gen=gen,
         )
-        if _dl_cancel.is_set():
-            _set_dl(state='cancelled', speed=0, error='已取消')
+        if _is_cancelled(cancel_ev, gen):
+            _set_dl(gen=gen, state='cancelled', speed=0, error='已取消')
             return
         if ok:
             try:
@@ -1384,20 +1519,17 @@ def _download_worker(ver: str, plat: str, dest: Path) -> None:
                 _cleanup_old_updates(dest.parent, dest.name)
                 used = '+'.join(d['mirror'] for d in consistent[:3])
                 sha_tag = f', sha256={expected_sha256[:12]}' if expected_sha256 else ''
-                _set_dl(state='ready', downloaded=size, total=size,
+                _set_dl(gen=gen, state='ready', downloaded=size, total=size,
                         percent=100, speed=0, path=str(dest), error='')
                 core.log(f'[更新] 分片下载完成 {dest.name} ({size} B, 源={used}{sha_tag})')
                 return
             except OSError as exc:
-                _set_dl(state='error', speed=0, error=f'保存安装包失败：{exc}')
+                _set_dl(gen=gen, state='error', speed=0, error=f'保存安装包失败：{exc}')
                 return
         last_err = err
-        core.log(f'[更新] 多源分片下载中断，原因：{err}')
-        if had_chunks:
-            # 已有分片落盘时保留 .part + .part.meta，用户点重试可直接从断点继续
-            _set_dl(state='error', speed=0, error=last_err)
+        core.log(f'[更新] 多源分片下载中断（{err}），自动清理并切回单流下载')
+        if not _is_current_gen(gen):
             return
-        # 分片 0 进度失败时清掉预分配文件，无缝退回单流下载
         for p in (part, meta_path):
             try:
                 p.unlink(missing_ok=True)
@@ -1406,6 +1538,8 @@ def _download_worker(ver: str, plat: str, dest: Path) -> None:
 
     # 回落单流下载前，若存在分片 .meta 说明 .part 是预分配的稀疏/乱序文件，
     # 绝不能按文件体积发 Range 续传（否则会直接 416），必须先清理再从 0 开始单流下载。
+    if not _is_current_gen(gen):
+        return
     if meta_path.exists():
         for p in (part, meta_path):
             try:
@@ -1415,34 +1549,37 @@ def _download_worker(ver: str, plat: str, dest: Path) -> None:
 
     for item in ranked:
         mirror, url = item['mirror'], item['url']
-        if _dl_cancel.is_set():
-            _set_dl(state='cancelled', speed=0, error='已取消')
+        if _is_cancelled(cancel_ev, gen):
+            _set_dl(gen=gen, state='cancelled', speed=0, error='已取消')
             return
         try:
             resume = part.stat().st_size if part.exists() else 0
         except OSError:
             resume = 0
-        _set_dl(state='downloading', mirror=mirror, downloaded=resume, total=0,
-                percent=0, speed=0, error='')
+        _set_dl(gen=gen, state='downloading', mirror=mirror, downloaded=resume,
+                total=0, percent=0, speed=0, error='')
         try:
-            ok, err = _stream_urllib(url, part, mirror, resume)
+            ok, err = _stream_urllib(url, part, mirror, resume,
+                                     cancel_ev=cancel_ev, gen=gen)
         except urllib.error.HTTPError as exc:
             ok, err = False, f'HTTP {exc.code}'
         except urllib.error.URLError as exc:
             if 'unknown url type: https' in str(exc):
-                ok, err = _stream_curl(url, part, mirror)
+                ok, err = _stream_curl(url, part, mirror,
+                                       cancel_ev=cancel_ev, gen=gen)
             else:
                 ok, err = False, str(exc.reason or exc)[:120]
         except Exception as exc:                           # noqa: BLE001
             ok, err = False, str(exc)[:120]
 
-        if _dl_cancel.is_set():
-            try:
-                if part.exists():
-                    part.unlink()
-            except OSError:
-                pass
-            _set_dl(state='cancelled', speed=0, error='已取消')
+        if _is_cancelled(cancel_ev, gen):
+            if _is_current_gen(gen):
+                try:
+                    if part.exists():
+                        part.unlink()
+                except OSError:
+                    pass
+            _set_dl(gen=gen, state='cancelled', speed=0, error='已取消')
             return
 
         if ok and expected_sha256:
@@ -1460,7 +1597,7 @@ def _download_worker(ver: str, plat: str, dest: Path) -> None:
                 size = dest.stat().st_size
                 _cleanup_old_updates(dest.parent, dest.name)
                 sha_tag = f', sha256={expected_sha256[:12]}' if expected_sha256 else ''
-                _set_dl(state='ready', downloaded=size, total=size,
+                _set_dl(gen=gen, state='ready', downloaded=size, total=size,
                         percent=100, speed=0, path=str(dest), error='')
                 core.log(f'[更新] 下载完成 {dest.name} ({size} B, 源={mirror}{sha_tag})')
                 return
@@ -1479,23 +1616,58 @@ def _download_worker(ver: str, plat: str, dest: Path) -> None:
             break
         # 保留 .part：下一个镜像用 Range 续传，不从头再来
 
-    _set_dl(state='error', speed=0, error=last_err)
+    _set_dl(gen=gen, state='error', speed=0, error=last_err)
 
 
-def start_download(ver: str, platform: str = '') -> dict:
-    """启动后台下载。若同一版本安装包已存在且有效，直接返回 ready。"""
+def start_download(ver: str, platform: str = '',
+                   force: bool = False, mirror: str = '') -> dict:
+    """启动后台下载。
+
+    - force=True：强制删除本地已缓存包和分片，清空测速缓存并重新下载；
+    - mirror：可选指定优先镜像名（如 gh-proxy / ghfast / github），留空则自动测速多源分片；
+    - 正在下载旧版本时发起新版本下载，会自动取消旧任务并启动新任务，互不覆盖状态。
+    """
+    global _dl_gen, _dl_active_cancel
     v = str(ver or '').strip().lstrip('vV')
     if not v or not _VER_RE.match(v):
         return {'ok': False, 'error': '版本号无效'}
+    pref_mirror = str(mirror or '').strip()
+    if pref_mirror and not _MIRROR_NAME_RE.match(pref_mirror):
+        pref_mirror = ''
     plat = platform or current_platform()
     name = asset_name(v, plat)
     dest = _download_dir(plat) / name
+    part = dest.with_suffix(dest.suffix + '.part')
+    meta_path = part.with_suffix(part.suffix + '.meta')
 
     with _dl_lock:
         if _dl_state.get('state') == 'downloading':
-            return {'ok': True, **dict(_dl_state)}
-        if _is_valid_package(dest):
+            same_job = (
+                not force
+                and _dl_state.get('version') == v
+                and _dl_state.get('platform') == plat
+                and (not pref_mirror or _dl_state.get('mirror') == pref_mirror)
+            )
+            if same_job:
+                return {'ok': True, **dict(_dl_state)}
+            # 切换版本 / 强制重下 / 切换线路：先中断旧任务
+            if _dl_active_cancel is not None:
+                _dl_active_cancel.set()
+
+        if force:
+            for p in (dest, part, meta_path):
+                try:
+                    if p.is_file():
+                        p.unlink()
+                except OSError:
+                    pass
+            with _speed_lock:
+                _speed_cache.pop(f'{v}:{plat}', None)
+
+        if (not force) and _is_valid_package(dest):
             size = dest.stat().st_size
+            _dl_gen += 1
+            _dl_active_cancel = None
             _dl_state.update(
                 state='ready', version=v, platform=plat, assetName=name,
                 downloaded=size, total=size, percent=100, speed=0,
@@ -1504,24 +1676,62 @@ def start_download(ver: str, platform: str = '') -> dict:
             return {'ok': True, **dict(_dl_state)}
 
         _dl_cancel.clear()
+        _dl_gen += 1
+        gen = _dl_gen
+        cancel_ev = threading.Event()
+        _dl_active_cancel = cancel_ev
         _dl_state.update(
             state='downloading', version=v, platform=plat, assetName=name,
             downloaded=0, total=0, percent=0, speed=0,
-            mirror='', path=str(dest), error='',
+            mirror=pref_mirror, path=str(dest), error='',
         )
         threading.Thread(
-            target=_download_worker, args=(v, plat, dest),
+            target=_download_worker,
+            args=(v, plat, dest, gen, cancel_ev, pref_mirror),
             name='update-download', daemon=True,
         ).start()
         return {'ok': True, **dict(_dl_state)}
 
 
 def cancel_download() -> dict:
+    global _dl_active_cancel
     _dl_cancel.set()
     with _dl_lock:
+        if _dl_active_cancel is not None:
+            _dl_active_cancel.set()
         if _dl_state.get('state') == 'downloading':
             _dl_state['state'] = 'cancelled'
             _dl_state['speed'] = 0
+        return {'ok': True, **dict(_dl_state)}
+
+
+def reset_download(delete_file: bool = True) -> dict:
+    """放弃当前已下载/中断的安装包并复位为 idle，解除「已下载未安装」对更新流程的锁定。"""
+    global _dl_gen, _dl_active_cancel
+    _dl_cancel.set()
+    with _dl_lock:
+        if _dl_active_cancel is not None:
+            _dl_active_cancel.set()
+        _dl_active_cancel = None
+        _dl_gen += 1
+        cur_path = str(_dl_state.get('path') or '').strip()
+        if delete_file and cur_path:
+            p = Path(cur_path)
+            if p.suffix.lower() in ('.apk', '.zip'):
+                for target in (p, p.with_suffix(p.suffix + '.part'),
+                               p.with_suffix(p.suffix + '.part.meta')):
+                    try:
+                        if target.is_file():
+                            target.unlink()
+                    except OSError:
+                        pass
+        _dl_state.update(
+            state='idle', version='', platform=_dl_state.get('platform') or current_platform(),
+            assetName='', downloaded=0, total=0, percent=0, speed=0,
+            mirror='', path='', error='',
+        )
+        with _speed_lock:
+            _speed_cache.clear()
         return {'ok': True, **dict(_dl_state)}
 
 

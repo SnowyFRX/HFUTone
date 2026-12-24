@@ -97,6 +97,7 @@ def set_chat_signs(items: list[dict], account_uid: str = '') -> int:
                 'title': str(it.get('title') or it.get('atypeName') or '签到'),
                 'desc': str(it.get('atypeName') or ''),
                 'url': str(it.get('url') or ''),
+                'msgTime': cx._int(it.get('msgTime'), 0),
                 # P1-4：记录归属账号，读时按当前账号过滤
                 '_accountUid': au,
             }
@@ -549,7 +550,15 @@ class CxSigner:
                 end_ts = cx._int(old.get('endTime'), 0)
                 if 0 < end_ts < 10**12:
                     end_ts *= 1000
-                if not old.get('ended') and (not end_ts or end_ts > now_ms):
+                start_ts = cx._int(old.get('startTime'), 0)
+                if 0 < start_ts < 10**12:
+                    start_ts *= 1000
+                undated_fresh = (not end_ts) and (
+                    not start_ts or (now_ms - start_ts) <= 2 * 3600 * 1000
+                )
+                if not old.get('ended') and (
+                    (end_ts and end_ts > now_ms) or undated_fresh
+                ):
                     preserved.append(old)
                     have_ids.add(oid)
             self._cache = {c['courseId']: c for c in courses}
@@ -590,6 +599,16 @@ class CxSigner:
                              daemon=True).start()
 
         return self._snapshot()
+
+    def clear_runtime_cache(self) -> None:
+        """登出或切号时清空本账号在内存里的课程/签到/互动缓存，避免跨号残留。"""
+        with self._lock:
+            self._cache.clear()
+            self._last_signs = []
+            self._last_interactions = []
+            self._dead_chat_ids.clear()
+            self._cpi_cache.clear()
+            self._last_scan = 0.0
 
     def _snapshot(self) -> dict:
         with self._lock:
@@ -636,12 +655,14 @@ class CxSigner:
                     elif v not in ('', None):
                         merged[k] = v
                 if not cx._int(merged.get('startTime'), 0):
-                    merged['startTime'] = int(time.time() * 1000)
+                    merged['startTime'] = (cx._int(merged.get('msgTime'), 0)
+                                           or int(time.time() * 1000))
                 signs[idx] = merged
                 self._last_signs = signs
                 return True
             if not cx._int(row.get('startTime'), 0):
-                row['startTime'] = int(time.time() * 1000)
+                row['startTime'] = (cx._int(row.get('msgTime'), 0)
+                                    or int(time.time() * 1000))
             signs.insert(0, row)
             self._last_signs = signs[:80]
             return True
@@ -803,7 +824,8 @@ class CxSigner:
                           'teacher': '', 'manual': False, 'inactive': False}
                 act = {'activeId': it['activeId'], 'name': it.get('title') or '签到',
                        'desc': it.get('desc') or '', 'url': it.get('url') or '',
-                       'startTime': 0, 'endTime': 0, 'signType': '', 'status': 0}
+                       'startTime': 0, 'endTime': 0, 'signType': '', 'status': 0,
+                       'msgTime': cx._int(it.get('msgTime'), 0)}
                 try:
                     item = self._describe(course, act)
                 except Exception as exc:                   # noqa: BLE001
@@ -879,27 +901,49 @@ class CxSigner:
             core.log(f'[群聊] 拉取失败（不影响课程扫描）：{exc}')
         return out
 
+    @staticmethod
+    def _infer_sign_type_from_label(name: str, desc: str = '') -> str:
+        """active_info 超时/限流失败时，根据群聊标题兜底推断签到类型，避免手势/二维码误标成「可直接签」。"""
+        label = f'{name or ""} {desc or ""}'
+        if '二维码' in label:
+            return 'qrcode'
+        if '手势' in label:
+            return 'pattern'
+        if '签到码' in label:
+            return 'code'
+        if '位置' in label or '定位' in label:
+            return 'location'
+        if '普通签到' in label:
+            return 'normal'
+        return ''
+
     def _describe(self, course: dict, act: dict) -> dict:
         """把一个活动补成「前端能直接渲染」的样子。"""
         aid = act['activeId']
         info = {}
         try:
-            info = self.api.active_info(aid)
+            info = self.api.active_info(aid) or {}
         except Exception:                                  # noqa: BLE001
-            pass
+            info = {}
+        info_ok = isinstance(info, dict) and bool(info)
 
         sign_type = act.get('signType')
+        inferred_type = ''
         if not sign_type and info.get('otherId') is not None:
             sign_type = cx._sign_type_from_index(cx._int(info.get('otherId')))
+        if not sign_type:
+            inferred_type = self._infer_sign_type_from_label(
+                str(act.get('name') or ''), str(act.get('desc') or ''))
+            sign_type = inferred_type
         sign_type = sign_type or 'normal'
 
         attend = act.get('_attend') if isinstance(act.get('_attend'), dict) else None
         if attend is None:
             attend = {}
             try:
-                attend = self.api.attend_info(aid)
+                attend = self.api.attend_info(aid) or {}
             except Exception:                              # noqa: BLE001
-                pass
+                attend = {}
         status = cx._int(attend.get('status'), 0)
 
         need_captcha = cx._int(info.get('showVCode')) == 1
@@ -924,7 +968,9 @@ class CxSigner:
 
         # 发起时间与截止时间：群聊通知的 act 里 startTime/endTime 都是 0，
         # 必须从 active_info 补齐，同时检查 getPPTActiveInfo.status == 2（教师已手动结束）。
-        start_ts = cx._int(act.get('startTime'), 0) or cx._int(info.get('starttime'), 0)
+        start_ts = (cx._int(act.get('startTime'), 0)
+                    or cx._int(info.get('starttime'), 0)
+                    or cx._int(act.get('msgTime'), 0))
         end_ts = (cx._int(act.get('endTime'), 0)
                   or cx._int(info.get('endtime'), 0)
                   or cx._int(info.get('endTime'), 0))
@@ -949,7 +995,10 @@ class CxSigner:
         has_loc = (_valid_loc(self.primary_location)
                    or _valid_loc(self.secondary_location)
                    or _valid_loc(self.default_location))
-        can_auto = (status == 0 and sign_type in AUTO_TYPES
+        # 若既没从课程列表/标题拿到明确类型、也没拉到 active_info（例如群聊旧活动被限流/已失效），
+        # 不能草率标成「可直接签」；但实时 IM 明确标注「普通签到 / 位置签到」时保留自动签资格。
+        verified_type = info_ok or bool(act.get('signType')) or bool(inferred_type)
+        can_auto = (status == 0 and verified_type and sign_type in AUTO_TYPES
                     and not need_captcha and not need_photo and not expired
                     and (not need_face or cx.has_local_face())
                     and (not need_location or has_loc))
@@ -992,6 +1041,7 @@ class CxSigner:
             'numberCount': cx._int(info.get('numberCount')),
             'place': place,
             'range': rng,
+            'infoOk': info_ok,
         }
 
     # -- 签到 --------------------------------------------------------------

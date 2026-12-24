@@ -525,16 +525,11 @@
     // 监听所有弹窗与内联详情子页的 open 变化
     var backs = document.querySelectorAll('.backdrop');
     Array.prototype.forEach.call(backs, function (bd) {
-      if (bd.id === 'cxFaceBackdrop' || bd.id === 'scanBackdrop' || bd.id === 'cloudUrgentBackdrop') { return; } // 全屏刷脸、光学扫码与紧急中心弹窗各有独立入场动效
+      if (bd.id === 'cxFaceBackdrop' || bd.id === 'scanBackdrop') { return; } // 全屏刷脸与光学扫码各有独立入场动效
       var wasOpen = bd.classList.contains('open');
       new MutationObserver(function () {
         var nowOpen = bd.classList.contains('open');
         if (nowOpen && !wasOpen) {
-          // 安卓端公告底抽屉使用专属底部弹性上滑动画，避免从右上角小铃铛对角拉伸
-          if (bd.id === 'cloudBackdrop' && document.body && document.body.classList.contains('is-android')) {
-            wasOpen = nowOpen;
-            return;
-          }
           var sheet = bd.querySelector('.sheet, .pres-sheet');
           if (sheet) {
             if (bd.classList.contains('inline-subpage')) {

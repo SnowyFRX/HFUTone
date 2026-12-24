@@ -1937,8 +1937,16 @@
           if (d && d.ok) {
             state.aiTested = true;
             btn.classList.add('is-ok');
-            btn.innerHTML = '<span>✓ ' + esc(d.model || model) + ' 连通正常</span>';
-            showToast('AI 引擎就绪');
+            if (d.vision === true) {
+              btn.innerHTML = '<span>✓ ' + esc(d.model || model) + ' 连通 · 支持看图</span>';
+              showToast('AI 引擎就绪（支持公式/图片识别）');
+            } else if (d.vision === false) {
+              btn.innerHTML = '<span>✓ ' + esc(d.model || model) + ' 连通 · ⚠ 不支持看图</span>';
+              showToast('文本连通正常，但该模型不支持看图（遇公式图会暂停自动提交）');
+            } else {
+              btn.innerHTML = '<span>✓ ' + esc(d.model || model) + ' 连通正常</span>';
+              showToast('AI 引擎就绪');
+            }
           } else {
             btn.innerHTML = '<span>测试模型连通性</span>';
             shakeBtn(btn);

@@ -53,14 +53,14 @@
   window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
 })();
 </script>
-<link rel="stylesheet" href="app.css?v=2026.12.22.1016">
-<link rel="stylesheet" href="ykt.css?v=2026.12.22.1016">
-<link rel="stylesheet" href="jw.css?v=2026.12.22.1016">
-<link rel="stylesheet" href="card.css?v=2026.12.22.1016">
-<link rel="stylesheet" href="motion.css?v=2026.12.22.1016">
-<link rel="stylesheet" href="mobile.css?v=2026.12.22.1016">
-<link rel="stylesheet" href="onboarding.css?v=2026.12.22.1016">
-<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.22.1016" id="flexGapFallback" disabled>
+<link rel="stylesheet" href="app.css?v=2026.12.24.1158">
+<link rel="stylesheet" href="ykt.css?v=2026.12.24.1158">
+<link rel="stylesheet" href="jw.css?v=2026.12.24.1158">
+<link rel="stylesheet" href="card.css?v=2026.12.24.1158">
+<link rel="stylesheet" href="motion.css?v=2026.12.24.1158">
+<link rel="stylesheet" href="mobile.css?v=2026.12.24.1158">
+<link rel="stylesheet" href="onboarding.css?v=2026.12.24.1158">
+<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.24.1158" id="flexGapFallback" disabled>
 <script>
 /* flex 布局的 gap 从 Chromium 84 才支持；桌面端 QtWebEngine 5.15.2 内核是
    Chromium 83.0.4103.122（从 Qt5WebEngineCore.dll 实测），170 处 flex+gap
@@ -76,9 +76,6 @@
 <body>
 
 <canvas id="ocean" aria-hidden="true"></canvas>
-
-<!-- 联网公告横幅（未读时出现，点击展开） -->
-<button type="button" class="cloud-bar is-info" id="cloudBar" hidden aria-live="polite"></button>
 
 <div class="app">
 
@@ -132,13 +129,6 @@
           <path d="M7 6H4v2a3 3 0 0 0 3 3"/>
           <path d="M17 6h3v2a3 3 0 0 1-3 3"/>
         </svg>
-      </button>
-      <button type="button" class="android-notice-btn" id="androidNoticeBtn" title="系统公告" aria-label="系统公告" aria-haspopup="dialog" aria-controls="cloudBackdrop">
-        <svg class="head-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
-          <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
-        </svg>
-        <span class="android-notice-dot" id="androidNoticeDot" hidden></span>
       </button>
       <button type="button" class="android-refresh-btn" id="androidRefreshBtn" title="立即巡检" aria-label="立即巡检">
         <svg class="head-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
@@ -1742,6 +1732,19 @@
       <div class="update-changelog" id="updateChangelog"></div>
     </div>
 
+    <div class="update-tools-row" id="updateToolsRow">
+      <label class="update-mirror-wrap" for="updateMirrorSelect">
+        <span class="update-mirror-lbl">线路</span>
+        <select class="update-mirror-select" id="updateMirrorSelect" aria-label="下载线路">
+          <option value="">自动测速（推荐）</option>
+        </select>
+      </label>
+      <div class="update-tools-btns">
+        <button type="button" class="update-mini-btn" id="updateRecheckBtn">重新检查</button>
+        <button type="button" class="update-mini-btn" id="updateRedownloadBtn" hidden>重新下载</button>
+      </div>
+    </div>
+
     <div class="update-dl-box" id="updateDlBox" hidden>
       <div class="update-dl-top">
         <span class="update-dl-status" id="updateDlStatus">准备下载…</span>
@@ -1756,9 +1759,12 @@
     <p class="update-tip" id="updateInstallTip" hidden></p>
 
     <div class="sheet-actions update-modal-actions">
+      <div class="update-ext-links">
+        <a class="update-ext-link" id="updateMirrorLink" href="#" target="_blank" rel="noopener" hidden>镜像直链 ↗</a>
+        <a class="update-ext-link" id="updateReleaseLink" href="#" target="_blank" rel="noopener" hidden>发布页 ↗</a>
+      </div>
       <button type="button" class="update-ghost-btn" id="updateLater">稍后再说</button>
       <button type="button" class="update-ghost-btn" id="updateCancelDl" hidden>取消下载</button>
-      <a class="update-ext-link" id="updateReleaseLink" href="#" target="_blank" rel="noopener" hidden>浏览器打开 ↗</a>
       <button type="button" class="primary update-cta-btn" id="updateActionBtn">立即下载更新</button>
     </div>
   </div>
@@ -1872,53 +1878,6 @@
   </div>
 </div>
 
-<!-- 公告详情弹层 -->
-<div class="backdrop" id="cloudBackdrop" role="dialog" aria-modal="true" aria-labelledby="cloudTitle">
-  <div class="sheet sheet-wide cloud-list-sheet">
-    <div class="cloud-sheet-head">
-      <h2 id="cloudTitle">系统公告</h2>
-      <button type="button" class="cloud-refresh-btn" id="cloudRefreshBtn" title="刷新公告" aria-label="刷新公告">刷新</button>
-    </div>
-    <div id="cloudList"></div>
-    <div class="sheet-actions">
-      <button type="button" class="primary" id="cloudClose">知道了</button>
-    </div>
-  </div>
-</div>
-
-<!-- 紧急公告中心弹窗（服务端下发 urgent / critical 公告时全界面居中弹出） -->
-<div class="backdrop cloud-urgent-backdrop" id="cloudUrgentBackdrop" role="alertdialog" aria-modal="true" aria-labelledby="cloudUrgentTitle">
-  <div class="sheet cloud-urgent-sheet">
-    <div class="cloud-urgent-hero">
-      <div class="cloud-urgent-orb" id="cloudUrgentOrb" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
-          <line x1="12" y1="9" x2="12" y2="13"/>
-          <line x1="12" y1="17" x2="12.01" y2="17"/>
-        </svg>
-      </div>
-      <div class="cloud-urgent-hero-text">
-        <div class="cloud-urgent-kicker-row">
-          <span class="cloud-urgent-kicker" id="cloudUrgentKicker">URGENT NOTICE</span>
-          <span class="cloud-urgent-badge" id="cloudUrgentBadge">紧急公告</span>
-          <span class="cloud-urgent-count" id="cloudUrgentCount" hidden></span>
-        </div>
-        <h2 id="cloudUrgentTitle">紧急公告</h2>
-        <span class="cloud-urgent-meta" id="cloudUrgentMeta" hidden></span>
-      </div>
-    </div>
-
-    <div class="cloud-urgent-body-wrap">
-      <div class="cloud-urgent-body" id="cloudUrgentBody"></div>
-    </div>
-
-    <div class="sheet-actions cloud-urgent-actions">
-      <button type="button" class="cloud-urgent-act-btn" id="cloudUrgentActBtn" hidden></button>
-      <button type="button" class="primary cloud-urgent-ok-btn" id="cloudUrgentClose">我知道了</button>
-    </div>
-  </div>
-</div>
-
 <!-- 说明弹层（软件内置使用说明与边界说明） -->
 <div class="backdrop" id="aboutBackdrop" role="dialog" aria-modal="true" aria-labelledby="aboutTitle">
   <div class="sheet sheet-wide">
@@ -1953,8 +1912,8 @@
     <div class="set-group">
       <p class="set-title">自动守护、随堂题与人工边界</p>
       <ul class="about-list">
-        <li><b>自动化默认关闭</b>：学习通/雨课堂自动签到、学习通随堂练习零 AI 收尾自动提交均在「设置 → 自动化」按需开启，雨课堂 AI 自动作答在「设置 → AI 与提醒」开启；AI 与自动收尾仅处理限时客观题，主观题与填空题只发提醒不代答。</li>
-        <li><b>低功耗后台调度</b>：按教务课表智能调频、深夜自动休眠；随堂练习定时提交采用零唤醒等待，遥测同步采用事件驱动，离线与休眠期零磁盘与网络开销。</li>
+        <li><b>自动化默认关闭</b>：学习通/雨课堂自动签到、学习通随堂练习自动提交均在「设置 → 自动化」按需开启（学习通支持客观题、填空题与可选简答/AI 看图策略，遇无法确定或未全答完整时自动中止并提醒）；雨课堂 AI 自动作答在「设置 → AI 与提醒」开启，仅自动提交限时客观题，主观题与填空题只发提醒不代答。</li>
+        <li><b>低功耗后台调度</b>：按教务课表智能调频、深夜自动休眠；随堂练习定时提交采用零唤醒等待，离线与休眠期零磁盘与网络开销。</li>
         <li><b>动态码兜底边界</b>：若教室未开启直播、网络在校外或暂未出现二维码，后台会在静默宽限后提醒；此时用「扫码签到」或官方 App 扫码均可，签上后自动同步并接管随堂题。</li>
         <li><b>随堂题防丢失</b>：草稿实时本地保存、输入框聚焦时暂缓轮询重绘防打断、翻页后已出现的题目只增不删，并保留截止后的服务端缓冲期提交通道。</li>
         <li><b>安卓后台保活</b>：自动化跑在本机前台服务中，国产系统省电策略可能将其回收——请前往「设置 → 通用」关闭电池优化并允许后台活动与悬浮/通知权限。</li>
@@ -1974,7 +1933,7 @@
       <p class="set-title">两端差异与数据隐私</p>
       <ul class="about-list">
         <li><b>Android vs Windows</b>：两端共用同一套核心代码。Windows 桌面端额外内置 <code>mpv</code> 支持多路独立播放窗口与下课进度条；Android 端底部四栏导航与分层物理返回键，拉流优先低延迟 FLV（无 ffmpeg 时走纯 Python RTMP 转发），失败才回落 HLS。</li>
-        <li><b>本机优先，凭据不出本机</b>：账号密码、Cookie、课表缓存、人脸底图与日志全部仅存于本机私有目录，仅直连学校/雨课堂/学习通官方接口与你自填的 AI/Webhook 地址；项目仅拉取远程公告并上报匿名设备 ID、不可逆哈希与每日计数统计，不含任何学号、姓名或登录凭据。</li>
+        <li><b>本机优先，凭据不出本机</b>：账号密码、Cookie、课表缓存、人脸底图与日志全部仅存于本机私有目录，仅直连学校/雨课堂/学习通官方接口与你自填的 AI/Webhook 地址，不经过任何自建中转或统计服务器。</li>
       </ul>
     </div>
 
@@ -2118,21 +2077,20 @@
 
 <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 
-<script src="timer-hub.js?v=2026.12.22.1016"></script>
-<script src="select-enhance.js?v=2026.12.22.1016"></script>
-<script src="cloud.js?v=2026.12.22.1016"></script>
-<script src="scan.js?v=2026.12.22.1016"></script>
-<script src="ascii-sharks.bundle.js?v=2026.12.22.1016"></script>
-<script src="app.js?v=2026.12.22.1016"></script>
-<script src="ykt.js?v=2026.12.22.1016"></script>
-<script src="cxgap.js?v=2026.12.22.1016"></script>
-<script src="gesture.js?v=2026.12.22.1016"></script>
-<script src="location.js?v=2026.12.22.1016"></script>
-<script src="cxinteract.js?v=2026.12.22.1016"></script>
-<script src="cx.js?v=2026.12.22.1016"></script>
-<script src="im.js?v=2026.12.22.1016"></script>
-<script src="ppt.js?v=2026.12.22.1016"></script>
-<script src="ppt-guard.js?v=2026.12.22.1016"></script>
+<script src="timer-hub.js?v=2026.12.24.1158"></script>
+<script src="select-enhance.js?v=2026.12.24.1158"></script>
+<script src="scan.js?v=2026.12.24.1158"></script>
+<script src="ascii-sharks.bundle.js?v=2026.12.24.1158"></script>
+<script src="app.js?v=2026.12.24.1158"></script>
+<script src="ykt.js?v=2026.12.24.1158"></script>
+<script src="cxgap.js?v=2026.12.24.1158"></script>
+<script src="gesture.js?v=2026.12.24.1158"></script>
+<script src="location.js?v=2026.12.24.1158"></script>
+<script src="cxinteract.js?v=2026.12.24.1158"></script>
+<script src="cx.js?v=2026.12.24.1158"></script>
+<script src="im.js?v=2026.12.24.1158"></script>
+<script src="ppt.js?v=2026.12.24.1158"></script>
+<script src="ppt-guard.js?v=2026.12.24.1158"></script>
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
@@ -2174,12 +2132,12 @@
   </div>
 </div>
 
-<script src="mobile.js?v=2026.12.22.1016"></script>
-<script src="update.js?v=2026.12.22.1016"></script>
-<script src="fun.js?v=2026.12.22.1016"></script>
-<script src="jw.js?v=2026.12.22.1016"></script>
-<script src="card.js?v=2026.12.22.1016"></script>
-<script src="onboarding.js?v=2026.12.22.1016"></script>
-<script src="motion.js?v=2026.12.22.1016"></script>
+<script src="mobile.js?v=2026.12.24.1158"></script>
+<script src="update.js?v=2026.12.24.1158"></script>
+<script src="fun.js?v=2026.12.24.1158"></script>
+<script src="jw.js?v=2026.12.24.1158"></script>
+<script src="card.js?v=2026.12.24.1158"></script>
+<script src="onboarding.js?v=2026.12.24.1158"></script>
+<script src="motion.js?v=2026.12.24.1158"></script>
 </body>
 </html>

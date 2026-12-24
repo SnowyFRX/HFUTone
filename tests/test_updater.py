@@ -521,6 +521,110 @@ finally:
     updater._mirror_cache = None
     updater._mirror_fail_until = 0.0
 
+print('--- 12. 灵活更新：发现新版自动解除旧版 ready 锁死、单镜像 404 不误杀、reset/force 与分片回落单流 ---')
+# 12a) 检测到 3.3.3 且已下载 ready，未安装；随后 3.3.4 发布并重检 -> 旧 ready 自动复位为 idle
+flex_tmp = _mktmp('updater-flex')
+updater.core.CONFIG_DIR = flex_tmp
+old_apk = flex_tmp / 'updates' / f'HFUTone-{NEXT}.apk'
+old_apk.parent.mkdir(parents=True, exist_ok=True)
+with zipfile.ZipFile(old_apk, 'w', compression=zipfile.ZIP_STORED) as zf:
+    zf.writestr('AndroidManifest.xml', b'<manifest/>')
+    zf.writestr('classes.dex', b'\x55' * (600 * 1024))
+
+st_old_ready = updater.start_download(NEXT, platform='android')
+check(st_old_ready.get('state') == 'ready' and st_old_ready.get('version') == NEXT,
+      f'旧版 {NEXT} 已下载未安装处于 ready 状态')
+
+_orig_req12 = updater.core.request
+_orig_probe12 = updater._probe_release_asset
+_orig_plat12 = updater.current_platform
+updater.current_platform = lambda: 'android'
+updater._probe_release_asset = lambda ver, plat: True
+updater.core.request = lambda m, u, **kw: (
+    Resp(200, json.dumps({'version': NEXT2, 'notes': '新版修复', 'release': f'https://x/v{NEXT2}'}))
+    if 'version.json' in u else Resp(404, '')
+)
+try:
+    res_new = updater.check(WEB, force=True)
+    check(res_new.get('ok') is True and res_new.get('latest') == NEXT2,
+          f'重检发现更新版本 {NEXT2}（实际 {res_new.get("latest")}）')
+    check((res_new.get('download') or {}).get('state') == 'idle',
+          f'发现 {NEXT2} 后旧版 {NEXT} 的 ready 状态自动清零不再锁死（实际 {res_new.get("download")}）')
+    check(not old_apk.exists(), '安卓端自动清理旧版本未安装缓存包')
+    check(bool(res_new.get('mirrorUrl')) and bool(res_new.get('mirrors')),
+          'check() 返回 mirrorUrl 与可选镜像线路列表')
+finally:
+    updater.core.request = _orig_req12
+    updater._probe_release_asset = _orig_probe12
+    updater.current_platform = _orig_plat12
+
+# 12b) reset_download 可显式丢弃本地已下载包并恢复 idle
+with zipfile.ZipFile(old_apk, 'w', compression=zipfile.ZIP_STORED) as zf:
+    zf.writestr('AndroidManifest.xml', b'<manifest/>')
+    zf.writestr('classes.dex', b'\x55' * (600 * 1024))
+updater.start_download(NEXT, platform='android')
+rst = updater.reset_download(delete_file=True)
+check(rst.get('ok') is True and rst.get('state') == 'idle' and not old_apk.exists(),
+      'reset_download 清理本地残包并复位为 idle')
+
+# 12c) _probe_release_asset：单个镜像 404 且源站超时时，不误杀刚发布的新版
+_orig_req_p = updater.core.request
+_orig_pm = updater._probe_asset_mirror
+updater.core.request = lambda *a, **kw: Resp(28, '')   # GitHub 直连超时 -> None
+_mirror_404_cnt = {'n': 0}
+def _one_mirror_404(u):
+    _mirror_404_cnt['n'] += 1
+    return False if _mirror_404_cnt['n'] == 1 else None
+updater._probe_asset_mirror = _one_mirror_404
+try:
+    check(updater._probe_release_asset(NEXT2, 'android') is None,
+          '仅单个镜像 404 且直连超时时返回 None，不误判新版未发布')
+    updater._probe_asset_mirror = lambda u: False
+    check(updater._probe_release_asset(NEXT2, 'android') is False,
+          '两个独立镜像一致返回 404 时才判定尚未发布')
+finally:
+    updater.core.request = _orig_req_p
+    updater._probe_asset_mirror = _orig_pm
+
+# 12d) _download_worker：分片中途失败（即使 had_chunks=True）自动清理并无缝回落单流下载成功
+_orig_rank12 = updater._rank_mirrors_detailed
+_orig_sha12 = updater._fetch_expected_sha256
+_orig_chunk12 = updater._download_chunked
+_orig_stream12 = updater._stream_urllib
+_orig_cmin12 = updater._CHUNK_MIN_TOTAL
+stream_called = {'n': 0}
+updater._CHUNK_MIN_TOTAL = 1024
+updater._rank_mirrors_detailed = lambda v, p, use_remote=True: [
+    {'mirror': 'gh-proxy', 'url': _u_range, 'speed': 500 * 1024.0,
+     'supports_range': True, 'total': len(pkg_bytes), 'error': ''},
+]
+updater._fetch_expected_sha256 = lambda *a, **kw: pkg_sha
+def _fail_chunk_halfway(ver, part, total, mirrors, expected_sha256='', **kw):
+    part.write_bytes(b'partial')
+    part.with_suffix(part.suffix + '.meta').write_text('{}', 'utf-8')
+    return False, 'Range 代理中途断开', True
+def _ok_single_stream(url, part, mirror, resume=0, **kw):
+    stream_called['n'] += 1
+    part.write_bytes(pkg_bytes)
+    return True, ''
+updater._download_chunked = _fail_chunk_halfway
+updater._stream_urllib = _ok_single_stream
+try:
+    dest12 = flex_tmp / 'updates' / f'HFUTone-{NEXT2}.apk'
+    dest12.parent.mkdir(parents=True, exist_ok=True)
+    updater._dl_cancel.clear()
+    updater._dl_gen += 1
+    updater._download_worker(NEXT2, 'android', dest12, gen=updater._dl_gen, cancel_ev=updater.threading.Event())
+    st12 = updater.download_status()
+    check(stream_called['n'] == 1 and st12.get('state') == 'ready' and dest12.is_file(),
+          f'分片下载中途失败后自动切回单流并完成下载（state={st12.get("state")}）')
+finally:
+    updater._rank_mirrors_detailed = _orig_rank12
+    updater._fetch_expected_sha256 = _orig_sha12
+    updater._download_chunked = _orig_chunk12
+    updater._stream_urllib = _orig_stream12
+    updater._CHUNK_MIN_TOTAL = _orig_cmin12
+
 print()
 if fails:
     print(f'{len(fails)} 条不通过')

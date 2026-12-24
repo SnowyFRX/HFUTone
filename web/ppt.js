@@ -535,7 +535,7 @@
         var st = $('setAiStatus');
         btn.disabled = true;
         btn.textContent = '测试中…';
-        if (st) { st.className = 'set-hint'; st.textContent = '正在测试接口连通性…'; }
+        if (st) { st.className = 'set-hint'; st.textContent = '正在测试接口连通性与看图能力…'; }
         api('/api/ai/test', {
           protocol: ($('setAiProtocol') && $('setAiProtocol').value) || 'openai',
           baseUrl: ($('setAiBaseUrl') && $('setAiBaseUrl').value.trim()) || '',
@@ -546,8 +546,17 @@
           btn.disabled = false;
           btn.textContent = '测试连通';
           if (d && d.ok) {
-            if (st) { st.className = 'set-hint is-ok'; st.textContent = '✓ 连接正常（模型：' + (d.model || '') + '，回复：' + (d.reply || 'ok') + '）'; }
-            toast('AI 接口连接正常', 'ok');
+            if (d.vision === true) {
+              if (st) { st.className = 'set-hint is-ok'; st.textContent = '✓ 连接正常 · 支持看图（模型：' + (d.model || '') + '，可识别公式/题图）'; }
+              toast('AI 连接正常，支持看图', 'ok');
+            } else if (d.vision === false) {
+              if (st) { st.className = 'set-hint is-err'; st.textContent = '✓ 文本连通正常 · ⚠ 不支持看图（模型：' + (d.model || '') + '，遇公式/图片题会暂停自动提交并提醒）'; }
+              toast('文本连通正常，但当前模型不支持看图', 'err');
+            } else {
+              var extra = d.visionNote ? ('；' + d.visionNote) : '';
+              if (st) { st.className = 'set-hint is-ok'; st.textContent = '✓ 连接正常（模型：' + (d.model || '') + '，回复：' + (d.reply || 'ok') + extra + '）'; }
+              toast('AI 接口连接正常', 'ok');
+            }
           } else {
             var tcErr = (d && d.error) || '连接失败';
             if (d && d.hint) { tcErr += '（' + d.hint + '）'; }

@@ -103,7 +103,7 @@ class TestCxInteract(unittest.TestCase):
         self.assertFalse(detail["questions"][0]["required"])
         self.assertTrue(detail["questions"][1]["required"])
         self.assertEqual(detail["questions"][0]["id"], "0")
-        self.assertEqual(detail["questions"][1]["suggestedText"], "答：A")
+        self.assertEqual(detail["questions"][1]["suggestedText"], "答：A;备选B")
 
         sub = svc.quiz_submit(api, "1", "2", "4201", {"0": ["C", "A"], "102": "我的答案"})
         self.assertTrue(sub["ok"])
@@ -355,7 +355,7 @@ class TestCxInteract(unittest.TestCase):
                 "type": 2,
                 "ismust": 1,
                 "content": "<p>设 X~E(1)，则 P{X+Y>=1.6}=( )</p>",
-                "answer": [{"name": "1", "content": "<p>0.42;0.420</p>"}],
+                "answer": [{"name": "1", "content": '["0.42", "0.420"]'}],
                 "personAnswer": None,
                 "studentAnswer": None,
             },
@@ -595,6 +595,405 @@ class TestCxInteract(unittest.TestCase):
         )
         self.assertTrue(r_ok["ok"])
         self.assertIn("人工智能", r_ok["answer"])
+
+
+    def test_fill_blank_parsing_inference_and_no_partial_auto_submit(self):
+        """复现并根治：4 道填空题仅第 1、4 题有答案（ismust=0）绝不得交半张白卷；同时覆盖多空推断、分号/JSON/answer 兜底与回显。"""
+        # 场景 A：4 道填空题全部 ismust=0，仅 1、4 题有参考答案，中间 2、3 题无参考答案 -> 必须中止自动提交并提醒！
+        qlist_partial = [
+            {"id": 1, "type": 2, "ismust": 0, "content": "<p>第1题（　）</p>",
+             "answer": [{"name": "1", "content": "<p>答案1；同义1</p>"}]},
+            {"id": 2, "type": 2, "ismust": 0, "content": "<p>第2题 ___</p>",
+             "answer": [{"name": "1", "content": ""}]},
+            {"id": 3, "type": 2, "ismust": 0, "content": "<p>第3题 ___ 与 ___</p>",
+             "answer": []},
+            {"id": 4, "type": 2, "ismust": 0, "content": "<p>第4题（）</p>",
+             "answer": [{"name": "1", "content": "<p>答案4&nbsp;</p>"}]},
+        ]
+        html_p = f"<script>var questionList = {json.dumps(qlist_partial)}; var active = {{\"status\": 1}};</script>"
+        api_p = _FakeApi(get_resp=core.Resp(200, html_p, ""))
+        svc = ci.CxInteractService()
+        item_p = {"activeId": "4301", "type": 42, "courseId": "10", "classId": "20",
+                  "url": f"{ci.MOBILELEARN}/widget/quiz/stu?activeId=4301"}
+        svc.record_activity("10001", item_p)
+
+        det_p = svc.quiz_detail(api_p, "4301")
+        self.assertEqual(det_p["questions"][0]["suggestedBlanks"], ["答案1；同义1"])
+        self.assertEqual(len(det_p["questions"][2]["blanks"]), 2)
+        self.assertTrue(det_p["questions"][2]["blanksInferred"])
+        self.assertEqual(det_p["questions"][3]["suggestedBlanks"], ["答案4"])
+
+        prep_p = svc.prepare_auto_quiz(api_p, item_p)
+        self.assertFalse(prep_p["ready"])
+        self.assertTrue(prep_p.get("needNotify"))
+        self.assertIn("第 2 题", prep_p.get("notifyReason", ""))
+
+        # 场景 B：content="" 但 answer 字段有值、JSON 数组同义词、占位词过滤、已作答 studentAnswer 回显、跳过空位 blankAnswer 初始化
+        qlist_rich = [
+            {"id": 11, "type": 2, "ismust": 0, "content": "<p>两空填空</p>",
+             "answer": json.dumps([
+                 {"name": "1", "content": "", "answer": "<p>alpha\xa0</p>"},
+                 {"name": "2", "content": '["beta", "BETA"]'},
+             ]),
+             "studentAnswer": {"blankAnswer": [{"name": "1", "content": "alpha"}, {"name": "2", "content": "beta"}]}},
+            {"id": 12, "type": 2, "ismust": 0, "content": "<p>占位题</p>",
+             "answer": [{"name": "1", "content": "<p>答案略</p>"}]},
+        ]
+        html_r = f"<script>var questionList = {json.dumps(qlist_rich)}; var active = {{\"status\": 1}};</script>"
+        api_r = _FakeApi(get_resp=core.Resp(200, html_r, ""))
+        item_r = {"activeId": "4302", "type": 42, "courseId": "10", "classId": "20",
+                  "url": f"{ci.MOBILELEARN}/widget/quiz/stu?activeId=4302"}
+        svc.record_activity("10001", item_r)
+        det_r = svc.quiz_detail(api_r, "4302")
+        self.assertEqual(det_r["questions"][0]["suggestedBlanks"], ["alpha", "beta"])
+        self.assertEqual(det_r["questions"][0]["studentAnswer"], ["alpha", "beta"])
+        self.assertEqual(det_r["questions"][1]["suggestedBlanks"], [""])
+
+        # 提交时只传 11 题：12 题 personAnswer 也必须初始化 blankAnswer=[]，且 11 题去除 \xa0
+        sub_r = svc.quiz_submit(api_r, "10", "20", "4302", {"11": ["alpha\xa0", "beta"]})
+        self.assertTrue(sub_r["ok"])
+        self.assertEqual(api_r.last_json_body[0]["personAnswer"]["blankAnswer"],
+                         [{"name": "1", "content": "alpha"}, {"name": "2", "content": "beta"}])
+        self.assertEqual(api_r.last_json_body[1]["personAnswer"]["blankAnswer"], [])
+
+    def test_fill_blank_questionnaire_and_ai_fallback(self):
+        """问卷支持 type==2 填空题；AI 模式下无参考答案的填空题可调用 answer_fill_blanks 补全并防错数/自爆。"""
+        import aihelper
+        # 1) 问卷支持填空题 (type=2)
+        qn_json = json.dumps({
+            "data": {
+                "pptActive": {"status": 1, "isanony": 0},
+                "questionlist": [
+                    {"id": 91, "type": 2, "ismust": 1, "content": "<p>你的学号（）和姓名（）</p>", "answer": []},
+                ],
+            }
+        })
+        api_q = _FakeApi(get_resp=core.Resp(200, qn_json, ""))
+        svc = ci.CxInteractService()
+        qdet = svc.questionnaire_detail(api_q, "1499")
+        self.assertTrue(qdet["ok"])
+        self.assertTrue(qdet["questions"][0]["supported"])
+        self.assertEqual(len(qdet["questions"][0]["blanks"]), 2)
+
+        # 2) aihelper.answer_fill_blanks 严格数量校验与 [[SKIP]] 拦截
+        cfg = {"protocol": "openai", "baseUrl": "https://api.example.com/v1", "model": "m", "apiKey": "sk-test"}
+        def _mk_post(txt):
+            return lambda url, key, payload, timeout=45, protocol="openai": (
+                200, {"choices": [{"message": {"content": txt}}]}, ""
+            )
+        ok_ai = aihelper.answer_fill_blanks(cfg, question="1+1=___，2+2=___", blank_count=2,
+                                            post_fn=_mk_post('["2", "4"]'))
+        self.assertTrue(ok_ai["ok"])
+        self.assertEqual(ok_ai["blanks"], ["2", "4"])
+
+        bad_cnt = aihelper.answer_fill_blanks(cfg, question="两空题", blank_count=2,
+                                              post_fn=_mk_post('["只有一空"]'))
+        self.assertFalse(bad_cnt["ok"])
+        self.assertEqual(bad_cnt["kind"], "bad_reply")
+
+        skip_ai = aihelper.answer_fill_blanks(cfg, question="老师刚才黑板写的数字", blank_count=1,
+                                              post_fn=_mk_post("[[SKIP]]"))
+        self.assertFalse(skip_ai["ok"])
+        self.assertEqual(skip_ai["kind"], "skip")
+
+        # 3) prepare_auto_quiz 在 ai_answer 模式下自动用 AI 补齐缺参考答案的填空题
+        qlist_ai = [
+            {"id": 301, "type": 2, "ismust": 0, "content": "<p>1+1=___</p>",
+             "answer": [{"name": "1", "content": "<p>2</p>"}]},
+            {"id": 302, "type": 2, "ismust": 0, "content": "<p>水的化学式是___，氧气是___</p>",
+             "answer": []},
+        ]
+        html_a = f"<script>var questionList = {json.dumps(qlist_ai)}; var active = {{\"status\": 1}};</script>"
+        api_a = _FakeApi(get_resp=core.Resp(200, html_a, ""))
+        item_a = {"activeId": "4303", "type": 42, "courseId": "10", "classId": "20",
+                  "url": f"{ci.MOBILELEARN}/widget/quiz/stu?activeId=4303"}
+        svc.record_activity("10001", item_a)
+
+        orig_fb = aihelper.answer_fill_blanks
+        orig_cfg = aihelper.is_configured
+        try:
+            aihelper.is_configured = lambda c: True
+            aihelper.answer_fill_blanks = lambda c, **kw: {"ok": True, "blanks": ["H2O", "O2"]}
+            prep_ai = svc.prepare_auto_quiz(api_a, item_a, subjective_mode="ai_answer", ai_cfg={"model": "m"})
+            self.assertTrue(prep_ai["ready"])
+            self.assertTrue(prep_ai["usedAi"])
+            self.assertEqual(prep_ai["answers"]["301"], ["2"])
+            self.assertEqual(prep_ai["answers"]["302"], ["H2O", "O2"])
+        finally:
+            aihelper.answer_fill_blanks = orig_fb
+            aihelper.is_configured = orig_cfg
+
+    def test_semicolon_answers_not_truncated_and_list_student_answer(self):
+        """简答/填空参考答案中的中英文分号不得截断，且列表形态 studentAnswer 正常回显。"""
+        qlist = [
+            {
+                "id": 501,
+                "type": 4,
+                "ismust": 0,
+                "content": "<p>写出交换变量的语句</p>",
+                "answer": [{"name": "1", "content": "<p>int t = a; a = b; b = t;</p>"}],
+                "studentAnswer": {"content": "int t = a; a = b; b = t;"},
+            },
+            {
+                "id": 502,
+                "type": 2,
+                "ismust": 0,
+                "content": "<p>写出欧姆定律和电功率公式：___</p>",
+                "answer": [{"name": "1", "content": "<p>U=IR；P=UI</p>"}],
+                "studentAnswer": [{"name": "1", "content": "U=IR；P=UI"}],
+            },
+        ]
+        html_doc = f"<script>var questionList = {json.dumps(qlist)}; var active = {{\"status\": 1}};</script>"
+        api = _FakeApi(get_resp=core.Resp(200, html_doc, ""))
+        svc = ci.CxInteractService()
+        item = {"activeId": "4501", "type": 42, "courseId": "10", "classId": "20",
+                "url": f"{ci.MOBILELEARN}/widget/quiz/stu?activeId=4501"}
+        svc.record_activity("10001", item)
+
+        det = svc.quiz_detail(api, "4501")
+        self.assertEqual(det["questions"][0]["suggestedText"], "int t = a; a = b; b = t;")
+        self.assertEqual(det["questions"][1]["suggestedBlanks"], ["U=IR；P=UI"])
+        self.assertEqual(det["questions"][1]["studentAnswer"], ["U=IR；P=UI"])
+
+    def test_image_stem_ai_vision_download_and_degradation(self):
+        """带 <img> 的简答/填空题正确传图给 AI；图片拉取失败与模型不支持视觉时返回明确 notifyReason。"""
+        import aihelper
+
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        jpg_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+        img1 = "https://p.ananas.chaoxing.com/star3/origin/formula_subj.png"
+        img2 = "https://p.ananas.chaoxing.com/star3/origin/formula_blank.jpg"
+
+        qlist = [
+            {
+                "id": 601,
+                "type": 4,
+                "ismust": 0,
+                "content": f'<p><img data-original="{img1}" src=""></p>',
+                "answer": [],
+            },
+            {
+                "id": 602,
+                "type": 2,
+                "ismust": 0,
+                "content": f'<p>求极限：<img src="{img2}"> = ___</p>',
+                "answer": [],
+            },
+        ]
+        html_doc = f"<script>var questionList = {json.dumps(qlist)}; var active = {{\"status\": 1}};</script>"
+
+        class _ApiWithCookie(_FakeApi):
+            class _Store:
+                def get_cookie(self):
+                    return "UID=10001; fid=123"
+            store = _Store()
+
+        api = _ApiWithCookie(get_resp=core.Resp(200, html_doc, ""))
+        svc = ci.CxInteractService()
+        item = {"activeId": "4601", "type": 42, "courseId": "10", "classId": "20",
+                "url": f"{ci.MOBILELEARN}/widget/quiz/stu?activeId=4601"}
+        svc.record_activity("10001", item)
+
+        # 1) 正常拉图并透传给 answer_subjective / answer_fill_blanks（校验 Cookie & Referer）
+        seen_reqs = []
+        seen_subj = {}
+        seen_blank = {}
+
+        class _FakeUrlResp:
+            def __init__(self, data, ct):
+                self.status = 200
+                self._data = data
+                self.headers = {"Content-Type": ct}
+            def read(self, n=-1):
+                return self._data
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        orig_urlopen = ci.urllib.request.urlopen
+        orig_cfg = aihelper.is_configured
+        orig_subj = aihelper.answer_subjective
+        orig_blank = aihelper.answer_fill_blanks
+        try:
+            def _fake_open(req, timeout=10):
+                seen_reqs.append((req.full_url, req.get_header("Cookie"), req.get_header("Referer")))
+                if req.full_url == img1:
+                    return _FakeUrlResp(png_bytes, "image/png")
+                return _FakeUrlResp(jpg_bytes, "image/jpeg")
+
+            ci.urllib.request.urlopen = _fake_open
+            aihelper.is_configured = lambda c: True
+
+            def _cap_subj(c, **kw):
+                seen_subj.update(kw)
+                return {"ok": True, "answer": "按公式推导可得收敛。"}
+
+            def _cap_blank(c, **kw):
+                seen_blank.update(kw)
+                return {"ok": True, "blanks": ["e"]}
+
+            aihelper.answer_subjective = _cap_subj
+            aihelper.answer_fill_blanks = _cap_blank
+
+            prep_ok = svc.prepare_auto_quiz(api, item, subjective_mode="ai_answer", ai_cfg={"model": "gpt-4o"})
+            self.assertTrue(prep_ok["ready"])
+            self.assertTrue(prep_ok["usedAi"])
+            self.assertEqual(seen_subj.get("image_bytes"), png_bytes)
+            self.assertEqual(seen_subj.get("image_mime"), "image/png")
+            self.assertEqual(seen_blank.get("image_bytes"), jpg_bytes)
+            self.assertEqual(seen_blank.get("image_mime"), "image/jpeg")
+            self.assertTrue(all(ck == "UID=10001; fid=123" and "chaoxing.com" in (ref or "") for _, ck, ref in seen_reqs))
+
+            # 2) 图片下载失败 -> 明确中止并返回可读 notifyReason
+            def _fail_open(req, timeout=10):
+                raise ci.urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)
+
+            ci.urllib.request.urlopen = _fail_open
+            prep_img_err = svc.prepare_auto_quiz(api, item, subjective_mode="ai_answer", ai_cfg={"model": "gpt-4o"})
+            self.assertFalse(prep_img_err["ready"])
+            self.assertTrue(prep_img_err.get("needNotify"))
+            self.assertIn("图片拉取失败", prep_img_err.get("notifyReason", ""))
+
+            # 3) 模型不支持视觉（HTTP 400）-> aihelper 归类为 vision_unsupported 且 prepare_auto_quiz 返回清晰提示
+            ci.urllib.request.urlopen = _fake_open
+            aihelper.answer_subjective = orig_subj
+            aihelper.answer_fill_blanks = orig_blank
+            cfg = {"protocol": "openai", "baseUrl": "https://api.example.com/v1", "model": "text-only", "apiKey": "sk-t"}
+            r_vis = aihelper.answer_fill_blanks(
+                cfg, question="", blank_count=1, image_bytes=jpg_bytes, image_mime="image/jpeg",
+                post_fn=lambda u, k, p, timeout=45, protocol="openai": (400, {}, "image input is not supported"),
+            )
+            self.assertFalse(r_vis["ok"])
+            self.assertEqual(r_vis["kind"], "vision_unsupported")
+
+            aihelper.answer_subjective = lambda c, **kw: {"ok": False, "kind": "vision_unsupported", "error": "不支持图片"}
+            prep_vis_err = svc.prepare_auto_quiz(api, item, subjective_mode="ai_answer", ai_cfg=cfg)
+            self.assertFalse(prep_vis_err["ready"])
+            self.assertTrue(prep_vis_err.get("needNotify"))
+            self.assertIn("不支持看图", prep_vis_err.get("notifyReason", ""))
+        finally:
+            ci.urllib.request.urlopen = orig_urlopen
+            aihelper.is_configured = orig_cfg
+            aihelper.answer_subjective = orig_subj
+            aihelper.answer_fill_blanks = orig_blank
+
+    def test_zero_answer_preserved_and_html_image_rejected(self):
+        """数值 0 作为填空参考答案/提交值不得被真值判断吞掉；魔数不匹配的 HTML 错误页不得被当图片送给模型。"""
+        self.assertEqual(ci._norm_blank_text(0), "0")
+        self.assertEqual(ci.extract_plain_text(0), "0")
+        self.assertEqual(ci._extract_blank_suggestion(0), "0")
+        self.assertTrue(ci._has_real_student_answer({"blankAnswer": [{"name": "1", "content": 0}]}))
+        self.assertEqual(
+            ci._extract_student_answer({"studentAnswer": {"blankAnswer": [{"name": "1", "content": 0}]}}, 2),
+            ["0"],
+        )
+        self.assertEqual(ci._detect_img_mime(b"<html>403</html>", "image/png"), "")
+
+        qlist = [
+            {
+                "id": 701,
+                "type": 2,
+                "ismust": 0,
+                "content": "<p>sin(0) = ___</p>",
+                "answer": [{"name": "1", "content": 0}],
+            },
+        ]
+        html_doc = f"<script>var questionList = {json.dumps(qlist)}; var active = {{\"status\": 1}};</script>"
+        api = _FakeApi(get_resp=core.Resp(200, html_doc, ""))
+        svc = ci.CxInteractService()
+        item = {"activeId": "4701", "type": 42, "courseId": "10", "classId": "20",
+                "url": f"{ci.MOBILELEARN}/widget/quiz/stu?activeId=4701"}
+        svc.record_activity("10001", item)
+        det = svc.quiz_detail(api, "4701")
+        self.assertEqual(det["questions"][0]["suggestedBlanks"], ["0"])
+        prep = svc.prepare_auto_quiz(api, item)
+        self.assertTrue(prep["ready"])
+        self.assertEqual(prep["answers"]["701"], ["0"])
+
+    def test_quiz_submit_mutex_and_detail_auto_submit_at(self):
+        """手动与后台并发提交应由活动级互斥锁防双发，且 quiz_detail 返回 autoSubmitAt。"""
+        import time as _t
+
+        svc = ci.CxInteractService()
+        future_s = _t.time() + 180.0
+        svc.record_activity("10001", {
+            "activeId": "4801", "type": 42, "courseId": "C1", "classId": "CL1",
+            "name": "并发互斥测试", "status": 1,
+            "url": f"{ci.MOBILELEARN}/widget/question/toAnswer?activeId=4801",
+        })
+        with svc._lock:
+            svc._auto_schedule[("10001", "4801")] = future_s
+
+        class _FakeQuizApi:
+            uid = "10001"
+
+            def __init__(self):
+                self.post_count = 0
+
+            def _get(self, url, **kw):
+                if "toAnswer" in url:
+                    qlist = json.dumps([{
+                        "id": 9001, "type": 0, "content": "1+1=?",
+                        "answer": [{"name": "A", "content": "2"}],
+                        "personAnswer": {"myoption": ""},
+                    }])
+                    act = json.dumps({"id": 4801, "status": 1, "endTime": int((future_s + 60) * 1000)})
+                    html = f"<script>var questionList = {qlist}; var active = {act};</script>"
+                    return type("R", (), {"status": 200, "body": html, "url": url, "headers": {}})()
+                return type("R", (), {
+                    "status": 200,
+                    "body": json.dumps({"result": 1, "data": {"status": 1}}),
+                })()
+
+            def _post(self, *args, **kw):
+                return type("R", (), {
+                    "status": 200,
+                    "body": json.dumps({"result": 1, "status": 1, "type": 42}),
+                })()
+
+            def _post_json(self, url, params=None, body=None):
+                self.post_count += 1
+                return type("R", (), {
+                    "status": 200,
+                    "body": json.dumps({"result": 1, "msg": "提交成功"}),
+                })()
+
+        api = _FakeQuizApi()
+        det = svc.quiz_detail(api, "4801")
+        self.assertTrue(det.get("ok"), f"quiz_detail 应成功: {det}")
+        self.assertEqual(det.get("autoSubmitAt"), int(future_s * 1000))
+
+        r1 = svc.quiz_submit(api, "C1", "CL1", "4801", {"9001": "A"})
+        self.assertTrue(r1.get("ok"))
+        self.assertEqual(api.post_count, 1)
+
+        # 二次提交（模拟后台与手动同时撞车）应直接短路返回 alreadySubmitted，不再发 HTTP POST
+        r2 = svc.quiz_submit(api, "C1", "CL1", "4801", {"9001": "A"})
+        self.assertFalse(r2.get("ok"))
+        self.assertTrue(r2.get("alreadySubmitted"))
+        self.assertEqual(api.post_count, 1)
+
+        # 提交后 autoSubmitAt 归零
+        det2 = svc.quiz_detail(api, "4801")
+        self.assertEqual(det2.get("autoSubmitAt"), 0)
+
+    def test_safe_img_redirect_strips_cookie_and_blocks_foreign_host(self):
+        """题干图片 302 跳到 cldisk.com 时必须剥离 Cookie，跳到非白名单域名必须拦截。"""
+        from urllib.parse import urlunparse
+        handler = ci._SafeImgRedirectHandler()
+        orig_req = ci.urllib.request.Request(
+            f"{ci.MOBILELEARN}/img/1.png",
+            headers={"Cookie": "UID=10001; fid=123"},
+        )
+        cdn_url = urlunparse(("https", "p." + ci._ALLOWED_IMG_DOMAINS[1], "/star3/origin/a.png", "", "", ""))
+        cdn_req = handler.redirect_request(orig_req, None, 302, "Found", {}, cdn_url)
+        self.assertIsNotNone(cdn_req)
+        self.assertIsNone(cdn_req.get_header("Cookie"))
+
+        evil_url = urlunparse(("https", "evil.invalid", "/steal.png", "", "", ""))
+        with self.assertRaises(ci.urllib.error.URLError):
+            handler.redirect_request(orig_req, None, 302, "Found", {}, evil_url)
 
 
 if __name__ == "__main__":

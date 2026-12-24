@@ -4020,6 +4020,40 @@ body:not(.is-android) .workspace.all-open > #liveCard .live-foot {
   box-shadow: var(--focus-shadow);
   background: #fff;
 }
+.cx-q-blank-del {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--hairline);
+  background: transparent;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.cx-q-blank-del:hover {
+  color: var(--danger);
+  border-color: rgba(181, 66, 46, 0.35);
+}
+.cx-q-blank-tools {
+  margin-top: 6px;
+}
+.cx-q-blank-add {
+  padding: 4px 10px;
+  border-radius: var(--r-sm);
+  border: 1px dashed var(--hairline-strong);
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.cx-q-blank-add:hover {
+  border-color: var(--accent);
+  color: var(--accent-deep);
+}
 
 /* 主题讨论详情 */
 .cx-topic-box {

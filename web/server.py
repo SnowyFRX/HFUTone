@@ -45,7 +45,6 @@ import cxim                                                         # noqa: E402
 import yktqr                                                        # noqa: E402
 import autosign                                                     # noqa: E402
 import updater                                                      # noqa: E402
-import cloud                                                        # noqa: E402
 import yktpool                                                      # noqa: E402
 import diag                                                         # noqa: E402
 import jwapi                                                        # noqa: E402
@@ -2718,6 +2717,8 @@ def _on_backend_im_activities(items: list[dict], realtime: bool,
 
 _AUTO_QUIZ_LOCK = threading.Lock()
 _AUTO_QUIZ_EVENTS: dict[tuple[str, str], threading.Event] = {}
+_AUTO_QUIZ_PRE_NOTIFIED: set[tuple[str, str]] = set()
+_AUTO_QUIZ_PRE_NOTIFY_MIN_SEC = 5.0
 
 
 def _cancel_auto_quiz(uid: str, active_id: str) -> None:
@@ -2735,8 +2736,11 @@ def _cancel_all_auto_quiz(uid: str | None = None) -> None:
     with _AUTO_QUIZ_LOCK:
         if target:
             evs = [ev for (u, _aid), ev in _AUTO_QUIZ_EVENTS.items() if u == target]
+            _AUTO_QUIZ_PRE_NOTIFIED.difference_update(
+                [k for k in _AUTO_QUIZ_PRE_NOTIFIED if k[0] == target])
         else:
             evs = list(_AUTO_QUIZ_EVENTS.values())
+            _AUTO_QUIZ_PRE_NOTIFIED.clear()
     for ev in evs:
         ev.set()
 
@@ -2812,6 +2816,31 @@ def _maybe_schedule_auto_quiz(api, items: list[dict]) -> None:
                     f'预计 {eta_str} 提交 {prep.get("filled")} 题')
                 # 单次精准睡眠：零轮询 CPU 唤醒，手动提交或关开关时由 ev.set() 毫秒级打断
                 rem = submit_at - time.time()
+                if (rem > _AUTO_QUIZ_PRE_NOTIFY_MIN_SEC
+                        and not CX_INTERACT.is_submitted(target_uid, target_aid)
+                        and not ev.is_set()):
+                    need_pre_notify = False
+                    with _AUTO_QUIZ_LOCK:
+                        if key not in _AUTO_QUIZ_PRE_NOTIFIED:
+                            if len(_AUTO_QUIZ_PRE_NOTIFIED) > 500:
+                                _AUTO_QUIZ_PRE_NOTIFIED.clear()
+                            _AUTO_QUIZ_PRE_NOTIFIED.add(key)
+                            need_pre_notify = True
+                    if need_pre_notify:
+                        try:
+                            used_ai = bool(prep.get('usedAi'))
+                            filled_n = prep.get('filled') or 0
+                            AUTOSIGN._record(
+                                'cx', 'notice', ev_name,
+                                f'即将于 {eta_str} 自动提交（共 {filled_n} 题'
+                                + ('，含 AI 作答' if used_ai else '')
+                                + '；提前手动提交后后台将不再自动提交）',
+                                trigger='AI 随堂练习预告' if used_ai else '随堂练习自动交题预告',
+                                notify=True,
+                                ref_id=target_aid,
+                            )
+                        except Exception as nexc:        # noqa: BLE001
+                            yktcore.log(f'[学习通][自动交题] 推送提交预告失败：{nexc}')
                 if rem > 0 and not CX_INTERACT.is_submitted(target_uid, target_aid):
                     ev.wait(timeout=rem)
                 if CX_INTERACT.is_submitted(target_uid, target_aid):
@@ -2846,11 +2875,13 @@ def _maybe_schedule_auto_quiz(api, items: list[dict]) -> None:
                         used_ai = bool(prep.get('usedAi'))
                         AUTOSIGN._record(
                             'cx', 'answered', ev_name,
-                            f'已自动提交（共 {prep.get("filled") or 0} 题' + ('，含 AI 简答）' if used_ai else '）'),
+                            f'已自动提交（共 {prep.get("filled") or 0} 题' + ('，含 AI 作答）' if used_ai else '）'),
                             trigger='AI 随堂练习作答' if used_ai else '随堂练习自动交题',
                             notify=True,
                             ref_id=target_aid,
                         )
+                    elif res.get('alreadySubmitted'):
+                        yktcore.log(f'[学习通][自动交题] activeId={target_aid} 已被手动提交，静默跳过')
                     else:
                         AUTOSIGN._record(
                             'cx', 'failed', ev_name,
@@ -2863,8 +2894,10 @@ def _maybe_schedule_auto_quiz(api, items: list[dict]) -> None:
                     pass
             except Exception as exc:                     # noqa: BLE001
                 CX_INTERACT.reset_auto_attempt(target_uid, target_aid)
+                CX_INTERACT.clear_auto_schedule(target_uid, target_aid)
                 yktcore.log(f'[学习通][自动交题] activeId={target_aid} 异常：{exc}')
             finally:
+                CX_INTERACT.clear_auto_schedule(target_uid, target_aid)
                 with _AUTO_QUIZ_LOCK:
                     if _AUTO_QUIZ_EVENTS.get(key) is ev:
                         _AUTO_QUIZ_EVENTS.pop(key, None)
@@ -3348,7 +3381,7 @@ AUTOSIGN = autosign.AutoSignEngine(
     get_jw=lambda: JW.cached_payload(cached=True),
     get_jw_raw=lambda: JW,
     campus_reachable=lambda: _is_campus_live_reachable(),
-    on_event=lambda _ev: (_notify_android_poll(), _poke_telemetry_sync()),
+    on_event=lambda _ev: _notify_android_poll(),
     live_qr_ready_fn=_live_qr_ready_payload,
     cx_identity_fn=lambda: (CX_POOL.active_uid() if CX_POOL else '', CX_POOL.epoch if CX_POOL else 0),
     on_im_wake=CX_IM.ensure_connected,
@@ -3598,11 +3631,6 @@ class Handler(BaseHTTPRequestHandler):
             inc = '1' in (qs.get('secrets') or []) or 'true' in (qs.get('secrets') or [])
             self._json({'ok': True, **export_settings(include_secrets=inc)})
             return
-        if path == '/api/cloud/notices':
-            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-            force = '1' in (qs.get('force') or []) or 'true' in (qs.get('force') or [])
-            self._cloud_notices(force=force)
-            return
 
         if path == '/api/update/check':
             # force=1 是用户手动点「检查更新」，否则走 30 分钟缓存
@@ -3826,31 +3854,6 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):                               # noqa: N802
         self.do_GET()
 
-    def _cloud_notices(self, force: bool = False) -> None:
-        """公告查询：合并网络拉取结果与本机已读，同时返回未读列表与全部有效公告。"""
-        ver = ''
-        try:
-            ver = str(json.loads((HERE / 'version.json').read_text('utf-8-sig'))
-                      .get('version') or '')
-        except (OSError, ValueError):
-            ver = ''
-        plat = 'android' if cloud.is_android() else 'windows'
-        try:
-            school = jwapi.normalize_school(getattr(JW, 'school', 'hfut'))
-        except Exception:                                  # noqa: BLE001
-            school = 'hfut'
-        cfg_dir = yktcore.CONFIG_FILE.parent
-        got = cloud.fetch_notices(cfg_dir, yktcore.request, force=bool(force))
-        rids = cloud.read_ids(cfg_dir)
-        all_active = cloud.active_notices(got.get('notices') or [], plat, ver, rids, school=school)
-        shown = [n for n in all_active if not n.get('read')]
-        self._json({'ok': True, 'notices': shown,
-                    'allNotices': all_active,
-                    'unreadCount': len(shown),
-                    'pollIntervalSec': int(got.get('poll_interval_sec') or 300),
-                    'cached': bool(got.get('cached')),
-                    'error': str(got.get('error') or '')})
-
     def _origin_ok(self) -> bool:
         """拦截来自第三方网页的跨站 POST（防本地服务 CSRF）。无 Origin 的本机调用放行。"""
         origin = (self.headers.get('Origin') or '').strip()
@@ -3880,31 +3883,6 @@ class Handler(BaseHTTPRequestHandler):
         body = self._body()
         if not isinstance(body, dict):
             body = {}
-
-        if path == '/api/cloud/notices':
-            self._cloud_notices(force=bool(body.get('force')))
-            return
-
-        if path == '/api/cloud/read':
-            raw_ids = body.get('ids')
-            if isinstance(raw_ids, list) and raw_ids:
-                ids = [str(x or '').strip() for x in raw_ids if str(x or '').strip()]
-            else:
-                nid = str(body.get('id') or '').strip()
-                ids = [nid] if nid else []
-            if not ids:
-                self._json({'ok': False, 'error': '缺少 id'})
-                return
-            cloud.mark_read_many(yktcore.CONFIG_FILE.parent, ids)
-            self._json({'ok': True})
-            return
-
-        if path == '/api/cloud/telemetry':
-            # 统计：按需触发一次（前端在冷启动/登录态变化时调）
-            counts = body.get('counts') if isinstance(body.get('counts'), dict) else None
-            out = _run_telemetry_ping(counts=counts, force=bool(body.get('force')))
-            self._json(out)
-            return
 
         if path == '/api/settings':
             force_ai = bool((body or {}).get('forceThinking'))
@@ -4035,11 +4013,18 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == '/api/update/download':
             ver = str(body.get('version') or '').strip()
-            self._json(updater.start_download(ver))
+            force_dl = bool(body.get('force'))
+            mirror = str(body.get('mirror') or '').strip()
+            self._json(updater.start_download(ver, force=force_dl, mirror=mirror))
             return
 
         if path == '/api/update/cancel':
             self._json(updater.cancel_download())
+            return
+
+        if path == '/api/update/reset':
+            delete_file = bool(body.get('deleteFile', True))
+            self._json(updater.reset_download(delete_file=delete_file))
             return
 
         if path == '/api/update/open':
@@ -4534,74 +4519,6 @@ def pick_port(preferred: int) -> int:
     raise SystemExit('没有可用端口')
 
 
-def _run_telemetry_ping(counts: dict | None = None, force: bool = False) -> dict:
-    """汇总当前版本、登录态与今日签到/AI 次数，交由 cloud.send_ping 按需去重上报。"""
-    ver = ''
-    try:
-        ver = str(json.loads((HERE / 'version.json').read_text('utf-8-sig'))
-                  .get('version') or '')
-    except (OSError, ValueError):
-        ver = ''
-    ykt_uid = cx_uid = ''
-    try:
-        ykt_uid = str((YKT.ykt.user or {}).get('userId') or '')
-    except Exception:                                      # noqa: BLE001
-        ykt_uid = ''
-    try:
-        cx_uid = CX_POOL.primary_uid() if CX_POOL else ''
-    except Exception:                                      # noqa: BLE001
-        cx_uid = ''
-    jw_on = False
-    try:
-        jw_on = bool(read_active_jw_creds()[0])
-    except Exception:                                      # noqa: BLE001
-        jw_on = False
-    try:
-        jw_school = jwapi.normalize_school(getattr(JW, 'school', 'hfut'))
-    except Exception:                                      # noqa: BLE001
-        jw_school = 'hfut'
-    use_counts = counts if isinstance(counts, dict) and counts else None
-    if not use_counts:
-        try:
-            use_counts = AUTOSIGN.today_counts()
-        except Exception:                                  # noqa: BLE001
-            use_counts = {}
-    return cloud.send_ping(yktcore.CONFIG_FILE.parent, yktcore.request, ver,
-                           ykt_uid=ykt_uid, cx_uid=cx_uid,
-                           jw_logged_in=jw_on, counts=use_counts,
-                           force=force, jw_school=jw_school)
-
-
-_TELEMETRY_WAKE = threading.Event()
-
-
-def _poke_telemetry_sync() -> None:
-    """签到/AI 等事件落盘时异步唤醒遥测线程，避免高频固定轮询。"""
-    _TELEMETRY_WAKE.set()
-
-
-def _start_telemetry_sync() -> None:
-    """事件驱动 + 30 分钟超低频兜底：夜间休眠与断网期间零磁盘 I/O 与零网络请求。"""
-    def _loop():
-        _TELEMETRY_WAKE.wait(timeout=25.0)
-        while True:
-            woke = _TELEMETRY_WAKE.is_set()
-            _TELEMETRY_WAKE.clear()
-            if woke:
-                # 合并短时间内的连续事件（如帮签多账号/连发多题），5 秒后再统一上报
-                time.sleep(5.0)
-                _TELEMETRY_WAKE.clear()
-            try:
-                online = _POWER_STATE.get('online', True)
-                sleeping = ('AUTOSIGN' in globals() and AUTOSIGN.is_sleeping())
-                if online and not sleeping:
-                    _run_telemetry_ping(force=False)
-            except Exception:                              # noqa: BLE001
-                pass
-            _TELEMETRY_WAKE.wait(timeout=1800.0)
-    threading.Thread(target=_loop, name='telemetry-sync', daemon=True).start()
-
-
 def main():
     startup_housekeeping()
     port = int(os.environ.get('HFUT_PORT') or 0) or pick_port(DEFAULT_PORT)
@@ -4610,7 +4527,6 @@ def main():
     CX_IM.start()
     AUTOSIGN.start()
     start_autopilot()
-    _start_telemetry_sync()
     srv.daemon_threads = True
     url = f'http://127.0.0.1:{port}/'
     print(json.dumps({'port': port, 'url': url}), flush=True)

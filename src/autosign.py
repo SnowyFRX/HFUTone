@@ -91,6 +91,8 @@ AI_ANSWER_RETRY = (5.0, 10.0, 20.0)
 # 2026-12-10 本地抓包一次 200 佐证）。以前 now >= due 就直接放弃，白白错过
 # 这段窗口；现在继续尝试到 due + 这个值为止，真收题后服务端回明确错误再停。
 AI_ANSWER_GRACE_SEC = 120.0
+# 自动提交预告阈值（秒）：距离预计提交超过该秒数时第一时间推预告，否则直接等结果通知防连弹
+AI_ANSWER_PRE_NOTIFY_MIN_SEC = 5.0
 # 预生成（AI 解析）失败退避：连续失败 3 次后冷却 10 分钟再试，
 # 避免断网 / Key 失效时每 120 秒重新排一次队、白烧请求。
 # 注意：只作用于「调用 AI」；提交失败仍走 5/10/20 秒三次后转人工。
@@ -1030,6 +1032,14 @@ class AutoSignEngine:
         if not aid:
             return None
 
+        msg_time = int(raw.get('msgTime') or 0)
+        if 0 < msg_time < 10_000_000_000:
+            msg_time *= 1000
+        # 漫游补扫只处理 2 小时内的历史签到，彻底屏蔽几天/几周前班级群旧通知
+        if (not realtime) and msg_time > 0:
+            if (self._clock() * 1000 - msg_time) > 2 * 3600 * 1000:
+                return None
+
         signer = cx_state.signer
         cx_state.sync_location()
 
@@ -1048,6 +1058,7 @@ class AutoSignEngine:
             'endTime': 0,
             'signType': '',
             'status': 0,
+            'msgTime': msg_time,
         }
 
         try:
@@ -1069,6 +1080,13 @@ class AutoSignEngine:
 
         if not self._cx_identity_ok(account_uid):
             return None
+
+        # 漫游翻出来的历史签到：若已结束、已签或未能拿到服务端 active_info 确认存活，
+        # 不写入 _last_signs 也不触发签到，避免大量失效历史签到灌屏。
+        if not realtime:
+            if item.get('ended') or item.get('signed') or not item.get('infoOk', True):
+                return None
+
         if hasattr(signer, 'upsert_im_sign'):
             signer.upsert_im_sign(item)
 
@@ -3296,6 +3314,8 @@ class AutoSignEngine:
                                         'expire_at': due + AI_ANSWER_GRACE_SEC}
                 if not self._next_q_fire or submit_at < self._next_q_fire:
                     self._next_q_fire = submit_at
+            self._notify_scheduled_submit(
+                pid, name, type_name, submit_at, now, cached_answer)
             return False
 
         with self.lock:
@@ -3307,6 +3327,28 @@ class AutoSignEngine:
 
         return self._submit_answer(ykt_state, q, row, cfg_ai, trigger,
                                    pid, name, ptype, tr)
+
+    def _notify_scheduled_submit(self, pid: str, name: str, type_name: str,
+                                 submit_at: float, now: float,
+                                 cached_answer: str = '') -> bool:
+        """进入自动提交倒计时排程时第一时间推预告（按 pid 去重，临近 ≤5s 跳过防连弹）。"""
+        if (submit_at - now) <= AI_ANSWER_PRE_NOTIFY_MIN_SEC:
+            return False
+        with self.lock:
+            tr = self._q_track.get(pid)
+            if not tr or tr.get('scheduled_notified') or tr.get('answered'):
+                return False
+            tr['scheduled_notified'] = True
+        eta_str = _now_str(submit_at)
+        ans_hint = f'（预计选 {cached_answer}）' if cached_answer else ''
+        self._record(
+            'ykt', 'notice', name,
+            f'{type_name}即将于 {eta_str} 自动提交{ans_hint}',
+            trigger='AI 自动答题预告',
+            notify=True,
+            ref_id=pid,
+        )
+        return True
 
     def _est_minutes(self, pid: str, q: dict) -> float:
         """取 AI 对「中等学生完成本题预计耗时」的估算（分钟）。0 = 没估过。"""
@@ -3422,6 +3464,8 @@ class AutoSignEngine:
                                         'expire_at': 0}   # 0 = 不限时，不按截止清理
                 if not self._next_q_fire or submit_at < self._next_q_fire:
                     self._next_q_fire = submit_at
+            self._notify_scheduled_submit(
+                pid, name, type_name, submit_at, now, cached_answer)
             return False
         # 到点：复用正常提交路径（答案已在缓存里）
         return self._submit_answer(ykt_state, q, row, cfg_ai, trigger, pid, name, ptype, tr)
@@ -4591,48 +4635,6 @@ class AutoSignEngine:
             'stats': stats,
             'events': events[:30],
         }
-
-    def today_counts(self) -> dict:
-        """汇总今日去重后的雨课堂签到、学习通签到与 AI 答题次数（供匿名统计上报）。"""
-        now_dt = datetime.fromtimestamp(self._clock())
-        today_ymd = now_dt.strftime('%Y-%m-%d')
-        today_md = now_dt.strftime('%m-%d')
-        records = self._read_persisted_events()
-        with self.lock:
-            mem = list(self._events)
-        combined = list(records) + mem
-        ykt_refs: set[str] = set()
-        cx_refs: set[str] = set()
-        ai_refs: set[str] = set()
-        for ev in combined:
-            if not isinstance(ev, dict):
-                continue
-            if '测试' in str(ev.get('trigger') or ''):
-                continue
-            is_today = False
-            try:
-                ts_val = float(ev.get('ts') or 0.0)
-            except (TypeError, ValueError):
-                ts_val = 0.0
-            if ts_val > 0:
-                is_today = datetime.fromtimestamp(ts_val).strftime('%Y-%m-%d') == today_ymd
-            else:
-                tm = str(ev.get('time') or '')
-                is_today = tm.startswith(today_ymd) or tm.startswith(today_md)
-            if not is_today:
-                continue
-            st = str(ev.get('status') or '')
-            pl = str(ev.get('platform') or '')
-            key = str(ev.get('refId') or ev.get('name') or ev.get('time') or '')
-            if not key:
-                continue
-            if pl == 'ykt' and st in ('signed', 'already'):
-                ykt_refs.add(key)
-            elif pl == 'cx' and st in ('signed', 'already'):
-                cx_refs.add(key)
-            elif st == 'answered':
-                ai_refs.add(key)
-        return {'ykt_sign': len(ykt_refs), 'cx_sign': len(cx_refs), 'ai_ask': len(ai_refs)}
 
     def report_payload(self) -> dict:
         """汇总近 30 天持久化签到事件（严格按活动去重、排除系统/测试事件、先失败后成功不重复算失败）。"""

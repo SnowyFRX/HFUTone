@@ -11,6 +11,8 @@ import time
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import quote, urlencode, urljoin, urlparse
+import urllib.error
+import urllib.request
 
 import yktcore as core
 
@@ -25,6 +27,8 @@ INTERACTION_TYPES = {
 MOBILELEARN = "https://mobilelearn.chaoxing.com"
 _QUIZ_CACHE_TTL = 900       # 15 分钟
 _ACTIVITY_CACHE_TTL = 3600  # 1 小时
+_QUIZ_IMG_TIMEOUT = 10.0
+_QUIZ_IMG_MAX_BYTES = 4 * 1024 * 1024   # 单张题干图片上限 4MB
 # 活动没有 endTime 时，按「开始时间 + 90 分钟」判过期（一节大课的上限）
 _ACTIVITY_DEFAULT_WINDOW = 90 * 60
 
@@ -156,9 +160,13 @@ class _SafeHtmlSanitizer(HTMLParser):
             return
         if t == "img":
             src = ""
-            for k, v in attrs:
-                if k.lower() == "src" and v and _is_allowed_url(v, _ALLOWED_IMG_DOMAINS):
-                    src = v.strip()
+            attr_map = {k.lower(): (v or "").strip() for k, v in attrs}
+            for cand_key in ("src", "data-original"):
+                raw_u = attr_map.get(cand_key, "")
+                if raw_u.startswith("//"):
+                    raw_u = "https:" + raw_u
+                if raw_u and _is_allowed_url(raw_u, _ALLOWED_IMG_DOMAINS):
+                    src = raw_u
                     break
             if src:
                 safe_src = html.escape(src, quote=True)
@@ -204,14 +212,333 @@ def sanitize_html(raw: Any) -> str:
     return parser.result()
 
 
+_SUBJ_PLACEHOLDER_RE = re.compile(
+    r"^(?:答案略|略|无|无标准答案|见教材|参考教材|言之有理即可|酌情给分|开放题|开放性题目|自主作答)[。！!.\s]*$"
+)
+
+
+def _norm_blank_text(raw: Any) -> str:
+    """规范化填空/简答文本：把 HTML &nbsp; 解出的 \\xa0 转成普通空格并去首尾空白（保留数值 0）。"""
+    if raw is None:
+        return ""
+    return str(raw).replace("\xa0", " ").strip()
+
+
 def extract_plain_text(raw: Any) -> str:
-    """提取纯文本（用于简答题参考答案，去除 <p>/<br> 等 HTML 标签并反转义）。"""
-    if not raw:
+    """提取纯文本（用于简答/填空参考答案，去除 <p>/<br> 等 HTML 标签并反转义，保留数值 0）。"""
+    if raw is None or raw == "":
         return ""
     s = re.sub(r"<br\s*/?>", "\n", str(raw), flags=re.I)
     s = re.sub(r"</p\s*>", "\n", s, flags=re.I)
     s = re.sub(r"<[^>]+>", "", s)
-    return html.unescape(s).strip()
+    return _norm_blank_text(html.unescape(s))
+
+
+def _parse_json_list_maybe(raw: Any) -> list | None:
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.startswith("["):
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, list):
+                    return obj
+            except ValueError:
+                return None
+    return None
+
+
+class _ImgUrlExtractor(HTMLParser):
+    """提取题干 HTML 中的图片地址（兼容 src 与 data-original，按白名单域名过滤防 SSRF）。"""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.urls: list[str] = []
+        self.has_img = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
+        if tag.lower() != "img":
+            return
+        self.has_img = True
+        attr_map = {k.lower(): (v or "").strip() for k, v in attrs}
+        # 优先取 data-original（若 src 为空或 data: 占位图），否则优先 src
+        src_raw = attr_map.get("src", "")
+        orig_raw = attr_map.get("data-original", "")
+        cands = (orig_raw, src_raw) if (not src_raw or src_raw.startswith("data:")) else (src_raw, orig_raw)
+        for raw_u in cands:
+            u = raw_u
+            if u.startswith("//"):
+                u = "https:" + u
+            if u and _is_allowed_url(u, _ALLOWED_IMG_DOMAINS):
+                if u not in self.urls:
+                    self.urls.append(u)
+                break
+
+
+def _has_img_tag(raw_html: Any) -> bool:
+    return bool(re.search(r"<img\b", str(raw_html or ""), flags=re.I))
+
+
+def extract_img_urls(raw_html: Any) -> list[str]:
+    if not raw_html:
+        return []
+    p = _ImgUrlExtractor()
+    try:
+        p.feed(str(raw_html))
+        p.close()
+    except Exception:                                    # noqa: BLE001
+        return []
+    return p.urls
+
+
+def _detect_img_mime(data: bytes, content_type: str = "") -> str:
+    """严格按图片魔数识别 MIME，拒绝 Content-Type 伪装成 image/* 的 HTML 错误页。"""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return ""
+
+
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+class _SafeImgRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """题干图片 3xx 跳转守卫：仅允许白名单域名，且跳离 chaoxing.com 时剥离 Cookie。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urljoin(req.full_url, str(newurl or "").strip())
+        if not _is_allowed_url(target, _ALLOWED_IMG_DOMAINS):
+            raise urllib.error.URLError("图片跳转域名不在学习通白名单内")
+        new_req = super().redirect_request(req, fp, code, msg, headers, target)
+        if new_req is not None and not _is_allowed_url(target, _ALLOWED_FETCH_DOMAINS):
+            new_req.remove_header("Cookie")
+        return new_req
+
+
+_SAFE_IMG_OPENER = urllib.request.build_opener(_SafeImgRedirectHandler())
+
+
+def _fetch_quiz_image(
+    api,
+    url: str,
+    timeout: float = _QUIZ_IMG_TIMEOUT,
+    max_bytes: int = _QUIZ_IMG_MAX_BYTES,
+) -> tuple[bytes | None, str, str]:
+    """用当前学习通会话凭据下载题干公式/图片，带超时、跳转域名白名单与体积上限保护。"""
+    u = str(url or "").strip()
+    if u.startswith("//"):
+        u = "https:" + u
+    if not _is_allowed_url(u, _ALLOWED_IMG_DOMAINS):
+        return None, "", "图片域名不在学习通白名单内"
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/116.0 Mobile Safari/537.36",
+        "Referer": f"{MOBILELEARN}/",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
+    if _is_allowed_url(u, _ALLOWED_FETCH_DOMAINS):
+        try:
+            store = getattr(api, "store", None)
+            ck = store.get_cookie() if (store is not None and hasattr(store, "get_cookie")) else ""
+            if ck:
+                headers["Cookie"] = str(ck)
+        except Exception:                                    # noqa: BLE001
+            pass
+
+    req = urllib.request.Request(u, headers=headers, method="GET")
+    opener = _SAFE_IMG_OPENER.open if urllib.request.urlopen is _ORIG_URLOPEN else urllib.request.urlopen
+    try:
+        with opener(req, timeout=timeout) as resp:
+            final_url = resp.geturl() if hasattr(resp, "geturl") else u
+            if final_url and not _is_allowed_url(str(final_url), _ALLOWED_IMG_DOMAINS):
+                err = "图片跳转域名不在学习通白名单内"
+                core.log(f"[学习通][随堂练习] 题干图片拉取被拦截 url={u} final={final_url}")
+                return None, "", err
+            status = int(getattr(resp, "status", 200) or 200)
+            if status != 200:
+                err = f"HTTP {status}"
+                core.log(f"[学习通][随堂练习] 题干图片拉取失败 url={u} err={err}")
+                return None, "", err
+            ct = str(resp.headers.get("Content-Type") or "") if getattr(resp, "headers", None) else ""
+            data = resp.read(max_bytes + 1)
+            if not data:
+                core.log(f"[学习通][随堂练习] 题干图片为空 url={u}")
+                return None, "", "图片内容为空"
+            if len(data) > max_bytes:
+                core.log(f"[学习通][随堂练习] 题干图片超过体积上限({max_bytes}B) url={u}")
+                return None, "", "图片体积超过上限"
+            mime = _detect_img_mime(data, ct)
+            if not mime:
+                core.log(f"[学习通][随堂练习] 题干图片格式无效 ct={ct} url={u}")
+                return None, "", "返回内容不是有效图片"
+            return data, mime, ""
+    except urllib.error.HTTPError as exc:
+        err = f"HTTP {exc.code}"
+        core.log(f"[学习通][随堂练习] 题干图片拉取失败 url={u} err={err}")
+        return None, "", err
+    except Exception as exc:                               # noqa: BLE001
+        err = str(exc)[:100] or "网络异常"
+        core.log(f"[学习通][随堂练习] 题干图片拉取失败 url={u} err={err}")
+        return None, "", err
+
+
+def _extract_blank_suggestion(raw: Any) -> str:
+    """从填空题单个空的参考答案中提取有效候选值。
+
+    兼容：
+      - HTML 片段（<p>...</p>、<br>、&nbsp;）
+      - JSON 数组同义答案（["0.42", "0.420"] 或 [{"content": "..."}]）
+      - 过滤「答案略 / 无标准答案」等占位词
+      - 保留含分号（; / ；）的工科/公式/代码答案，不再粗暴按分号截断
+    """
+    if raw is None:
+        return ""
+    arr = _parse_json_list_maybe(raw)
+    if arr is not None:
+        for item in arr:
+            if isinstance(item, dict):
+                raw_v = None
+                for k in ("content", "answer", "text", "value"):
+                    v = item.get(k)
+                    if v is not None and str(v).strip() != "":
+                        raw_v = v
+                        break
+                cand = _extract_blank_suggestion(raw_v)
+            else:
+                cand = _extract_blank_suggestion(item)
+            if cand:
+                return cand
+        return ""
+    plain = extract_plain_text(raw)
+    if not plain:
+        return ""
+    # 提取后再次检查是不是被 HTML 包裹的 JSON 数组
+    inner_arr = _parse_json_list_maybe(plain)
+    if inner_arr is not None:
+        return _extract_blank_suggestion(inner_arr)
+    cand = _norm_blank_text(plain)
+    if cand and not _SUBJ_PLACEHOLDER_RE.match(cand):
+        return cand
+    return ""
+
+
+def _infer_blank_count(q: dict) -> int:
+    """当老师隐藏 answer 数组时，从题目元字段、已有空位结构或题干占位符推断填空数量。"""
+    for k in ("blankNum", "blankCount", "answerCount", "emptyCount", "blanksCount"):
+        v = _safe_int(q.get(k), 0)
+        if v > 0:
+            return min(v, 20)
+    for k in ("personAnswer", "studentAnswer"):
+        obj = q.get(k)
+        if isinstance(obj, dict) and isinstance(obj.get("blankAnswer"), list) and obj["blankAnswer"]:
+            return min(len(obj["blankAnswer"]), 20)
+    raw_html = str(q.get("content") or "")
+    if raw_html:
+        inp_cnt = len(re.findall(r"<input\b", raw_html, flags=re.I))
+        if inp_cnt > 0:
+            return min(inp_cnt, 20)
+        plain = extract_plain_text(raw_html)
+        markers = re.findall(r"_{2,}|（\s*）|\(\s*\)|【\s*】|\[\s*\]", plain)
+        if markers:
+            return min(len(markers), 20)
+    return 1
+
+
+def _parse_blank_defs(q: dict) -> tuple[list[dict], list[str], bool]:
+    """解析填空题（qtype==2）的空位列表与参考答案，返回 (blanks, suggested_blanks, inferred)。"""
+    ans_arr = _parse_json_list_maybe(q.get("answer")) or []
+    blanks: list[dict] = []
+    suggested_blanks: list[str] = []
+    if ans_arr:
+        for bidx, b in enumerate(ans_arr):
+            if isinstance(b, dict):
+                bname = str(b.get("name") or (bidx + 1))
+                # 修复：此前用 `b.get("content") is not None`，当 content="" 而答案在 answer 字段时会漏读！
+                raw_ans = ""
+                for key in ("content", "answer", "text", "value"):
+                    val = b.get(key)
+                    if val is not None and str(val).strip() != "":
+                        raw_ans = val
+                        break
+                sug = _extract_blank_suggestion(raw_ans)
+                blanks.append({"name": bname, "suggested": sug})
+                suggested_blanks.append(sug)
+            elif isinstance(b, (str, int, float)):
+                sug = _extract_blank_suggestion(str(b))
+                blanks.append({"name": str(bidx + 1), "suggested": sug})
+                suggested_blanks.append(sug)
+    if blanks:
+        return blanks, suggested_blanks, False
+    n = _infer_blank_count(q)
+    blanks = [{"name": str(i + 1), "suggested": ""} for i in range(n)]
+    suggested_blanks = [""] * n
+    return blanks, suggested_blanks, True
+
+
+def _extract_student_answer(q: dict, qtype: int) -> Any:
+    """提取学生已提交的答案，用于查看已作答随堂练习时回显内容。"""
+    src = q.get("studentAnswer")
+    if not _has_real_student_answer(src):
+        src = q.get("personAnswer")
+    if not _has_real_student_answer(src):
+        return None
+    if qtype == 2 and isinstance(src, list):
+        out_l = []
+        for item in src:
+            if isinstance(item, dict):
+                v = item.get("content")
+                if v is None or str(v).strip() == "":
+                    v = item.get("answer")
+                out_l.append(_norm_blank_text(v))
+            else:
+                out_l.append(_norm_blank_text(item))
+        if any(out_l):
+            return out_l
+        return None
+    if isinstance(src, list):
+        src = src[0] if src else None
+    if isinstance(src, (int, float)) and not isinstance(src, bool):
+        return [str(src)] if qtype == 2 else str(src)
+    if isinstance(src, str):
+        return _norm_blank_text(src)
+    if not isinstance(src, dict):
+        return None
+    if qtype == 2:
+        ba = src.get("blankAnswer")
+        if isinstance(ba, list) and ba:
+            out = []
+            for item in ba:
+                if isinstance(item, dict):
+                    v = item.get("content")
+                    if v is None or str(v).strip() == "":
+                        v = item.get("answer")
+                    out.append(_norm_blank_text(v))
+                else:
+                    out.append(_norm_blank_text(item))
+            if any(out):
+                return out
+        raw_t = src.get("content")
+        if raw_t is None or str(raw_t).strip() == "":
+            raw_t = src.get("answer")
+        txt = _norm_blank_text(raw_t)
+        return [txt] if txt else None
+    if qtype == 4:
+        raw_s = src.get("content")
+        if raw_s is None or str(raw_s).strip() == "":
+            raw_s = src.get("answer")
+        return _norm_blank_text(raw_s)
+    opt = str(src.get("myoption") or src.get("answer") or "").strip()
+    if not opt:
+        return None
+    if qtype == 1:
+        return [ch for ch in opt if ch.strip() and ch not in (",", ";", " ")]
+    return opt
 
 
 def extract_js_json(text: str, var_names: tuple[str, ...]) -> Any:
@@ -303,20 +630,25 @@ def extract_js_json(text: str, var_names: tuple[str, ...]) -> Any:
 
 
 def _has_real_student_answer(stu_ans: Any) -> bool:
-    if not stu_ans:
+    if stu_ans is None or stu_ans is False or stu_ans == "":
         return False
+    if isinstance(stu_ans, (int, float)):
+        return True
     if isinstance(stu_ans, str):
         return bool(stu_ans.strip())
     if isinstance(stu_ans, list):
         return any(_has_real_student_answer(x) for x in stu_ans)
     if isinstance(stu_ans, dict):
         for k in ("myoption", "content", "answer"):
-            if str(stu_ans.get(k) or "").strip():
+            val = stu_ans.get(k)
+            if val is not None and str(val).strip():
                 return True
         for k in ("blankAnswer", "imgs", "recs"):
             v = stu_ans.get(k)
             if isinstance(v, list) and any(
-                (isinstance(i, dict) and str(i.get("content") or "").strip()) or (isinstance(i, str) and i.strip())
+                (isinstance(i, dict) and i.get("content") is not None and str(i.get("content")).strip())
+                or (isinstance(i, (int, float)) and not isinstance(i, bool))
+                or (isinstance(i, str) and i.strip())
                 for i in v
             ):
                 return True
@@ -351,6 +683,7 @@ class CxInteractService:
         self._submitted: dict[tuple[str, str], float] = {}
         self._auto_attempted: dict[tuple[str, str], float] = {}
         self._auto_schedule: dict[tuple[str, str], float] = {}
+        self._submit_locks: dict[tuple[str, str], threading.Lock] = {}
 
     def record_activity(self, uid: str, item: dict, source: str = "im"):
         aid = str(item.get("activeId") or "")
@@ -441,6 +774,7 @@ class CxInteractService:
                 self._submitted.clear()
                 self._auto_attempted.clear()
                 self._auto_schedule.clear()
+                self._submit_locks = {k: v for k, v in self._submit_locks.items() if v.locked()}
             else:
                 u = str(uid)
                 self._activity_cache = {k: v for k, v in self._activity_cache.items() if k[0] != u}
@@ -449,6 +783,7 @@ class CxInteractService:
                 self._submitted = {k: v for k, v in self._submitted.items() if k[0] != u}
                 self._auto_attempted = {k: v for k, v in self._auto_attempted.items() if k[0] != u}
                 self._auto_schedule = {k: v for k, v in self._auto_schedule.items() if k[0] != u}
+                self._submit_locks = {k: v for k, v in self._submit_locks.items() if k[0] != u or v.locked()}
 
     def list_interactions(
         self,
@@ -640,35 +975,23 @@ class CxInteractService:
             qid = str(q["id"]) if q.get("id") is not None else str(idx)
             opts = []
             blanks = []
+            blanks_inferred = False
             suggested = []
             suggested_text = ""
             suggested_blanks = []
 
             if qtype == 4:
-                ans_arr = q.get("answer") or []
-                if isinstance(ans_arr, list) and ans_arr and isinstance(ans_arr[0], dict):
+                ans_arr = _parse_json_list_maybe(q.get("answer")) or []
+                if ans_arr and isinstance(ans_arr[0], dict):
                     raw_ans = ans_arr[0].get("content")
                     if raw_ans is None or str(raw_ans).strip() == "":
                         raw_ans = ans_arr[0].get("answer")
                     plain = extract_plain_text(raw_ans)
-                    suggested_text = plain.split(";")[0].strip() if plain else ""
-                    if suggested_text:
+                    suggested_text = _norm_blank_text(plain) if plain else ""
+                    if suggested_text and not _SUBJ_PLACEHOLDER_RE.match(suggested_text):
                         has_correct = True
             elif qtype == 2:
-                ans_arr = q.get("answer") or []
-                if isinstance(ans_arr, list) and ans_arr:
-                    for bidx, b in enumerate(ans_arr):
-                        if not isinstance(b, dict):
-                            continue
-                        bname = str(b.get("name") or (bidx + 1))
-                        raw_ans = b.get("content") if b.get("content") is not None else b.get("answer")
-                        plain = extract_plain_text(raw_ans)
-                        sug = plain.split(";")[0].strip() if plain else ""
-                        blanks.append({"name": bname, "suggested": sug})
-                        suggested_blanks.append(sug)
-                if not blanks:
-                    blanks.append({"name": "1", "suggested": ""})
-                    suggested_blanks.append("")
+                blanks, suggested_blanks, blanks_inferred = _parse_blank_defs(q)
                 if any(suggested_blanks):
                     has_correct = True
                 if len(suggested_blanks) == 1:
@@ -693,21 +1016,29 @@ class CxInteractService:
             if not is_answered:
                 answered_all = False
 
+            raw_q_content = q.get("content")
             questions.append({
                 "id": qid,
                 "index": idx,
                 "type": qtype,
                 "supported": qtype in (0, 1, 2, 3, 16, 4),
                 "required": _safe_int(q.get("ismust"), 0) == 1,
-                "contentHtml": sanitize_html(q.get("content")),
+                "contentHtml": sanitize_html(raw_q_content),
+                "hasImage": _has_img_tag(raw_q_content),
+                "imageUrls": extract_img_urls(raw_q_content),
                 "options": opts,
                 "blanks": blanks,
+                "blanksInferred": blanks_inferred,
                 "suggested": suggested,
                 "suggestedText": suggested_text,
                 "suggestedBlanks": suggested_blanks,
+                "studentAnswer": _extract_student_answer(q, qtype),
                 "answered": is_answered,
             })
 
+        with self._lock:
+            sched_s = self._auto_schedule.get((uid, str(active_id)), 0.0)
+        auto_submit_ms = int(sched_s * 1000) if (sched_s > time.time() and not answered_all) else 0
         return {
             "ok": True,
             "active": {
@@ -719,11 +1050,33 @@ class CxInteractService:
                 "answered": answered_all,
             },
             "hasCorrectAnswers": has_correct,
+            "autoSubmitAt": auto_submit_ms,
             "questions": questions,
         }
 
+    def _get_submit_lock(self, uid: str, active_id: str) -> threading.Lock:
+        key = (str(uid), str(active_id))
+        with self._lock:
+            lk = self._submit_locks.get(key)
+            if lk is None:
+                if len(self._submit_locks) > 500:
+                    # 只回收未持有的锁，绝不移除正在执行提交的锁
+                    self._submit_locks = {
+                        k: v for k, v in self._submit_locks.items() if v.locked()
+                    }
+                lk = threading.Lock()
+                self._submit_locks[key] = lk
+            return lk
+
     def quiz_submit(self, api, course_id: str, class_id: str, active_id: str, answers: dict[str, Any]) -> dict:
         uid = str(getattr(api, "uid", "") or "")
+        aid = str(active_id)
+        with self._get_submit_lock(uid, aid):
+            if self.is_submitted(uid, aid):
+                return {"ok": False, "alreadySubmitted": True, "msg": "该随堂练习已提交"}
+            return self._quiz_submit_locked(api, uid, course_id, class_id, aid, answers)
+
+    def _quiz_submit_locked(self, api, uid: str, course_id: str, class_id: str, active_id: str, answers: dict[str, Any]) -> dict:
         st = self.quiz_status(api, class_id, active_id)
         if st.get("error"):
             return {"ok": False, "msg": st["error"]}
@@ -764,6 +1117,8 @@ class CxInteractService:
                     pa["imgs"] = []
             elif qtype == 2:
                 pa.setdefault("content", "")
+                if not isinstance(pa.get("blankAnswer"), list):
+                    pa["blankAnswer"] = []
                 if not isinstance(pa.get("recs"), list):
                     pa["recs"] = []
                 if not isinstance(pa.get("imgs"), list):
@@ -782,15 +1137,18 @@ class CxInteractService:
                 else:
                     pa["myoption"] = str(val).strip()
             elif qtype == 4:
-                pa["content"] = str(val)
+                pa["content"] = _norm_blank_text(val)
             elif qtype == 2:
-                vals = [str(x or "").strip() for x in val] if isinstance(val, list) else [str(val or "").strip()]
-                ans_defs = q.get("answer") if isinstance(q.get("answer"), list) else []
+                vals = [_norm_blank_text(x) for x in val] if isinstance(val, list) else [_norm_blank_text(val)]
+                ans_defs = _parse_json_list_maybe(q.get("answer")) or []
+                existing_ba = pa.get("blankAnswer") if isinstance(pa.get("blankAnswer"), list) else []
                 blank_list = []
                 for bidx, v in enumerate(vals):
                     bname = str(bidx + 1)
-                    if bidx < len(ans_defs) and isinstance(ans_defs[bidx], dict):
-                        bname = str(ans_defs[bidx].get("name") or bname)
+                    if bidx < len(ans_defs) and isinstance(ans_defs[bidx], dict) and ans_defs[bidx].get("name"):
+                        bname = str(ans_defs[bidx].get("name"))
+                    elif bidx < len(existing_ba) and isinstance(existing_ba[bidx], dict) and existing_ba[bidx].get("name"):
+                        bname = str(existing_ba[bidx].get("name"))
                     blank_list.append({"name": bname, "content": v})
                 pa["blankAnswer"] = blank_list
                 pa["content"] = vals[0] if len(vals) == 1 else "\n".join(vals)
@@ -929,7 +1287,13 @@ class CxInteractService:
             qtype = _safe_int(q.get("type"), -1)
             qid = str(q["id"]) if q.get("id") is not None else str(idx)
             opts = []
-            if qtype != 4:
+            blanks = []
+            blanks_inferred = False
+            if qtype == 2:
+                blanks, _, blanks_inferred = _parse_blank_defs(q)
+                for b in blanks:
+                    b["suggested"] = ""
+            elif qtype != 4:
                 for opt in q.get("answer") or []:
                     if not isinstance(opt, dict):
                         continue
@@ -942,12 +1306,16 @@ class CxInteractService:
                 "id": qid,
                 "index": idx,
                 "type": qtype,
-                "supported": qtype in (0, 1, 3, 16, 4),
+                "supported": qtype in (0, 1, 2, 3, 16, 4),
                 "required": _safe_int(q.get("ismust"), 0) == 1,
                 "contentHtml": sanitize_html(q.get("content")),
                 "options": opts,
+                "blanks": blanks,
+                "blanksInferred": blanks_inferred,
                 "suggested": [],
                 "suggestedText": "",
+                "suggestedBlanks": [],
+                "studentAnswer": _extract_student_answer(q, qtype),
                 "answered": answered,
             })
 
@@ -1247,10 +1615,11 @@ class CxInteractService:
 
     def should_auto_attempt(self, uid: str, active_id: str) -> bool:
         key = (str(uid), str(active_id))
+        now = time.time()
         with self._lock:
             if key in self._submitted or key in self._auto_attempted:
                 return False
-            self._auto_attempted[key] = time.time()
+            self._auto_attempted[key] = now
             return True
 
     def prepare_auto_quiz(self, api, item: dict, found_at: float | None = None,
@@ -1292,135 +1661,174 @@ class CxInteractService:
         used_ai = False
         has_subjective = False
         course_name = str(item.get("courseName") or active.get("courseName") or "").strip()
-        for q in qs:
-            qid = str(q.get("id") or "")
-            qtype = _safe_int(q.get("type"), -1)
-            req = bool(q.get("required"))
-            if not q.get("supported"):
-                if req:
-                    return {
-                        "ok": False,
-                        "ready": False,
-                        "needNotify": True,
-                        "notifyReason": "含暂不支持的必答题型，已跳过自动提交，请手动处理",
-                        "msg": "含不支持的必答题型，已跳过自动提交",
-                    }
-                continue
-            if qtype == 4:
-                has_subjective = True
-                val = str(q.get("suggestedText") or "").strip()
-                if mode == "skip_notify":
-                    if req:
-                        return {
-                            "ok": False,
-                            "ready": False,
-                            "needNotify": True,
-                            "notifyReason": "含简答题，已按设置跳过自动提交，请手动核对作答",
-                            "msg": "含简答题，已按设置跳过自动提交",
-                        }
-                    continue
-                if mode == "ref_direct":
-                    if val and not re.match(
-                        r"^(?:答案略|略|无|无标准答案|见教材|参考教材|言之有理即可|酌情给分|开放题|开放性题目|自主作答)[。！!.\s]*$",
-                        val,
-                    ):
-                        answers[qid] = val
-                    elif req:
-                        return {
-                            "ok": False,
-                            "ready": False,
-                            "needNotify": True,
-                            "notifyReason": "必答简答题无有效参考答案，已跳过自动提交，请手动填写",
-                            "msg": "必答简答题无有效参考答案，已跳过自动提交",
-                        }
-                    continue
-                # mode == "ai_answer"
-                import aihelper
-                if not aihelper.is_configured(ai_cfg):
-                    if req:
-                        return {
-                            "ok": False,
-                            "ready": False,
-                            "needNotify": True,
-                            "notifyReason": "未配置 AI 接口，简答题已降级跳过；请手动提交或在「设置 → 其他 → AI 随堂题辅助」配置",
-                            "msg": "未配置 AI 接口，简答题已降级跳过",
-                        }
-                    continue
-                raw_stem = str(q.get("contentHtml") or q.get("content") or q.get("title") or "")
-                q_stem = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", raw_stem))).strip()
-                ai_res = aihelper.answer_subjective(
-                    ai_cfg, question=q_stem, reference=val, course_name=course_name
-                )
-                if ai_res.get("ok") and str(ai_res.get("answer") or "").strip():
-                    answers[qid] = str(ai_res["answer"]).strip()
-                    used_ai = True
-                elif req:
-                    err_txt = str(ai_res.get("error") or "接口异常").strip()
-                    reason = (
-                        f"{err_txt}，已跳过自动提交，请手动处理"
-                        if ai_res.get("kind") in ("skip", "unsafe_reply")
-                        else f"AI 简答题作答失败（{err_txt}），已跳过自动提交，请手动处理"
-                    )
-                    return {
-                        "ok": False,
-                        "ready": False,
-                        "needNotify": True,
-                        "notifyReason": reason,
-                        "msg": reason,
-                    }
-            elif qtype == 2:
-                sblanks = [str(x or "").strip() for x in (q.get("suggestedBlanks") or [])]
-                if sblanks and all(sblanks):
-                    answers[qid] = sblanks
-                elif req:
-                    return {
-                        "ok": False,
-                        "ready": False,
-                        "needNotify": True,
-                        "notifyReason": "必答填空题无完整参考答案，已跳过自动提交，请手动填写",
-                        "msg": "必答填空题无完整参考答案，已跳过自动提交",
-                    }
-            elif qtype == 1:
-                sug = [str(x).strip() for x in (q.get("suggested") or []) if str(x).strip()]
-                if sug:
-                    answers[qid] = sug
-                elif req:
-                    return {
-                        "ok": False,
-                        "ready": False,
-                        "needNotify": True,
-                        "notifyReason": "必答多选题无参考答案，已跳过自动提交，请手动处理",
-                        "msg": "必答多选题无参考答案，已跳过自动提交",
-                    }
-            else:
-                sug = [str(x).strip() for x in (q.get("suggested") or []) if str(x).strip()]
-                if sug:
-                    answers[qid] = sug[0]
-                elif req:
-                    return {
-                        "ok": False,
-                        "ready": False,
-                        "needNotify": True,
-                        "notifyReason": "必答题无参考答案，已跳过自动提交，请手动处理",
-                        "msg": "必答题无参考答案，已跳过自动提交",
-                    }
 
-        if not answers:
-            if has_subjective:
-                return {
-                    "ok": False,
-                    "ready": False,
-                    "needNotify": True,
-                    "notifyReason": "含简答题且无可自动提交内容，已跳过并提醒手动处理",
-                    "msg": "含简答题且无可自动提交内容，已跳过自动提交",
-                }
+        def _abort(reason: str) -> dict:
             return {
                 "ok": False,
                 "ready": False,
                 "needNotify": True,
-                "notifyReason": "随堂练习未检测到参考答案，已跳过自动提交，请手动处理",
-                "msg": "未检测到参考答案，已跳过自动提交",
+                "notifyReason": reason,
+                "msg": reason,
             }
+
+        def _prepare_question_images(
+            q_obj: dict, raw_html: str, q_num: int
+        ) -> tuple[bytes | None, str, list[tuple[bytes, str]], str]:
+            """提取并拉取题干全部公式/图片（最多 3 张）。有图但任一核心图片拉不到时返回可读错误并记日志。"""
+            urls = [str(u) for u in (q_obj.get("imageUrls") or []) if u]
+            if not urls:
+                urls = extract_img_urls(raw_html)
+            has_img = bool(q_obj.get("hasImage")) or bool(urls) or _has_img_tag(raw_html)
+            if not has_img:
+                return None, "image/jpeg", [], ""
+            if not urls:
+                core.log(f"[学习通][随堂练习] 第 {q_num} 题含 <img> 但未提取到允许域名的图片地址 activeId={aid}")
+                return None, "", [], f"第 {q_num} 题含公式/图片，当前无法拉取题干图片，已停止自动提交，请手动处理"
+            fetched: list[tuple[bytes, str]] = []
+            last_err = ""
+            for img_u in urls[:3]:
+                data, mime, err = _fetch_quiz_image(api, img_u)
+                if data and mime:
+                    fetched.append((data, mime))
+                else:
+                    last_err = err or last_err
+            if not fetched or len(fetched) < min(len(urls), 3):
+                core.log(
+                    f"[学习通][随堂练习] 第 {q_num} 题图片拉取不完整 "
+                    f"({len(fetched)}/{min(len(urls), 3)}) activeId={aid} err={last_err}"
+                )
+                return (
+                    None,
+                    "",
+                    [],
+                    f"第 {q_num} 题含公式/图片，图片拉取失败（{last_err or '网络异常'}），已停止自动提交，请手动处理",
+                )
+            first_b, first_m = fetched[0]
+            return first_b, first_m, fetched[1:], ""
+
+        # 硬约束（防交半张白卷）：学习通随堂练习大部分题目默认 ismust=0，
+        # 自动交题必须「整套题目全部都有有效答案」才允许提交；只要任意一题缺失答案，
+        # 无论 ismust 为 0 还是 1，一律中止自动提交并提醒用户手动补全。
+        for q_idx, q in enumerate(qs):
+            q_num = q_idx + 1
+            qid = str(q.get("id") or "")
+            qtype = _safe_int(q.get("type"), -1)
+            if not q.get("supported"):
+                return _abort(f"第 {q_num} 题为暂不支持的题型，已停止自动提交以防漏答，请手动处理")
+            if qtype == 4:
+                has_subjective = True
+                val = _norm_blank_text(q.get("suggestedText"))
+                if mode == "skip_notify":
+                    return _abort(f"第 {q_num} 题为简答题，已按设置跳过自动提交，请手动核对作答")
+                if mode == "ref_direct":
+                    if val and not _SUBJ_PLACEHOLDER_RE.match(val):
+                        answers[qid] = val
+                    else:
+                        return _abort(f"第 {q_num} 题（简答题）无有效参考答案，已停止自动提交，请手动填写")
+                    continue
+                # mode == "ai_answer"
+                import aihelper
+                if not aihelper.is_configured(ai_cfg):
+                    return _abort("未配置 AI 接口，简答题已降级跳过；请手动提交或在「设置 → 其他 → AI 随堂题辅助」配置")
+                raw_stem = str(q.get("contentHtml") or q.get("content") or q.get("title") or "")
+                q_stem = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", raw_stem))).strip()
+                img_bytes, img_mime, extra_imgs, img_err = _prepare_question_images(q, raw_stem, q_num)
+                if img_err:
+                    return _abort(img_err)
+                ai_kwargs: dict[str, Any] = {
+                    "question": q_stem,
+                    "reference": val,
+                    "course_name": course_name,
+                    "image_bytes": img_bytes,
+                    "image_mime": img_mime,
+                }
+                if extra_imgs:
+                    ai_kwargs["extra_images"] = extra_imgs
+                ai_res = aihelper.answer_subjective(ai_cfg, **ai_kwargs)
+                if ai_res.get("ok") and str(ai_res.get("answer") or "").strip():
+                    answers[qid] = _norm_blank_text(ai_res["answer"])
+                    used_ai = True
+                else:
+                    err_txt = str(ai_res.get("error") or "接口异常").strip()
+                    err_kind = str(ai_res.get("kind") or "")
+                    core.log(
+                        f"[学习通][随堂练习] 第 {q_num} 题 AI 简答失败 activeId={aid} "
+                        f"kind={err_kind} hasImg={bool(img_bytes)} err={err_txt}"
+                    )
+                    if img_bytes and err_kind in ("vision_unsupported", "bad_request"):
+                        reason = f"第 {q_num} 题含公式/图片，当前模型不支持看图或拒收图片，已停止自动提交，请手动处理"
+                    elif err_kind in ("skip", "unsafe_reply"):
+                        reason = f"第 {q_num} 题：{err_txt}，已停止自动提交，请手动处理"
+                    else:
+                        reason = f"第 {q_num} 题 AI 简答题作答失败（{err_txt}），已停止自动提交，请手动处理"
+                    return _abort(reason)
+            elif qtype == 2:
+                blanks_meta = q.get("blanks") or []
+                expected_n = len(blanks_meta) if blanks_meta else 1
+                raw_sblanks = [_norm_blank_text(x) for x in (q.get("suggestedBlanks") or [])]
+                clean_sblanks = ["" if _SUBJ_PLACEHOLDER_RE.match(x) else x for x in raw_sblanks]
+                if len(clean_sblanks) == expected_n and all(clean_sblanks):
+                    answers[qid] = clean_sblanks
+                    continue
+                # 填空题无完整参考答案：若开启 AI 模式且已配置 AI，优先提取题干图片并传图作答
+                if mode == "ai_answer":
+                    import aihelper
+                    if aihelper.is_configured(ai_cfg):
+                        raw_stem = str(q.get("contentHtml") or q.get("content") or q.get("title") or "")
+                        q_stem = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", raw_stem))).strip()
+                        img_bytes, img_mime, extra_imgs, img_err = _prepare_question_images(q, raw_stem, q_num)
+                        if img_err:
+                            return _abort(img_err)
+                        if q_stem or img_bytes:
+                            fb_kwargs: dict[str, Any] = {
+                                "question": q_stem,
+                                "blank_count": expected_n,
+                                "reference_blanks": clean_sblanks,
+                                "course_name": course_name,
+                                "image_bytes": img_bytes,
+                                "image_mime": img_mime,
+                            }
+                            if extra_imgs:
+                                fb_kwargs["extra_images"] = extra_imgs
+                            ai_res = aihelper.answer_fill_blanks(ai_cfg, **fb_kwargs)
+                            ai_blanks = ai_res.get("blanks") if ai_res.get("ok") else None
+                            if (isinstance(ai_blanks, list)
+                                    and len(ai_blanks) == expected_n
+                                    and all(_norm_blank_text(x) for x in ai_blanks)):
+                                answers[qid] = [_norm_blank_text(x) for x in ai_blanks]
+                                used_ai = True
+                                continue
+                            err_txt = str(ai_res.get("error") or "接口异常").strip()
+                            err_kind = str(ai_res.get("kind") or "")
+                            core.log(
+                                f"[学习通][随堂练习] 第 {q_num} 题 AI 填空失败 activeId={aid} "
+                                f"kind={err_kind} hasImg={bool(img_bytes)} err={err_txt}"
+                            )
+                            if img_bytes and err_kind in ("vision_unsupported", "bad_request"):
+                                return _abort(
+                                    f"第 {q_num} 题含公式/图片，当前模型不支持看图或拒收图片，已停止自动提交，请手动处理"
+                                )
+                            if err_kind in ("skip", "unsafe_reply"):
+                                return _abort(f"第 {q_num} 题（填空题）：{err_txt}，已停止自动提交，请手动补全")
+                            return _abort(f"第 {q_num} 题 AI 填空题作答失败（{err_txt}），已停止自动提交，请手动补全")
+                return _abort(f"第 {q_num} 题（填空题）无完整参考答案，已停止自动提交以防漏填，请手动补全")
+            elif qtype == 1:
+                sug = [str(x).strip() for x in (q.get("suggested") or []) if str(x).strip()]
+                if sug:
+                    answers[qid] = sug
+                else:
+                    return _abort(f"第 {q_num} 题（多选题）无参考答案，已停止自动提交以防漏答，请手动处理")
+            else:
+                sug = [str(x).strip() for x in (q.get("suggested") or []) if str(x).strip()]
+                if sug:
+                    answers[qid] = sug[0]
+                else:
+                    return _abort(f"第 {q_num} 题无参考答案，已停止自动提交以防漏答，请手动处理")
+
+        if not qs or not answers or len(answers) < len(qs):
+            if has_subjective:
+                return _abort("含简答题且无可自动提交内容，已跳过并提醒手动处理")
+            return _abort("随堂练习未检测到完整参考答案，已跳过自动提交，请手动处理")
 
         submit_at, reason = self.compute_auto_submit_at(
             start_ms, end_ms, found_at if found_at is not None else now_s, qs, jitter=jitter

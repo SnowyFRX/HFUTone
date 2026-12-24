@@ -640,14 +640,18 @@ def handle_post(handler, path: str, srv):
             srv.CX.signer.api.logout()
         except Exception:                        # noqa: BLE001
             pass
+        try:
+            if hasattr(srv.CX.signer, 'clear_runtime_cache'):
+                srv.CX.signer.clear_runtime_cache()
+        except Exception:                        # noqa: BLE001
+            pass
         with srv.CX.lock:
             srv.CX.qr_uuid = srv.CX.qr_enc = ''
             srv.CX.qr_state = 'idle'
             # 登出时把临时扫码会话一并丢掉，避免残留旧 store
             srv._QR_NORMAL.clear()
         srv._cancel_all_auto_quiz()
-        srv.CX_INTERACT.clear_cache()
-        srv.CX_IM.notify_login_changed()
+        srv._reset_cx_runtime_for_switch()
         handler._json({'ok': True})
         return
 

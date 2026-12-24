@@ -3,69 +3,66 @@
 > 由 `python tools/dump_routes.py` 从 `web/server.py` 与 `web/routes/*.py` 扫出来，别手改。
 > 改完接口重跑一次；`--check` 会在表过期时退出 1。
 
-共 140 条：GET 57 / POST 83；
+共 137 条：GET 56 / POST 81；
 顶层是 `do_GET` / `do_POST`，其余分组位于 `web/routes/*.py` 或 `server.py` 对应分发函数。
 
-## 顶层（56 条）
+## 顶层（53 条）
 
 | 方法 | 路径 | 匹配 | 位置 |
 |---|---|---|---|
-| GET | `/api/state` | 精确 | server.py:3567 |
-| GET | `/api/ykt/*` | 前缀 | server.py:3574 |
-| GET | `/api/cx/*` | 前缀 | server.py:3577 |
-| GET | `/api/jw/*` | 前缀 | server.py:3580 |
-| GET | `/api/card/*` | 前缀 | server.py:3583 |
-| GET | `/api/settings` | 精确 | server.py:3586 |
-| GET | `/api/settings/export` | 精确 | server.py:3596 |
-| GET | `/api/cloud/notices` | 精确 | server.py:3601 |
-| GET | `/api/update/check` | 精确 | server.py:3607 |
-| GET | `/api/update/status` | 精确 | server.py:3612 |
-| GET | `/api/diag/text` | 精确 | server.py:3615 |
-| GET | `/api/diag/export` | 精确 | server.py:3629 |
-| GET | `/api/autosign/state` | 精确 | server.py:3643 |
-| GET | `/api/autosign/report` | 精确 | server.py:3647 |
-| GET | `/api/live/campus` | 精确 | server.py:3650 |
-| GET | `/api/live/state` | 精确 | server.py:3659 |
-| GET | `/api/live/flv` | 精确 | server.py:3670 |
-| GET | `/api/live/hls` | 精确 | server.py:3673 |
-| GET | `/api/live/ppt/ws` | 精确 | server.py:3676 |
-| GET | `/api/*` | 前缀 | server.py:3679 |
-| POST | `/api/ykt/*` | 前缀 | server.py:3868 |
-| POST | `/api/cx/*` | 前缀 | server.py:3871 |
-| POST | `/api/jw/*` | 前缀 | server.py:3874 |
-| POST | `/api/card/*` | 前缀 | server.py:3877 |
-| POST | `/api/cloud/notices` | 精确 | server.py:3884 |
-| POST | `/api/cloud/read` | 精确 | server.py:3888 |
-| POST | `/api/cloud/telemetry` | 精确 | server.py:3902 |
-| POST | `/api/settings` | 精确 | server.py:3909 |
-| POST | `/api/settings/import` | 精确 | server.py:3926 |
-| POST | `/api/app/lifecycle` | 精确 | server.py:3939 |
-| POST | `/api/ai/cache` | 精确 | server.py:3953 |
-| POST | `/api/ai/models` | 精确 | server.py:3977 |
-| POST | `/api/ai/test` | 精确 | server.py:3986 |
-| POST | `/api/ai/explain` | 精确 | server.py:3995 |
-| POST | `/api/ai/explain_stream` | 精确 | server.py:4004 |
-| POST | `/api/update/download` | 精确 | server.py:4036 |
-| POST | `/api/update/cancel` | 精确 | server.py:4041 |
-| POST | `/api/update/open` | 精确 | server.py:4045 |
-| POST | `/api/autosign/backfill` | 精确 | server.py:4049 |
-| POST | `/api/autosign/trigger` | 精确 | server.py:4082 |
-| POST | `/api/autosign/test_webhook` | 精确 | server.py:4088 |
-| POST | `/api/autosign/test_notify` | 精确 | server.py:4094 |
-| POST | `/api/autosign/clear` | 精确 | server.py:4100 |
-| POST | `/api/autosign/report/save` | 精确 | server.py:4105 |
-| POST | `/api/live/ppt/stop` | 精确 | server.py:4158 |
-| POST | `/api/live/stop` | 精确 | server.py:4166 |
-| POST | `/api/live/qr_frame` | 精确 | server.py:4176 |
-| POST | `/api/live/ppt/start` | 精确 | server.py:4225 |
-| POST | `/api/client_log` | 精确 | server.py:4283 |
-| POST | `/api/diagnose` | 精确 | server.py:4291 |
-| POST | `/api/refresh` | 精确 | server.py:4302 |
-| POST | `/api/relogin` | 精确 | server.py:4309 |
-| POST | `/api/login` | 精确 | server.py:4314 |
-| POST | `/api/streams` | 精确 | server.py:4349 |
-| POST | `/api/play` | 精确 | server.py:4361 |
-| POST | `/api/close_players` | 精确 | server.py:4438 |
+| GET | `/api/state` | 精确 | server.py:3600 |
+| GET | `/api/ykt/*` | 前缀 | server.py:3607 |
+| GET | `/api/cx/*` | 前缀 | server.py:3610 |
+| GET | `/api/jw/*` | 前缀 | server.py:3613 |
+| GET | `/api/card/*` | 前缀 | server.py:3616 |
+| GET | `/api/settings` | 精确 | server.py:3619 |
+| GET | `/api/settings/export` | 精确 | server.py:3629 |
+| GET | `/api/update/check` | 精确 | server.py:3635 |
+| GET | `/api/update/status` | 精确 | server.py:3640 |
+| GET | `/api/diag/text` | 精确 | server.py:3643 |
+| GET | `/api/diag/export` | 精确 | server.py:3657 |
+| GET | `/api/autosign/state` | 精确 | server.py:3671 |
+| GET | `/api/autosign/report` | 精确 | server.py:3675 |
+| GET | `/api/live/campus` | 精确 | server.py:3678 |
+| GET | `/api/live/state` | 精确 | server.py:3687 |
+| GET | `/api/live/flv` | 精确 | server.py:3698 |
+| GET | `/api/live/hls` | 精确 | server.py:3701 |
+| GET | `/api/live/ppt/ws` | 精确 | server.py:3704 |
+| GET | `/api/*` | 前缀 | server.py:3707 |
+| POST | `/api/ykt/*` | 前缀 | server.py:3871 |
+| POST | `/api/cx/*` | 前缀 | server.py:3874 |
+| POST | `/api/jw/*` | 前缀 | server.py:3877 |
+| POST | `/api/card/*` | 前缀 | server.py:3880 |
+| POST | `/api/settings` | 精确 | server.py:3887 |
+| POST | `/api/settings/import` | 精确 | server.py:3904 |
+| POST | `/api/app/lifecycle` | 精确 | server.py:3917 |
+| POST | `/api/ai/cache` | 精确 | server.py:3931 |
+| POST | `/api/ai/models` | 精确 | server.py:3955 |
+| POST | `/api/ai/test` | 精确 | server.py:3964 |
+| POST | `/api/ai/explain` | 精确 | server.py:3973 |
+| POST | `/api/ai/explain_stream` | 精确 | server.py:3982 |
+| POST | `/api/update/download` | 精确 | server.py:4014 |
+| POST | `/api/update/cancel` | 精确 | server.py:4021 |
+| POST | `/api/update/reset` | 精确 | server.py:4025 |
+| POST | `/api/update/open` | 精确 | server.py:4030 |
+| POST | `/api/autosign/backfill` | 精确 | server.py:4034 |
+| POST | `/api/autosign/trigger` | 精确 | server.py:4067 |
+| POST | `/api/autosign/test_webhook` | 精确 | server.py:4073 |
+| POST | `/api/autosign/test_notify` | 精确 | server.py:4079 |
+| POST | `/api/autosign/clear` | 精确 | server.py:4085 |
+| POST | `/api/autosign/report/save` | 精确 | server.py:4090 |
+| POST | `/api/live/ppt/stop` | 精确 | server.py:4143 |
+| POST | `/api/live/stop` | 精确 | server.py:4151 |
+| POST | `/api/live/qr_frame` | 精确 | server.py:4161 |
+| POST | `/api/live/ppt/start` | 精确 | server.py:4210 |
+| POST | `/api/client_log` | 精确 | server.py:4268 |
+| POST | `/api/diagnose` | 精确 | server.py:4276 |
+| POST | `/api/refresh` | 精确 | server.py:4287 |
+| POST | `/api/relogin` | 精确 | server.py:4294 |
+| POST | `/api/login` | 精确 | server.py:4299 |
+| POST | `/api/streams` | 精确 | server.py:4334 |
+| POST | `/api/play` | 精确 | server.py:4346 |
+| POST | `/api/close_players` | 精确 | server.py:4423 |
 
 ## 雨课堂（32 条）
 
@@ -131,16 +128,16 @@
 | POST | `/api/cx/accounts/refresh` | 精确 | routes/cx.py:587 |
 | POST | `/api/cx/login` | 精确 | routes/cx.py:602 |
 | POST | `/api/cx/logout` | 精确 | routes/cx.py:638 |
-| POST | `/api/cx/im/reconnect` | 精确 | routes/cx.py:654 |
-| POST | `/api/cx/scan` | 精确 | routes/cx.py:659 |
-| POST | `/api/cx/sign` | 精确 | routes/cx.py:674 |
-| POST | `/api/cx/face` | 精确 | routes/cx.py:859 |
-| POST | `/api/cx/sign_all` | 精确 | routes/cx.py:882 |
-| POST | `/api/cx/im/events` | 精确 | routes/cx.py:904 |
-| POST | `/api/cx/captcha/verify` | 精确 | routes/cx.py:923 |
-| POST | `/api/cx/chat/scan` | 精确 | routes/cx.py:940 |
-| POST | `/api/cx/qr_image` | 精确 | routes/cx.py:972 |
-| POST | `/api/cx/qr_parse` | 精确 | routes/cx.py:1011 |
+| POST | `/api/cx/im/reconnect` | 精确 | routes/cx.py:658 |
+| POST | `/api/cx/scan` | 精确 | routes/cx.py:663 |
+| POST | `/api/cx/sign` | 精确 | routes/cx.py:678 |
+| POST | `/api/cx/face` | 精确 | routes/cx.py:863 |
+| POST | `/api/cx/sign_all` | 精确 | routes/cx.py:886 |
+| POST | `/api/cx/im/events` | 精确 | routes/cx.py:908 |
+| POST | `/api/cx/captcha/verify` | 精确 | routes/cx.py:927 |
+| POST | `/api/cx/chat/scan` | 精确 | routes/cx.py:944 |
+| POST | `/api/cx/qr_image` | 精确 | routes/cx.py:976 |
+| POST | `/api/cx/qr_parse` | 精确 | routes/cx.py:1015 |
 
 ## 教务（13 条）
 

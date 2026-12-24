@@ -367,8 +367,10 @@
     var url = '/api/cx/interaction/detail?type=' + encodeURIComponent(item.type) +
       '&activeId=' + encodeURIComponent(item.activeId);
     fetchJson(url, { method: 'GET' }, function (err, data) {
-      // P2-3：过期响应直接丢弃，别覆盖当前弹层
-      if (_seq !== state.reqSeq) { return; }
+      // P2-3：过期响应或弹窗已提前关闭时直接丢弃
+      if (_seq !== state.reqSeq || !isModalOpen()) {
+        return;
+      }
       if (err || !data) {
         if (bodyEl) bodyEl.textContent = '加载失败，请重试';
         toast('加载失败，请重试', true);
@@ -451,6 +453,60 @@
       bodyEl.textContent = '暂无题目内容';
       return;
     }
+    var autoAt = Number(detail.autoSubmitAt || 0);
+    if (!isLocked && autoAt > Date.now()) {
+      var ad = new Date(autoAt);
+      var autoHint = doc.createElement('div');
+      autoHint.className = 'cx-q-unsup';
+      autoHint.textContent = '后台预计 ' + pad2(ad.getHours()) + ':' + pad2(ad.getMinutes()) + ':' + pad2(ad.getSeconds()) + ' 自动提交（提前手动提交后，后台将不再自动提交）';
+      bodyEl.appendChild(autoHint);
+    }
+
+    function refreshBlankRows(listEl) {
+      var rows = listEl.querySelectorAll('.cx-q-blank-row');
+      for (var rIdx = 0; rIdx < rows.length; rIdx++) {
+        var lbl = rows[rIdx].querySelector('.cx-q-blank-label');
+        if (lbl) {
+          lbl.textContent = '第 ' + (rIdx + 1) + ' 空';
+          lbl.hidden = (rows.length <= 1);
+        }
+        var inpEl = rows[rIdx].querySelector('input.cx-q-blank-input');
+        if (inpEl) { inpEl.setAttribute('data-bidx', String(rIdx)); }
+        var delEl = rows[rIdx].querySelector('.cx-q-blank-del');
+        if (delEl) { delEl.hidden = (rows.length <= 1); }
+      }
+    }
+
+    function appendBlankRow(listEl, qidVal, valStr, allowDel) {
+      var brow = doc.createElement('div');
+      brow.className = 'cx-q-blank-row';
+      var blab = doc.createElement('span');
+      blab.className = 'cx-q-blank-label';
+      brow.appendChild(blab);
+      var binp = doc.createElement('input');
+      binp.type = 'text';
+      binp.className = 'cx-q-blank-input';
+      binp.placeholder = isLocked ? '已结束或已作答' : '请输入填空答案...';
+      binp.setAttribute('data-qid', String(qidVal));
+      if (valStr) { binp.value = String(valStr); }
+      binp.disabled = isLocked;
+      brow.appendChild(binp);
+      if (allowDel) {
+        var delBtn = doc.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'cx-q-blank-del';
+        delBtn.textContent = '×';
+        delBtn.setAttribute('aria-label', '删除此空');
+        delBtn.onclick = function () {
+          if (listEl.querySelectorAll('.cx-q-blank-row').length <= 1) { return; }
+          listEl.removeChild(brow);
+          refreshBlankRows(listEl);
+        };
+        brow.appendChild(delBtn);
+      }
+      listEl.appendChild(brow);
+      refreshBlankRows(listEl);
+    }
 
     var typeNames = { 0: '单选', 1: '多选', 2: '填空', 4: '简答', 16: '判断' };
     for (var i = 0; i < qs.length; i++) {
@@ -503,45 +559,61 @@
         ta.rows = 3;
         ta.placeholder = isLocked ? '已结束或已作答' : '请输入回答内容...';
         ta.setAttribute('data-qid', String(q.id));
+        if (typeof q.studentAnswer === 'string' && q.studentAnswer) {
+          ta.value = q.studentAnswer;
+        }
         ta.disabled = isLocked;
         block.appendChild(ta);
       } else if (q.type === 2) {
         var blanks = (q.blanks && q.blanks.length > 0) ? q.blanks : [{ name: '1', suggested: '' }];
+        var stuBlanks = Array.isArray(q.studentAnswer)
+          ? q.studentAnswer
+          : (typeof q.studentAnswer === 'string' && q.studentAnswer ? [q.studentAnswer] : []);
+        var initCount = Math.max(blanks.length, stuBlanks.length);
         var blist = doc.createElement('div');
         blist.className = 'cx-q-blank-list';
-        for (var bi = 0; bi < blanks.length; bi++) {
-          var brow = doc.createElement('div');
-          brow.className = 'cx-q-blank-row';
-          if (blanks.length > 1) {
-            var blab = doc.createElement('span');
-            blab.className = 'cx-q-blank-label';
-            blab.textContent = '第 ' + (bi + 1) + ' 空';
-            brow.appendChild(blab);
-          }
-          var binp = doc.createElement('input');
-          binp.type = 'text';
-          binp.className = 'cx-q-blank-input';
-          binp.placeholder = isLocked ? '已结束或已作答' : '请输入填空答案...';
-          binp.setAttribute('data-qid', String(q.id));
-          binp.setAttribute('data-bidx', String(bi));
-          binp.disabled = isLocked;
-          brow.appendChild(binp);
-          blist.appendChild(brow);
+        var canAdjustBlanks = !!(q.blanksInferred && !isLocked);
+
+        for (var bi = 0; bi < initCount; bi++) {
+          var preVal = (bi < stuBlanks.length && stuBlanks[bi]) ? stuBlanks[bi] : '';
+          appendBlankRow(blist, q.id, preVal, canAdjustBlanks);
         }
         block.appendChild(blist);
+        if (canAdjustBlanks) {
+          var addWrap = doc.createElement('div');
+          addWrap.className = 'cx-q-blank-tools';
+          var addBtn = doc.createElement('button');
+          addBtn.type = 'button';
+          addBtn.className = 'cx-q-blank-add';
+          addBtn.textContent = '+ 添加一空';
+          addBtn.onclick = (function (listRef, qidRef) {
+            return function () {
+              if (listRef.querySelectorAll('.cx-q-blank-row').length >= 20) { return; }
+              appendBlankRow(listRef, qidRef, '', true);
+            };
+          })(blist, q.id);
+          addWrap.appendChild(addBtn);
+          block.appendChild(addWrap);
+        }
       } else {
         var isMulti = (q.type === 1);
         var opts = q.options || [];
+        var stuOptArr = Array.isArray(q.studentAnswer)
+          ? q.studentAnswer
+          : (typeof q.studentAnswer === 'string' && q.studentAnswer ? [q.studentAnswer] : []);
         var list = doc.createElement('div');
         list.className = 'cx-q-opts';
         for (var j = 0; j < opts.length; j++) {
           var opt = opts[j];
+          var optVal = String(opt.name || '');
+          var preChecked = (optVal && stuOptArr.indexOf(optVal) !== -1);
           var label = doc.createElement('label');
-          label.className = 'cx-q-opt' + (isLocked ? ' is-disabled' : '');
+          label.className = 'cx-q-opt' + (isLocked ? ' is-disabled' : '') + (preChecked ? ' is-selected' : '');
           var inp = doc.createElement('input');
           inp.type = isMulti ? 'checkbox' : 'radio';
           inp.name = 'cx_q_' + q.id;
-          inp.value = String(opt.name || '');
+          inp.value = optVal;
+          inp.checked = preChecked;
           inp.setAttribute('data-qid', String(q.id));
           inp.disabled = isLocked;
           inp.onchange = (function (wrapEl) {
@@ -627,11 +699,13 @@
       } else if (q.type === 2) {
         var sblanks = q.suggestedBlanks || [];
         var binps = doc.querySelectorAll('input.cx-q-blank-input[data-qid="' + q.id + '"]');
-        var allBlankOk = binps.length > 0;
+        // 只核对有参考线索的空位；用户手动新增的空行没有参考值，不参与缺失判定
+        var checkCount = Math.min(binps.length, sblanks.length);
+        var allBlankOk = checkCount > 0;
         var firstEmptyBlank = null;
-        for (var bi = 0; bi < binps.length; bi++) {
-          var bval = (bi < sblanks.length && sblanks[bi]) ? String(sblanks[bi]) : '';
-          if (bval) {
+        for (var bi = 0; bi < checkCount; bi++) {
+          var bval = sblanks[bi] ? String(sblanks[bi]).replace(/\u00a0/g, ' ').trim() : '';
+          if (bval && !SUBJ_PLACEHOLDER_RE.test(bval)) {
             binps[bi].value = bval;
             markAutofilledField(binps[bi]);
           } else {
@@ -641,7 +715,7 @@
         }
         if (allBlankOk) {
           filled++;
-        } else if (q.required) {
+        } else {
           missingReq = true;
           if (!firstMissingEl) firstMissingEl = firstEmptyBlank || qBlock;
         }
@@ -799,7 +873,12 @@
         }
       } else {
         var errMsg = String(data.msg || '提交失败');
-        if (stillSame && (errMsg.indexOf('已结束') >= 0 || errMsg.indexOf('已截止') >= 0)) {
+        if (stillSame && (data.alreadySubmitted || errMsg.indexOf('已提交') >= 0 || errMsg.indexOf('已作答') >= 0)) {
+          lockModalInputs('已提交');
+          refreshList();
+          toast(data.alreadySubmitted ? '该随堂练习已提交' : errMsg, false);
+          return;
+        } else if (stillSame && (errMsg.indexOf('已结束') >= 0 || errMsg.indexOf('已截止') >= 0)) {
           lockModalInputs('已截止');
           refreshList();
         } else if (stillSame && submitBtn) {
