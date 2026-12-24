@@ -175,7 +175,7 @@ class _TrayController:
             try:
                 st = sv.AUTOSIGN.status_payload() or {}
                 running = bool(st.get('running'))
-                active = bool(running and (st.get('cxAutoSign') or st.get('yktAutoSign')))
+                active = bool(running and (st.get('cxAutoSign') or st.get('cxAutoQuiz') or st.get('yktAutoSign')))
                 reminders = bool(running and st.get('remindersActive'))
                 sleeping = bool(st.get('sleeping'))
                 if sleeping or not (active or reminders):
@@ -274,7 +274,8 @@ def main() -> int:
             st = sv.AUTOSIGN.status_payload() or {}
             if not st.get('running'):
                 return False
-            return bool(st.get('cxAutoSign') or st.get('yktAutoSign') or st.get('remindersActive'))
+            return bool(st.get('cxAutoSign') or st.get('cxAutoQuiz')
+                        or st.get('yktAutoSign') or st.get('remindersActive'))
         except Exception:                                            # noqa: BLE001
             return False
 
@@ -350,7 +351,7 @@ def main() -> int:
     win.events.closing += _on_closing
 
     import yktcore
-    cache_dir = Path(yktcore.config_dir()) / '.wv2cache'
+    cache_dir = Path(yktcore.CONFIG_DIR) / '.wv2cache'
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
     except OSError:

@@ -277,6 +277,31 @@ class RegressionIsolation(unittest.TestCase):
         self.assertEqual(st.get_app_cookie(), '')
         self.assertEqual(st.get_user(), {})
 
+    def test_account_id_validation_blocks_path_traversal(self):
+        """非法 accountId（含路径穿越）必须被 store_path / has_account 拒绝。"""
+        d = _mktmp('hfutone-sec-')
+        pool = yktpool.YktPool(root=d)
+        aid = pool.create_helper('正常室友')
+        self.assertTrue(pool.has_account(aid))
+        self.assertFalse(pool.has_account('nonexistent'))
+        for bad in ('../escape', '..\\escape', 'a/b', 'acc.json', '', 'x' * 50):
+            self.assertFalse(yktpool.is_valid_account_id(bad), f'应拒绝非法 ID: {bad!r}')
+            self.assertFalse(pool.has_account(bad))
+            with self.assertRaises(ValueError):
+                pool.store_path(bad)
+
+        # 损坏配置里含非法 id 时 _load 应忽略，且即使内存被注入非法 key，remove() 也能安全移除并落盘
+        (d / yktpool.META_NAME).write_text(
+            '{"version": 1, "activeId": "", "accounts": [{"id": "../bad", "name": "坏"}, {"id": "' + aid + '", "name": "好"}]}',
+            encoding='utf-8',
+        )
+        pool2 = yktpool.YktPool(root=d)
+        self.assertFalse(pool2.has_account('../bad'))
+        self.assertTrue(pool2.has_account(aid))
+        pool2._accounts['../bad'] = yktpool.Account('../bad', '坏')
+        self.assertTrue(pool2.remove('../bad'))
+        self.assertFalse('../bad' in pool2._accounts)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

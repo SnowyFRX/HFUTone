@@ -888,7 +888,7 @@ def _ai_request_params(body) -> tuple[dict, dict, str]:
             img_bytes, img_mime, err = _prepare_ai_image(raw)
     elif img_url and (use_vis or not q_body):
         try:
-            if img_url.startswith(('http://', 'https://')):
+            if yktcore.is_safe_public_url(img_url, allowed_domains=yktcore.AI_IMAGE_DOMAINS):
                 # 注意：yktcore.Resp 无 .raw 属性（__slots__ 仅含文本 body），
                 # 下载二进制 PPT 课件图必须走 fetch_bytes，且附带雨课堂 Referer 防七牛 CDN 403。
                 raw_img = yktcore.fetch_bytes(
@@ -3240,7 +3240,7 @@ def _trigger_cx_fanout(source_uid: str, item: dict, sign_ctx: dict | None = None
                 target_uids=target_uids,
             )
         except Exception as exc:                             # noqa: BLE001
-            core.log(f'[学习通] 多账号帮签异常：{exc}')
+            yktcore.log(f'[学习通] 多账号帮签异常：{exc}')
             return
         if out.get('dedup') or not out.get('total'):
             return
@@ -3262,7 +3262,7 @@ def _trigger_cx_fanout(source_uid: str, item: dict, sign_ctx: dict | None = None
         if aborted and out.get('abortReason'):
             parts.append(str(out['abortReason']))
         summary = ' · '.join(parts) if parts else '无共有课副账号需要帮签'
-        core.log(f'[学习通] 多账号帮签完成 {label}：{summary}')
+        yktcore.log(f'[学习通] 多账号帮签完成 {label}：{summary}')
         # 仅在真正帮签成功、失败或触发风控熔断时推守护通知；全是非共有课/已签过则静默不打扰
         if signed or failed or aborted:
             st = 'signed' if (signed and not failed and not aborted) else 'need_action'
@@ -3445,6 +3445,13 @@ def state_payload() -> dict:
         }
 
 
+_MAX_POST_BODY_BYTES = 24 * 1024 * 1024
+
+
+class _BodyTooLargeError(Exception):
+    """POST 请求体超过单次允许上限，避免超大 Content-Length 导致 OOM。"""
+
+
 # --------------------------------------------------------------------- HTTP
 class Handler(BaseHTTPRequestHandler):
     server_version = 'HFUTone/1.0'
@@ -3474,8 +3481,10 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get('Content-Length') or 0)
         except ValueError:
             n = 0
-        if not n:
+        if n <= 0:
             return {}
+        if n > _MAX_POST_BODY_BYTES:
+            raise _BodyTooLargeError(n)
         raw = self.rfile.read(n)
         try:
             return json.loads(raw.decode('utf-8'))
@@ -3817,6 +3826,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _serve_ppt_ws(self):
         """把 PPT 帧按 WebSocket 推给页面。帧率靠 relay 的节流，这里只管转发。"""
+        if not self._origin_ok():
+            self._json({'ok': False, 'error': '拒绝跨站 WebSocket 连接'}, code=403)
+            return
         key = self.headers.get('Sec-WebSocket-Key') or ''
         if not key:
             self._json({'ok': False, 'error': 'not a websocket handshake'}, 400)
@@ -3855,17 +3867,30 @@ class Handler(BaseHTTPRequestHandler):
         self.do_GET()
 
     def _origin_ok(self) -> bool:
-        """拦截来自第三方网页的跨站 POST（防本地服务 CSRF）。无 Origin 的本机调用放行。"""
+        """拦截来自第三方网页的跨站请求（防本地服务 CSRF / CSWSH）。无 Origin 的本机原生调用放行。"""
+        sec_site = (self.headers.get('Sec-Fetch-Site') or '').strip().lower()
+        if sec_site == 'cross-site':
+            return False
         origin = (self.headers.get('Origin') or '').strip()
-        if not origin or origin == 'null':
+        if not origin:
             return True
+        if origin.lower() == 'null':
+            return False
         parsed = urllib.parse.urlsplit(origin)
         return (parsed.scheme in ('http', 'https')
                 and (parsed.hostname or '').lower() in ('127.0.0.1', 'localhost'))
 
     def do_POST(self):                               # noqa: N802
         if not self._origin_ok():
-            self._json({'ok': False, 'error': '拒绝跨站请求'}, status=403)
+            self._json({'ok': False, 'error': '拒绝跨站请求'}, code=403)
+            return
+        try:
+            clen = int(self.headers.get('Content-Length') or 0)
+        except ValueError:
+            clen = 0
+        if clen > _MAX_POST_BODY_BYTES:
+            self.close_connection = True
+            self._json({'ok': False, 'error': '请求体过大'}, code=413)
             return
         path = urllib.parse.urlsplit(self.path).path
         if path.startswith('/api/ykt/'):
@@ -3904,7 +3929,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/settings/import':
             ok, out = import_settings(body or {})
             if not ok:
-                self._json({'ok': False, 'error': str(out)}, status=400)
+                self._json({'ok': False, 'error': str(out)}, code=400)
                 return
             wake_autopilot()
             try:

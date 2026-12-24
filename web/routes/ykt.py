@@ -16,6 +16,9 @@ import yktpool
 import yktqr
 
 
+_YKT_IMG_DOMAINS = yktcore.YKT_IMAGE_DOMAINS
+
+
 def handle_get(handler, path: str, srv):
     q = urllib.parse.parse_qs(urllib.parse.urlsplit(handler.path).query)
 
@@ -141,9 +144,12 @@ def handle_get(handler, path: str, srv):
 
     if path == '/api/ykt/img':
         # 课件页/二维码图片是七牛上的外链，走本地代理避开前端跨域/防盗链
-        url = one('u')
-        if not url:
-            handler._send(400, b'no url', 'text/plain; charset=utf-8')
+        if (handler.headers.get('Sec-Fetch-Site') or '').strip().lower() == 'cross-site':
+            handler._send(403, b'forbidden', 'text/plain; charset=utf-8')
+            return
+        url = one('u').strip()
+        if not url or not yktcore.is_safe_public_url(url, allowed_domains=_YKT_IMG_DOMAINS):
+            handler._send(400, b'bad url', 'text/plain; charset=utf-8')
             return
         data = srv.YKT.ykt.download(url, referer=yktcore.SERVER + '/')
         if not data:
@@ -258,6 +264,9 @@ def handle_post(handler, path: str, srv):
             handler._json({'ok': False,
                            'error': '手机号/账号和验证码（或密码）都要填'})
             return
+        if target_aid and not srv.YKT.pool.has_account(target_aid):
+            handler._json({'ok': False, 'error': '帮签账号不存在或已删除'})
+            return
         srv.APPLOGIN.begin(acc, pwd, kind, stage='login',
                            target_account_id=target_aid,
                            create_helper=create_helper,
@@ -273,6 +282,9 @@ def handle_post(handler, path: str, srv):
         remark = str(body.get('remark') or '').strip()
         if not phone:
             handler._json({'ok': False, 'error': '先填手机号'})
+            return
+        if target_aid and not srv.YKT.pool.has_account(target_aid):
+            handler._json({'ok': False, 'error': '帮签账号不存在或已删除'})
             return
         srv.APPLOGIN.begin(phone, '', 3, stage='send',
                            target_account_id=target_aid,
@@ -327,6 +339,12 @@ def handle_post(handler, path: str, srv):
         tmp_path: Path | None = None
         if is_helper:
             if target_aid:
+                if not srv.YKT.pool.has_account(target_aid):
+                    with srv.APPLOGIN.lock:
+                        srv.APPLOGIN.state = 'fail'
+                        srv.APPLOGIN.message = '目标帮签账号不存在或已删除'
+                    handler._json({'ok': False, 'error': '目标帮签账号不存在或已删除'})
+                    return
                 target_store = srv.YKT.pool.get(target_aid).store
             else:
                 tmp_path = srv.YKT.pool.root / f'.tmp-ykt-{secrets.token_hex(4)}.json'
@@ -401,6 +419,9 @@ def handle_post(handler, path: str, srv):
         target_aid = str(body.get('accountId') or '').strip()
         create_helper = bool(body.get('createHelper'))
         remark = str(body.get('remark') or '').strip()
+        if target_aid and not srv.YKT.pool.has_account(target_aid):
+            handler._json({'ok': False, 'error': '帮签账号不存在或已删除'})
+            return
         res = yktapplogin.qr_pre_info()
         if not res.get('ok'):
             handler._json(res)
@@ -425,6 +446,10 @@ def handle_post(handler, path: str, srv):
         tmp_path = None
         if is_helper:
             if target_aid:
+                if not srv.YKT.pool.has_account(target_aid):
+                    srv.QRLOGIN.clear()
+                    handler._json({'ok': False, 'status': 'fail', 'message': '目标帮签账号不存在或已删除'})
+                    return
                 target_store = srv.YKT.pool.get(target_aid).store
             else:
                 tmp_path = srv.YKT.pool.root / f'.tmp-ykt-qr-{secrets.token_hex(4)}.json'

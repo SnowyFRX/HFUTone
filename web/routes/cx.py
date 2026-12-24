@@ -791,7 +791,7 @@ def handle_post(handler, path: str, srv):
                 lat=body_lat if body_lat is not None else mem.get('lat'),
                 lng=body_lng if body_lng is not None else mem.get('lng'),
                 validate=str(body.get('validate') or ''),
-                photo_path=photo_tmp or str(body.get('photo') or ''),
+                photo_path=photo_tmp,
                 face_path=face_tmp,
                 with_face=bool(body.get('face') or face_tmp),
                 # 默认自动探测；只有弹层里手填坐标那次显式传 probe=false
@@ -976,16 +976,17 @@ def handle_post(handler, path: str, srv):
     if path == '/api/cx/qr_image':
         # 从一张图里读学习通签到码。桌面版可以直接截屏/存图，安卓可以截屏后
         # 分享/粘贴进来 —— 没有直播流的学校靠这条也能免手抄。
-        b64 = str(body.get('image') or '')
-        local = str(body.get('path') or '')
+        # 仅接受 base64 图片数据，拒绝从请求体读取任意本机路径。
+        b64 = str(body.get('image') or '').strip()
         raw = b''
         try:
             if b64:
                 if ',' in b64:
                     b64 = b64.split(',', 1)[1]
+                if len(b64) > 12 * 1024 * 1024:
+                    handler._json({'ok': False, 'error': '图片数据过大'}, code=400)
+                    return
                 raw = base64.b64decode(b64)
-            elif local:
-                raw = Path(local).read_bytes()
         except Exception as e:                   # noqa: BLE001
             handler._json({'ok': False, 'error': srv.friendly_error(e)})
             return

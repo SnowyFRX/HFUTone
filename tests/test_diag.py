@@ -83,6 +83,19 @@ dump('settings.json', {
                  'webhookUrl': 'https://oapi.dingtalk.com/robot/send?access_token=' + 'H' * 24},
 })
 dump('courses.json', [{'name': 'place'}] * 5)
+ROOMMATE = '王五测试'
+dump('ykt-accounts.json', {
+    'version': 1, 'activeId': '',
+    'accounts': [{'id': 'acc_1234abcd', 'name': ROOMMATE, 'userId': '20219999'}],
+})
+_ev_line = json.dumps({
+    'ts': 1764460062, 'time': '08:01:02', 'platform': 'cx', 'trigger': 'IM秒签',
+    'name': '概率论与数理统计', 'status': 'signed',
+    'detail': f'学生 {NAME} 与帮签室友 {ROOMMATE} 签到成功（完整真实 9 字段长 JSON 行，确保超过 160 字符不被 _read_tail 截断）',
+    'refId': '400012345678', 'category': 'signin',
+}, ensure_ascii=False)
+assert len(_ev_line) > 160, '夹具必须超过 LINE_MAX(160) 才测得出截断回归'
+(cfg / 'cx-events.jsonl').write_text(_ev_line + '\n', 'utf-8')
 
 # 日志：500 行，末尾两行是「带凭据的那种」
 lines = ['09:00:00  L%04d  probe line' % i for i in range(1, 499)]
@@ -107,8 +120,11 @@ check(VERSION and VERSION in report, '带版本号 %s' % VERSION)
 check('生成时间' in report and '平台' in report, '带生成时间与平台')
 check('Windows' in report or 'Android' in report or 'linux' in report,
       '平台写明了是什么系统')
-for section in ('守护状态', '配置摘要', '最近 30 行日志'):
+for section in ('守护状态', '最近签到记录', '配置摘要', '最近 30 行日志'):
     check(section in report, '有「%s」这一段' % section)
+check('这一段没生成出来' not in report, '各诊断段均正常生成，无 NameError/异常降级')
+check('概率论与数理统计: signed' in report, '最近签到记录段正常解析超过 160 字符的完整 9 字段 JSONL')
+check(ROOMMATE not in report, 'ykt-accounts.json 里的帮签室友姓名在诊断报告中被脱敏')
 check(('版本      : <redacted>' not in report), '版本号没被脱敏规则误伤')
 
 print('--- 2. 脱敏：假凭据原值一个字都不能出现 ---')

@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -77,10 +78,15 @@ t.start()
 BASE = f'http://127.0.0.1:{port}'
 
 
-def req(method, path, body=None):
+def req(method, path, body=None, headers=None):
     data = json.dumps(body, ensure_ascii=False).encode('utf-8') if body is not None else None
     r = urllib.request.Request(BASE + path, data=data, method=method)
-    r.add_header('Origin', BASE)
+    hdrs = {'Origin': BASE}
+    if headers:
+        hdrs.update(headers)
+    for k, v in hdrs.items():
+        if v is not None:
+            r.add_header(k, v)
     if data is not None:
         r.add_header('Content-Type', 'application/json')
     try:
@@ -237,6 +243,127 @@ check(c_cp == 200 and json.loads(t_cp).get('kind') in ('credentials', 'expired',
       f'GET /api/card/paycode 无凭据不 500（HTTP {c_cp}）')
 c_sw2, t_sw2 = req('POST', '/api/jw/school', {'school': 'hfut'})
 check(c_sw2 == 200 and json.loads(t_sw2).get('school') == 'hfut', '切回 hfut 成功')
+
+print('--- 2d. 安全回归：CSRF / status参数 / 413 / SSRF / 路径穿越 / WS Origin / 帮签通知 ---')
+# P1-3: /api/settings/import 失败返回 400 JSON（不再因 status= 抛 TypeError）
+c_imp, t_imp = req('POST', '/api/settings/import', {'unrelated': 1})
+check(c_imp == 400 and json.loads(t_imp).get('ok') is False,
+      f'POST /api/settings/import 无效配置应返回 HTTP 400 JSON（实际 {c_imp}）')
+
+# P1-3 & P1-5: 跨站 Origin、Origin: null 与 Sec-Fetch-Site: cross-site 一律返回 HTTP 403 JSON
+c_csrf1, t_csrf1 = req('POST', '/api/settings', {'autoPlay': False}, headers={'Origin': 'https://evil.example'})
+check(c_csrf1 == 403 and json.loads(t_csrf1).get('ok') is False,
+      f'第三方 Origin POST 应返回 HTTP 403（实际 {c_csrf1}）')
+c_csrf2, t_csrf2 = req('POST', '/api/settings', {'autoPlay': False}, headers={'Origin': 'null'})
+check(c_csrf2 == 403 and json.loads(t_csrf2).get('ok') is False,
+      f'Origin: null POST 应返回 HTTP 403（实际 {c_csrf2}）')
+c_csrf3, t_csrf3 = req('POST', '/api/settings', {'autoPlay': False},
+                       headers={'Origin': None, 'Sec-Fetch-Site': 'cross-site'})
+check(c_csrf3 == 403 and json.loads(t_csrf3).get('ok') is False,
+      f'Sec-Fetch-Site: cross-site POST 应返回 HTTP 403（实际 {c_csrf3}）')
+# 无 Origin 且无 Sec-Fetch-Site 的原生本机请求（如 KeepAliveService）继续放行
+c_nat, _ = req('POST', '/api/app/lifecycle', {'foreground': True}, headers={'Origin': None})
+check(c_nat == 200, f'无 Origin 本机原生 POST 应放行 HTTP 200（实际 {c_nat}）')
+
+# P1-4: /api/ykt/img 拒绝 file://、内网 IP、非白名单域名及 cross-site
+vuri = (ROOT / 'web' / 'version.json').resolve().as_uri()
+for bad_u in (vuri, 'http://127.0.0.1:8765/api/settings', 'https://evil.example/a.png', '-K/etc/passwd'):
+    c_img, _ = req('GET', '/api/ykt/img?u=' + urllib.parse.quote(bad_u, safe=''))
+    check(c_img == 400, f'/api/ykt/img 应拒绝非法地址 {bad_u[:40]}（实际 HTTP {c_img}）')
+c_img_cs, _ = req('GET', '/api/ykt/img?u=' + urllib.parse.quote('https://qn-scd1.yuketang.cn/a.jpg', safe=''),
+                  headers={'Sec-Fetch-Site': 'cross-site'})
+check(c_img_cs == 403, f'/api/ykt/img 应拒绝 cross-site（实际 HTTP {c_img_cs}）')
+check(core.fetch_bytes(vuri) is None, 'yktcore.fetch_bytes 底层应拒绝 file://')
+
+# P1-5: /api/cx/qr_image 不再读取 body.path 本机路径
+c_qr, t_qr = req('POST', '/api/cx/qr_image', {'path': str(ROOT / 'web' / 'version.json')})
+check(c_qr == 200 and json.loads(t_qr).get('ok') is False and '没有图片' in (json.loads(t_qr).get('error') or ''),
+      f'/api/cx/qr_image 应忽略 path 字段不读盘（实际 {t_qr}）')
+
+# P2-1: 超大 Content-Length 返回 HTTP 413
+import socket as _sock
+with _sock.create_connection(('127.0.0.1', port), timeout=5) as _s:
+    _s.sendall(
+        f'POST /api/settings HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n'
+        f'Origin: {BASE}\r\nContent-Length: {30 * 1024 * 1024}\r\n\r\n'.encode('ascii')
+    )
+    _head = _s.recv(1024).decode('utf-8', 'replace')
+check('413' in _head.splitlines()[0], f'超大 Content-Length 应返回 HTTP 413（实际 {_head.splitlines()[:1]}）')
+
+# P2-2: 雨课堂帮签 accountId 路径穿越拦截
+c_aid1, t_aid1 = req('POST', '/api/ykt/applogin/start',
+                     {'account': '13800000000', 'password': 'x', 'accountId': '../escape'})
+check(c_aid1 == 200 and json.loads(t_aid1).get('ok') is False,
+      f'/api/ykt/applogin/start 应拒绝非法 accountId（实际 {t_aid1}）')
+c_aid2, t_aid2 = req('POST', '/api/ykt/qrlogin/start', {'accountId': '../escape'})
+check(c_aid2 == 200 and json.loads(t_aid2).get('ok') is False,
+      f'/api/ykt/qrlogin/start 应拒绝非法 accountId（实际 {t_aid2}）')
+
+# P2-3: /api/live/ppt/ws 拒绝跨站 Origin
+c_ws, _ = req('GET', '/api/live/ppt/ws',
+              headers={'Origin': 'https://evil.example', 'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ=='})
+check(c_ws == 403, f'/api/live/ppt/ws 跨站 Origin 应返回 HTTP 403（实际 {c_ws}）')
+
+# P2-6 / R7 P1-1: _ai_request_params 与 is_safe_public_url 拒绝内网/回环/十六进制 IP/非白名单域名
+_fetch_hits = []
+_orig_fb = core.fetch_bytes
+core.fetch_bytes = lambda u, **kw: (_fetch_hits.append(u) or None)
+try:
+    for _bad_img in (
+        'http://127.0.0.1:8765/a.png',
+        'http://169.254.169.254/latest',
+        'http://localhost/a.png',
+        'http://127.0x1/a.png',
+        'http://0x7f.0.0.0x1/a.png',
+        'http://0177.0.0.0x1/a.png',
+        'http://169.254.169.0xfe/latest/meta-data/',
+        'http://localtest.me/a.png',
+        vuri,
+    ):
+        check(not core.is_safe_public_url(_bad_img, allowed_domains=core.AI_IMAGE_DOMAINS),
+              f'is_safe_public_url 应拒绝 {_bad_img[:48]}')
+        sv._ai_request_params({'imageUrl': _bad_img, 'useVision': True})
+    check(not core.is_safe_public_url('http://127.0x1/'), 'is_safe_public_url(无白名单) 应拒绝 127.0x1')
+    check(not core.is_safe_public_url('http://169.254.169.0xfe/'), 'is_safe_public_url(无白名单) 应拒绝 169.254.169.0xfe')
+    check(not _fetch_hits, f'_ai_request_params 不应拉取内网/非法 imageUrl（实际 {_fetch_hits}）')
+    sv._ai_request_params({'imageUrl': 'https://qn-scd1.yuketang.cn/slide.jpg', 'useVision': True})
+    sv._ai_request_params({'imageUrl': 'https://p.ananas.chaoxing.com/q.png', 'useVision': True})
+    check(_fetch_hits == ['https://qn-scd1.yuketang.cn/slide.jpg', 'https://p.ananas.chaoxing.com/q.png'],
+          f'_ai_request_params 应正常放行雨课堂与学习通公网图床（实际 {_fetch_hits}）')
+finally:
+    core.fetch_bytes = _orig_fb
+
+# P1-1: _trigger_cx_fanout 不再触发 NameError: core，能够正常记录守护事件
+_orig_list = sv.CX_POOL.list_accounts
+_orig_fan = sv.CX_POOL.fanout_sign
+_orig_rec = sv.AUTOSIGN._record
+_fan_done = threading.Event()
+_fan_records = []
+try:
+    sv.CX_POOL.list_accounts = lambda: {'accounts': [{'uid': 'u1'}, {'uid': 'u2'}]}
+    sv.CX_POOL.fanout_sign = lambda *a, **kw: {
+        'ok': True, 'total': 1, 'signed': [{'uid': 'u2', 'name': '室友甲'}],
+        'already': [], 'skipped': [], 'failed': [], 'aborted': False, 'abortReason': '',
+    }
+    sv.AUTOSIGN._record = lambda *a, **kw: (_fan_records.append((a, kw)), _fan_done.set())[0]
+    sv._trigger_cx_fanout(
+        'u1', {'activeId': 'act_fan_1', 'signType': 'qrcode', 'courseName': '测试课'},
+        {'enc': 'e1'}, {}, force=True,
+    )
+    check(_fan_done.wait(timeout=3.0) and len(_fan_records) == 1,
+          f'_trigger_cx_fanout 完成后应正常调用 AUTOSIGN._record（实际 {len(_fan_records)} 条）')
+finally:
+    sv.CX_POOL.list_accounts = _orig_list
+    sv.CX_POOL.fanout_sign = _orig_fan
+    sv.AUTOSIGN._record = _orig_rec
+
+# P1-6 & P2-5: 桌面双壳静态回归（CONFIG_DIR 常量 & cxAutoQuiz 守护感知）
+_wv_src = (ROOT / 'app_webview.pyw').read_text('utf-8')
+_qt_src = (ROOT / 'app_qt.pyw').read_text('utf-8')
+check('yktcore.config_dir()' not in _wv_src and 'yktcore.CONFIG_DIR' in _wv_src,
+      'app_webview.pyw 使用 yktcore.CONFIG_DIR（修复 AttributeError 启动崩溃）')
+check("st.get('cxAutoQuiz')" in _wv_src and "st.get('cxAutoQuiz')" in _qt_src,
+      'app_webview.pyw 与 app_qt.pyw 托盘守护判定纳入 cxAutoQuiz')
 
 srv.shutdown()
 

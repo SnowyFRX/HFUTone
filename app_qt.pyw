@@ -140,6 +140,7 @@ class MainWindow(QMainWindow):
             enabled = bool(
                 st.get('running') and (
                     st.get('cxAutoSign')
+                    or st.get('cxAutoQuiz')
                     or st.get('yktAutoSign')
                     or st.get('remindersActive')
                 )
@@ -187,7 +188,7 @@ class MainWindow(QMainWindow):
         except Exception:                      # noqa: BLE001
             return
         running = bool(st.get('running'))
-        active = bool(running and (st.get('cxAutoSign') or st.get('yktAutoSign')))
+        active = bool(running and (st.get('cxAutoSign') or st.get('cxAutoQuiz') or st.get('yktAutoSign')))
         reminders = bool(running and st.get('remindersActive'))
         sched = str(st.get('scheduleLabel') or '').strip()
         if st.get('sleeping') and (active or reminders):

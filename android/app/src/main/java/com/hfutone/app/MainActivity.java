@@ -79,8 +79,20 @@ public class MainActivity extends Activity {
     private volatile String pendingJumpPlatform = "";
 
     private static boolean isLocalAppUrl(String url) {
-        return url != null
-                && (url.startsWith("http://127.0.0.1") || url.startsWith("http://localhost"));
+        if (url == null || url.isEmpty() || url.indexOf('\\') >= 0) { return false; }
+        try {
+            Uri u = Uri.parse(url);
+            String scheme = u.getScheme();
+            String host = u.getHost();
+            String authority = u.getAuthority();
+            if (scheme == null || host == null || authority == null) { return false; }
+            if (u.getUserInfo() != null) { return false; }
+            if (!"http".equalsIgnoreCase(scheme)) { return false; }
+            if (!("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host))) { return false; }
+            return authority.matches("^(?i)(?:127\\.0\\.0\\.1|localhost)(?::[0-9]{1,5})?$");
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     /** 二维码/人脸弹层「选图片」的回调：WebView 不会自己拉文件选择器，得在这儿接住。 */
@@ -269,6 +281,11 @@ public class MainActivity extends Activity {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
+                        Uri origin = request.getOrigin();
+                        if (origin == null || !isLocalAppUrl(origin.toString())) {
+                            request.deny();
+                            return;
+                        }
                         String[] res = request.getResources();
                         boolean wantVideo = false;
                         for (String r : res) {

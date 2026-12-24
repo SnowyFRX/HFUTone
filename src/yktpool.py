@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import threading
 import time
@@ -25,6 +26,11 @@ import yktcore as core
 META_NAME = 'ykt-accounts.json'
 STORE_PREFIX = 'ykt-acc-'
 MAX_ACCOUNTS = 8
+_ACCOUNT_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,40}$')
+
+
+def is_valid_account_id(account_id: str) -> bool:
+    return bool(_ACCOUNT_ID_RE.fullmatch(str(account_id or '').strip()))
 
 
 class Account:
@@ -69,7 +75,7 @@ class YktPool:
             if not isinstance(item, dict):
                 continue
             aid = str(item.get('id') or '').strip()
-            if not aid:
+            if not aid or not is_valid_account_id(aid):
                 continue
             self._accounts[aid] = Account(
                 aid,
@@ -98,6 +104,13 @@ class YktPool:
 
     def has_accounts(self) -> bool:
         return bool(self._accounts)
+
+    def has_account(self, account_id: str) -> bool:
+        aid = str(account_id or '').strip()
+        if not is_valid_account_id(aid):
+            return False
+        with self._lock:
+            return aid in self._accounts
 
     def list(self, exclude_user_id: str = '') -> list[dict]:
         """账号列表（含 active 标记与登录态摘要）。
@@ -191,7 +204,10 @@ class YktPool:
     # ---------------------------------------------------------------- 实例
 
     def store_path(self, account_id: str) -> Path:
-        return self.root / f'{STORE_PREFIX}{account_id}.json'
+        aid = str(account_id or '').strip()
+        if not is_valid_account_id(aid):
+            raise ValueError(f'非法的帮签账号 ID: {aid!r}')
+        return self.root / f'{STORE_PREFIX}{aid}.json'
 
     def get(self, account_id: str) -> yktapi.Ykt:
         """取某账号的 Ykt 实例（懒创建 + 缓存）。"""
@@ -282,7 +298,7 @@ class YktPool:
             self._instances.pop(account_id, None)
             try:
                 self.store_path(account_id).unlink(missing_ok=True)
-            except OSError:
+            except (OSError, ValueError):
                 pass
             if self._active_id == account_id:
                 self._active_id = next(iter(self._accounts), '')

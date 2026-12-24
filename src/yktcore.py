@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ctypes
 import gzip
+import ipaddress
 import json
 import os
 import re
@@ -436,6 +437,74 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _SafeHttpRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """仅允许重定向到 http(s) 地址，防止开放跳转到 file:// 等危险协议。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            p = urllib.parse.urlsplit(str(newurl or '').strip())
+        except ValueError:
+            return None
+        if p.scheme.lower() not in ('http', 'https') or not p.hostname:
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_MAX_FETCH_BYTES = 20 * 1024 * 1024
+_BLOCKED_HOST_SUFFIXES = ('.localhost', '.local', '.internal', '.lan', '.home.arpa')
+_VALID_TLD_RE = re.compile(r'^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$')
+YKT_IMAGE_DOMAINS = (
+    'yuketang.cn', 'xuetangx.com', 'rainclassroom.com',
+    'qiniucdn.com', 'clouddn.com', 'qnssl.com', 'qbox.me',
+    'myqcloud.com', 'aliyuncs.com',
+)
+AI_IMAGE_DOMAINS = YKT_IMAGE_DOMAINS + ('chaoxing.com', 'cldisk.com')
+
+
+def _is_basic_http_url(url: str) -> bool:
+    """基础 HTTP(S) 校验：拦截 file:// 等非 HTTP 协议、控制字符与非法主机名。"""
+    s = str(url or '').strip()
+    if not s or any(ch in s for ch in ('\r', '\n', '\x00')):
+        return False
+    try:
+        p = urllib.parse.urlsplit(s)
+        _ = p.port
+    except ValueError:
+        return False
+    return p.scheme.lower() in ('http', 'https') and bool(p.hostname)
+
+
+def is_safe_public_url(url: str, allowed_domains: tuple[str, ...] | None = None) -> bool:
+    """校验外部公网 HTTP(S) 图片/资源地址：拒绝内网/回环 IP、非标准端口与非白名单域名。"""
+    s = str(url or '').strip()
+    if not _is_basic_http_url(s):
+        return False
+    try:
+        p = urllib.parse.urlsplit(s)
+        port = p.port
+    except ValueError:
+        return False
+    if port not in (None, 80, 443):
+        return False
+    host = (p.hostname or '').lower().rstrip('.')
+    if not host or host == 'localhost' or any(host.endswith(suf) for suf in _BLOCKED_HOST_SUFFIXES):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        pass
+    # 拒绝单段内网主机名及非标准 TLD（严格 ICANN 规则：封死 127.0x1 / 0x7f.0.0.0x1 / 0177.0.0.1 / 2130706433 等变体）
+    if '.' not in host or '..' in host or host.startswith('.'):
+        return False
+    tld = host.rsplit('.', 1)[-1]
+    if not _VALID_TLD_RE.fullmatch(tld) or not re.fullmatch(r'[a-z0-9.-]+', host):
+        return False
+    if allowed_domains is not None:
+        return any(host == d or host.endswith('.' + d) for d in allowed_domains)
+    return True
+
+
 def _request_py(method: str, url: str, *, cookie: str = '', referer: str = '',
                 data: object | None = None, with_headers: bool = False,
                 timeout: int = 20, extra_headers: dict | None = None,
@@ -557,16 +626,19 @@ def _request_py(method: str, url: str, *, cookie: str = '', referer: str = '',
 
 def fetch_bytes(url: str, *, referer: str = '', cookie: str = '',
                 headers: dict | None = None, timeout: int = 30,
-                out_path: str | None = None, follow: bool = False) -> bytes | None:
+                out_path: str | None = None, follow: bool = False,
+                max_bytes: int = _MAX_FETCH_BYTES) -> bytes | None:
     """取二进制（图片/课件页）。有 curl 用 curl，没有就用 urllib。
 
     存在的理由：课件页、学习通图片上传前的下载，都需要原始字节。走 request()
     会把内容当文本 decode，二进制就被替换符污染了，所以单独一条路。
     """
-    if not url:
+    url = str(url or '').strip()
+    if not _is_basic_http_url(url):
         return None
     if replay_dir():
         return None
+    cap = max(1024, int(max_bytes or _MAX_FETCH_BYTES))
     extra = {k: v for k, v in (headers or {}).items() if k}
     if not any(k.lower() == 'user-agent' for k in extra):
         extra['User-Agent'] = UA
@@ -576,16 +648,17 @@ def fetch_bytes(url: str, *, referer: str = '', cookie: str = '',
         extra['Referer'] = referer
 
     if _use_curl():
-        args = [curl_path(), '-s', '--max-time', str(int(timeout))]
+        args = [curl_path(), '-s', '--max-time', str(int(timeout)),
+                '--proto', '=http,https', '--max-filesize', str(cap)]
         # 学习通图床 p.ananas.chaoxing.com 对 http:// 返回 301，不跟随会拿到空 body。
         if follow:
-            args.append('-L')
+            args += ['-L', '--proto-redir', '=http,https']
         if out_path:
             args += ['-o', out_path]
-        args += [url]
         for k, v in extra.items():
             args += ['-H', f'{k}: {(v or "")}']
         args += ca_cert_arg()
+        args += ['--', url]
         try:
             proc = subprocess.run(args, capture_output=True, timeout=timeout + 15,
                                   creationflags=_NO_WINDOW)
@@ -593,21 +666,34 @@ def fetch_bytes(url: str, *, referer: str = '', cookie: str = '',
                 return None
             if out_path:
                 p = Path(out_path)
-                return p.read_bytes() if p.exists() and p.stat().st_size else None
-            return proc.stdout or None
+                if not p.exists():
+                    return None
+                sz = p.stat().st_size
+                if sz <= 0 or sz > cap:
+                    return None
+                return p.read_bytes()
+            raw = proc.stdout or b''
+            if not raw or len(raw) > cap:
+                return None
+            return raw
         except (subprocess.TimeoutExpired, OSError) as exc:
             log(f'[下载] 失败 {url} {exc}')
             return None
 
     req = urllib.request.Request(url, headers=extra)
-    opener = urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    handlers = [
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+        _SafeHttpRedirectHandler() if follow else _NoRedirect(),
+    ]
+    opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(req, timeout=timeout) as resp:
-            data = resp.read() or b''
+            data = resp.read(cap + 1) or b''
+        if not data or len(data) > cap:
+            return None
         if out_path:
             Path(out_path).write_bytes(data)
-        return data or None
+        return data
     except Exception as exc:                    # noqa: BLE001
         log(f'[下载] 失败 {url} {exc}')
         return None

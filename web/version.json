@@ -1,6 +1,6 @@
 {
-  "version": "3.3.5",
-  "code": 69,
-  "notes": "学习通随堂练习支持题干公式/图片识别与 AI 填空、简答作答，自动交题须整套题目均有有效答案才提交，并与手动提交互斥防重复；AI 回复自动清理 LaTeX 为纯文本、修复填空数值 0 被吞；更新弹窗支持选择下载线路、重新检查与重新下载；签到支持漫游历史 2 小时过滤与切号清理；移除云公告与匿名统计。",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v3.3.5"
+  "version": "3.3.6",
+  "code": 70,
+  "notes": "修复学习通多账号帮签通知与诊断报告签到历史丢失、轻量桌面版启动崩溃与配置导入报错断连；全面加固本地服务跨站、图片代理、路径穿越防护与 Android WebView 来源校验；精简软件内使用说明。",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v3.3.6"
 }

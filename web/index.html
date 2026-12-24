@@ -53,14 +53,14 @@
   window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
 })();
 </script>
-<link rel="stylesheet" href="app.css?v=2026.12.24.1158">
-<link rel="stylesheet" href="ykt.css?v=2026.12.24.1158">
-<link rel="stylesheet" href="jw.css?v=2026.12.24.1158">
-<link rel="stylesheet" href="card.css?v=2026.12.24.1158">
-<link rel="stylesheet" href="motion.css?v=2026.12.24.1158">
-<link rel="stylesheet" href="mobile.css?v=2026.12.24.1158">
-<link rel="stylesheet" href="onboarding.css?v=2026.12.24.1158">
-<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.24.1158" id="flexGapFallback" disabled>
+<link rel="stylesheet" href="app.css?v=2026.12.25.0152">
+<link rel="stylesheet" href="ykt.css?v=2026.12.25.0152">
+<link rel="stylesheet" href="jw.css?v=2026.12.25.0152">
+<link rel="stylesheet" href="card.css?v=2026.12.25.0152">
+<link rel="stylesheet" href="motion.css?v=2026.12.25.0152">
+<link rel="stylesheet" href="mobile.css?v=2026.12.25.0152">
+<link rel="stylesheet" href="onboarding.css?v=2026.12.25.0152">
+<link rel="stylesheet" href="flex-gap-fallback.css?v=2026.12.25.0152" id="flexGapFallback" disabled>
 <script>
 /* flex 布局的 gap 从 Chromium 84 才支持；桌面端 QtWebEngine 5.15.2 内核是
    Chromium 83.0.4103.122（从 Qt5WebEngineCore.dll 实测），170 处 flex+gap
@@ -1878,62 +1878,37 @@
   </div>
 </div>
 
-<!-- 说明弹层（软件内置使用说明与边界说明） -->
+<!-- 说明弹层（软件内置精简使用说明与边界说明） -->
 <div class="backdrop" id="aboutBackdrop" role="dialog" aria-modal="true" aria-labelledby="aboutTitle">
   <div class="sheet sheet-wide">
     <h2 id="aboutTitle">说明</h2>
-    <p class="lead" id="aboutLead">HFUTone 把日常上课最常用的功能收进同一个本机客户端——先了解它的能力边界，用起来会更顺手。</p>
+    <p class="lead" id="aboutLead">HFUTone 把日常上课最常用的功能收进同一个本机客户端——先了解核心用法与边界，用起来更顺手。</p>
 
     <div class="set-group">
-      <p class="set-title">四大核心板块</p>
+      <p class="set-title">核心板块</p>
       <ul class="about-list">
-        <li><b>课堂</b>：聚合长江雨课堂与学习通，下方收纳校园网教室 PPT 直播。
-          <br>· <b>雨课堂</b>：支持普通签到与 5 秒动态二维码签到——校园网下后台可自动从教室 PPT 直播流持续截码（只签本人主账号，可选课前预盯流、课间补盯与实验性免扫码），也支持点「<b>扫码签到</b>」用光学取景框单人或以 0.2~0.4 秒随机错峰帮签共有课室友；若暂未截到码，也可点「<b>看码</b>」放大供官方 App 扫，扫完 15 秒内自动同步并接管课件预加载与 AI 随堂题。
-          <br>· <b>学习通</b>：五类签到（普通/位置/手势/签到码/二维码）与<b>课堂互动/随堂练习</b>（测验、问卷、投票、选人、抢答、讨论等实时识别与作答），支持班级群环信 IM 实时秒签、直播流自动截码（只签本人）、二维码卡片同款「<b>扫码签到 / 扫码帮签</b>」0.8~1.4 秒随机错峰帮签（独立设备指纹、绝不复用主号人脸、遇风控立即熔断），以及可选的限时随堂练习零 AI 收尾自动提交。</li>
-        <li><b>教务</b>：一站同步周课表、分校区真实作息时间表、考试倒计时、成绩、培养方案、教务通知与学籍档案；支持 CAS <code>TGC</code> 免验证码无感续签与 <code>UniApp</code> 移动端兜底，断网也可离线查阅缓存。</li>
-        <li><b>守护</b>：后台常驻自动签到与随堂题提醒状态总览，近 30 天签到事件持久化落盘，支持活动级精准去重战报与复古车票 PNG 导出。
-          <br>· 学习通已取消全量轮询（改纯 IM 推送），活跃收包时自动去重至 55 秒心跳降低功耗，并对服务端封禁做<b>熔断</b>：识别到「限制访问」后到解除时间前不发任何请求。
-          <br>· 后台直播截码雷达与雨课堂「等待扫码」状态会实时显示在守护页与课程行上。</li>
-        <li><b>设置</b>：收束为「<b>自动化 / 账号地点 / AI 与提醒 / 通用</b>」四栏，顶部带全局状态概览条可一键跳转定位；统一管理自动守护、位置记忆与多账号池、AI 随堂题辅助（四协议流式解析）、安卓后台保活、配置 JSON 跨设备迁移、应用内更新与脱敏诊断日志。</li>
+        <li><b>课堂</b>：集中处理雨课堂与学习通签到、课件与随堂练习；合工大校内网络下底部可按需展开教室 PPT 直播。</li>
+        <li><b>教务 / 校园卡</b>：支持合工大、安大与免教务模式自由切换，同步课表、考试与通知；安大模式额外提供扫码双登与校园卡余额/流水。</li>
+        <li><b>守护</b>：查看实时通道、自动签到/答题记录与近 30 天签到战报（支持导出图片）。</li>
+        <li><b>设置</b>：按「自动化 / 账号地点 / AI 与提醒 / 通用」分区，统一管理开关、多账号池、AI 接口、配置迁移、更新与脱敏诊断报告。</li>
       </ul>
     </div>
 
     <div class="set-group">
-      <p class="set-title">教室直播与「截帧识码」</p>
+      <p class="set-title">签到、随堂题与能力边界</p>
       <ul class="about-list">
-        <li><b>校园网门控与零流量折叠</b>：教室直播仅在校园网 WiFi 或 EasyConnect VPN 下可用；折叠态与校外网络均零拉流请求，收起即自动停流。</li>
-        <li><b>全屏预览与 90° 旋转</b>：点击直播画面或「横屏全屏」平滑展开，支持 90° 旋转铺满、适应/铺满切换、双击 1.65× 缩放拖拽查看小字，以及全屏内一键截帧。</li>
-        <li><b>光学取景框扫码（支持变焦与补光）</b>：雨课堂与学习通二维码卡片共用同一套后置摄像头取景框，支持 <code>1×/2×/3×/4×</code> 焦段预设、滑块无级变焦（硬件变焦 + 中心高分辨裁剪双轨融合）、双指捏合、双击 <code>1× ↔ 2.5×</code> 快切、点按对焦与补光灯，坐后排拍大屏小码也轻松识别；切后台自动释放摄像头。</li>
-        <li><b>手动「截帧识码」与多账号帮签</b>：普通态与全屏态点击「截帧识码」先本机极速识码自动匹配平台；该平台无可用副号时直接跳过弹窗一键提交，有副号时弹出纯单平台选人面板，确认后优先再抓最新帧保鲜（失败自动回退首帧码）。</li>
-        <li><b>双平台后台直播截码（仅签本人）</b>：遇到学习通或雨课堂动态二维码签到时，校内环境下自动通过单条长连接持续截帧识码（桌面端复用 <code>ffmpeg</code>，安卓端纯 Python RTMP + 原生硬解 <code>MediaCodec</code>，锁屏后台亦可用）；后台自动截码仅为本人主账号提交，无签到活动时零拉流、零唤醒锁。</li>
+        <li><b>自动化默认关闭</b>：自动签到、随堂练习自动交题与雨课堂 AI 自动作答均在设置页按需开启；提前手动提交永远优先，后台不会重复覆盖。</li>
+        <li><b>动态二维码与多账号帮签</b>：校内环境支持后台自动追教室 PPT 直播截码（仅签本人主号）；帮签副号仅在手动「扫码签到」或「截帧识码」时对共有课错峰生效，各号凭据与人脸底图严格隔离。</li>
+        <li><b>人工环节不绕过</b>：手势、签到码、不可信滑块或未截到码的动态码会第一时间提醒你手动处理；学习通随堂练习须整套题目均有有效答案才自动提交，缺题或不支持看图时自动中止提醒。</li>
+        <li><b>校园网门控</b>：教室直播仅在校园网 WiFi 或 VPN 可达时启用，折叠或校外零拉流；未开播时直接用手机「扫码签到」或官方 App 扫码，签上后自动同步。</li>
       </ul>
     </div>
 
     <div class="set-group">
-      <p class="set-title">自动守护、随堂题与人工边界</p>
+      <p class="set-title">后台保活与隐私</p>
       <ul class="about-list">
-        <li><b>自动化默认关闭</b>：学习通/雨课堂自动签到、学习通随堂练习自动提交均在「设置 → 自动化」按需开启（学习通支持客观题、填空题与可选简答/AI 看图策略，遇无法确定或未全答完整时自动中止并提醒）；雨课堂 AI 自动作答在「设置 → AI 与提醒」开启，仅自动提交限时客观题，主观题与填空题只发提醒不代答。</li>
-        <li><b>低功耗后台调度</b>：按教务课表智能调频、深夜自动休眠；随堂练习定时提交采用零唤醒等待，离线与休眠期零磁盘与网络开销。</li>
-        <li><b>动态码兜底边界</b>：若教室未开启直播、网络在校外或暂未出现二维码，后台会在静默宽限后提醒；此时用「扫码签到」或官方 App 扫码均可，签上后自动同步并接管随堂题。</li>
-        <li><b>随堂题防丢失</b>：草稿实时本地保存、输入框聚焦时暂缓轮询重绘防打断、翻页后已出现的题目只增不删，并保留截止后的服务端缓冲期提交通道。</li>
-        <li><b>安卓后台保活</b>：自动化跑在本机前台服务中，国产系统省电策略可能将其回收——请前往「设置 → 通用」关闭电池优化并允许后台活动与悬浮/通知权限。</li>
-        <li><b>不绕过人工环节</b>：手势、签到码、需手动确认的人机验证或未截到码的动态二维码会记为「需人工」并第一时间提醒，绝不盲目重试。</li>
-      </ul>
-    </div>
-
-    <div class="set-group">
-      <p class="set-title">位置签到与人脸核验</p>
-      <ul class="about-list">
-        <li><b>位置策略</b>：学习通位置签到按「课程记忆 → 主地点 → 次地点」依次命中，内置腾讯 + 高德双路公共地图 key（可在「设置 → 账号地点」替换为个人 key）；坐标偏差触发的三角定位会在老师后台留下真实试探记录，自动模式下单课失败后按退避冷却（60s → 180s → 600s），手动点击不受限。</li>
-        <li><b>人脸核验</b>：支持现场拍摄、选图或复用本机底图（<code>.config/cx-face.jpg</code>，可在「设置 → 账号地点」管理）；无原生人脸检测的 WebView 会回退为画面分析，最终以服务端比对为准，不会签错人。</li>
-      </ul>
-    </div>
-
-    <div class="set-group">
-      <p class="set-title">两端差异与数据隐私</p>
-      <ul class="about-list">
-        <li><b>Android vs Windows</b>：两端共用同一套核心代码。Windows 桌面端额外内置 <code>mpv</code> 支持多路独立播放窗口与下课进度条；Android 端底部四栏导航与分层物理返回键，拉流优先低延迟 FLV（无 ffmpeg 时走纯 Python RTMP 转发），失败才回落 HLS。</li>
-        <li><b>本机优先，凭据不出本机</b>：账号密码、Cookie、课表缓存、人脸底图与日志全部仅存于本机私有目录，仅直连学校/雨课堂/学习通官方接口与你自填的 AI/Webhook 地址，不经过任何自建中转或统计服务器。</li>
+        <li><b>安卓后台保活</b>：自动化运行在本机前台服务中，建议前往「设置 → 通用」关闭电池优化并开启通知与悬浮提醒，避免锁屏后被系统清理。</li>
+        <li><b>纯本机运行，凭据不出本机</b>：所有账号、Cookie、人脸底图与记录仅存于本机私有目录，仅直连官方教学平台、更新源与你自填的 AI / Webhook 地址，不经过任何自建中转或统计服务器。</li>
       </ul>
     </div>
 
@@ -2077,20 +2052,20 @@
 
 <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 
-<script src="timer-hub.js?v=2026.12.24.1158"></script>
-<script src="select-enhance.js?v=2026.12.24.1158"></script>
-<script src="scan.js?v=2026.12.24.1158"></script>
-<script src="ascii-sharks.bundle.js?v=2026.12.24.1158"></script>
-<script src="app.js?v=2026.12.24.1158"></script>
-<script src="ykt.js?v=2026.12.24.1158"></script>
-<script src="cxgap.js?v=2026.12.24.1158"></script>
-<script src="gesture.js?v=2026.12.24.1158"></script>
-<script src="location.js?v=2026.12.24.1158"></script>
-<script src="cxinteract.js?v=2026.12.24.1158"></script>
-<script src="cx.js?v=2026.12.24.1158"></script>
-<script src="im.js?v=2026.12.24.1158"></script>
-<script src="ppt.js?v=2026.12.24.1158"></script>
-<script src="ppt-guard.js?v=2026.12.24.1158"></script>
+<script src="timer-hub.js?v=2026.12.25.0152"></script>
+<script src="select-enhance.js?v=2026.12.25.0152"></script>
+<script src="scan.js?v=2026.12.25.0152"></script>
+<script src="ascii-sharks.bundle.js?v=2026.12.25.0152"></script>
+<script src="app.js?v=2026.12.25.0152"></script>
+<script src="ykt.js?v=2026.12.25.0152"></script>
+<script src="cxgap.js?v=2026.12.25.0152"></script>
+<script src="gesture.js?v=2026.12.25.0152"></script>
+<script src="location.js?v=2026.12.25.0152"></script>
+<script src="cxinteract.js?v=2026.12.25.0152"></script>
+<script src="cx.js?v=2026.12.25.0152"></script>
+<script src="im.js?v=2026.12.25.0152"></script>
+<script src="ppt.js?v=2026.12.25.0152"></script>
+<script src="ppt-guard.js?v=2026.12.25.0152"></script>
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
@@ -2132,12 +2107,12 @@
   </div>
 </div>
 
-<script src="mobile.js?v=2026.12.24.1158"></script>
-<script src="update.js?v=2026.12.24.1158"></script>
-<script src="fun.js?v=2026.12.24.1158"></script>
-<script src="jw.js?v=2026.12.24.1158"></script>
-<script src="card.js?v=2026.12.24.1158"></script>
-<script src="onboarding.js?v=2026.12.24.1158"></script>
-<script src="motion.js?v=2026.12.24.1158"></script>
+<script src="mobile.js?v=2026.12.25.0152"></script>
+<script src="update.js?v=2026.12.25.0152"></script>
+<script src="fun.js?v=2026.12.25.0152"></script>
+<script src="jw.js?v=2026.12.25.0152"></script>
+<script src="card.js?v=2026.12.25.0152"></script>
+<script src="onboarding.js?v=2026.12.25.0152"></script>
+<script src="motion.js?v=2026.12.25.0152"></script>
 </body>
 </html>

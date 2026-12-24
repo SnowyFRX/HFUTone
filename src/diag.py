@@ -128,7 +128,8 @@ def _harvest_names() -> list[str]:
             names.append(home)
     except (OSError, RuntimeError):
         pass
-    for fname in ('ykt.json', 'cx.json', 'cx-accounts.json', 'session.json', 'settings.json'):
+    for fname in ('ykt.json', 'cx.json', 'cx-accounts.json', 'ykt-accounts.json',
+                  'session.json', 'settings.json'):
         data = _read_json(_config_dir() / fname)
         if data:
             _walk_personal(data, names)
@@ -682,12 +683,12 @@ def _client_errors() -> str:
 
 def _recent_sign_events() -> str:
     """读取 .config/cx-events.jsonl 末尾 20 条签到历史，方便定位漏签或成功率。"""
-    p = core.CONFIG_DIR / 'cx-events.jsonl'
+    p = _config_dir() / 'cx-events.jsonl'
     out = ['', '-- 最近签到记录（最多 20 条）--']
     if not p.is_file():
         out.append('(暂无持久化记录)')
         return '\n'.join(out)
-    lines = _read_tail(p, 20)
+    lines = _read_tail(p, 20, line_max=4096)
     if not lines:
         out.append('(暂无持久化记录)')
         return '\n'.join(out)
@@ -695,6 +696,8 @@ def _recent_sign_events() -> str:
         try:
             ev = json.loads(raw)
         except ValueError:
+            continue
+        if not isinstance(ev, dict):
             continue
         out.append('%s  [%s/%s] %s: %s (%s)' % (
             ev.get('time') or '--:--:--',
