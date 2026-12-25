@@ -1,6 +1,6 @@
 {
-  "version": "3.3.6",
-  "code": 70,
-  "notes": "修复学习通多账号帮签通知与诊断报告签到历史丢失、轻量桌面版启动崩溃与配置导入报错断连；全面加固本地服务跨站、图片代理、路径穿越防护与 Android WebView 来源校验；精简软件内使用说明。",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v3.3.6"
+  "version": "3.3.7",
+  "code": 71,
+  "notes": "课堂互动提交失败改为结构化错误码，前端不再按中文提示分支；可能已提交时二次核实服务端作答状态，已结束标记支持过期恢复；发版脚本增加版本/推送/tag 预检、附件上传校验、CDN 回读硬断言与历史版本补传模式。",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v3.3.7"
 }

@@ -26,6 +26,7 @@ INTERACTION_TYPES = {
 
 MOBILELEARN = "https://mobilelearn.chaoxing.com"
 _QUIZ_CACHE_TTL = 900       # 15 分钟
+_ENDED_TTL_SEC = 1800       # 30 分钟：仅短期压制陈旧扫描快照，避免误判/重新开放后永久压成已结束
 _ACTIVITY_CACHE_TTL = 3600  # 1 小时
 _QUIZ_IMG_TIMEOUT = 10.0
 _QUIZ_IMG_MAX_BYTES = 4 * 1024 * 1024   # 单张题干图片上限 4MB
@@ -672,6 +673,76 @@ def _json_or_err(api, resp) -> tuple[dict | None, str]:
         return None, f"接口解析失败 (HTTP {status})"
 
 
+ERR_ALREADY_SUBMITTED = "already_submitted"
+ERR_MAYBE_SUBMITTED = "maybe_submitted"
+ERR_ENDED = "ended"
+ERR_NOT_STARTED = "not_started"
+ERR_INVALID_PARAM = "invalid_param"
+ERR_UNSUPPORTED = "unsupported"
+ERR_NETWORK = "network"
+ERR_UPSTREAM = "upstream_error"
+
+
+def _infer_err_code(msg: Any) -> str:
+    """把上游或本地错误文案归一成稳定机器码。
+
+    上游 msg 文案会随学习通版本/语言环境变动，因此文案匹配只允许收在后端这一处；
+    前端与其他调用方一律只读返回体里的 code，不再对 msg 做子串判断。
+
+    注意：仅靠中文文案推测出的「重复/已提交」一律返回 ERR_MAYBE_SUBMITTED，
+    绝不直接当作确定事实写进本地 _submitted；只有本地本来就确认交过，或经详情接口
+    核实服务端已作答，才升级为 ERR_ALREADY_SUBMITTED。
+    """
+    m = str(msg or "")
+    # 1) 不确定/否定语境（如「无法确认是否已提交」「未找到已提交记录」）绝不判为已提交
+    if any(k in m for k in ("无法确认", "未找到", "是否", "可能", "核实")):
+        if any(k in m for k in ("API_ACCESS_BLOCKED", "网络", "超时", "连接", "请求失败", "接口解析失败")):
+            return ERR_NETWORK
+        return ERR_UPSTREAM
+    # 2) 明确网络/连接错误优先于「已关闭」「重复操作」（避免「连接已关闭」误判为 ended）
+    if any(k in m for k in ("API_ACCESS_BLOCKED", "网络", "超时", "连接失败", "连接已关闭",
+                            "连接断开", "请求失败", "接口解析失败")):
+        return ERR_NETWORK
+    # 3) 活动终态优先于「重复提交」（如「活动已结束，请勿重复提交」应判为 ended）
+    if any(k in m for k in ("已结束", "已截止", "已关闭", "活动已过期", "练习已过期",
+                            "投票已过期", "问卷已过期", "讨论已过期")):
+        return ERR_ENDED
+    # 4) 限流/防抖/处理中（如「操作过于频繁，请勿重复操作」「操作处理中，请勿重复提交」）
+    if any(k in m for k in ("频繁", "过快", "繁忙", "处理中")):
+        return ERR_UPSTREAM
+    if "未开始" in m:
+        return ERR_NOT_STARTED
+    if any(k in m for k in ("参数不完整", "参数错误", "请选择", "请输入")):
+        return ERR_INVALID_PARAM
+    if "不支持" in m:
+        return ERR_UNSUPPORTED
+    # 5) 明确表示已作答/已提交的文案 → maybe_submitted（由调用方决定是否再查详情确认）
+    if any(k in m for k in ("已提交", "已作答", "已答过", "已经答", "已投过", "已投票",
+                            "已经投过", "已交卷", "重复提交", "重复作答", "重复投票",
+                            "提交过了", "已经提交", "已参加过", "已参与", "已回复",
+                            "重复回复", "已填写")):
+        return ERR_MAYBE_SUBMITTED
+    # 6) 裸「重复操作」排除「提交失败/稍后再试」后才作为 maybe_submitted
+    if "重复操作" in m and not any(k in m for k in ("提交失败", "稍后再试", "稍后重试")):
+        return ERR_MAYBE_SUBMITTED
+    return ERR_UPSTREAM
+
+
+def _fail(msg: Any, code: str = "", **extra: Any) -> dict:
+    """构造互动操作失败返回：msg 给人看、code 给程序分支判断；保留 alreadySubmitted 兼容字段。"""
+    text = str(msg or "操作失败")
+    resolved = code or _infer_err_code(text)
+    out: dict[str, Any] = dict(extra)
+    out["ok"] = False
+    out["msg"] = text
+    out["code"] = resolved
+    if resolved == ERR_ALREADY_SUBMITTED:
+        out["alreadySubmitted"] = True
+    else:
+        out.pop("alreadySubmitted", None)
+    return out
+
+
 class CxInteractService:
     """学习通课堂互动服务（无全局单例依赖，调用时传入具体 Cx 实例，天然兼容 P4 多账号）。"""
 
@@ -681,9 +752,63 @@ class CxInteractService:
         self._topic_cache: dict[tuple[str, str], dict] = {}
         self._activity_cache: dict[tuple[str, str], dict] = {}
         self._submitted: dict[tuple[str, str], float] = {}
+        self._ended: dict[tuple[str, str], float] = {}
         self._auto_attempted: dict[tuple[str, str], float] = {}
         self._auto_schedule: dict[tuple[str, str], float] = {}
         self._submit_locks: dict[tuple[str, str], threading.Lock] = {}
+
+    def _mark_activity_ended(self, uid: str, active_id: str) -> None:
+        key = (str(uid), str(active_id))
+        now = time.time()
+        with self._lock:
+            cutoff = now - _ENDED_TTL_SEC
+            if len(self._ended) > 200:
+                self._ended = {k: v for k, v in self._ended.items() if v > cutoff}
+            self._ended[key] = now
+            self._auto_schedule.pop(key, None)
+            cached_act = self._activity_cache.get(key)
+            if isinstance(cached_act, dict):
+                cached_act["status"] = 2
+
+    def _confirm_submitted_remote(self, api, kind: str, active_id: str) -> bool:
+        """仅在上游返回 maybe_submitted 时二次核实服务端真实已作答状态；无 _get 能力的 mock 或异常一律视为未确认。"""
+        if not hasattr(api, "_get"):
+            return False
+        fn_map = {
+            "quiz": self.quiz_detail,
+            "vote": self.vote_detail,
+            "questionnaire": self.questionnaire_detail,
+            "topic": self.topic_detail,
+        }
+        fn = fn_map.get(kind)
+        if fn is None:
+            return False
+        try:
+            det = fn(api, active_id)
+            return bool(det.get("ok") and (det.get("active") or {}).get("answered") is True)
+        except Exception:                                  # noqa: BLE001
+            return False
+
+    def _maybe_upgrade_submitted(self, api, uid: str, active_id: str, msg: Any, kind: str) -> dict:
+        """对 maybe_submitted 做服务端核实：仅确认 answered is True 才升级并写本地 _submitted。"""
+        if not self._confirm_submitted_remote(api, kind, active_id):
+            return _fail(msg, ERR_MAYBE_SUBMITTED)
+        with self._lock:
+            self._submitted[(str(uid), str(active_id))] = time.time()
+            self._auto_schedule.pop((str(uid), str(active_id)), None)
+        return _fail(msg, ERR_ALREADY_SUBMITTED)
+
+    def _resolve_submit_fail(self, api, uid: str, active_id: str, msg: Any, kind: str,
+                             verify_remote: bool = True) -> dict:
+        fail = _fail(msg)
+        if fail["code"] == ERR_ENDED:
+            self._mark_activity_ended(uid, active_id)
+            return fail
+        if fail["code"] == ERR_MAYBE_SUBMITTED:
+            if not verify_remote:
+                return fail
+            return self._maybe_upgrade_submitted(api, uid, active_id, msg, kind)
+        return fail
 
     def record_activity(self, uid: str, item: dict, source: str = "im"):
         aid = str(item.get("activeId") or "")
@@ -756,6 +881,14 @@ class CxInteractService:
                 normalized["_ts"] = prev.get("_ts") if same else now
             else:
                 normalized["_first_seen"] = now
+            # 已确认终态（status==2）的活动不得被陈旧扫描快照复活回进行中（status==1）；
+            # 标记只在 _ENDED_TTL_SEC 内生效，过期后允许上游新快照恢复（防止误判永久锁死）。
+            ended_ts = self._ended.get(key)
+            if ended_ts is not None:
+                if now - ended_ts <= _ENDED_TTL_SEC:
+                    normalized["status"] = 2
+                else:
+                    self._ended.pop(key, None)
             # 已过期活动（上午的互动被漫游重放 / 扫描缓存重新灌入）不再入库，
             # 同时把缓存里的旧记录清掉，防止反复复活；但近三天内「已提交」的互动保留作回看凭证。
             is_sub = key in self._submitted
@@ -772,6 +905,7 @@ class CxInteractService:
                 self._quiz_cache.clear()
                 self._topic_cache.clear()
                 self._submitted.clear()
+                self._ended.clear()
                 self._auto_attempted.clear()
                 self._auto_schedule.clear()
                 self._submit_locks = {k: v for k, v in self._submit_locks.items() if v.locked()}
@@ -781,6 +915,7 @@ class CxInteractService:
                 self._quiz_cache = {k: v for k, v in self._quiz_cache.items() if k[0] != u}
                 self._topic_cache = {k: v for k, v in self._topic_cache.items() if k[0] != u}
                 self._submitted = {k: v for k, v in self._submitted.items() if k[0] != u}
+                self._ended = {k: v for k, v in self._ended.items() if k[0] != u}
                 self._auto_attempted = {k: v for k, v in self._auto_attempted.items() if k[0] != u}
                 self._auto_schedule = {k: v for k, v in self._auto_schedule.items() if k[0] != u}
                 self._submit_locks = {k: v for k, v in self._submit_locks.items() if k[0] != u or v.locked()}
@@ -876,7 +1011,25 @@ class CxInteractService:
         data, err = _json_or_err(api, resp)
         if err:
             return {"active": False, "status": 0, "error": err}
-        st = _safe_int(data.get("status"), 0)
+        # 只把明确的 result==0 当业务失败；其余取值（如未知的 2）不拦截，交给 status 字段校验，
+        # 避免上游字段语义差异把正常进行中的练习误判为 upstream_error。
+        raw_result = data.get("result")
+        if raw_result is not None and _safe_int(raw_result, 1) == 0:
+            return {
+                "active": False,
+                "status": 0,
+                "error": str(data.get("msg") or data.get("errorMsg") or "查询练习状态失败"),
+            }
+        raw_status = data.get("status")
+        if raw_status is None or str(raw_status).strip() == "":
+            return {
+                "active": False,
+                "status": 0,
+                "error": str(data.get("msg") or data.get("errorMsg") or "练习状态缺失，请稍后重试"),
+            }
+        st = _safe_int(raw_status, -1)
+        if st == -1:
+            return {"active": False, "status": 0, "error": "练习状态异常，请稍后重试"}
         return {"active": st == 1, "status": st, "type": _safe_int(data.get("type"), 42)}
 
     def _fetch_quiz_page(self, api, url: str):
@@ -1071,32 +1224,38 @@ class CxInteractService:
     def quiz_submit(self, api, course_id: str, class_id: str, active_id: str, answers: dict[str, Any]) -> dict:
         uid = str(getattr(api, "uid", "") or "")
         aid = str(active_id)
+        pending = None
         with self._get_submit_lock(uid, aid):
             if self.is_submitted(uid, aid):
-                return {"ok": False, "alreadySubmitted": True, "msg": "该随堂练习已提交"}
-            return self._quiz_submit_locked(api, uid, course_id, class_id, aid, answers)
+                return _fail("该随堂练习已提交", ERR_ALREADY_SUBMITTED)
+            res = self._quiz_submit_locked(api, uid, course_id, class_id, aid, answers)
+            if res.get("code") != ERR_MAYBE_SUBMITTED:
+                return res
+            pending = res
+        # 可能已提交的二次核实需要请求详情接口，放到提交锁外执行，避免拉长同活动提交锁持有时间
+        return self._maybe_upgrade_submitted(api, uid, aid, pending.get("msg"), "quiz")
 
     def _quiz_submit_locked(self, api, uid: str, course_id: str, class_id: str, active_id: str, answers: dict[str, Any]) -> dict:
         st = self.quiz_status(api, class_id, active_id)
         if st.get("error"):
-            return {"ok": False, "msg": st["error"]}
+            return _fail(st["error"])
         if not st["active"]:
-            with self._lock:
-                cached_act = self._activity_cache.get((uid, str(active_id)))
-                if isinstance(cached_act, dict):
-                    cached_act["status"] = 2
-            return {"ok": False, "msg": "随堂练习已结束"}
+            if st.get("status") == 2:
+                self._mark_activity_ended(uid, active_id)
+                return _fail("随堂练习已结束", ERR_ENDED)
+            return _fail("随堂练习尚未开始", ERR_NOT_STARTED)
 
         with self._lock:
             cached = self._quiz_cache.get((uid, str(active_id)))
         if not cached:
             refreshed = self.quiz_detail(api, active_id)
             if not refreshed.get("ok"):
-                return {"ok": False, "msg": refreshed.get("error", "题目缓存已过期，请重新打开")}
+                err = refreshed.get("error")
+                return _fail(err) if err else _fail("题目缓存已过期，请重新打开", ERR_UPSTREAM)
             with self._lock:
                 cached = self._quiz_cache.get((uid, str(active_id)))
         if not cached:
-            return {"ok": False, "msg": "题目缓存已过期，请重新打开"}
+            return _fail("题目缓存已过期，请重新打开", ERR_UPSTREAM)
 
         submit_list = copy.deepcopy(cached["quiz_list"])
         for idx, q in enumerate(submit_list):
@@ -1166,16 +1325,18 @@ class CxInteractService:
         )
         data, err = _json_or_err(api, resp)
         if err:
-            return {"ok": False, "msg": err}
+            return _fail(err)
         ok = _safe_int(data.get("result"), 0) == 1
+        msg = str(data.get("msg") or data.get("errorMsg") or ("提交成功" if ok else "提交失败"))
         if ok:
             with self._lock:
                 self._submitted[(uid, str(active_id))] = time.time()
                 self._auto_schedule.pop((uid, str(active_id)), None)
-        return {
-            "ok": ok,
-            "msg": str(data.get("msg") or data.get("errorMsg") or ("提交成功" if ok else "提交失败")),
-        }
+            return {"ok": True, "msg": msg}
+        # 上游未给明确状态码但返回了提示文案（如「该活动已结束」「已提交」）：
+        # 仅在服务端详情接口核实已作答时才升级为 already_submitted 并写本地 _submitted。
+        # maybe_submitted 的核实延后到 quiz_submit 释放提交锁后执行，缩短持锁时间。
+        return self._resolve_submit_fail(api, uid, active_id, msg, "quiz", verify_remote=False)
 
     # ---------- P3: 投票 (type=43) ----------
     def vote_detail(self, api, active_id: str) -> dict:
@@ -1243,7 +1404,7 @@ class CxInteractService:
     ) -> dict:
         opt = str(option or "").strip()
         if not opt:
-            return {"ok": False, "msg": "请选择投票选项"}
+            return _fail("请选择投票选项", ERR_INVALID_PARAM)
         resp = api._post(
             f"{MOBILELEARN}/widget/quickvote/doQuestion",
             {
@@ -1256,16 +1417,15 @@ class CxInteractService:
         )
         data, err = _json_or_err(api, resp)
         if err:
-            return {"ok": False, "msg": err}
+            return _fail(err)
         ok = _safe_int(data.get("status"), 0) == 1
         uid = str(getattr(api, "uid", "") or "")
+        msg = str(data.get("msg") or data.get("errorMsg") or ("投票成功" if ok else "投票失败"))
         if ok:
             with self._lock:
                 self._submitted[(uid, str(active_id))] = time.time()
-        return {
-            "ok": ok,
-            "msg": str(data.get("msg") or data.get("errorMsg") or ("投票成功" if ok else "投票失败")),
-        }
+            return {"ok": True, "msg": msg}
+        return self._resolve_submit_fail(api, uid, active_id, msg, "vote")
 
     # ---------- P3: 问卷 (type=14) ----------
     def questionnaire_detail(self, api, active_id: str) -> dict:
@@ -1364,16 +1524,15 @@ class CxInteractService:
         )
         data, err = _json_or_err(api, resp)
         if err:
-            return {"ok": False, "msg": err}
+            return _fail(err)
         ok = _safe_int(data.get("result"), 0) == 1
         uid = str(getattr(api, "uid", "") or "")
+        msg = str(data.get("msg") or data.get("errorMsg") or ("提交成功" if ok else "提交失败"))
         if ok:
             with self._lock:
                 self._submitted[(uid, str(active_id))] = time.time()
-        return {
-            "ok": ok,
-            "msg": str(data.get("msg") or data.get("errorMsg") or ("提交成功" if ok else "提交失败")),
-        }
+            return {"ok": True, "msg": msg}
+        return self._resolve_submit_fail(api, uid, active_id, msg, "questionnaire")
 
     # ---------- P2: 点名 / 选人查询 (type=11) ----------
     def pick_attend(self, api, active_id: str) -> dict:
@@ -1510,7 +1669,7 @@ class CxInteractService:
     def topic_reply(self, api, course_id: str, class_id: str, active_id: str, content: str) -> dict:
         text = str(content or "").strip()
         if not text:
-            return {"ok": False, "msg": "请输入讨论回复内容"}
+            return _fail("请输入讨论回复内容", ERR_INVALID_PARAM)
         uid = str(getattr(api, "uid", "") or "")
         with self._lock:
             meta = dict(self._topic_cache.get((uid, str(active_id))) or {})
@@ -1520,7 +1679,7 @@ class CxInteractService:
             meta["topicId"] = str(tinfo.get("topicId") or "")
             meta["bbsid"] = str(tinfo.get("bbsid") or "")
         if not meta.get("topicId") or not meta.get("bbsid"):
-            return {"ok": False, "msg": "该讨论暂不支持应用内回复，请前往学习通 App 参与"}
+            return _fail("该讨论暂不支持应用内回复，请前往学习通 App 参与", ERR_UNSUPPORTED)
         resp = api._post(
             f"{MOBILELEARN}/v2/apis/discuss/addTopicReply",
             {
@@ -1534,15 +1693,14 @@ class CxInteractService:
         )
         data, err = _json_or_err(api, resp)
         if err:
-            return {"ok": False, "msg": err}
+            return _fail(err)
         ok = _safe_int(data.get("result"), 0) == 1
+        msg = str(data.get("msg") or data.get("errorMsg") or ("回复成功" if ok else "回复失败"))
         if ok:
             with self._lock:
                 self._submitted[(uid, str(active_id))] = time.time()
-        return {
-            "ok": ok,
-            "msg": str(data.get("msg") or data.get("errorMsg") or ("回复成功" if ok else "回复失败")),
-        }
+            return {"ok": True, "msg": msg}
+        return self._resolve_submit_fail(api, uid, active_id, msg, "topic")
 
     # ---------- 随堂练习自动填入参考答案并按限时策略提交（零 AI 依赖） ----------
     @staticmethod
@@ -1857,12 +2015,17 @@ class CxInteractService:
         uid = str(getattr(api, "uid", "") or "")
         res = self.quiz_submit(api, prep["courseId"], prep["classId"], prep["activeId"], prep["answers"])
         self.clear_auto_schedule(uid, prep["activeId"])
-        return {
+        out: dict[str, Any] = {
             "ok": bool(res.get("ok")),
             "submitted": bool(res.get("ok")),
             "filled": prep["filled"],
             "msg": res.get("msg") or "",
         }
+        if not out["ok"]:
+            out["code"] = res.get("code") or ERR_UPSTREAM
+            if res.get("alreadySubmitted"):
+                out["alreadySubmitted"] = True
+        return out
 
     def _prune_quiz_cache(self):
         now = time.time()

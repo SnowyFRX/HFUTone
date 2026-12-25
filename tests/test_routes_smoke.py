@@ -357,6 +357,41 @@ finally:
     sv.CX_POOL.fanout_sign = _orig_fan
     sv.AUTOSIGN._record = _orig_rec
 
+# P2-1: 手动提交返回 already_submitted / ended 时，必须取消后台自动交题定时器（set 掉 _AUTO_QUIZ_EVENTS）
+_orig_qsub = sv.CX_INTERACT.quiz_submit
+_orig_api_uid = getattr(sv.CX.signer.api, 'uid', '')
+try:
+    sv.CX.signer.api.uid = 'u_auto_cancel'
+    for _aid, _ret in (
+        ('act_dup_1', {'ok': False, 'msg': '您已提交过', 'code': 'already_submitted', 'alreadySubmitted': True}),
+        ('act_end_1', {'ok': False, 'msg': '随堂练习已结束', 'code': 'ended'}),
+    ):
+        _ev = threading.Event()
+        with sv._AUTO_QUIZ_LOCK:
+            sv._AUTO_QUIZ_EVENTS[('u_auto_cancel', _aid)] = _ev
+        sv.CX_INTERACT.quiz_submit = lambda *a, _r=_ret, **kw: _r
+        _c_sub, _t_sub = req('POST', '/api/cx/interaction/submit', {
+            'type': 42, 'courseId': 'C1', 'classId': 'CL1', 'activeId': _aid, 'answers': {'1': 'A'},
+        })
+        check(_c_sub == 200 and json.loads(_t_sub).get('code') == _ret['code'] and _ev.is_set(),
+              f'/api/cx/interaction/submit 返回 {_ret["code"]} 时应取消后台自动交题定时器（is_set={_ev.is_set()}）')
+    # 普通临时错误（如 upstream_error）不应误取消后台自动交题定时器
+    _ev_keep = threading.Event()
+    with sv._AUTO_QUIZ_LOCK:
+        sv._AUTO_QUIZ_EVENTS[('u_auto_cancel', 'act_err_1')] = _ev_keep
+    sv.CX_INTERACT.quiz_submit = lambda *a, **kw: {'ok': False, 'msg': '网络抖动', 'code': 'upstream_error'}
+    _c_err, _ = req('POST', '/api/cx/interaction/submit', {
+        'type': 42, 'courseId': 'C1', 'classId': 'CL1', 'activeId': 'act_err_1', 'answers': {'1': 'A'},
+    })
+    check(_c_err == 200 and not _ev_keep.is_set(),
+          f'/api/cx/interaction/submit 返回 upstream_error 时不应误取消后台自动交题定时器（is_set={_ev_keep.is_set()}）')
+finally:
+    sv.CX_INTERACT.quiz_submit = _orig_qsub
+    sv.CX.signer.api.uid = _orig_api_uid
+    with sv._AUTO_QUIZ_LOCK:
+        for _k in (('u_auto_cancel', 'act_dup_1'), ('u_auto_cancel', 'act_end_1'), ('u_auto_cancel', 'act_err_1')):
+            sv._AUTO_QUIZ_EVENTS.pop(_k, None)
+
 # P1-6 & P2-5: 桌面双壳静态回归（CONFIG_DIR 常量 & cxAutoQuiz 守护感知）
 _wv_src = (ROOT / 'app_webview.pyw').read_text('utf-8')
 _qt_src = (ROOT / 'app_qt.pyw').read_text('utf-8')

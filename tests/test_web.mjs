@@ -370,3 +370,151 @@ test('select-enhance 程序化赋值同步按钮文案：重启后设置下拉�
   assert.match(src, /\['value',\s*'selectedIndex'\]/, '应同时覆盖 value 与 selectedIndex');
   assert.match(src, /desc\.set\.call\(sel,\s*v\);\s*sync\(\);/, '原生 setter 执行后必须调用 sync()');
 });
+
+test('cxinteract.js 提交失败只按后端 code 分支锁定，不再按 msg 中文文案判断', async () => {
+  const src = fs.readFileSync(path.join(WEB, 'cxinteract.js'), 'utf8');
+  assert.doesNotMatch(src, /errMsg\.indexOf\(['"]已/, '提交回调不得再用 errMsg.indexOf(已...) 判断状态');
+
+  const elements = new Map();
+  function makeEl(id) {
+    const classes = new Set();
+    return {
+      id, value: '', textContent: '', innerHTML: '', hidden: false, disabled: false,
+      className: '', children: [], style: {}, dataset: {},
+      classList: {
+        add: (...xs) => xs.forEach((x) => classes.add(x)),
+        remove: (...xs) => xs.forEach((x) => classes.delete(x)),
+        contains: (x) => classes.has(x),
+      },
+      setAttribute() {}, getAttribute() { return ''; },
+      addEventListener() {},
+      appendChild(c) { this.children.push(c); },
+      removeChild(c) { this.children = this.children.filter((x) => x !== c); },
+      querySelectorAll() { return []; },
+      querySelector() { return null; },
+      focus() {}, scrollIntoView() {},
+    };
+  }
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+  const doc = {
+    getElementById: getEl,
+    createElement: (tag) => makeEl('tag:' + tag),
+    addEventListener() {},
+    body: makeEl('body'),
+    querySelector(sel) {
+      if (sel.indexOf('input[data-qid="q1"]:checked') !== -1) return { value: 'A' };
+      return getEl(sel);
+    },
+    querySelectorAll() { return []; },
+  };
+
+  let submitPayload = { ok: false, code: 'upstream_error', msg: '' };
+  let deferSubmit = null;
+  const fetchCalls = [];
+  const globalToasts = [];
+  function fakeFetch(url) {
+    fetchCalls.push(String(url));
+    if (String(url).indexOf('/api/cx/interaction/submit') !== -1) {
+      if (deferSubmit) {
+        return deferSubmit.then((body) => ({ json: () => Promise.resolve(body) }));
+      }
+      return Promise.resolve({ json: () => Promise.resolve(submitPayload) });
+    }
+    let body = { ok: true, items: [] };
+    if (String(url).indexOf('/api/cx/interaction/detail') !== -1) {
+      body = {
+        ok: true,
+        active: { status: 1, endTime: Date.now() + 60000, answered: false },
+        questions: [{ id: 'q1', type: 0, supported: true, required: true, options: [{ name: 'A', contentHtml: '选项A' }] }],
+      };
+    }
+    return Promise.resolve({ json: () => Promise.resolve(body) });
+  }
+
+  const win = {
+    setTimeout, clearTimeout, console,
+    cxToast: (msg, isErr) => globalToasts.push({ msg, isErr }),
+  };
+  win.window = win;
+  const ctx = vm.createContext({
+    window: win, document: doc, fetch: fakeFetch,
+    setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
+    console, Date, Math, JSON, Promise, Number, String, Array, Object, RegExp, Error,
+  });
+  win.setTimeout = ctx.setTimeout;
+  win.clearTimeout = ctx.clearTimeout;
+  vm.runInContext(src, ctx);
+
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const item = { type: 42, activeId: 'A1', courseId: 'C1', classId: 'CL1', name: '测试练习', endTime: Date.now() + 60000 };
+
+  // 场景 1：code = already_submitted，即使 msg 不含「已提交」也锁定并显示固定友好提示（绿字）
+  win.CxInteract.openItem(item);
+  await flush(); await flush();
+  submitPayload = { ok: false, code: 'already_submitted', msg: '提交失败：您已提交过，重复操作被拒' };
+  win.CxInteract.submitCurrent();
+  await flush(); await flush(); await flush();
+  assert.equal(getEl('cxInteractSubmit').disabled, true, 'already_submitted 应锁定提交按钮');
+  assert.equal(getEl('cxInteractSubmit').textContent, '已提交');
+  assert.match(getEl('cxInteractTip').className, /is-ok/, '已提交提示应为非错误样式');
+  assert.equal(getEl('cxInteractTip').textContent, '该互动已提交，无需重复提交');
+
+  // 场景 2：msg 故意带「已提交」字样但 code 不是 already_submitted —— 不得误锁，按钮恢复可重试
+  win.CxInteract.closeModal();
+  win.CxInteract.openItem({ ...item, activeId: 'A2' });
+  await flush(); await flush();
+  submitPayload = { ok: false, code: 'upstream_error', msg: '服务器提示已提交队列拥堵，请重试' };
+  win.CxInteract.submitCurrent();
+  await flush(); await flush(); await flush();
+  assert.equal(getEl('cxInteractSubmit').disabled, false);
+  assert.equal(getEl('cxInteractSubmit').textContent, '提交');
+  assert.match(getEl('cxInteractTip').className, /is-err/);
+
+  // 场景 3：code = ended → 锁定为已截止
+  win.CxInteract.closeModal();
+  win.CxInteract.openItem({ ...item, activeId: 'A3' });
+  await flush(); await flush();
+  submitPayload = { ok: false, code: 'ended', msg: '教师端已收题' };
+  win.CxInteract.submitCurrent();
+  await flush(); await flush(); await flush();
+  assert.equal(getEl('cxInteractSubmit').disabled, true);
+  assert.equal(getEl('cxInteractSubmit').textContent, '已截止');
+
+  // 场景 4：code = maybe_submitted → 不锁死，提示核实是否已提交
+  win.CxInteract.closeModal();
+  win.CxInteract.openItem({ ...item, activeId: 'A4' });
+  await flush(); await flush();
+  submitPayload = { ok: false, code: 'maybe_submitted', msg: '请勿重复操作' };
+  win.CxInteract.submitCurrent();
+  await flush(); await flush(); await flush();
+  assert.equal(getEl('cxInteractSubmit').disabled, false);
+  assert.match(getEl('cxInteractTip').textContent, /核实/);
+
+  // 场景 5：切换弹窗竞态 —— A5 晚到返回 already_submitted 时，不得污染 B5 内联提示，且必须触发 refreshList
+  win.CxInteract.closeModal();
+  win.CxInteract.openItem({ ...item, activeId: 'A5' });
+  await flush(); await flush();
+  let resolveA5;
+  deferSubmit = new Promise((r) => { resolveA5 = r; });
+  const listBefore = fetchCalls.filter((u) => u.indexOf('/api/cx/interactions') !== -1).length;
+  win.CxInteract.submitCurrent();
+  win.CxInteract.closeModal();
+  getEl('cxInteractTip').hidden = true;
+  getEl('cxInteractTip').textContent = '';
+  win.CxInteract.openItem({ ...item, activeId: 'B5' });
+  await flush(); await flush();
+  resolveA5({ ok: false, code: 'already_submitted', msg: '已提交' });
+  deferSubmit = null;
+  await flush(); await flush(); await flush();
+  assert.equal(getEl('cxInteractTip').textContent, '', '旧请求不得污染新弹窗 B5 的内联提示');
+  assert.equal(getEl('cxInteractSubmit').disabled, false, '旧请求不得锁定新弹窗 B5');
+  assert.ok(globalToasts.some((t) => t.msg.indexOf('已提交') !== -1), '切走后应走全局 toast 提示');
+  const listAfter = fetchCalls.filter((u) => u.indexOf('/api/cx/interactions') !== -1).length;
+  assert.ok(listAfter > listBefore, '切走后收到终态码仍应刷新列表');
+
+  // 场景 6：lockModalInputs 同时禁用填空增删按钮
+  assert.match(src, /button\.cx-q-blank-add,\s*button\.cx-q-blank-del/);
+});

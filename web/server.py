@@ -2880,8 +2880,10 @@ def _maybe_schedule_auto_quiz(api, items: list[dict]) -> None:
                             notify=True,
                             ref_id=target_aid,
                         )
-                    elif res.get('alreadySubmitted'):
+                    elif res.get('code') == 'already_submitted' or res.get('alreadySubmitted'):
                         yktcore.log(f'[学习通][自动交题] activeId={target_aid} 已被手动提交，静默跳过')
+                    elif res.get('code') == 'ended':
+                        yktcore.log(f'[学习通][自动交题] activeId={target_aid} 已结束，跳过')
                     else:
                         AUTOSIGN._record(
                             'cx', 'failed', ev_name,
@@ -2995,6 +2997,7 @@ def _cx_promote_login_if_needed(api) -> bool:
 
 def _reset_cx_runtime_for_switch() -> None:
     """切号/删当前号后统一重置：自动签到、互动缓存、IM 长连接、前端快照。"""
+    _cancel_all_auto_quiz()
     if 'AUTOSIGN' in globals():
         AUTOSIGN.reset_cx_state()
     CX.last_scan = 0.0
@@ -3882,7 +3885,31 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):                               # noqa: N802
         if not self._origin_ok():
-            self._json({'ok': False, 'error': '拒绝跨站请求'}, code=403)
+            # 排空小请求体后再返回 403，避免 Windows 回环因未读完 body 发送 TCP RST 导致客户端收不到 403 响应。
+            # 仅接受纯十进制 Content-Length 并临时设短读超时，防挂起连接阻塞线程。
+            _cl_raw = (self.headers.get('Content-Length') or '').strip()
+            _n = int(_cl_raw) if (_cl_raw.isascii() and _cl_raw.isdigit()) else 0
+            if 0 < _n <= 65536:
+                _prev_to = None
+                try:
+                    _prev_to = self.connection.gettimeout()
+                    self.connection.settimeout(0.5)
+                    _got = self.rfile.read(_n)
+                    if len(_got) < _n:
+                        self.close_connection = True
+                except OSError:
+                    self.close_connection = True
+                finally:
+                    try:
+                        self.connection.settimeout(_prev_to)
+                    except OSError:
+                        pass
+            else:
+                self.close_connection = True
+            try:
+                self._json({'ok': False, 'error': '拒绝跨站请求'}, code=403)
+            except OSError:
+                self.close_connection = True
             return
         try:
             clen = int(self.headers.get('Content-Length') or 0)

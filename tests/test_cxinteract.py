@@ -972,11 +972,267 @@ class TestCxInteract(unittest.TestCase):
         r2 = svc.quiz_submit(api, "C1", "CL1", "4801", {"9001": "A"})
         self.assertFalse(r2.get("ok"))
         self.assertTrue(r2.get("alreadySubmitted"))
+        self.assertEqual(r2.get("code"), "already_submitted")
         self.assertEqual(api.post_count, 1)
 
         # 提交后 autoSubmitAt 归零
         det2 = svc.quiz_detail(api, "4801")
         self.assertEqual(det2.get("autoSubmitAt"), 0)
+
+    def test_submit_error_codes_structured(self):
+        """提交类接口失败统一返回稳定 code（前端不再按中文 msg 分支），上游文案在后端归一。"""
+        import time as _t
+
+        def _resp(payload):
+            return core.Resp(200, json.dumps(payload, ensure_ascii=False), "")
+
+        # 1) 本地互斥短路：已提交返回 code=already_submitted，且不发任何 HTTP 请求
+        svc = ci.CxInteractService()
+        svc._submitted[("10001", "5001")] = _t.time()
+
+        class _NoHttpApi:
+            uid = "10001"
+
+            def _get(self, *a, **kw):
+                raise AssertionError("已提交短路不应发起 GET")
+
+            def _post(self, *a, **kw):
+                raise AssertionError("已提交短路不应发起 POST")
+
+            def _post_json(self, *a, **kw):
+                raise AssertionError("已提交短路不应发起 POST JSON")
+
+        r_local = svc.quiz_submit(_NoHttpApi(), "C1", "CL1", "5001", {"1": "A"})
+        self.assertFalse(r_local["ok"])
+        self.assertEqual(r_local["code"], ci.ERR_ALREADY_SUBMITTED)
+        self.assertTrue(r_local["alreadySubmitted"])
+
+        # 2) quiz_status 非进行中：code=ended
+        class _EndedApi:
+            uid = "10001"
+
+            def _json(self, resp):
+                return json.loads(resp.body)
+
+            def _post(self, url, *a, **kw):
+                return _resp({"result": 1, "status": 2, "type": 42})
+
+            def _post_json(self, url, *a, **kw):
+                raise AssertionError("已结束不应调用提交接口")
+
+        r_end = svc.quiz_submit(_EndedApi(), "C1", "CL1", "5002", {"1": "A"})
+        self.assertFalse(r_end["ok"])
+        self.assertEqual(r_end["code"], ci.ERR_ENDED)
+
+        # 3) 上游拒绝但只给中文文案：在后端归一成 code，文案推测的已提交必须经详情接口核实后才写 _submitted
+        class _RejectApi:
+            uid = "10001"
+            submit_msg = "该活动已结束"
+            remote_answered = False
+
+            def _json(self, resp):
+                return json.loads(resp.body)
+
+            def _post(self, url, *a, **kw):
+                return _resp({"result": 1, "status": 1, "type": 42})
+
+            def _post_json(self, url, *a, **kw):
+                return _resp({"result": 0, "msg": self.submit_msg})
+
+        api3 = _RejectApi()
+        svc3 = ci.CxInteractService()
+        svc3._quiz_cache[("10001", "5003")] = {"quiz_list": [{"id": 11, "type": 0}]}
+        svc3._auto_schedule[("10001", "5003")] = _t.time() + 120
+        now_ms = int(_t.time() * 1000)
+        svc3._activity_cache.clear()
+        svc3.record_activity("10001", {"activeId": "5003", "type": 42, "status": 1, "name": "练习", "msgTime": now_ms}, source="scan")
+        self.assertEqual([x["activeId"] for x in svc3.list_interactions(api3)], ["5003"])
+        r_rej1 = svc3.quiz_submit(api3, "C1", "CL1", "5003", {"11": "A"})
+        self.assertEqual(r_rej1["code"], ci.ERR_ENDED)
+        self.assertEqual(r_rej1["msg"], "该活动已结束")
+        self.assertNotIn(("10001", "5003"), svc3._auto_schedule)
+        # 陈旧扫描缓存（status=1）在 refreshList 后不得将已结束活动复活为进行中
+        after_items = svc3.list_interactions(
+            api3,
+            scan_items=[{"activeId": "5003", "type": 42, "status": 1, "name": "练习", "msgTime": now_ms}],
+        )
+        self.assertEqual([x["activeId"] for x in after_items], [])
+
+        # P1-1: 上游返回推测性「网络超时，请确认是否已提交」或未核实的「您已经提交过了」→ 不写 _submitted，允许重交
+        svc3b = ci.CxInteractService()
+        post_hits = {"n": 0}
+
+        class _CountingRejectApi:
+            uid = "10001"
+            submit_msg = "网络超时，请确认是否已提交"
+            remote_answered = False
+
+            def _json(self, resp):
+                return json.loads(resp.body)
+
+            def _get(self, url, *a, **kw):
+                return _resp({})
+
+            def _post(self, url, *a, **kw):
+                return _resp({"result": 1, "status": 1, "type": 42})
+
+            def _post_json(self, url, *a, **kw):
+                post_hits["n"] += 1
+                return _resp({"result": 0, "msg": self.submit_msg})
+
+        capi = _CountingRejectApi()
+        svc3b._quiz_cache[("10001", "5005")] = {"quiz_list": [{"id": 11, "type": 0}]}
+        verify_lock_seen = []
+        def _fake_detail(api, aid):
+            verify_lock_seen.append(svc3b._get_submit_lock("10001", "5005").locked())
+            return {"ok": True, "active": {"answered": api.remote_answered}}
+        svc3b.quiz_detail = _fake_detail
+        r_to1 = svc3b.quiz_submit(capi, "C1", "CL1", "5005", {"11": "A"})
+        self.assertEqual(r_to1["code"], ci.ERR_NETWORK)
+        self.assertFalse(svc3b.is_submitted("10001", "5005"))
+        # 未核实前第二次提交仍会真正发出请求
+        capi.submit_msg = "您已经提交过了，请勿重复操作"
+        svc3b._auto_schedule[("10001", "5005")] = _t.time() + 120
+        r_maybe = svc3b.quiz_submit(capi, "C1", "CL1", "5005", {"11": "A"})
+        self.assertEqual(r_maybe["code"], ci.ERR_MAYBE_SUBMITTED)
+        self.assertFalse(svc3b.is_submitted("10001", "5005"))
+        self.assertIn(("10001", "5005"), svc3b._auto_schedule)
+        self.assertEqual(post_hits["n"], 2)
+        # 服务端 quiz_detail 核实 answered=True 后才升级为 already_submitted 并写 _submitted + 清 _auto_schedule
+        capi.remote_answered = True
+        r_conf = svc3b.quiz_submit(capi, "C1", "CL1", "5005", {"11": "A"})
+        self.assertEqual(r_conf["code"], ci.ERR_ALREADY_SUBMITTED)
+        self.assertTrue(r_conf.get("alreadySubmitted"))
+        self.assertTrue(svc3b.is_submitted("10001", "5005"))
+        self.assertNotIn(("10001", "5005"), svc3b._auto_schedule)
+        # 二次核实请求详情必须在提交锁之外执行，避免拉长同活动提交锁持有时间
+        self.assertTrue(verify_lock_seen)
+        self.assertTrue(all(not held for held in verify_lock_seen), verify_lock_seen)
+
+        svc3._quiz_cache[("10001", "5003b")] = {"quiz_list": [{"id": 11, "type": 0}]}
+        api3.submit_msg = "服务器开小差了"
+        r_rej3 = svc3.quiz_submit(api3, "C1", "CL1", "5003b", {"11": "A"})
+        self.assertEqual(r_rej3["code"], ci.ERR_UPSTREAM)
+        self.assertFalse(svc3.is_submitted("10001", "5003b"))
+
+        # P1-2: checkActiveStatus 业务失败/缺 status → upstream_error；status=0 → not_started（不得误标 ended）
+        class _BusyStatusApi:
+            uid = "10001"
+            payload = {"result": 0, "msg": "服务器繁忙"}
+
+            def _json(self, resp):
+                return json.loads(resp.body)
+
+            def _post(self, url, *a, **kw):
+                return _resp(self.payload)
+
+            def _post_json(self, url, *a, **kw):
+                raise AssertionError("状态异常时不应提交")
+
+        bapi = _BusyStatusApi()
+        svc3.record_activity("10001", {"activeId": "5006", "type": 42, "status": 1, "name": "练习2", "msgTime": now_ms}, source="scan")
+        self.assertEqual(svc3._activity_cache[("10001", "5006")]["status"], 1)
+        svc3._auto_schedule[("10001", "5006")] = _t.time() + 120
+        r_busy = svc3.quiz_submit(bapi, "C1", "CL1", "5006", {"11": "A"})
+        self.assertEqual(r_busy["code"], ci.ERR_UPSTREAM)
+        self.assertEqual(svc3._activity_cache[("10001", "5006")]["status"], 1)
+        self.assertIn(("10001", "5006"), svc3._auto_schedule)
+        bapi.payload = {"result": 1, "status": 0}
+        r_ns = svc3.quiz_submit(bapi, "C1", "CL1", "5006", {"11": "A"})
+        self.assertEqual(r_ns["code"], ci.ERR_NOT_STARTED)
+        self.assertEqual(svc3._activity_cache[("10001", "5006")]["status"], 1)
+        # result 只把明确的 0 当业务失败；未知取值（如 2）不拦截，由 status 字段决定状态
+        bapi.payload = {"result": 0, "status": 1}
+        st_fail = svc3.quiz_status(bapi, "CL1", "5006")
+        self.assertTrue(st_fail.get("error"))
+        self.assertFalse(st_fail["active"])
+        bapi.payload = {"result": 2, "status": 1}
+        st_unknown = svc3.quiz_status(bapi, "CL1", "5006")
+        self.assertFalse(st_unknown.get("error"))
+        self.assertTrue(st_unknown["active"])
+        self.assertEqual(st_unknown["status"], 1)
+
+        # 4) 投票 / 问卷 / 主题讨论同样带 code，且 ended 时同步标记活动 status=2
+        class _VoteApi:
+            uid = "10001"
+
+            def _json(self, resp):
+                return json.loads(resp.body)
+
+            def _post(self, url, *a, **kw):
+                return _resp({"status": 0, "msg": "投票已截止"})
+
+        svc.record_activity("10001", {"activeId": "6001", "type": 43, "status": 1, "name": "投票", "msgTime": now_ms}, source="scan")
+        self.assertEqual(svc._activity_cache[("10001", "6001")]["status"], 1)
+        r_vote = svc.vote_submit(_VoteApi(), "C1", "CL1", "6001", "1", "A")
+        self.assertEqual(r_vote["code"], ci.ERR_ENDED)
+        self.assertEqual(svc._activity_cache[("10001", "6001")]["status"], 2)
+        self.assertEqual(svc.vote_submit(_VoteApi(), "C1", "CL1", "6001", "1", "  ")["code"],
+                         ci.ERR_INVALID_PARAM)
+        self.assertEqual(svc.topic_reply(_VoteApi(), "C1", "CL1", "6002", "  ")["code"],
+                         ci.ERR_INVALID_PARAM)
+
+        # 5) 文案归一函数边界：仅靠文案推测的重复/已提交一律归为 maybe_submitted，且不确定/网络/ended/限流优先级正确
+        self.assertEqual(ci._infer_err_code("您已经答过了"), ci.ERR_MAYBE_SUBMITTED)
+        self.assertEqual(ci._infer_err_code("您已交卷"), ci.ERR_MAYBE_SUBMITTED)
+        self.assertEqual(ci._infer_err_code("请勿重复操作"), ci.ERR_MAYBE_SUBMITTED)
+        self.assertEqual(ci._infer_err_code("您已投票"), ci.ERR_MAYBE_SUBMITTED)
+        self.assertEqual(ci._infer_err_code("已提交，请稍后再试查看成绩"), ci.ERR_MAYBE_SUBMITTED)
+        self.assertEqual(ci._infer_err_code("活动已结束，请勿重复提交"), ci.ERR_ENDED)
+        self.assertEqual(ci._infer_err_code("该活动已过期"), ci.ERR_ENDED)
+        self.assertEqual(ci._infer_err_code("连接已关闭"), ci.ERR_NETWORK)
+        self.assertEqual(ci._infer_err_code("网络超时，请确认是否已提交"), ci.ERR_NETWORK)
+        self.assertEqual(ci._infer_err_code("未找到已提交记录"), ci.ERR_UPSTREAM)
+        self.assertEqual(ci._infer_err_code("操作处理中，请勿重复提交"), ci.ERR_UPSTREAM)
+        self.assertEqual(ci._infer_err_code("系统繁忙，请勿重复操作"), ci.ERR_UPSTREAM)
+        self.assertEqual(ci._infer_err_code("操作过于频繁，请勿重复操作"), ci.ERR_UPSTREAM)
+        self.assertEqual(ci._infer_err_code("提交失败，请勿重复操作"), ci.ERR_UPSTREAM)
+        self.assertEqual(ci._infer_err_code("题目缓存已过期，请重新打开"), ci.ERR_UPSTREAM)
+        self.assertEqual(ci._infer_err_code("登录已过期，请重新登录"), ci.ERR_UPSTREAM)
+        self.assertEqual(ci._infer_err_code("输入未开始"), ci.ERR_NOT_STARTED)
+        self.assertEqual(ci._infer_err_code("参数不完整"), ci.ERR_INVALID_PARAM)
+        self.assertEqual(ci._infer_err_code("该讨论暂不支持应用内回复"), ci.ERR_UNSUPPORTED)
+        self.assertEqual(ci._infer_err_code("API_ACCESS_BLOCKED"), ci.ERR_NETWORK)
+
+        # 6) 进行中随堂练习缓存缺失且重拉无 error 时，返回 upstream_error 而非 ended（避免前端误锁「已截止」）
+        svc4 = ci.CxInteractService()
+        svc4.quiz_detail = lambda api, aid: {"ok": False}
+        r_cache_miss = svc4.quiz_submit(api3, "C1", "CL1", "5004", {"11": "A"})
+        self.assertFalse(r_cache_miss["ok"])
+        self.assertEqual(r_cache_miss["code"], ci.ERR_UPSTREAM)
+        self.assertIn("缓存已过期", r_cache_miss["msg"])
+        # _fail 不允许产生 code!='already_submitted' 但 alreadySubmitted=True 的矛盾字段
+        bad_extra = ci._fail("x", ci.ERR_ENDED, alreadySubmitted=True)
+        self.assertNotIn("alreadySubmitted", bad_extra)
+
+    def test_ended_marker_expires_and_allows_fresh_scan(self):
+        """_ended 只在 TTL 内压制陈旧扫描快照；过期后允许上游重新开放/误判恢复，并清理陈旧项。"""
+        import time as _t
+        svc = ci.CxInteractService()
+        now_ms = int(_t.time() * 1000)
+        item = {"activeId": "5101", "type": 42, "status": 1, "name": "练习", "msgTime": now_ms}
+        svc.record_activity("10001", item, source="scan")
+        svc._mark_activity_ended("10001", "5101")
+        self.assertEqual(svc._activity_cache[("10001", "5101")]["status"], 2)
+
+        # TTL 内：陈旧扫描快照（status=1）不得复活
+        svc.record_activity("10001", item, source="scan")
+        self.assertEqual(svc._activity_cache[("10001", "5101")]["status"], 2)
+        self.assertIn(("10001", "5101"), svc._ended)
+
+        # 超过 TTL：新快照可恢复为进行中，并清掉过期标记
+        svc._ended[("10001", "5101")] = _t.time() - ci._ENDED_TTL_SEC - 1
+        svc.record_activity("10001", item, source="scan")
+        self.assertEqual(svc._activity_cache[("10001", "5101")]["status"], 1)
+        self.assertNotIn(("10001", "5101"), svc._ended)
+
+        # 写入新标记时清理已过期项，避免 _ended 长期堆积
+        svc._ended[("10001", "old")] = _t.time() - ci._ENDED_TTL_SEC - 10
+        for i in range(201):
+            svc._ended[("10001", f"k{i}")] = _t.time() - ci._ENDED_TTL_SEC - 5
+        svc._mark_activity_ended("10001", "5102")
+        self.assertNotIn(("10001", "old"), svc._ended)
+        self.assertIn(("10001", "5102"), svc._ended)
 
     def test_safe_img_redirect_strips_cookie_and_blocks_foreign_host(self):
         """题干图片 302 跳到 cldisk.com 时必须剥离 Cookie，跳到非白名单域名必须拦截。"""

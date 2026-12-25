@@ -95,7 +95,7 @@
   function lockModalInputs(reasonText) {
     var bodyEl = $('cxInteractBody');
     if (bodyEl) {
-      var ctrls = bodyEl.querySelectorAll('input, textarea');
+      var ctrls = bodyEl.querySelectorAll('input, textarea, button.cx-q-blank-add, button.cx-q-blank-del');
       for (var i = 0; i < ctrls.length; i++) {
         ctrls[i].disabled = true;
       }
@@ -115,10 +115,10 @@
     }
   }
 
-  function toast(msg, isErr) {
+  function toast(msg, isErr, forceGlobal) {
     var text = String(msg || '');
     if (!text) return;
-    if (isModalOpen()) {
+    if (!forceGlobal && isModalOpen()) {
       showInlineTip($('cxInteractTip'), text, isErr);
       return;
     }
@@ -855,13 +855,13 @@
       if (err || !data) {
         if (stillSame && submitBtn) {
           submitBtn.disabled = false;
-          submitBtn.textContent = '提交';
+          submitBtn.textContent = (state.currentItem && state.currentItem.type === 5) ? '发表回复' : '提交';
         }
-        toast('提交失败，请检查网络', true);
+        toast('提交失败，请检查网络', true, !stillSame);
         return;
       }
       if (data.ok) {
-        toast(data.msg || '提交成功', false);
+        toast(data.msg || '提交成功', false, !stillSame);
         refreshList();
         if (stillSame) {
           if (submitBtn) submitBtn.textContent = '已提交';
@@ -872,20 +872,44 @@
           }, 900);
         }
       } else {
+        // 只按后端返回的机器码 code 分支，不依赖 msg 中文文案
+        var code = String(data.code || '');
         var errMsg = String(data.msg || '提交失败');
-        if (stillSame && (data.alreadySubmitted || errMsg.indexOf('已提交') >= 0 || errMsg.indexOf('已作答') >= 0)) {
-          lockModalInputs('已提交');
+        if (code === 'already_submitted') {
           refreshList();
-          toast(data.alreadySubmitted ? '该随堂练习已提交' : errMsg, false);
+          if (stillSame) {
+            lockModalInputs('已提交');
+          }
+          // 固定友好文案，避免上游 msg 形如「提交失败：您已提交过」时绿字显示「提交失败」；
+          // 已切换弹窗时走全局提示，不污染当前正在作答的新弹窗
+          toast('该互动已提交，无需重复提交', false, !stillSame);
           return;
-        } else if (stillSame && (errMsg.indexOf('已结束') >= 0 || errMsg.indexOf('已截止') >= 0)) {
-          lockModalInputs('已截止');
+        }
+        if (code === 'ended') {
           refreshList();
-        } else if (stillSame && submitBtn) {
+          if (stillSame) {
+            lockModalInputs('已截止');
+          }
+          toast(errMsg, true, !stillSame);
+          return;
+        }
+        if (code === 'maybe_submitted') {
+          refreshList();
+          if (stillSame && submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = (state.currentItem && state.currentItem.type === 5) ? '发表回复' : '提交';
+          }
+          var maybeTip = (errMsg.indexOf('核实') >= 0 || errMsg.indexOf('确认') >= 0)
+            ? errMsg
+            : (errMsg + '（请核实是否已提交，可刷新后再试）');
+          toast(maybeTip, true, !stillSame);
+          return;
+        }
+        if (stillSame && submitBtn) {
           submitBtn.disabled = false;
           submitBtn.textContent = (state.currentItem && state.currentItem.type === 5) ? '发表回复' : '提交';
         }
-        toast(errMsg, true);
+        toast(errMsg, true, !stillSame);
       }
     });
   }

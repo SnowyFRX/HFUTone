@@ -72,8 +72,12 @@ python tools/namecheck.py
 
 ## 发布节奏
 
-- 发版一条命令：`python tools/release.py`。它按 `versionName` 建/更新 Release、
-  传 `HFUTone-<版本>.apk` 与 `-win64.zip`、purge 两条 jsDelivr、再回读验证。
+- 发版一条命令：`python tools/release.py`。它先校验 `build.gradle`/`web/version.json`
+  四项一致、版本文件已提交、本地 HEAD 已推送 `origin/main` 且既有远端 tag 指向正确，
+  再建/更新 Release、传 `HFUTone-<版本>.apk` 与 `-win64.zip`（逐件校验 HTTP 2xx 与
+  `uploaded` 并回读核对附件大小后才执行 purge）、purge 三条 jsDelivr（含 `mirrors.json`），
+  最后回读校验 `cdn.jsdelivr.net` 的 `@latest`/`@main` `version.json`（裸 URL）已等于
+  目标 version 与 code（90 秒内轮询重试，不一致非零退出；`--skip-cdn-verify` 可手动跳过）。
   token 不在仓库里，读 `<本机秘密目录>/hfutone-gh-token`（或环境变量
   `HFUTONE_GH_TOKEN`），别把这个目录同步到任何公开位置。`--dry-run` 先看要做什么。
 
@@ -89,6 +93,11 @@ python tools/namecheck.py
   purge `@latest` 与 `@main` 两条 `version.json`。
 
 - 每次新版本号发版均**新建**一个独立 Release 和 Tag（同版本号补传附件时沿用该页覆盖更新）。
+
+- 历史版本补传附件用 `python tools/release.py --backfill --tag v3.3.5 --asset <文件>`
+  （可多次 `--asset`）：必须显式给 `--tag` 与 `--asset`，远端 tag 必须已存在且其
+  `web/version.json` 与 tag 版本一致、对应 Release 页面已存在；只删旧同名附件并重新上传
+  （不改标题/正文/`latest`，不 purge，不回读 CDN），`SHA256SUMS.txt` 按本次传入附件重算。
 
 - **保留最近 5 个 Release 和 Tag**（2026-12-17 起调整，取代原先只留 1 个的规矩）。
   发版成功、附件回读验证通过后，跑清理脚本保留最近 5 个版本、删掉更早的旧 Release 和 Tag：

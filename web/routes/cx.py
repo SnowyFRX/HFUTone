@@ -471,19 +471,19 @@ def handle_post(handler, path: str, srv):
         class_id = str(body.get('classId') or '').strip()
         answers = body.get('answers')
         if not active_id or not isinstance(answers, dict):
-            handler._json({'ok': False, 'msg': '参数不完整'})
+            handler._json({'ok': False, 'msg': '参数不完整', 'code': 'invalid_param'})
             return
         api = srv.CX.signer.api
         if typ == 42:
             res = srv.CX_INTERACT.quiz_submit(
                 api, course_id, class_id, active_id, answers)
-            if res.get('ok'):
+            if res.get('ok') or res.get('code') in ('already_submitted', 'ended'):
                 srv._cancel_auto_quiz(getattr(api, 'uid', ''), active_id)
             handler._json(res)
             return
         if typ == 43:
             if not answers:
-                handler._json({'ok': False, 'msg': '请选择投票选项'})
+                handler._json({'ok': False, 'msg': '请选择投票选项', 'code': 'invalid_param'})
                 return
             qid = next(iter(answers))
             opt = answers.get(qid)
@@ -502,7 +502,7 @@ def handle_post(handler, path: str, srv):
             handler._json(srv.CX_INTERACT.topic_reply(
                 api, course_id, class_id, active_id, reply_txt))
             return
-        handler._json({'ok': False, 'msg': '该互动类型将在后续步骤支持'})
+        handler._json({'ok': False, 'msg': '该互动类型将在后续步骤支持', 'code': 'unsupported'})
         return
 
     if path == '/api/cx/accounts':
