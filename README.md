@@ -121,6 +121,7 @@ Windows 一个绿色免安装 `HFUTone.exe`，Android 一个独立 APK，两端�
 ### Windows 桌面版
 
 ```bat
+pip install -r requirements.txt   :: 首次从源码运行先安装依赖
 python app_qt.pyw                  :: 直接从源码启动（PyQt5 + QtWebEngine）
 python app_webview.pyw             :: 轻量桌面壳启动（Edge WebView2，需 pywebview）
 python build.py                    :: 打包到 dist\HFUTone\HFUTone.exe（自动备份/还原 .config）
@@ -157,4 +158,4 @@ node --test tests/test_web.mjs             # 前端 Node 单元测试
 
 本项目为**非官方第三方工具**，与合肥工业大学、安徽大学、长江雨课堂（学堂在线）、超星学习通均无任何关联；仅用于学习交流与个人自用，请遵守所在学校与平台的具体规定，因使用产生的后果由使用者自行承担。
 
-本项目以 **GNU GPL v3.0** 开源 —— 桌面端依赖 PyQt5（GPL-3.0 或商业双授权），本项目使用其 GPL 版本，因此整体必须以 GPL-3.0 发布。个人使用、修改、分发均可，**分发时须同样以 GPL-3.0 提供完整源码**，许可证全文见 [GNU GPL v3.0](https://www.gnu.org/licenses/gpl-3.0.txt)。
+本项目以 **GNU GPL v3.0** 开源 —— 桌面端依赖 PyQt5（GPL-3.0 或商业双授权），本项目使用其 GPL 版本，因此整体必须以 GPL-3.0 发布。个人使用、修改、分发均可，**分发时须同样以 GPL-3.0 提供完整源码**，许可证全文见根目录 [LICENSE](LICENSE)（[GNU GPL v3.0](https://www.gnu.org/licenses/gpl-3.0.txt)）。

@@ -1,0 +1,18 @@
+# HFUTone Windows 桌面端源码运行依赖
+# 安装：pip install -r requirements.txt
+
+# ── 核心桌面运行时（app_qt.pyw）────────────────────────────────────
+PyQt5>=5.15
+PyQtWebEngine>=5.15
+Pillow>=10.0
+numpy>=1.24
+opencv-python>=4.8
+zxing-cpp>=2.2
+pystray>=0.19
+winotify>=1.1; sys_platform == "win32"
+
+# ── 可选：轻量 WebView2 壳（app_webview.pyw）───────────────────────
+# pywebview>=5.0
+
+# ── 可选：Windows 打包构建（build.py）──────────────────────────────
+# pyinstaller>=6.0
