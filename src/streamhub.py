@@ -132,11 +132,15 @@ def build_flv_cmd(ff: str, url: str, *, with_audio: bool = False,
 
     PPT/学生流必须加 `-an`：实测学生流存在异常音频包，不剥离会击穿浏览器 MSE。
     """
+    # 有音轨的老师摄像头流码率高，单个 1080p 关键帧常超 64KB；探测窗口过小会导致
+    # ffmpeg 在读到 AAC 音频流参数前就结束探测，首次打开输出无声 FLV。
+    probesize = '524288' if with_audio else '65536'
+    analyzeduration = '1000000' if with_audio else '300000'
     cmd = [
         ff, '-hide_banner', '-nostdin', '-loglevel', 'error',
         '-rw_timeout', str(int(rw_timeout_us)),
         '-fflags', '+nobuffer+discardcorrupt', '-flags', 'low_delay',
-        '-probesize', '65536', '-analyzeduration', '300000',
+        '-probesize', probesize, '-analyzeduration', analyzeduration,
     ]
     if url.lower().startswith(('rtmp://', 'rtmps://')):
         cmd += ['-rtmp_live', 'live', '-rtmp_buffer', '100']

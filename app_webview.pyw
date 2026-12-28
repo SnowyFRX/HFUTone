@@ -357,6 +357,12 @@ def main() -> int:
     except OSError:
         pass
     os.environ.setdefault('WEBVIEW2_USER_DATA_FOLDER', str(cache_dir))
+    # 桌面端 Edge WebView2 允许教室直播老师流有声起播，避免首次异步加载 mpegts.min.js 被策略静音
+    _wv_args = os.environ.get('WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS', '')
+    if '--autoplay-policy=' not in _wv_args:
+        os.environ['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = (
+            (_wv_args + ' --autoplay-policy=no-user-gesture-required').strip()
+        )
 
     print(f'[webview] 正在打开 Edge WebView2 窗口（缓存目录：{cache_dir}）…', flush=True)
     try:

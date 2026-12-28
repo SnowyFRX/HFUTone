@@ -51,7 +51,7 @@ from PyQt5.QtGui import QKeySequence, QIcon        # noqa: E402
 from PyQt5.QtWidgets import QShortcut, QSystemTrayIcon  # noqa: E402
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QMessageBox)  # noqa: E402
 from PyQt5.QtWebEngineWidgets import (QWebEngineView, QWebEngineProfile,
-                                      QWebEnginePage)  # noqa: E402
+                                      QWebEnginePage, QWebEngineSettings)  # noqa: E402
 
 import server as sv                             # noqa: E402  复用 web/server.py
 
@@ -82,6 +82,10 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(QIcon(str(icon_path)))
 
         self.view = QWebEngineView(self)
+        try:
+            self.view.settings().setAttribute(QWebEngineSettings.PlaybackRequiresUserGesture, False)
+        except AttributeError:
+            pass
         self.view.setContextMenuPolicy(Qt.NoContextMenu)   # 去掉浏览器右键菜单
         self.view.page().featurePermissionRequested.connect(self._on_feature_permission)
         self.view.setUrl(QUrl(url))

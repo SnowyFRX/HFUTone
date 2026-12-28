@@ -1762,8 +1762,88 @@
     stableSince: 0,
     streams: [],
     stoppedByUser: false,
+    autoplayMuted: false,
+    unmuteBound: false,
+    playGen: 0,
     scripts: {}
   };
+
+  function applyVideoAudioState(wantAudio) {
+    if (!videoEl) { return; }
+    var want = !!wantAudio;
+    videoEl.defaultMuted = !want;
+    videoEl.muted = !want;
+    if (want) {
+      videoEl.removeAttribute('muted');
+      try { videoEl.volume = 1; } catch (_) {}
+    } else {
+      videoEl.setAttribute('muted', '');
+    }
+  }
+
+  var unmuteGestureHandler = null;
+
+  function disarmUnmuteOnGesture() {
+    if (!unmuteGestureHandler || typeof document === 'undefined') { return; }
+    document.removeEventListener('click', unmuteGestureHandler, true);
+    document.removeEventListener('keydown', unmuteGestureHandler, true);
+    unmuteGestureHandler = null;
+    NV.unmuteBound = false;
+  }
+
+  function armUnmuteOnGesture() {
+    if (NV.unmuteBound || typeof document === 'undefined') { return; }
+    NV.unmuteBound = true;
+    function onGesture() {
+      disarmUnmuteOnGesture();
+      if (NV.active && NV.currentSt && NV.currentSt.withAudio && NV.autoplayMuted) {
+        playNativeVideo(null, true);
+      }
+    }
+    unmuteGestureHandler = onGesture;
+    // 仅监听带合法用户激活权限的事件（click / keydown）；pointerdown 在 Chromium/触屏下不授激活且会提前拆掉 click
+    document.addEventListener('click', onGesture, true);
+    document.addEventListener('keydown', onGesture, true);
+  }
+
+  function playNativeVideo(playerObj, wantAudio) {
+    if (!videoEl) { return; }
+    var want = !!wantAudio;
+    var urlAtPlay = NV.streamUrl;
+    var gen = (NV.playGen || 0) + 1;
+    NV.playGen = gen;
+    applyVideoAudioState(want);
+    if (want) {
+      NV.autoplayMuted = false;
+      disarmUnmuteOnGesture();
+    }
+    var pr;
+    try {
+      pr = (playerObj && typeof playerObj.play === 'function')
+        ? playerObj.play()
+        : videoEl.play();
+    } catch (_) {
+      return;
+    }
+    if (pr && pr.catch) {
+      pr.catch(function (err) {
+        // 只有浏览器因自动播放策略明确拒绝（NotAllowedError）才临时静音兜底；
+        // DOM 移动 / 重载 / 并发 play() 触发的 AbortError 绝不能把老师流静默静音！
+        var name = (err && err.name) ? String(err.name) : '';
+        if (!want || name !== 'NotAllowedError') { return; }
+        // 新一次播放/切流/重载/换播放器后，旧 play() 的迟到拒绝不得误静音新流
+        if (gen !== NV.playGen) { return; }
+        if (NV.streamUrl !== urlAtPlay) { return; }
+        if (playerObj && NV.player !== playerObj) { return; }
+        if (!NV.active || !NV.currentSt || !NV.currentSt.withAudio) { return; }
+        NV.autoplayMuted = true;
+        applyVideoAudioState(false);
+        armUnmuteOnGesture();
+        toast('浏览器拦截了有声自动播放，轻点画面即可开启声音', 'warn', 'live-unmute');
+        try { videoEl.play().catch(function () {}); } catch (_) {}
+      });
+    }
+  }
 
   function syncDesktopLiveState(isLive) {
     var on = !!isLive;
@@ -1778,7 +1858,7 @@
           if (ws.firstElementChild !== card) {
             ws.insertBefore(card, ws.firstElementChild);
             if (NV.active && videoEl && videoEl.paused) {
-              try { videoEl.play().catch(function () {}); } catch (_) {}
+              playNativeVideo(null, !!(NV.currentSt && NV.currentSt.withAudio && !NV.autoplayMuted));
             }
           }
         } else if (allBox && allBox.parentNode === ws && card.nextElementSibling !== allBox) {
@@ -1880,6 +1960,9 @@
     NV.currentSt = null;
     NV.lastProgressAt = 0;
     NV.stableSince = 0;
+    NV.autoplayMuted = false;
+    NV.playGen = (NV.playGen || 0) + 1;
+    disarmUnmuteOnGesture();
     notifyMobileLiveMode(true);
   }
 
@@ -1916,6 +1999,10 @@
       syncDesktopLiveState(true);
       setEmpty('', false);
     }
+    // 老师流在未被自动播放策略明确静音的情况下，若因意外重置变成 muted 则自动纠偏恢复有声
+    if (NV.currentSt && NV.currentSt.withAudio && !NV.autoplayMuted && videoEl.muted) {
+      applyVideoAudioState(true);
+    }
     if (stat) {
       var tag = NV.mode === 'flv' ? 'FLV 低延迟' : 'HLS 兜底';
       stat.textContent = tag + ' · ' + videoEl.videoWidth + '×' + videoEl.videoHeight;
@@ -1945,16 +2032,12 @@
       syncDesktopLiveState(true);
       setEmpty('', false);
     }
+    // 老师流在未被自动播放策略明确静音的情况下，若因意外重置变成 muted 则自动纠偏恢复有声
+    if (NV.currentSt && NV.currentSt.withAudio && !NV.autoplayMuted && videoEl.muted) {
+      applyVideoAudioState(true);
+    }
     if (videoEl.paused) {
-      try {
-        var pr = videoEl.play();
-        if (pr && pr.catch) {
-          pr.catch(function () {
-            videoEl.muted = true;
-            try { videoEl.play(); } catch (_) {}
-          });
-        }
-      } catch (_) {}
+      playNativeVideo(null, !!(NV.currentSt && NV.currentSt.withAudio && !NV.autoplayMuted));
     }
   }
 
@@ -1982,6 +2065,8 @@
       b.addEventListener('click', function () {
         NV.channelKey = st.key;
         NV.stoppedByUser = false;
+        // 趁点击用户手势同步解除静音属性，避免首次异步加载 mpegts.min.js 后丢失有声权限
+        applyVideoAudioState(!!st.withAudio);
         renderChannelPills(NV.streams);
         var hub = S.st && S.st.hub;
         var canFlv = hub ? !!(hub.canFlv || hub.hasFfmpeg) : !!NV.canFlv;
@@ -1997,7 +2082,7 @@
     var proxyUrl = '/api/live/hls?url=' + encodeURIComponent(st.hls);
     if (canvas) { canvas.hidden = true; }
     videoEl.hidden = false;
-    videoEl.muted = !st.withAudio;
+    applyVideoAudioState(!!st.withAudio);
     NV.active = true;
     NV.mode = 'hls';
     NV.streamUrl = st.hls;
@@ -2026,7 +2111,7 @@
         hls.on(window.Hls.Events.MANIFEST_PARSED, function () {
           hlsRetries = 0;
           NV.lastError = '';
-          videoEl.play().catch(function () {});
+          playNativeVideo(null, !!st.withAudio);
         });
         hls.on(window.Hls.Events.ERROR, function (_ev, data) {
           if (!data || !data.fatal || NV.hls !== hls) { return; }
@@ -2054,7 +2139,7 @@
         });
       } else if (videoEl.canPlayType && videoEl.canPlayType('application/vnd.apple.mpegurl')) {
         videoEl.src = proxyUrl;
-        videoEl.play().catch(function () {});
+        playNativeVideo(null, !!st.withAudio);
       }
     });
   }
@@ -2213,7 +2298,7 @@
         + '&url=' + encodeURIComponent(st.rtmp);
       if (canvas) { canvas.hidden = true; }
       videoEl.hidden = false;
-      videoEl.muted = !st.withAudio;
+      applyVideoAudioState(!!st.withAudio);
       NV.active = true;
       NV.mode = 'flv';
       NV.streamUrl = st.rtmp;
@@ -2258,13 +2343,7 @@
         NV.player = p;
         p.attachMediaElement(videoEl);
         p.load();
-        var playPromise = p.play();
-        if (playPromise && playPromise.catch) {
-          playPromise.catch(function () {
-            videoEl.muted = true;
-            videoEl.play().catch(function () {});
-          });
-        }
+        playNativeVideo(p, !!st.withAudio);
         p.on(window.mpegts.Events.ERROR, function (errType, errDetail) {
           // 必须校验是否为当前活跃播放器：切通道或停止时旧播放器 unload 也会吐 ERROR，
           // 不校验就会把新通道劫持回旧通道的 HLS 或在停止后复活播放。
@@ -2598,6 +2677,9 @@
     if (zoomTapTimer) { clearTimeout(zoomTapTimer); zoomTapTimer = 0; }
     if (NV.active && videoEl && stage && videoEl.parentNode !== stage) {
       stage.insertBefore(videoEl, stage.firstChild);
+      if (videoEl.paused) {
+        playNativeVideo(null, !!(NV.currentSt && NV.currentSt.withAudio && !NV.autoplayMuted));
+      }
     }
     if (zoomCanvas) { zoomCanvas.hidden = false; }
     if (zoomStage) {
@@ -2642,6 +2724,9 @@
       if (hasVideo) {
         if (zoomCanvas) { zoomCanvas.hidden = true; }
         zoomStage.appendChild(videoEl);
+        if (videoEl.paused) {
+          playNativeVideo(null, !!(NV.currentSt && NV.currentSt.withAudio && !NV.autoplayMuted));
+        }
       } else {
         if (zoomCanvas) {
           zoomCanvas.hidden = false;
@@ -2996,7 +3081,7 @@
     S.t0 = 0;
     S.fps = 0;
     if (stage) { stage.classList.remove('is-live'); }
-    syncDesktopLiveState(false);
+    if (!keepChannels) { syncDesktopLiveState(false); }
     if (stat) { stat.textContent = '—'; }
     if (lagEl) { lagEl.hidden = true; lagEl.textContent = '—'; }
     S.lag = 0;

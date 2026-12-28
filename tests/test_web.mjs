@@ -518,3 +518,199 @@ test('cxinteract.js 提交失败只按后端 code 分支锁定，不再按 msg �
   // 场景 6：lockModalInputs 同时禁用填空增删按钮
   assert.match(src, /button\.cx-q-blank-add,\s*button\.cx-q-blank-del/);
 });
+
+test('ppt.js 老师流音频保护静态回归：AbortError 不得误静音、NotAllowedError 提示并在手势后恢复有声、兼容 Chromium 83', () => {
+  const src = fs.readFileSync(path.join(WEB, 'ppt.js'), 'utf8');
+  assert.match(src, /function applyVideoAudioState\(wantAudio\)/, '应统一管理 defaultMuted/muted/volume');
+  assert.match(src, /videoEl\.removeAttribute\('muted'\)/, '有声流必须移除 HTML muted 属性');
+  assert.match(src, /name !== 'NotAllowedError'/, 'AbortError 等非策略错误不得把老师流静默静音');
+  assert.match(src, /function armUnmuteOnGesture\(\)/, '策略拦截后应绑定下次用户手势自动解除静音');
+  assert.match(src, /function disarmUnmuteOnGesture\(\)/, 'teardown 应主动解绑手势监听');
+  assert.match(src, /var urlAtPlay = NV\.streamUrl;/, 'play() 拒绝回调必须校验发起时的流地址');
+  assert.match(src, /if \(gen !== NV\.playGen\) \{ return; \}/, 'play() 拒绝回调必须校验播放代次防同流迟到拒绝串台');
+  assert.match(src, /if \(NV\.streamUrl !== urlAtPlay\) \{ return; \}/, '切流后旧 play() 拒绝不得误静音新流');
+  assert.match(src, /if \(playerObj && NV\.player !== playerObj\) \{ return; \}/, '旧播放器拒绝不得误静音新播放器');
+  assert.match(src, /if \(!keepChannels\) \{ syncDesktopLiveState\(false\); \}/, '切频道 teardown(true) 不得把直播卡移出首位制造 DOM 闪跳与重播');
+  assert.doesNotMatch(
+    extractPptFn(src, 'armUnmuteOnGesture'),
+    /addEventListener\(\s*['"]pointerdown['"]/,
+    '不得监听无激活权限的 pointerdown 提前拆掉 click',
+  );
+  assert.doesNotMatch(src, /pr\.catch\(function \(\) \{\s*videoEl\.muted = true;/, '不得存在无条件 catch 静音');
+  assert.doesNotMatch(src, /\b(const|let)\b|\?\?|\?\./, 'ppt.js 必须保持严格 ES5 / Chromium 83 兼容');
+});
+
+function extractPptFn(src, name) {
+  const start = src.indexOf('function ' + name + '(');
+  assert.ok(start >= 0, `ppt.js 未找到函数 ${name}`);
+  let depth = 0;
+  let quote = '';
+  let lineComment = false;
+  let blockComment = false;
+  for (let i = src.indexOf('{', start); i < src.length; i++) {
+    const c = src[i];
+    const n = src[i + 1];
+    if (lineComment) { if (c === '\n') { lineComment = false; } continue; }
+    if (blockComment) { if (c === '*' && n === '/') { blockComment = false; i++; } continue; }
+    if (quote) {
+      if (c === '\\') { i++; continue; }
+      if (c === quote) { quote = ''; }
+      continue;
+    }
+    if (c === '/' && n === '/') { lineComment = true; i++; continue; }
+    if (c === '/' && n === '*') { blockComment = true; i++; continue; }
+    if (c === "'" || c === '"' || c === '`') { quote = c; continue; }
+    if (c === '{') { depth++; } else if (c === '}') {
+      depth--;
+      if (depth === 0) { return src.slice(start, i + 1); }
+    }
+  }
+  throw new Error(`ppt.js 提取 ${name} 失败`);
+}
+
+test('ppt.js playNativeVideo 行为：仅 NotAllowedError 静音兜底，AbortError 与切流/换播放器迟到拒绝不得误静音', async () => {
+  const src = fs.readFileSync(path.join(WEB, 'ppt.js'), 'utf8');
+  const code = [
+    'var unmuteGestureHandler = null;',
+    extractPptFn(src, 'applyVideoAudioState'),
+    extractPptFn(src, 'disarmUnmuteOnGesture'),
+    extractPptFn(src, 'armUnmuteOnGesture'),
+    extractPptFn(src, 'playNativeVideo'),
+  ].join('\n');
+
+  function makeSandbox() {
+    const attrs = {};
+    const listeners = {};
+    let nextPlay = () => Promise.resolve();
+    const videoEl = {
+      muted: true,
+      defaultMuted: true,
+      volume: 0.5,
+      paused: false,
+      play() { return nextPlay(); },
+      setAttribute(k, v) { attrs[k] = v; },
+      removeAttribute(k) { delete attrs[k]; },
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k); },
+    };
+    const document = {
+      addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+      removeEventListener(type, fn) {
+        listeners[type] = (listeners[type] || []).filter((f) => f !== fn);
+      },
+      fire(type) { (listeners[type] || []).slice().forEach((fn) => fn()); },
+      listenerCount(type) { return (listeners[type] || []).length; },
+    };
+    const toasts = [];
+    const NV = {
+      active: true,
+      currentSt: { withAudio: true },
+      autoplayMuted: false,
+      unmuteBound: false,
+      playGen: 0,
+      streamUrl: 'rtmp://a',
+      player: null,
+    };
+    const ctx = vm.createContext({
+      NV, videoEl, document,
+      toast(msg, kind, id) { toasts.push([msg, kind, id]); },
+      Promise,
+    });
+    vm.runInContext(code, ctx);
+    return {
+      ctx, NV, videoEl, document, toasts,
+      setPlay(fn) { nextPlay = fn; },
+      playNativeVideo: ctx.playNativeVideo,
+      disarmUnmuteOnGesture: ctx.disarmUnmuteOnGesture,
+    };
+  }
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  function rejectNamed(name) {
+    const e = new Error(name);
+    e.name = name;
+    return Promise.reject(e);
+  }
+
+  // 1) AbortError：不得静音、不得弹提示
+  let sb = makeSandbox();
+  sb.setPlay(() => rejectNamed('AbortError'));
+  sb.playNativeVideo(null, true);
+  await tick();
+  assert.equal(sb.videoEl.muted, false, 'AbortError 不得把老师流静音');
+  assert.equal(sb.NV.autoplayMuted, false);
+  assert.equal(sb.toasts.length, 0);
+
+  // 2) NotAllowedError：静音兜底 + 提示 + 合法手势（click/keydown，非 pointerdown）恢复有声并解绑监听
+  sb = makeSandbox();
+  let calls = 0;
+  sb.setPlay(() => (++calls === 1 ? rejectNamed('NotAllowedError') : Promise.resolve()));
+  sb.playNativeVideo(null, true);
+  await tick();
+  assert.equal(sb.videoEl.muted, true);
+  assert.equal(sb.NV.autoplayMuted, true);
+  assert.equal(sb.toasts.length, 1);
+  assert.equal(sb.toasts[0][2], 'live-unmute');
+  assert.equal(sb.document.listenerCount('pointerdown'), 0, '不得绑定 pointerdown');
+  assert.equal(sb.document.listenerCount('click'), 1);
+  assert.equal(sb.document.listenerCount('keydown'), 1);
+  sb.videoEl.paused = true;
+  sb.document.fire('click');
+  await tick();
+  assert.equal(sb.NV.autoplayMuted, false, 'click 手势后应恢复有声');
+  assert.equal(sb.videoEl.muted, false);
+  assert.equal(sb.document.listenerCount('click'), 0, '手势触发后应解绑监听');
+  assert.equal(sb.document.listenerCount('keydown'), 0);
+
+  // 3) 切流后旧 play() 迟到的 NotAllowedError 不得误静音新流
+  sb = makeSandbox();
+  let rejectOld;
+  sb.setPlay(() => new Promise((_res, rej) => { rejectOld = rej; }));
+  sb.playNativeVideo(null, true);
+  sb.NV.streamUrl = 'rtmp://b';
+  sb.videoEl.muted = false;
+  const e3 = new Error('blocked'); e3.name = 'NotAllowedError';
+  rejectOld(e3);
+  await tick();
+  assert.equal(sb.videoEl.muted, false, '切流后旧流拒绝不得静音新流');
+  assert.equal(sb.NV.autoplayMuted, false);
+  assert.equal(sb.toasts.length, 0);
+
+  // 4) 换播放器后旧 player 的迟到 NotAllowedError 不得误静音
+  sb = makeSandbox();
+  let rejectPlayer;
+  const oldPlayer = { play: () => new Promise((_res, rej) => { rejectPlayer = rej; }) };
+  sb.NV.player = oldPlayer;
+  sb.playNativeVideo(oldPlayer, true);
+  sb.NV.player = { play: () => Promise.resolve() };
+  sb.videoEl.muted = false;
+  const e4 = new Error('blocked'); e4.name = 'NotAllowedError';
+  rejectPlayer(e4);
+  await tick();
+  assert.equal(sb.videoEl.muted, false);
+  assert.equal(sb.NV.autoplayMuted, false);
+  assert.equal(sb.toasts.length, 0);
+
+  // 5) teardown 主动解绑：disarmUnmuteOnGesture 清掉已注册监听
+  sb = makeSandbox();
+  sb.setPlay(() => rejectNamed('NotAllowedError'));
+  sb.playNativeVideo(null, true);
+  await tick();
+  assert.equal(sb.NV.unmuteBound, true);
+  sb.disarmUnmuteOnGesture();
+  assert.equal(sb.NV.unmuteBound, false);
+  assert.equal(sb.document.listenerCount('click'), 0);
+  assert.equal(sb.document.listenerCount('keydown'), 0);
+
+  // 6) 同流快速二次起播：旧 play() 迟到的 NotAllowedError 必须被 playGen 拦截，不得静音新起播
+  sb = makeSandbox();
+  let rejectFirst;
+  sb.setPlay(() => new Promise((_res, rej) => { rejectFirst = rej; }));
+  sb.playNativeVideo(null, true);
+  sb.setPlay(() => Promise.resolve());
+  sb.playNativeVideo(null, true);
+  const e6 = new Error('blocked'); e6.name = 'NotAllowedError';
+  rejectFirst(e6);
+  await tick();
+  assert.equal(sb.videoEl.muted, false, '同流新起播后旧 play() 迟到拒绝不得误静音');
+  assert.equal(sb.NV.autoplayMuted, false);
+  assert.equal(sb.toasts.length, 0);
+});

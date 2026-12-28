@@ -399,6 +399,36 @@ check('yktcore.config_dir()' not in _wv_src and 'yktcore.CONFIG_DIR' in _wv_src,
       'app_webview.pyw 使用 yktcore.CONFIG_DIR（修复 AttributeError 启动崩溃）')
 check("st.get('cxAutoQuiz')" in _wv_src and "st.get('cxAutoQuiz')" in _qt_src,
       'app_webview.pyw 与 app_qt.pyw 托盘守护判定纳入 cxAutoQuiz')
+check('--autoplay-policy=no-user-gesture-required' in _wv_src
+      and 'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS' in _wv_src,
+      'app_webview.pyw 配置 Edge WebView2 允许教室直播有声自动播放')
+
+# 模块拆分回归：直接以非 'server' 模块名执行 web/server.py（模拟 python web/server.py）不得因 _sv() 报 KeyError
+import os as _os
+import subprocess as _sp
+_sub_env = dict(_os.environ, YKT_CONFIG_DIR=str(tmp / 'direct-run-cfg'))
+_sub_res = _sp.run(
+    [sys.executable, '-c',
+     "import runpy, sys; ns = runpy.run_path('web/server.py', run_name='__main_probe__'); "
+     "assert 'server' in sys.modules and ns['AUTOSIGN'] is sys.modules['server'].AUTOSIGN"],
+    cwd=str(ROOT), env=_sub_env, capture_output=True, text=True, timeout=15,
+)
+check(_sub_res.returncode == 0,
+      f'以非 server 模块名直接执行 web/server.py 不得报 KeyError（rc={_sub_res.returncode}, err={_sub_res.stderr[-200:]}）')
+
+import autosign_ai as _as_ai
+import autosign_liveqr as _as_lq
+import jw_ahu as _jw_ahu
+import jw_parsers as _jw_parsers
+import jwapi as _jwapi
+check(autosign.AI_ANSWER_TYPES is _as_ai.AI_ANSWER_TYPES
+      and autosign.CX_POLL_IM_ONLINE_SEC is _as_ai.CX_POLL_IM_ONLINE_SEC
+      and autosign.BREAK_QR_MAX_WATCH_SEC is _as_lq.BREAK_QR_MAX_WATCH_SEC
+      and _jwapi.DEFAULT_LAYOUT is _jw_parsers.DEFAULT_LAYOUT
+      and _jwapi.AHU_JW_BASE is _jw_ahu.AHU_JW_BASE,
+      '拆分模块常量保持单真源引用一致')
+check(not hasattr(sv, '_LAST_NET_PROBE'),
+      'web/server.py 不再导出脱节的标量快照 _LAST_NET_PROBE')
 
 srv.shutdown()
 

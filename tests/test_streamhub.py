@@ -53,6 +53,15 @@ class StreamHubTest(unittest.TestCase):
         cmd_audio = streamhub.build_flv_cmd('ffmpeg.exe', 'rtmp://172.31.241.177/live/abc_0_1', with_audio=True)
         self.assertIn('-c:a', cmd_audio)
         self.assertNotIn('-an', cmd_audio)
+        # 有音轨老师流必须使用更大的 probesize / analyzeduration，避免首帧关键帧撑满 64KB 漏探测音轨
+        p_no = int(cmd_no_audio[cmd_no_audio.index('-probesize') + 1])
+        p_au = int(cmd_audio[cmd_audio.index('-probesize') + 1])
+        a_no = int(cmd_no_audio[cmd_no_audio.index('-analyzeduration') + 1])
+        a_au = int(cmd_audio[cmd_audio.index('-analyzeduration') + 1])
+        self.assertGreaterEqual(p_au, 262144)
+        self.assertGreater(p_au, p_no)
+        self.assertGreaterEqual(a_au, 800000)
+        self.assertGreater(a_au, a_no)
 
     def test_ssrf_allowlist(self):
         self.assertTrue(streamhub.is_allowed_stream_url('rtmp://172.31.241.177/live/sid_4_1'))

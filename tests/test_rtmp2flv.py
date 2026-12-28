@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / 'src'
@@ -443,6 +444,86 @@ class Rtmp2FlvTest(unittest.TestCase):
             self.assertEqual(hub.snapshot()['activeCount'], 0)
         finally:
             srv.close()
+
+    def test_flv_remux_buffers_keyframe_until_late_aac_seq_header(self):
+        """老师流首帧关键帧先于 AAC AudioSpecificConfig 到达时，必须先吐 AAC Sequence Header 再吐关键帧。"""
+        avc_seq = b'\x17\x00\x00\x00\x00\x01\x42\x00\x1f\xff\xe1\x00\x04\x67\x42\x00\x1f\x01\x00\x04\x68\xce\x3c\x80'
+        idr = b'\x17\x01\x00\x00\x00' + struct.pack('>I', 5) + b'\x65\x88\x84\x21\xa0'
+        aac_seq = b'\xaf\x00\x12\x10'
+        aac_raw = b'\xaf\x01\x21\x10\x04\x60'
+
+        class _LateAudioClient:
+            def iter_media_messages(self):
+                yield (rtmp2flv.MSG_VIDEO, 50000, avc_seq)
+                yield (rtmp2flv.MSG_VIDEO, 50040, idr)       # 关键帧先到
+                yield (rtmp2flv.MSG_AUDIO, 50045, aac_seq)   # AAC Sequence Header 晚到
+                yield (rtmp2flv.MSG_AUDIO, 50060, aac_raw)
+
+            def close(self):
+                pass
+
+        raw = b''.join(rtmp2flv.iter_flv_from_client(_LateAudioClient(), with_audio=True))
+        flags, tags = _parse_flv_stream(raw)
+        self.assertEqual(flags, 0x05)
+        # 顺序必须是：video_seq(0) -> audio_seq(0) -> idr(0) -> audio_raw(20)
+        self.assertEqual(len(tags), 4)
+        self.assertEqual((tags[0][0], tags[0][1], tags[0][2][:2]), (rtmp2flv.MSG_VIDEO, 0, b'\x17\x00'))
+        self.assertEqual((tags[1][0], tags[1][1], tags[1][2][:2]), (rtmp2flv.MSG_AUDIO, 0, b'\xaf\x00'))
+        self.assertEqual((tags[2][0], tags[2][1], tags[2][2][:2]), (rtmp2flv.MSG_VIDEO, 0, b'\x17\x01'))
+        self.assertEqual((tags[3][0], tags[3][1], tags[3][2][:2]), (rtmp2flv.MSG_AUDIO, 20, b'\xaf\x01'))
+
+    def test_flv_remux_flushes_buffered_keyframe_after_timeout_without_audio_seq(self):
+        """有音轨流始终等不到 AAC Sequence Header 时，缓存关键帧最多等 0.6s 必须放行，不得卡死首帧。"""
+        avc_seq = b'\x17\x00\x00\x00\x00' + _make_avcc(b'\x67\x42\x00\x1f', b'\x68\xce\x3c\x80')
+        idr = b'\x17\x01\x00\x00\x00' + struct.pack('>I', 5) + b'\x65\x88\x84\x21\xa0'
+        aac_raw = b'\xaf\x01\x21\x10\x04\x60'
+
+        class _NoSeqClient:
+            def iter_media_messages(self):
+                yield (rtmp2flv.MSG_VIDEO, 50000, avc_seq)
+                yield (rtmp2flv.MSG_VIDEO, 50040, idr)
+                yield (rtmp2flv.MSG_AUDIO, 50060, aac_raw)
+
+            def close(self):
+                pass
+
+        # monotonic 调用顺序：wait_t0 -> avc_seq 超时检查 -> 关键帧记 pending_t0 -> aac_raw 判定超过 0.6s
+        with mock.patch.object(rtmp2flv.time, 'monotonic', side_effect=[0.0, 0.1, 10.0, 10.7]):
+            raw = b''.join(rtmp2flv.iter_flv_from_client(_NoSeqClient(), with_audio=True))
+        flags, tags = _parse_flv_stream(raw)
+        self.assertEqual(flags, 0x05)
+        self.assertEqual([(t[0], t[1], t[2][:2]) for t in tags], [
+            (rtmp2flv.MSG_VIDEO, 0, b'\x17\x00'),
+            (rtmp2flv.MSG_VIDEO, 0, b'\x17\x01'),
+            (rtmp2flv.MSG_AUDIO, 20, b'\xaf\x01'),
+        ])
+
+    def test_flv_remux_releases_keyframe_immediately_for_non_aac_audio(self):
+        """非 AAC 音轨无需 AudioSpecificConfig，关键帧不得为等 seq 白等超时。"""
+        avc_seq = b'\x17\x00\x00\x00\x00' + _make_avcc(b'\x67\x42\x00\x1f', b'\x68\xce\x3c\x80')
+        idr = b'\x17\x01\x00\x00\x00' + struct.pack('>I', 5) + b'\x65\x88\x84\x21\xa0'
+        mp3_raw = b'\x2f\x01\x21\x10'          # soundFormat=2 (MP3)
+        pframe = b'\x27\x01\x00\x00\x00' + struct.pack('>I', 5) + b'\x41\x9a\x00'
+
+        class _Mp3Client:
+            def iter_media_messages(self):
+                yield (rtmp2flv.MSG_VIDEO, 50000, avc_seq)
+                yield (rtmp2flv.MSG_VIDEO, 50040, idr)
+                yield (rtmp2flv.MSG_AUDIO, 50050, mp3_raw)
+                yield (rtmp2flv.MSG_VIDEO, 50060, pframe)
+
+            def close(self):
+                pass
+
+        raw = b''.join(rtmp2flv.iter_flv_from_client(_Mp3Client(), with_audio=True))
+        flags, tags = _parse_flv_stream(raw)
+        self.assertEqual(flags, 0x05)
+        self.assertEqual([(t[0], t[1], t[2][:2]) for t in tags], [
+            (rtmp2flv.MSG_VIDEO, 0, b'\x17\x00'),
+            (rtmp2flv.MSG_VIDEO, 0, b'\x17\x01'),
+            (rtmp2flv.MSG_AUDIO, 10, b'\x2f\x01'),
+            (rtmp2flv.MSG_VIDEO, 20, b'\x27\x01'),
+        ])
 
     def test_yktqr_decode_h264_keyframe_bridge(self):
         orig_java = yktqr._java_decoder

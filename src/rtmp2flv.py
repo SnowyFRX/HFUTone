@@ -773,6 +773,11 @@ def iter_flv_from_client(
         yield flv_header(has_video=True, has_audio=bool(with_audio))
         ts_base: int | None = None
         wait_t0 = time.monotonic()
+        # 有音轨的流（老师流）：若首个视频关键帧先于 AAC AudioSpecificConfig 到达，
+        # 短暂缓存（最多 0.6s）等音频 Sequence Header 到齐后优先发出，避免 MSE 初始化时丢音轨。
+        need_audio_seq = bool(with_audio)
+        pending_after_key: list[bytes] = []
+        pending_t0 = 0.0
         for tag_type, ts, payload in client.iter_media_messages():
             is_key = (
                 tag_type == MSG_VIDEO and len(payload) >= 2
@@ -792,26 +797,58 @@ def iter_flv_from_client(
                     payload = payload[16:]
                 yield flv_tag(MSG_DATA_AMF0, 0, payload)
                 continue
-            is_seq_hdr = (
-                (tag_type == MSG_VIDEO and len(payload) >= 2
-                 and (payload[0] & 0x0F) == 7 and payload[1] == 0)
-                or (tag_type == MSG_AUDIO and len(payload) >= 2
-                    and ((payload[0] >> 4) & 0x0F) == 10 and payload[1] == 0)
+            is_audio_seq = (
+                tag_type == MSG_AUDIO and len(payload) >= 2
+                and ((payload[0] >> 4) & 0x0F) == 10 and payload[1] == 0
             )
-            if is_seq_hdr:
+            is_video_seq = (
+                tag_type == MSG_VIDEO and len(payload) >= 2
+                and (payload[0] & 0x0F) == 7 and payload[1] == 0
+            )
+            if is_video_seq or is_audio_seq:
                 yield flv_tag(tag_type, 0, payload)
+                if is_audio_seq and need_audio_seq:
+                    need_audio_seq = False
+                    if pending_after_key:
+                        for chunk in pending_after_key:
+                            yield chunk
+                        pending_after_key.clear()
                 continue
+            # 非 AAC 音轨（无需 AudioSpecificConfig）：直接释放缓存不再等待
+            if tag_type == MSG_AUDIO and need_audio_seq and len(payload) >= 1 and ((payload[0] >> 4) & 0x0F) != 10:
+                need_audio_seq = False
+                if pending_after_key:
+                    for chunk in pending_after_key:
+                        yield chunk
+                    pending_after_key.clear()
             if ts_base is None:
                 if not is_key:
                     continue
                 ts_base = ts
-                yield flv_tag(MSG_VIDEO, 0, payload)
+                tag_bytes = flv_tag(MSG_VIDEO, 0, payload)
+                if need_audio_seq:
+                    pending_t0 = time.monotonic()
+                    pending_after_key.append(tag_bytes)
+                else:
+                    yield tag_bytes
                 continue
             rel_ts = (ts - ts_base) & 0xFFFFFFFF
             if rel_ts > 0x7FFFFFFF:
                 # 早于基准时间戳的包（常见于关键帧前已入队的音频帧）直接丢弃
                 continue
-            yield flv_tag(tag_type, rel_ts, payload)
+            tag_bytes = flv_tag(tag_type, rel_ts, payload)
+            if need_audio_seq:
+                pending_after_key.append(tag_bytes)
+                if time.monotonic() - pending_t0 >= 0.6 or len(pending_after_key) >= 48:
+                    need_audio_seq = False
+                    for chunk in pending_after_key:
+                        yield chunk
+                    pending_after_key.clear()
+                continue
+            yield tag_bytes
+        if pending_after_key:
+            for chunk in pending_after_key:
+                yield chunk
     finally:
         client.close()
 
