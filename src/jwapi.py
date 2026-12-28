@@ -37,12 +37,6 @@ CAS_ORIGIN = 'https://cas.hfut.edu.cn'
 JXGLSTU_BASE = 'http://jxglstu.hfut.edu.cn/eams5-student'
 WEBVPN_CAS_SERVICE = 'https://webvpn.hfut.edu.cn/login?cas_login=true'
 UNIAPP_BASE = 'https://jwglapp.hfut.edu.cn'
-# 合工大教务移动端（UniApp）公开登录 RSA 公钥（X.509 SubjectPublicKeyInfo）
-UNIAPP_RSA_PUB_B64 = (
-    'MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCFY5N+9UX+0BF+xz1svFguI4CIDvmQTfINkOZ1HOO3lt'
-    'BNHGQTUirUPQTyEph/+q/l8b16YYw3I2fyTH6y15s3tHf5jMei+R/20jFRGo5udwVJUwq/RozKQIRzCtPY'
-    'kXG4YWBnHKhXalZ5K2fhd5i/QtB016nVugH/7eiBDWbKVwIDAQAB'
-)
 UNIAPP_JWT_TTL_SEC = 12 * 3600.0
 
 # ---------------------------------------------------------------- 学校档案
@@ -86,15 +80,7 @@ def school_capabilities(school: str | None) -> dict:
         'hasWebvpn': True,
         'hasUniapp': True,
     }
-AHU_JW_BASE = 'https://jw.ahu.edu.cn/student'
-# 与 src/ycard.py 的 BASE / TARGET_URL 保持一致：安大校园卡 neusoftCas 回调地址
-AHU_YCARD_BASE = 'https://ycard.ahu.edu.cn'
-AHU_YCARD_TARGET_URL = AHU_YCARD_BASE + '/plat/?name=loginTransit'
 
-
-def _is_ahu_ycard_ticket_url(url: str) -> bool:
-    """排除 CAS/neusoftCas 登录跳转上的临时 ST-* 票据，只认校园卡最终签发的一次性 ticket。"""
-    return '/cas/login/' not in url and '/cas/redirect/' not in url
 
 PC_UA = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
@@ -107,40 +93,23 @@ PC_UA = (
 # 每次成功请求都会滑动续期，所以只要在用它就不会走到这里。
 SESSION_TTL_SEC = 7 * 86400.0
 
-# 合工大默认 11 节作息兜底（每节 45 分钟，未拿到校区 timetable-layout 时使用）
-DEFAULT_LAYOUT = [
-    {'index': 1, 'name': '第1节', 'startTime': '08:00', 'endTime': '08:45'},
-    {'index': 2, 'name': '第2节', 'startTime': '08:55', 'endTime': '09:40'},
-    {'index': 3, 'name': '第3节', 'startTime': '10:00', 'endTime': '10:45'},
-    {'index': 4, 'name': '第4节', 'startTime': '10:55', 'endTime': '11:40'},
-    {'index': 5, 'name': '第5节', 'startTime': '14:00', 'endTime': '14:45'},
-    {'index': 6, 'name': '第6节', 'startTime': '14:55', 'endTime': '15:40'},
-    {'index': 7, 'name': '第7节', 'startTime': '15:50', 'endTime': '16:35'},
-    {'index': 8, 'name': '第8节', 'startTime': '16:45', 'endTime': '17:30'},
-    {'index': 9, 'name': '第9节', 'startTime': '19:20', 'endTime': '20:05'},
-    {'index': 10, 'name': '第10节', 'startTime': '20:15', 'endTime': '21:00'},
-    {'index': 11, 'name': '第11节', 'startTime': '21:10', 'endTime': '21:55'},
-]
-
-# 历史旧版错误的 50 分钟兜底特征，读旧缓存时自动识别并自愈校准
-_LEGACY_DEFAULT_SIG = (
-    ('08:00', '08:50'),
-    ('10:10', '11:00'),
-    ('16:10', '17:00'),
-)
-
 
 class JwError(RuntimeError):
     """教务接口业务错误。"""
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-from jw_ahu import _JwAhuMixin
+from jw_ahu import (
+    AHU_JW_BASE,
+    AHU_YCARD_BASE,
+    AHU_YCARD_TARGET_URL,
+    _is_ahu_ycard_ticket_url,
+    _NoRedirect,
+    _JwAhuMixin,
+)
 from jw_parsers import (
+    UNIAPP_RSA_PUB_B64,
+    DEFAULT_LAYOUT,
+    _LEGACY_DEFAULT_SIG,
     parse_semester,
     semester_id_for,
     guess_current_semester_id,

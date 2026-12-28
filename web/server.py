@@ -2045,6 +2045,9 @@ def _has_existing_user_data() -> bool:
 
 
 # --------------------------------------------------------------------- 状态
+# 直接运行 `python web/server.py` 时模块名为 '__main__'，先注册 'server' 别名，
+# 避免 server_state._sv() 在导入期查 sys.modules['server'] 抛 KeyError。
+sys.modules.setdefault('server', sys.modules[__name__])
 from server_state import (  # noqa: E402
     State,
     get_streams,
@@ -2080,7 +2083,6 @@ from server_state import (  # noqa: E402
     _cx_promote_login_if_needed,
     _reset_cx_runtime_for_switch,
     _POWER_STATE,
-    _LAST_NET_PROBE,
     _probe_network,
     _cx_im_should_connect,
     _on_autosign_location_used,

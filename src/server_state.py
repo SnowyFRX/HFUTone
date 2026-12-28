@@ -27,7 +27,8 @@ from hfutlive import HfutLive, HfutLiveError, check_intranet, friendly_error
 
 
 def _sv():
-    return sys.modules['server']
+    mod = sys.modules.get('server')
+    return mod if mod is not None else sys.modules['__main__']
 
 
 class State:

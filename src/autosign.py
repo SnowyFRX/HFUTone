@@ -33,11 +33,41 @@ import jwschedule
 import yktapi
 import yktcore as core
 import yktqr
-from autosign_ai import _AutoSignAiMixin
-from autosign_liveqr import _AutoSignLiveQrMixin
+from autosign_ai import (
+    AI_ANSWER_CACHE_MAX,
+    AI_ANSWER_CACHE_PREP,
+    AI_ANSWER_GRACE_SEC,
+    AI_ANSWER_MAX_ATTEMPTS,
+    AI_ANSWER_MIN_RATIO,
+    AI_ANSWER_MIN_REMAIN,
+    AI_ANSWER_PREP_SEC,
+    AI_ANSWER_PRE_NOTIFY_MIN_SEC,
+    AI_ANSWER_RATIO_LONG,
+    AI_ANSWER_RATIO_RAMP_SEC,
+    AI_ANSWER_RATIO_SHORT,
+    AI_ANSWER_RETRY,
+    AI_ANSWER_TYPES,
+    AI_PREPARE_COOLDOWN_SEC,
+    AI_PREPARE_FAIL_MAX,
+    CX_POLL_IM_OFFLINE_SEC,
+    CX_POLL_IM_ONLINE_SEC,
+    CX_UNBLOCK_QUIET_INTERVAL,
+    CX_UNBLOCK_QUIET_SEC,
+    MIN_POLL_INTERVAL,
+    PRES_REFRESH_SEC,
+    TRACK_TTL_SEC,
+    _AutoSignAiMixin,
+)
+from autosign_liveqr import (
+    BREAK_QR_LEAD_SEC,
+    BREAK_QR_MAX_WATCH_SEC,
+    BREAK_QR_NO_STREAM_RETRIES,
+    BREAK_QR_TAIL_SEC,
+    MAX_ATTEMPTS,
+    _AutoSignLiveQrMixin,
+)
 
-# 失败重试上限与退避（秒）
-MAX_ATTEMPTS = 3
+# 失败重试退避（秒）；MAX_ATTEMPTS 与 BREAK_QR_* 由 autosign_liveqr 单真源提供
 RETRY_BACKOFF = (60.0, 180.0, 600.0)
 # 雨课堂「已进班·待签到」时的复查间隔（秒）
 YKT_JOINED_COOLDOWN = 45.0
@@ -46,65 +76,17 @@ YKT_POLL_BASE = 30.0
 YKT_POLL_ACTIVE = 15.0
 YKT_POLL_IDLE = 120.0
 JW_REMIND_CHECK_SEC = 60.0
-# 学习通低频兜底轮询默认间隔（秒）
+# 学习通低频兜底轮询默认/上限间隔（秒）；MIN_POLL_INTERVAL 及 CX_POLL_* / AI_* 由 autosign_ai 单真源提供
 DEFAULT_POLL_INTERVAL = 180
-MIN_POLL_INTERVAL = 60
 MAX_POLL_INTERVAL = 600
-# 当后端 IM 长连接暂时离线时，自动把学习通兜底轮询收紧到 45 秒以内，避免退化成 180 秒漏签
-# 学习通轮询（2026-12-10 被封 24 小时后调整）：
-# 签到实际都从班级群走 IM 实时推送，轮询只是兜底，不需要高频。
-#   IM 在线 → 至少 10 分钟一轮（请求量降 70%）
-#   IM 掉线 → 最多 3 分钟一轮（原来是 45 秒，请求量降 75%）
-CX_POLL_IM_ONLINE_SEC = 600.0
-CX_POLL_IM_OFFLINE_SEC = 180.0
-# 刚解封后的冷静期：10 分钟内保持低频，防止解封即刻再被封
-CX_UNBLOCK_QUIET_SEC = 600.0
-CX_UNBLOCK_QUIET_INTERVAL = 900.0
 # IM 连续不可用多久提醒一次（秒）：自动签到完全依赖 IM 推送，断了必须让用户知道
 IM_DOWN_NOTIFY_SEC = 300.0
-# 跟踪表（_cx_track / _ykt_track）旧活动保留时长（秒）：超期自动淘汰防长驻内存增长
-TRACK_TTL_SEC = 86400.0
-# 课间条件补盯：连堂课第一节下课后，仅当本地挂着未签且未截止的二维码活动才静默起流
-BREAK_QR_LEAD_SEC = 30
-BREAK_QR_TAIL_SEC = 60
-BREAK_QR_MAX_WATCH_SEC = 720.0
-BREAK_QR_NO_STREAM_RETRIES = 28
 
-# AI 自动作答：题目轮询间隔（发现新题）、提交点（限时过去 65%），只自动交客观题。
-# 多节课并发拉题，每轮 ≈4 秒，所以间隔可以压到 8 秒。
+# AI 自动作答轮询与默认提交点（其余 AI_ANSWER_* / PRES_REFRESH_SEC 由 autosign_ai 单真源提供）
 YKT_Q_POLL_SEC = 8.0
 AI_ANSWER_AT = 0.65
-AI_ANSWER_TYPES = (1, 2, 4)          # 单选 / 多选 / 判断；填空与主观只提醒
-AI_ANSWER_MAX_ATTEMPTS = 3
-# 提交点比例随限时递增：60 秒 50%，240 秒 76%，300 秒以上 85%
-AI_ANSWER_RATIO_SHORT = 0.50
-AI_ANSWER_RATIO_LONG = 0.85
-AI_ANSWER_RATIO_RAMP_SEC = 240.0
-# 至少给截止留 30 秒；发现延迟扣除后比例不低于 40%
-AI_ANSWER_MIN_REMAIN = 30.0
-AI_ANSWER_MIN_RATIO = 0.40
-# 发现后至少留的准备时间（秒）：有预生成答案 2s，否则按一次 AI 调用估 8s
-AI_ANSWER_PREP_SEC = 8.0
-AI_ANSWER_CACHE_PREP = 2.0
-# 题目提交失败退避：比签到短，短时限题也来得及重试
-AI_ANSWER_RETRY = (5.0, 10.0, 20.0)
-# 截止后的容错缓冲期（秒）。服务端并不在倒计时归零的瞬间掐死 /problem/answer：
-# 只要老师还没点「结束作答 / 生成成绩分析」，接口一直能收（外部实测结论 +
-# 2026-12-10 本地抓包一次 200 佐证）。以前 now >= due 就直接放弃，白白错过
-# 这段窗口；现在继续尝试到 due + 这个值为止，真收题后服务端回明确错误再停。
-AI_ANSWER_GRACE_SEC = 120.0
-# 自动提交预告阈值（秒）：距离预计提交超过该秒数时第一时间推预告，否则直接等结果通知防连弹
-AI_ANSWER_PRE_NOTIFY_MIN_SEC = 5.0
-# 预生成（AI 解析）失败退避：连续失败 3 次后冷却 10 分钟再试，
-# 避免断网 / Key 失效时每 120 秒重新排一次队、白烧请求。
-# 注意：只作用于「调用 AI」；提交失败仍走 5/10/20 秒三次后转人工。
-AI_PREPARE_FAIL_MAX = 3
-AI_PREPARE_COOLDOWN_SEC = 600.0
 # 教务 SESSION 真实探活间隔（秒）：cached_payload.loggedIn 只看本地时间窗会假在线
 JW_PROBE_SEC = 600.0
-# 课件里的题（未发布）先让 AI 解析好；每节课最多多久拉一次课件
-PRES_REFRESH_SEC = 120.0
-AI_ANSWER_CACHE_MAX = 500
 
 # ── 雨课堂动态码猎取（2026-12-14）──────────────────────────────────
 # 实测动态码约 5 秒一换。以前 need_scan 只重抓 2 次、每次之间 sleep 1.2s，
