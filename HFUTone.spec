@@ -44,7 +44,7 @@ a = Analysis(                  # noqa: F821
     ] + [(str(ROOT / 'assets' / 'hfutlive-hd.png'), 'assets')],
     hiddenimports=['server', 'routes', 'routes.card', 'routes.jw', 'routes.cx', 'routes.ykt', 'hfutlive', 'yktcore', 'yktapi', 'yktws',
                    'yktapplogin', 'yktqr', 'hfutplay', 'streamhub', 'wsserve',
-                   'cxapi', 'cxsign', 'cxcrypto', 'cxdes', 'cxchat', 'cxim', 'autosign',
+                   'cxapi', 'cxsign', 'cxcrypto', 'cxdes', 'cxchat', 'cxim', 'autosign', 'autosign_liveqr', 'autosign_ai', 'jw_parsers', 'jw_ahu', 'server_state',
                    'jwapi', 'jwschedule', 'jwnews', 'jwcaptcha', 'qrencode', 'ycard', 'aihelper', 'aicache', 'updater', 'diag',
                    'cv2', 'numpy'],
     hookspath=[],
