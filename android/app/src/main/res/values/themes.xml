@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 状态栏/导航栏统一取暖纸底色 @color/paper_bg，windowLightStatusBar 让 6.0+ 状态栏图标保持深色。 -->
+    <!-- 状态栏取暖纸底色与页面顶部一致；系统导航栏取白色，与页面内常驻底部四栏导航无缝衔接（避免底部露出米色色带）。
+         windowLightStatusBar 让 6.0+ 状态栏图标保持深色。 -->
     <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/paper_bg</item>
         <item name="android:statusBarColor">@color/paper_bg</item>
-        <item name="android:navigationBarColor">@color/paper_bg</item>
+        <item name="android:navigationBarColor">@color/nav_bar_bg</item>
         <item name="android:windowLightStatusBar">true</item>
     </style>
 </resources>

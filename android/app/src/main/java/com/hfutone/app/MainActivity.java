@@ -249,13 +249,17 @@ public class MainActivity extends Activity {
 
         web = new WebView(this);
         // 防止 Android 15 / 国产 ROM 全面屏下 WebView 顶进状态栏把顶栏文字裁掉一半；
-        // 同时将状态栏与导航栏统一设为与暖纸底色一致的 @color/paper_bg 浅底深字。
+        // 状态栏取暖纸底色与页面顶部一致，系统导航栏取白色与页面内常驻底部四栏导航无缝衔接
+        // （原先导航栏用米色，会在白色底部导航下方露出一条色带）。
         int paperBg = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
                 ? getColor(R.color.paper_bg)
                 : getResources().getColor(R.color.paper_bg);
+        int navBg = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                ? getColor(R.color.nav_bar_bg)
+                : getResources().getColor(R.color.nav_bar_bg);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             getWindow().setStatusBarColor(paperBg);
-            getWindow().setNavigationBarColor(paperBg);
+            getWindow().setNavigationBarColor(navBg);
             int flags = getWindow().getDecorView().getSystemUiVisibility();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
