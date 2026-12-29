@@ -21,7 +21,6 @@ import tempfile
 import unittest
 import urllib.request
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'src'))
@@ -210,7 +209,7 @@ class VerifyQRTest(unittest.TestCase):
             return _resp(0, 'OK')
 
         yktcore.request = fake
-        y = yktapi.Ykt()
+        yktapi.Ykt()
         # 走 _request_py 的真实合并路径
         yktcore._request_py('GET', 'https://www.yuketang.cn/api/v3/x',
                             cookie='sessionid=a', extra_headers={})

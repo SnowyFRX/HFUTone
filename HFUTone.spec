@@ -13,12 +13,15 @@
 注意：web/server.py、src/*.py 是运行时插入 sys.path 导入的，PyInstaller
 静态分析看不到，必须用 pathex + hiddenimports 显式指明。
 """
+import os
 from pathlib import Path
 
 ROOT = Path(SPECPATH)          # noqa: F821  PyInstaller 注入
 WEB = ROOT / 'web'
 SRC = ROOT / 'src'
 CURL = ROOT / 'vendor' / 'curl'
+_FFMPEG_EXE = ROOT / 'vendor' / 'ffmpeg' / 'ffmpeg.exe'
+_ALLOW_NO_FFMPEG = os.environ.get('HFUT_ALLOW_NO_FFMPEG', '').strip().lower() in ('1', 'true', 'yes')
 
 a = Analysis(                  # noqa: F821
     [str(ROOT / 'app_qt.pyw')],
@@ -38,14 +41,21 @@ a = Analysis(                  # noqa: F821
         # 内置 curl：LibreSSL 版，学校网关按 TLS 指纹拦 HTML 时必须走它
         (str(CURL / name), 'vendor/curl')
         for name in ('curl.exe.gz', 'libcurl-x64.dll.gz', 'cacert.pem.gz', 'manifest.txt')
-    ] + [
-        # ffmpeg：网页里没有 H.264 解码器，PPT 流得靠它抽成 JPEG 帧
-        (str(ROOT / 'vendor' / 'ffmpeg' / 'ffmpeg.exe'), 'vendor/ffmpeg'),
-    ] + [(str(ROOT / 'assets' / 'hfutlive-hd.png'), 'assets')],
-    hiddenimports=['server', 'routes', 'routes.card', 'routes.jw', 'routes.cx', 'routes.ykt', 'hfutlive', 'yktcore', 'yktapi', 'yktws',
+    ] + (
+        # ffmpeg：网页里没有 H.264 解码器，PPT 流得靠它抽成 JPEG 帧；
+        # 本地正式发版默认要求存在防误打残包，仅 CI 显式设置 HFUT_ALLOW_NO_FFMPEG=1 时允许跳过
+        [(str(_FFMPEG_EXE), 'vendor/ffmpeg')]
+        if (_FFMPEG_EXE.is_file() or not _ALLOW_NO_FFMPEG) else []
+    ) + [(str(ROOT / 'assets' / 'hfutlive-hd.png'), 'assets')],
+    hiddenimports=['server', 'routes', 'routes.card', 'routes.jw', 'routes.cx', 'routes.ykt',
+                   'routes.live', 'routes.autosign', 'routes.ai', 'routes.system',
+                   'hfutlive', 'yktcore', 'yktapi', 'ykt_timeline', 'yktws',
                    'yktapplogin', 'yktqr', 'hfutplay', 'streamhub', 'wsserve',
-                   'cxapi', 'cxsign', 'cxcrypto', 'cxdes', 'cxchat', 'cxim', 'autosign', 'autosign_liveqr', 'autosign_ai', 'jw_parsers', 'jw_ahu', 'server_state',
-                   'jwapi', 'jwschedule', 'jwnews', 'jwcaptcha', 'qrencode', 'ycard', 'aihelper', 'aicache', 'updater', 'diag',
+                   'cxapi', 'cxsign', 'cxcrypto', 'cxdes', 'cxchat', 'cxim',
+                   'cxinteract', 'cxinteract_parsers', 'cxpool', 'cxgeo', 'yktpool', 'liveqr', 'rtmp2flv',
+                   'autosign', 'autosign_liveqr', 'autosign_ai', 'jw_parsers', 'jw_ahu',
+                   'server_state', 'server_creds', 'server_settings', 'server_live',
+                   'jwapi', 'jwschedule', 'jwnews', 'jwcaptcha', 'webvpn', 'qrencode', 'ycard', 'aihelper', 'aicache', 'updater', 'diag',
                    'cv2', 'numpy'],
     hookspath=[],
     hooksconfig={},

@@ -216,6 +216,13 @@ check(all('com.hfutone.app' in p for p in cands), '每一条候选都带了包�
 target = diag.export_dir()
 check(target.is_dir(), 'export_dir() 是一个真实存在的目录（%s）' % target)
 
+print('--- 9. 诊断报告包含 logs/frontend.log ---')
+fe_log = logs / 'frontend.log'
+fe_log.write_text('{"kind":"error","message":"boom-from-frontend-log"}\n', 'utf-8')
+rep_fe = diag.build_report(ROOT / 'web', sections=['config', 'client'])
+check('frontend.log' in rep_fe, '诊断报告 config/client 段包含 frontend.log 标识')
+check('boom-from-frontend-log' in rep_fe, '诊断报告 client 段包含 logs/frontend.log 末尾内容')
+
 print()
 if fails:
     print(f'{len(fails)} 条不通过')

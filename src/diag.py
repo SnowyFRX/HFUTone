@@ -620,6 +620,12 @@ def _configs() -> str:
         logs = sorted(p.name for p in _log_dir().glob('ykt-*.log'))
     except OSError:
         logs = []
+    fe_log = _log_dir() / 'frontend.log'
+    try:
+        if fe_log.is_file():
+            lines.append('%-15s: %s' % ('frontend.log', _size(fe_log.stat().st_size)))
+    except OSError:
+        pass
     lines.append('日志      : %d 个 ykt-*.log%s' % (
         len(logs), ('，最新 %s' % logs[-1]) if logs else ''))
     return '\n'.join(lines)
@@ -667,17 +673,25 @@ def _crash() -> str:
 
 
 def _client_errors() -> str:
-    out = ['', '-- 前端错误（client-errors.log）--']
-    path = _config_dir() / 'client-errors.log'
-    try:
-        exists = path.is_file()
-    except OSError:
-        exists = False
-    if not exists:
-        out.append('(没有这个文件)')
-        return '\n'.join(out)
-    body = _read_tail(path, CLIENT_TAIL, line_max=300)
-    out.extend(body if body else ['(空文件)'])
+    out = ['', '-- 前端错误（frontend.log / client-errors.log）--']
+    sources = (
+        ('logs/frontend.log', _log_dir() / 'frontend.log'),
+        ('client-errors.log', _config_dir() / 'client-errors.log'),
+    )
+    found = 0
+    for label, path in sources:
+        try:
+            exists = path.is_file()
+        except OSError:
+            exists = False
+        if not exists:
+            continue
+        found += 1
+        out.append('[%s]' % label)
+        body = _read_tail(path, CLIENT_TAIL, line_max=300)
+        out.extend(body if body else ['(空文件)'])
+    if not found:
+        out.append('(没有前端错误日志)')
     return '\n'.join(out)
 
 

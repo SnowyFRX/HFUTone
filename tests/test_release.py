@@ -325,7 +325,6 @@ class TestReleaseVerify(unittest.TestCase):
                 if path.endswith('/assets'):
                     return []
                 if path.endswith('/releases/42'):
-                    sums_size = next(s for s in (events,) if True)
                     return {'id': 42, 'html_url': 'https://example/r', 'assets': [
                         {'name': 'HFUTone-3.3.7.apk', 'size': 3, 'state': 'uploaded'},
                         {'name': 'HFUTone-3.3.7-win64.zip', 'size': 3, 'state': 'uploaded'},

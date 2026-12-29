@@ -71,7 +71,6 @@ def _read_rtmp_cmd(sock: socket.socket, chunk_size_box: list[int]) -> list:
     while True:
         b0 = _read_exact(sock, 1)[0]
         fmt = (b0 >> 6) & 0x03
-        csid = b0 & 0x3F
         if fmt != 0:
             raise RuntimeError(f'unexpected fmt {fmt} in test')
         hdr = _read_exact(sock, 11)

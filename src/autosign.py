@@ -1768,12 +1768,12 @@ class AutoSignEngine(_AutoSignLiveQrMixin, _AutoSignAiMixin):
                     and self._ykt_qr_auto_sign()
                     and ykt_campus_ok
                     and not res.get('needUpgrade')):
-                def _grab_once():
+                def _grab_once(course_name=name):
                     # 逐级降级，兼容老签名/测试替身：带 tries → 只带 kwargs → 无参
                     for kwargs in ({'tries': 1, 'hosts': yktqr.YKT_HOSTS,
-                                    'label': '雨课堂', 'course_name': name},
+                                    'label': '雨课堂', 'course_name': course_name},
                                    {'hosts': yktqr.YKT_HOSTS, 'label': '雨课堂',
-                                    'course_name': name},
+                                    'course_name': course_name},
                                    {}):
                         try:
                             return self._qr_grabber(**kwargs)

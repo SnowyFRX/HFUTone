@@ -8,7 +8,7 @@
   jsdelivr      @latest/web/version.json（次路：tag 内容被 jsDelivr 按不可变强缓存）
   atom          GitHub Releases 的 atom feed（最终兜底，超时压短免卡死）
 
-检测到新版时额外从 jsDelivr 拉取 `docs/release-<ver>.md` 作为完整更新内容；
+检测到新版时额外从 jsDelivr 拉取 `docs/releases/release-<ver>.md`（兼容旧路径 `docs/release-<ver>.md`）作为完整更新内容；
 支持应用内多镜像流式下载安装包（安卓 APK / Windows Win64 zip），
 下载前校验 ZIP/APK 魔数（PK\\x03\\x04）与文件大小，防止镜像站返回错误 HTML 页。
 """
@@ -309,17 +309,22 @@ def _fetch(name: str, url: str) -> dict | None:
 
 
 def fetch_changelog(ver: str) -> str:
-    """从国内加速源 / jsDelivr 拉取 docs/release-<ver>.md 作为完整更新日志；失败返回空串。"""
+    """从国内加速源 / jsDelivr 拉取 docs/releases/release-<ver>.md（兼容旧路径 docs/release-<ver>.md）作为完整更新日志；失败返回空串。"""
     v = str(ver or '').strip().lstrip('vV')
     if not v or not _VER_RE.match(v):
         return ''
-    raw_main = f'https://raw.githubusercontent.com/{REPO_SLUG}/main/docs/release-{v}.md'
+    raw_new = f'https://raw.githubusercontent.com/{REPO_SLUG}/main/docs/releases/release-{v}.md'
+    raw_old = f'https://raw.githubusercontent.com/{REPO_SLUG}/v{v}/docs/release-{v}.md'
     urls = (
+        f'https://fastly.jsdelivr.net/gh/{REPO_SLUG}@v{v}/docs/releases/release-{v}.md',
+        f'https://gh-proxy.com/{raw_new}',
+        f'https://ghfast.top/{raw_new}',
+        f'https://cdn.jsdelivr.net/gh/{REPO_SLUG}@v{v}/docs/releases/release-{v}.md',
+        f'https://cdn.jsdelivr.net/gh/{REPO_SLUG}@main/docs/releases/release-{v}.md',
+        # 兼容历史版本 tag（3.3.8 及更早版本发布说明在 docs/release-<ver>.md）
         f'https://fastly.jsdelivr.net/gh/{REPO_SLUG}@v{v}/docs/release-{v}.md',
-        f'https://gh-proxy.com/{raw_main}',
-        f'https://ghfast.top/{raw_main}',
+        f'https://gh-proxy.com/{raw_old}',
         f'https://cdn.jsdelivr.net/gh/{REPO_SLUG}@v{v}/docs/release-{v}.md',
-        f'https://cdn.jsdelivr.net/gh/{REPO_SLUG}@main/docs/release-{v}.md',
     )
     for url in urls:
         try:

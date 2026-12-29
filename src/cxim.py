@@ -1326,7 +1326,9 @@ class BackendIMClient:
                 import jwschedule
                 match_fn = jwschedule.course_names_match
             except Exception:                            # noqa: BLE001
-                match_fn = lambda a, b: (a.lower() in b.lower()) or (b.lower() in a.lower())
+                def _fallback_match(a, b):
+                    return (a.lower() in b.lower()) or (b.lower() in a.lower())
+                match_fn = _fallback_match
 
         def _is_today(g: dict) -> int:
             if not priority_names or match_fn is None:

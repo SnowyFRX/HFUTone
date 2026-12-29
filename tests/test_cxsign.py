@@ -271,7 +271,8 @@ finally:
     api.sign_qrcode = orig_sqr
 
 print('--- 8. 人脸现场捕获回环 ---')
-import tempfile, os
+import tempfile
+import os
 orig_face_cls = cx.CxFace
 orig_has_local = cx.has_local_face
 try:

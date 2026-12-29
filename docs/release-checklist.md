@@ -6,7 +6,7 @@
 
 - [ ] `android/app/build.gradle`：`versionName` / `versionCode` 都加了
 - [ ] `web/version.json` 与 `build.py` 会同步（跑一次 `python build.py` 就会写）
-- [ ] `docs/release-<版本>.md` 写了（一句话说清改了什么）
+- [ ] `docs/releases/release-<版本>.md` 与 `CHANGELOG.md` 写了（一句话说清改了什么）
 - [ ] README 顶部的版本号
 
 ## 1. 自动闸（一条命令）

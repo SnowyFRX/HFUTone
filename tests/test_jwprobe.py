@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import sys
 import json
-import pathlib
 import tempfile
 import types
 import unittest

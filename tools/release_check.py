@@ -35,6 +35,7 @@ BAD_NAMES = {
     'jw-cache.json', 'jw-cache-ahu.json', 'jw-program.json', 'jw-program-ahu.json',
     'session.json', 'settings.json',
     'ykt-cookie.txt', 'courses.json', 'client-errors.log',
+    'frontend.log', 'frontend.log.1',
     '.do-not-ship',
 }
 # 学习通多账号：每个账号一套凭据/已签/封禁/人脸底图，整组前缀都不许进发布物

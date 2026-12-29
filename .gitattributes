@@ -43,5 +43,8 @@
 *.apk binary
 *.exe binary
 *.dll binary
+*.pyd binary
 *.so binary
+*.gz binary
+*.xz binary
 *.pcap binary

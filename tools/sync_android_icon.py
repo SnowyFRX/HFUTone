@@ -13,7 +13,6 @@
 """
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 try:
@@ -100,7 +99,7 @@ def main() -> int:
             text = ('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
                     '    <color name="ic_launcher_background">#F7F4ED</color>\n</resources>\n')
         colors.write_text(text, 'utf-8')
-        print(f'  values/colors.xml  ic_launcher_background=#F7F4ED')
+        print('  values/colors.xml  ic_launcher_background=#F7F4ED')
 
     print('完成')
     return 0

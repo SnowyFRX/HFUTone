@@ -1,0 +1,37 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+exclude = [
+    ".git",
+    ".config",
+    "dist",
+    "build",
+    "android/build",
+    "android/app/build",
+    "vendor",
+    "fixtures",
+    "__pycache__",
+]
+
+[tool.ruff.lint]
+# 高信噪比静态检查：捕获未定义变量/无效导入/无用变量 (F)、语法与导入结构问题 (E4/E7/E9)、
+# 常见真实 bug 模式如循环闭包捕获与可变默认参数 (B)；避免大面积无意义风格抖动。
+select = ["F", "E4", "E7", "E9", "B"]
+ignore = [
+    "B904",  # raise ... from exc（旧代码多处有意简化异常文案）
+    "B905",  # zip(..., strict=...)（与历史多段不等长列表兼容）
+]
+
+[tool.ruff.lint.per-file-ignores]
+# 门面/入口模块保留拆包后的向后兼容重导出与运行时 sys.path 注入
+"web/server.py" = ["F401", "E402"]
+"src/autosign.py" = ["F401"]
+"src/jwapi.py" = ["F401", "E402"]
+"src/cxinteract.py" = ["F401"]
+"src/yktapi.py" = ["F401"]
+"src/android_boot.py" = ["E402"]
+"app_qt.pyw" = ["E402"]
+"app_webview.pyw" = ["E402"]
+"launch_qt.pyw" = ["E402"]
+"tests/*.py" = ["E402"]
+"tools/*.py" = ["E402"]

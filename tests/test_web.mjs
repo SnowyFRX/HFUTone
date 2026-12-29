@@ -714,3 +714,161 @@ test('ppt.js playNativeVideo 行为：仅 NotAllowedError 静音兜底，AbortEr
   assert.equal(sb.NV.autoplayMuted, false);
   assert.equal(sb.toasts.length, 0);
 });
+
+test('error-reporter.js 全局异常监听：去重防风暴、节流、脱敏、降级 fetch 与 Chromium 83 兼容', () => {
+  const src = fs.readFileSync(path.join(WEB, 'error-reporter.js'), 'utf8');
+  // Chromium 83 禁止语法静态守卫（可选链 / 空值合并 / replaceAll）
+  assert.doesNotMatch(src, /\?\./, 'error-reporter.js 不得使用可选链 ?.（Chromium 83 不支持）');
+  assert.doesNotMatch(src, /\?\?/, 'error-reporter.js 不得使用空值合并 ??（Chromium 83 不支持）');
+  assert.doesNotMatch(src, /\.replaceAll\(/, 'error-reporter.js 不得使用 replaceAll（Chromium 83 不支持）');
+
+  const listeners = {};
+  const sent = [];
+  let nowVal = 1700000000000;
+  let beaconOk = true;
+
+  class FakeBlob {
+    constructor(parts) { this.text = parts.join(''); }
+  }
+
+  const sandbox = {
+    Date,
+    Object,
+    String,
+    Number,
+    JSON,
+    Blob: FakeBlob,
+    location: { href: 'http://127.0.0.1:8765/?token=sample_secret_123456' },
+    navigator: {
+      sendBeacon(url, blob) {
+        if (!beaconOk) return false;
+        sent.push({ via: 'beacon', url, body: JSON.parse(blob.text) });
+        return true;
+      },
+    },
+    fetch(url, opt) {
+      sent.push({ via: 'fetch', url, body: JSON.parse(opt.body) });
+      return Promise.reject(new Error('offline'));
+    },
+    addEventListener(ev, fn) {
+      (listeners[ev] = listeners[ev] || []).push(fn);
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(src, sandbox, { filename: 'web/error-reporter.js' });
+
+  assert.ok(sandbox.HFUTLiveBoot, '应暴露 window.HFUTLiveBoot 兼容对象');
+  assert.ok(listeners.error && listeners.error.length === 1, '应挂载 window error 监听');
+  assert.ok(listeners.unhandledrejection && listeners.unhandledrejection.length === 1, '应挂载 unhandledrejection 监听');
+
+  // 使用可控时钟实例测试去重、节流与脱敏
+  const repSent = [];
+  const repWin = {
+    Blob: FakeBlob,
+    addEventListener() {},
+  };
+  const reporter = sandbox.HFUTErrorReporter.createReporter({
+    window: repWin,
+    navigator: {
+      sendBeacon(url, blob) {
+        if (!beaconOk) return false;
+        repSent.push({ via: 'beacon', url, body: JSON.parse(blob.text) });
+        return true;
+      },
+    },
+    location: { href: 'http://127.0.0.1:8765/?sessionid=dummy_session_1234567890' },
+    now: () => nowVal,
+    fetch(url, opt) {
+      repSent.push({ via: 'fetch', url, body: JSON.parse(opt.body) });
+      return Promise.reject(new Error('network down'));
+    },
+  });
+
+  // 1) 首条异常成功上报且脱敏
+  const ok1 = reporter.report('error', {
+    message: 'fail Bearer fake_token_abc12345',
+    filename: 'http://127.0.0.1:8765/app.js?cookie=dummy_ck_999',
+    lineno: 12,
+    colno: 3,
+  });
+  assert.equal(ok1, true);
+  assert.equal(repSent.length, 1);
+  assert.equal(repSent[0].url, '/api/frontend/error');
+  assert.equal(repSent[0].via, 'beacon');
+  assert.ok(!JSON.stringify(repSent[0].body).includes('fake_token_abc12345'));
+  assert.ok(!JSON.stringify(repSent[0].body).includes('dummy_session_1234567890'));
+  assert.ok(!JSON.stringify(repSent[0].body).includes('dummy_ck_999'));
+
+  // 2) 同指纹 30s 内重复异常被防风暴去重拦截
+  const okDup = reporter.report('error', {
+    message: 'fail Bearer fake_token_abc12345',
+    filename: 'http://127.0.0.1:8765/app.js?cookie=dummy_ck_999',
+    lineno: 12,
+    colno: 3,
+  });
+  assert.equal(okDup, false);
+  assert.equal(repSent.length, 1);
+
+  // 3) 自身上报端点异常被忽略防死循环
+  assert.equal(reporter.report('unhandledrejection', { reason: new Error('POST /api/frontend/error failed') }), false);
+
+  // 4) sendBeacon 返回 false 时自动降级 fetch 且拒绝不抛错
+  beaconOk = false;
+  const okFetch = reporter.report('unhandledrejection', { reason: new Error('unique-err-fetch') });
+  assert.equal(okFetch, true);
+  assert.equal(repSent[repSent.length - 1].via, 'fetch');
+
+  // 5) 60s 滑动窗口限流（总计最多 10 条）
+  for (let i = 0; i < 20; i++) {
+    reporter.report('error', { message: `storm-${i}`, lineno: i + 1 });
+  }
+  assert.equal(repSent.length, 10, '60 秒窗口内最多上报 10 条防风暴');
+
+  // 6) 超过 60s 窗口后恢复上报
+  nowVal += 61000;
+  assert.equal(reporter.report('error', { message: 'after-window', lineno: 99 }), true);
+  assert.equal(repSent.length, 11);
+
+  // 7) JSON / 引号 / 转义引号 / Basic 认证 / 项目键名与截断边界脱敏覆盖
+  const sanitize = sandbox.HFUTErrorReporter.sanitizeText;
+  const redactCases = [
+    ['{"token": "dummy_json_tok_111", "ok": true}', 'dummy_json_tok_111'],
+    ['sessionid="dummy_quoted_sid_222"', 'dummy_quoted_sid_222'],
+    ["'password': 'dummy_single_pwd_333'", 'dummy_single_pwd_333'],
+    ['cookie: "sid=dummy_cookie_444"', 'dummy_cookie_444'],
+    ['{\\"apiKey\\": \\"dummy_escaped_key_555\\"}', 'dummy_escaped_key_555'],
+    ['Authorization: Basic dXNlcjpkdW1teV9wYXNzXzY2Ng==', 'dXNlcjpkdW1teV9wYXNzXzY2Ng=='],
+    ['{"lessonToken": "dummy_ltok_777", "auth_token": "dummy_atok_888", "tgc": "dummy_tgc_999"}', 'dummy_ltok_777'],
+    ['{"token": "dummy_unclosed_secret_12345', 'dummy_unclosed_secret_12345'],
+    ['{\\"token\\": \\"dummy_escaped_unclosed_777', 'dummy_escaped_unclosed_777'],
+    ['{"password": "abc\\"dummy_after_esc_666"}', 'dummy_after_esc_666'],
+  ];
+  for (const [raw, secret] of redactCases) {
+    const out = sanitize(raw, 500);
+    assert.ok(!out.includes(secret), `前端脱敏遗漏：${raw} -> ${out}`);
+    assert.ok(out.includes('[REDACTED]'), `前端脱敏缺少标记：${raw} -> ${out}`);
+  }
+  const edgeTok = 'x'.repeat(970) + ' {"token": "dummy_boundary_secret_9876543210"}';
+  assert.ok(!sanitize(edgeTok, 1000).includes('dummy_boundary_secret'), '跨截断边界 token 不得泄露');
+  const edgeJwt = 'x'.repeat(955) + ' eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyX2lkIjoxMjM0NTZ9.dummySig123456';
+  assert.ok(!sanitize(edgeJwt, 1000).includes('eyJ1c2VyX2lk'), '跨截断边界 JWT 不得泄露');
+
+  // 8) sendBeacon 抛异常时也应降级走 fetch，不丢失上报
+  const throwSent = [];
+  const throwRep = sandbox.HFUTErrorReporter.createReporter({
+    window: { Blob: FakeBlob, addEventListener() {} },
+    navigator: { sendBeacon() { throw new Error('blocked'); } },
+    location: { href: 'http://127.0.0.1:8765/' },
+    now: () => nowVal,
+    fetch(url, opt) {
+      throwSent.push({ url, body: JSON.parse(opt.body) });
+      return Promise.resolve({ ok: true });
+    },
+  });
+  assert.equal(throwRep.report('error', { message: 'beacon-throws' }), true);
+  assert.equal(throwSent.length, 1);
+  assert.equal(throwSent[0].url, '/api/frontend/error');
+});
+

@@ -17,7 +17,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
-import struct
 
 # --------------------------------------------------------------- AES 基础表
 

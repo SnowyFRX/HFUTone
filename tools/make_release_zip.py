@@ -59,6 +59,7 @@ SKIP_SUFFIX = {'.log', '.pyc', '.pyo', '.bak'}
 SECRET_NAMES = {
     'ykt.json', 'cx.json', 'session.json', 'settings.json',
     'ykt-cookie.txt', 'courses.json', 'client-errors.log',
+    'frontend.log', 'frontend.log.1',
 }
 # yktcore 每次启动会在配置目录里写这个标记（tools/release_check.py 认它）
 SHIP_GUARD = '.do-not-ship'

@@ -8,8 +8,6 @@
 from __future__ import annotations
 
 import io
-import socket
-import struct
 import sys
 import threading
 import time
@@ -25,7 +23,6 @@ for p in (str(SRC), str(WEB)):
 
 import autosign  # noqa: E402
 import liveqr  # noqa: E402
-import rtmp2flv  # noqa: E402
 import streamhub  # noqa: E402
 import yktqr  # noqa: E402
 

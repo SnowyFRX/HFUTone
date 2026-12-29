@@ -8,7 +8,7 @@ token 不写进仓库，按顺序找：
 
 用法：
   python tools/release.py                     # 用 gradle 里的版本号，传默认产物
-  python tools/release.py --tag v1.6.1 --notes docs/release-1.6.1.md
+  python tools/release.py --tag v1.6.1 --notes docs/releases/release-1.6.1.md
   python tools/release.py --replace v1.6.1    # 替换旧 release 页面（保留 tag）
   python tools/release.py --dry-run           # 只做本地校验并预览，不读 token 不动远端
   python tools/release.py --skip-purge        # 不刷新 CDN（补传附件等场景可配 --skip-cdn-verify）
@@ -532,7 +532,10 @@ def main() -> int:
             print(f'[失败] --tag ({tag}) 无法解析出版本号')
             return 4
         code = 0
-        notes_path = Path(args.notes) if args.notes else HERE / f'docs/release-{ver}.md'
+        default_notes = HERE / f'docs/releases/release-{ver}.md'
+        if not default_notes.is_file() and (HERE / f'docs/release-{ver}.md').is_file():
+            default_notes = HERE / f'docs/release-{ver}.md'
+        notes_path = Path(args.notes) if args.notes else default_notes
         body = ''
     else:
         ver_errs = check_version_consistency()
@@ -547,7 +550,10 @@ def main() -> int:
         if tag.lstrip('vV') != ver:
             print(f'[失败] --tag ({tag}) 与 build.gradle 版本 ({ver}) 不一致，拒绝创建错位发版')
             return 4
-        notes_path = Path(args.notes) if args.notes else HERE / f'docs/release-{ver}.md'
+        default_notes = HERE / f'docs/releases/release-{ver}.md'
+        if not default_notes.is_file() and (HERE / f'docs/release-{ver}.md').is_file():
+            default_notes = HERE / f'docs/release-{ver}.md'
+        notes_path = Path(args.notes) if args.notes else default_notes
         try:
             body = notes_path.read_text('utf-8')
         except OSError:

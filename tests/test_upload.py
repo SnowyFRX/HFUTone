@@ -92,7 +92,8 @@ yktcore.fetch_bytes('http://p.ananas.chaoxing.com/star3/origin/x.jpg', timeout=5
 check('-L' not in captured[-1], '默认不乱跟随（下载别的资源时行为不变）')
 
 print('--- 4. upload_image(vary=True) 不应原地修改本地原文件 ---')
-import os, tempfile
+import os
+import tempfile
 import cxapi
 
 

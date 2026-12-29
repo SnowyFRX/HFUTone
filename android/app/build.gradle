@@ -145,9 +145,14 @@ tasks.named('preBuild') { dependsOn 'verifyLauncherIcon' }
 
 chaquopy {
     defaultConfig {
-        // 目标 Python 与 buildPython 必须同 minor 版本
+        // 目标 Python 与 buildPython 必须同 minor 版本；优先支持 CI / 命令行覆盖，本机沿用既有路径
         version = '3.12'
-        buildPython 'D:/DSHSYBA/Python312/python.exe'
+        def pyBin = project.findProperty('buildPython')
+                ?: System.getenv('CHAQUOPY_BUILD_PYTHON')
+                ?: (file('D:/DSHSYBA/Python312/python.exe').exists()
+                    ? 'D:/DSHSYBA/Python312/python.exe'
+                    : 'python3')
+        buildPython pyBin.toString()
     }
 }
 

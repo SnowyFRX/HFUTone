@@ -18,41 +18,7 @@
   }
 })();
 </script>
-<script>
-/* 在业务脚本之前捕获异常；即使 app.js 加载失败，也能留下诊断信息。 */
-(function () {
-  var boot = window.HFUTLiveBoot = { version: '2026.11.16.7', errors: [], onError: null };
-  function report(kind, detail) {
-    var error = detail.error || detail.reason || null;
-    var resource = detail.target && (detail.target.src || detail.target.href);
-    var item = {
-      kind: kind,
-      message: String(detail.message || (error && error.message) || (resource ? '资源加载失败：' + resource : '未知错误')).slice(0, 1000),
-      stack: String((error && error.stack) || '').slice(0, 4000),
-      source: String(detail.filename || resource || '').slice(0, 500),
-      line: detail.lineno || 0,
-      version: boot.version,
-      href: location.href,
-      at: new Date().toISOString()
-    };
-    boot.errors.push(item);
-    if (boot.errors.length > 10) boot.errors.shift();
-    try {
-      var payload = new Blob([JSON.stringify(item)], { type: 'application/json' });
-      if (!navigator.sendBeacon || !navigator.sendBeacon('/api/client_log', payload)) {
-        fetch('/api/client_log', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(item), keepalive: true
-        }).catch(function () {});
-      }
-    } catch (_) {}
-    if (boot.onError) boot.onError(item);
-  }
-  boot.report = report;
-  window.addEventListener('error', function (e) { report('error', e); }, true);
-  window.addEventListener('unhandledrejection', function (e) { report('promise', e); });
-})();
-</script>
+<script src="error-reporter.js?v=2026.12.28.1339"></script>
 <link rel="stylesheet" href="app.css?v=2026.12.28.1339">
 <link rel="stylesheet" href="ykt.css?v=2026.12.28.1339">
 <link rel="stylesheet" href="jw.css?v=2026.12.28.1339">
@@ -2069,7 +2035,7 @@
 <script>
 /* HTML 与业务脚本版本不一致时只重载一次；NoCache + no-store 保证拿到新资源。 */
 (function () {
-  var expected = window.HFUTLiveBoot.version;
+  var expected = (window.HFUTLiveBoot && window.HFUTLiveBoot.version) || '2026.11.16.7';
   if (window.HFUTLive && window.HFUTLive.version === expected) {
     sessionStorage.removeItem('hfutlive.ui-reload');
     return;

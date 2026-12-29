@@ -54,5 +54,11 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: python tools/gen_flex_gap_fallback.py --check
 
+      - name: 安装 ruff 静态检查工具
+        run: python -m pip install --disable-pip-version-check --no-cache-dir "ruff>=0.8,<0.18"
+
+      - name: Ruff 静态检查
+        run: ruff check .
+
       - name: 前端 Node 单元测试
         run: node --test tests/test_web.mjs

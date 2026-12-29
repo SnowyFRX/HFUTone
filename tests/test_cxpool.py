@@ -80,7 +80,7 @@ class TestCxPool(unittest.TestCase):
             (cfg / "cx-face.jpg").write_bytes(b"jpg")
 
             # 构造 CxPool 不能崩（P0-1 就是这里 NameError）
-            pool = cp.CxPool(cfg)
+            cp.CxPool(cfg)
 
             self.assertFalse((cfg / "cx-face.jpg").exists(), "全局底图应被移走")
             self.assertTrue((cfg / "cx-face-1001.jpg").exists(), "应归给主账号")

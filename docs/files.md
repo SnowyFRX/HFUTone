@@ -1,128 +1,96 @@
 # 项目文件清单
 
-> 只列源码、工具、文档与发布物；`dist/`、`build/`、`.config/` 这类构建/运行目录不列。
-> 最后更新：2026-12-01
+> 只列源码、工具、文档与配置；`dist/`、`build/`、`.config/`、`vendor/ffmpeg/` 这类构建/运行目录不列。
+> 最后更新：2026-12-29
 
 ## 顶层
 
 | 文件 | 作用 |
 |---|---|
-| `README.md` | 下载、安装、日常使用、常见问题、已知限制、隐私说明 |
+| `README.md` | 下载、安装、双校模式、日常使用、常见问题、隐私说明 |
+| `CHANGELOG.md` | 近期主要版本演进摘要与 `docs/releases/` 索引 |
 | `AGENTS.md` | 协作约定：先读 git、发布物不带登录态、发版前闸门、发布节奏 |
+| `pyproject.toml` | Ruff 静态检查配置（高信噪比 lint 规则与门面模块按文件放行） |
+| `.gitattributes` | 统一换行符规范（源码/文档 LF，Windows 脚本 CRLF，二进制 binary） |
+| `requirements.txt` | Windows 桌面端源码运行与构建依赖 |
 | `build.py` | Windows 构建：对齐版本号、刷新前端指纹、PyInstaller 打包、mpv 内置 |
-| `app_qt.pyw` | 桌面入口：Qt 主窗口 + QWebEngineView 加载本地服务 |
-| `HFUTone.spec` | PyInstaller 配置（hiddenimports 带 cv2/numpy，web/ 整目录打包） |
-| `HFUTone-1.6.1-win64.zip` | 当前发布包（桌面端） |
+| `app_qt.pyw` / `launch_qt.pyw` | 桌面 Qt 入口：主窗口 + QWebEngineView 加载本地服务 |
+| `app_webview.pyw` | 桌面轻量壳：WebView2 / pywebview + 托盘守护 |
+| `HFUTone.spec` / `HFUTone_webview.spec` | PyInstaller 打包配置（含 `routes.*` 与拆分子模块 `hiddenimports`） |
 
 ## src/ — Python 业务层
 
 | 文件 | 作用 |
 |---|---|
-| `yktcore.py` | 基础设施：`.config` 目录、按天日志、curl/HTTP 封装、`Store`（ykt.json）、日志清理 |
-| `yktapi.py` | 雨课堂接口：登录、课表、课件、答题、签到 |
-| `yktapplogin.py` | 雨课堂 App 身份登录 + 人机验证（TCaptcha） |
-| `aihelper.py` | AI 随堂题辅助：四协议、错误分类/重试、流式 SSE、宽松答案解析（零第三方依赖） |
-| `aicache.py` | AI 解析结果共享缓存（前端手动解析与后端预生成共用，避免重复调 AI） |
-| `yktws.py` | 雨课堂直播 WebSocket |
-| `yktqr.py` | 二维码解码：桌面 cv2 → 安卓 Java/ZXing 两条路 |
-| `cxapi.py` | 学习通接口：登录、课程、活动、签到提交、`signDetail` |
-| `cxsign.py` | 签到执行：普通/二维码/手势/位置/签到码；两层定位 + 逆地理；本地已签记录 |
-| `cxchat.py` | 学习通群聊 REST（群列表、漫游消息） |
-| `cxim.py` | 环信 MSYNC 长连接（SockJS + WebSocket + Protobuf，纯标准库） |
-| `cxcrypto.py` / `cxdes.py` | 学习通加解密细节 |
-| `cxgeo.py` | 腾讯地图 WebService：地点搜索、输入联想、逆地址解析（带缓存与 key 脱敏） |
-| `autosign.py` | 自动签到守护：IM 秒签、低频轮询、需人工事件、事件流 |
-| `diag.py` | 诊断报告：版本/平台/守护状态/配置摘要/日志，三层脱敏 |
-| `updater.py` | 检查更新：jsDelivr @latest → @main → atom 三路降级 |
-| `wsserve.py` | 课件 PPT 抽帧转发（WebSocket） |
-| `hfutlive.py` | HFUT 直播/课表（校园网 + 统一身份认证） |
-| `hfutplay.py` | 拉起 mpv 播放器 |
-| `android_boot.py` | 安卓启动：解压 assets、起 Python HTTP 服务 |
-| `yktapi.py.bak_appcheckin` | 旧备份，可删 |
+| `yktcore.py` | 基础设施：`.config` 目录、按天日志、curl/HTTP 封装、`Store`、SSRF 守卫 |
+| `yktapi.py` / `ykt_timeline.py` | 雨课堂接口（登录/课表/签到/课件/答题）与结果归一化/时间线解析/WS 拉题 |
+| `yktapplogin.py` / `yktpool.py` / `yktqr.py` / `yktws.py` | 雨课堂 App 登录与人机验证、多账号池、二维码解码、直播 WebSocket |
+| `aihelper.py` / `aicache.py` | AI 随堂题辅助（四协议、流式 SSE、重试与容错）与共享缓存 |
+| `cxapi.py` / `cxsign.py` / `cxpool.py` | 学习通接口、签到执行与定位记忆、多账号池 |
+| `cxinteract.py` / `cxinteract_parsers.py` | 学习通课堂互动服务与 HTML 清洗 / JS JSON 提取 / 图片拉取 / 错误码归一 |
+| `cxchat.py` / `cxim.py` | 学习通群聊 REST 与环信 MSYNC 后端常驻长连接 |
+| `cxcrypto.py` / `cxdes.py` / `cxgeo.py` | 学习通加解密、DES-ECB 与腾讯地图地点搜索/逆地理 |
+| `autosign.py` / `autosign_ai.py` / `autosign_liveqr.py` | 自动签到守护核心、AI 预解/作答子模块、直播截码与预盯流子模块 |
+| `jwapi.py` / `jw_parsers.py` / `jw_ahu.py` | 双校教务会话、HFUT/AHU/UniApp 解析器、安大教务与扫码登录 |
+| `jwschedule.py` / `jwnews.py` / `jwcaptcha.py` / `webvpn.py` | 课表上下文、教务处通知解析、纯标准库滑块识别、WebVPN 链接转换 |
+| `ycard.py` / `qrencode.py` | 安大校园卡查询/流水/付款码与纯标准库 ISO/IEC 18004 二维码编码 |
+| `server_state.py` / `server_creds.py` / `server_settings.py` / `server_live.py` | 本地服务拆分模块：业务状态机、跨校凭据存储、设置读写、直播选流与自动推流 |
+| `hfutlive.py` / `hfutplay.py` / `streamhub.py` / `rtmp2flv.py` / `liveqr.py` / `wsserve.py` | 教室直播、mpv 拉起、低延迟 FLV/HLS 转发、RTMP→FLV、盯流截码与 WS 帧推送 |
+| `diag.py` / `updater.py` / `android_boot.py` | 脱敏诊断报告、多源降级更新器、安卓端启动引导 |
 
 ## web/ — 前端与本地服务
 
 | 文件 | 作用 |
 |---|---|
-| `server.py` | 本地 HTTP 服务与全部路由（70 条，见 `docs/routes.md`） |
-| `index.html` | 主页面：雨课堂/学习通面板、设置四档、各弹层 |
-| `app.js` | 主界面逻辑（面板、直播、课表） |
-| `ykt.js` | 雨课堂前端：课程、课件、签到、面板切换 |
-| `cx.js` | 学习通前端：登录、签到列表、手势/位置/二维码弹层、签到提交 |
-| `cxgap.js` | 滑块缺口识别（白化模型） |
-| `gesture.js` | 手势签到九宫格画板 |
-| `location.js` | 位置签到三字段弹层（地址/纬度/经度 + 粘贴拆解） |
-| `im.js` | 环信 Web SDK 前端封装 |
-| `ppt.js` | 直播画面、设置面板、诊断弹窗、更新提示 |
-| `mobile.js` | 安卓端适配（侧栏常驻、说明入口） |
-| `update.js` | 静默检查更新、顶栏红点 |
-| `app.css` / `ykt.css` / `mobile.css` | 样式（桌面/雨课堂/移动端） |
-| `ascii-sharks.bundle.js` | 背景 ASCII 动画 |
-| `version.json` | 当前版本号（构建时由 build.py 对齐） |
-| `im/` | 环信 Web SDK 资源 |
+| `server.py` | 本地 HTTP 入口、安全校验、全局装配与兼容导出 |
+| `routes/ykt.py` / `routes/cx.py` / `routes/jw.py` / `routes/card.py` | 雨课堂、学习通、双校教务、校园卡业务路由 |
+| `routes/live.py` / `routes/autosign.py` / `routes/ai.py` / `routes/system.py` | 教室直播/流代理、自动签到、AI 辅助、系统设置/更新/诊断/前端错误日志路由 |
+| `index.html` | 主页面：在线课堂、课表、校园卡、设置与各弹层 |
+| `error-reporter.js` | 前端全局异常监听（防风暴去重/节流、脱敏、静默上报 `/api/frontend/error`） |
+| `app.js` / `ykt.js` / `cx.js` / `cxinteract.js` / `jw.js` / `card.js` | 各业务面板前端脚本 |
+| `ppt.js` / `ppt-guard.js` / `scan.js` / `im.js` / `cxgap.js` / `gesture.js` / `location.js` | 直播播放与后台雷达、光学扫码、环信封装、滑块/手势/定位弹层 |
+| `mobile.js` / `onboarding.js` / `update.js` / `motion.js` / `fun.js` / `timer-hub.js` / `select-enhance.js` | 安卓适配、首次引导、更新提示、动效与通用前端组件 |
+| `app.css` / `ykt.css` / `jw.css` / `card.css` / `mobile.css` / `motion.css` / `onboarding.css` / `flex-gap-fallback.css` | 样式表与 Chromium 83 flex-gap 兜底样式 |
+| `version.json` / `im/` / `vendor/` | 当前版本号、环信 Web SDK 与前端三方静态库 |
 
 ## android/ — 安卓壳
 
 | 文件 | 作用 |
 |---|---|
-| `app/build.gradle` | 版本号（1.6.1 / 33）、ZXing 依赖、Chaquopy 配置 |
+| `build.gradle` / `settings.gradle` / `gradle.properties` | 顶层 Gradle 与 AGP / Chaquopy 配置 |
+| `app/build.gradle` | 版本号（`versionName` / `versionCode`）、资源指纹同步、Chaquopy 跨平台 `buildPython`、ZXing 依赖 |
 | `app/src/main/AndroidManifest.xml` | 权限、Activity、前台服务声明 |
-| `MainActivity.java` | WebView、内部 scheme、文件选择器、通知权限 |
-| `KeepAliveService.java` | 前台服务：胶囊通知、签到/需人工横幅、轮询状态 |
-| `Boot.java` | 解压 assets、启动 Python 服务、端口管理 |
-| `OverlayAlert.java` | 悬浮窗横幅（签到成功/需人工） |
-| `CrashHandler.java` | Java 崩溃写 `crash.log`（64KB 滚动） |
-| `QrDecode.java` | ZXing 图片解码（安卓端二维码） |
-| `App.java` | Application 入口（装 CrashHandler） |
-| `res/layout/notify_island.xml` | 常驻胶囊布局 |
-| `res/layout/notify_alert.xml` | 横幅布局（标题可切换） |
-| `res/drawable/` | 胶囊底、状态点、横幅竖条 |
+| `MainActivity.java` / `KeepAliveService.java` / `Boot.java` / `OverlayAlert.java` / `CrashHandler.java` / `QrDecode.java` / `App.java` | WebView 壳、前台保活、资源解压、悬浮提醒、崩溃日志与硬件/ZXing 解码 |
 
-## tools/ — 工具
+## tools/ 与 .github/workflows/ — 工程与 CI
 
 | 文件 | 作用 |
 |---|---|
-| `check_all.py` | 跑 `tests/` 全部自检，退出码即结论（打包/CI 用） |
-| `dump_routes.py` | 扫 `server.py` 生成 `docs/routes.md`，`--check` 校验 |
-| `make_release_zip.py` | 打 Windows 发布 zip（白名单排除 + 前置自检） |
-| `release_check.py` | 三层隐私检查：路径/标记/内容 |
-| `release.py` | 一键发版：建/替换 Release、传附件、purge、回验 |
-| `sync_desktop.py` | 把最新产物同步到桌面，只留一版 |
-| `namecheck.py` | 静态查「调用了没定义的名字」 |
-| `inspect_focus.py` / `probe_identity.py` / `sync_android_icon.py` / `make_shortcut.ps1` | 排查/图标/快捷方式辅助脚本 |
+| `tools/check_all.py` | 跑 `tests/test_*.py` 全部自检，退出码即结论（打包/CI 用） |
+| `tools/dump_routes.py` | 扫 `server.py` 与 `web/routes/*.py` 生成 `docs/routes.md`，`--check` 校验 |
+| `tools/check_web.py` / `tools/gen_flex_gap_fallback.py` / `tools/namecheck.py` | 前端静态自检、flex-gap 兜底样式校验、未定义名称静态扫描 |
+| `tools/make_release_zip.py` / `tools/release_check.py` / `tools/release.py` / `tools/prune_releases.py` | Windows 白名单打包、三层隐私检查、一键发版与旧 Release 清理 |
+| `.github/workflows/tests.yml` | 自检与 Ruff 静态检查 + Node 前端单测 CI |
+| `.github/workflows/privacy.yml` | 隐私闸门与工作树凭据检查 CI |
+| `.github/workflows/build.yml` | 双端构建 CI（Windows `win64.zip` 与 Android APK） |
 
-## tests/ — 自检
+## tests/ — 自动化测试
 
 | 文件 | 覆盖 |
 |---|---|
-| `test_cxsign.py` | 签到分类、缺输入、验证码回环、一键签到 |
-| `test_cxgeo.py` | 腾讯地图：搜索/逆地理/联想/缓存/脱敏 |
-| `test_cxim.py` | 环信协议、心跳、重连 |
-| `test_autosign.py` | 守护引擎、事件、统计、webhook |
-| `test_diag.py` | 诊断报告、脱敏、日志截断、导出 |
-| `test_qr.py` | 二维码解析、安卓 Java 兜底 |
-| `test_updater.py` | 版本比较、三路降级、缓存 |
-| `test_settings.py` / `test_signmode.py` / `test_headers.py` / `test_upload.py` | 设置、签到通道、请求头、上传 |
-| `test_aihelper.py` | AI 解析：多协议、错误分类、重试、流式增量、宽松解析 |
-| `test_ai_image.py` | AI 识图入参：魔数识别、大小守卫 |
-| `test_cxgap.py` + `cxgap_runner.mjs` | 滑块缺口算法（Node 跑） |
-| `replay.py` / `fixtures/` | 回放夹具 |
+| `test_routes_smoke.py` / `test_frontend_error.py` / `test_core_robustness.py` | 路由冒烟、直跑入口回归、前端错误日志脱敏与轮转、拆分模块/wsserve/cxdes/cxim/updater 稳健性 |
+| `test_api_contracts.py` / `replay.py` / `fixtures/` | 外部接口契约快照预警（HFUT/AHU/校园卡/雨课堂/学习通）与离线回放 |
+| `test_web.mjs` / `test_cxgap.py` + `cxgap_runner.mjs` | 前端 Node 单元测试（含 `error-reporter.js` / `ppt.js` / `cxinteract.js` 等）与滑块缺口算法 |
+| `test_autosign.py` / `test_cx*.py` / `test_ykt*.py` / `test_jw*.py` / `test_ahu_qr.py` / `test_ycard.py` / `test_ai*.py` / `test_liveqr.py` / `test_preliveqr.py` / `test_rtmp2flv.py` / `test_streamhub.py` / `test_updater.py` / `test_diag.py` / `test_release.py` | 各业务域与基础设施专项单元测试 |
 
 ## docs/ — 文档
 
 | 文件 | 内容 |
 |---|---|
-| `architecture.md` | 进程/线程模型、模块职责、两条数据链路 |
+| `architecture.md` | 进程/线程模型、模块职责、核心数据链路 |
 | `config-files.md` | `.config/` 每个文件的字段契约与敏感性 |
-| `routes.md` | 70 条路由表（自动生成） |
-| `release-checklist.md` | 发版前 10 分钟手测清单 |
-| `release-*.md` | 各版本发布说明（1.4.3 → 1.6.1） |
-| `直播协议逆向报告.md` | HFUT 直播协议逆向记录 |
-
-## 仓库外
-
-| 路径 | 说明 |
-|---|---|
-| `<本机秘密目录>\hfutone-gh-token` | 发版 token，别同步到公开位置 |
-| `<桌面>\HFUTone-1.6.1.apk` / `-win64.zip` | 桌面副本 |
-| `<桌面>\HFUTone-说明.txt` | 说明草稿 |
+| `files.md` | 本文件（仓库文件索引） |
+| `routes.md` | 全量 HTTP 路由表（由 `tools/dump_routes.py` 自动生成） |
+| `release-checklist.md` | 发版前手测清单 |
+| `releases/release-*.md` | 各历史版本完整发布说明归档（1.4.3 → 3.3.8） |
+| `直播协议逆向报告.md` / `动态码-*.md` / `ui-redesign-plan*.md` | 协议逆向记录与交互设计方案 |

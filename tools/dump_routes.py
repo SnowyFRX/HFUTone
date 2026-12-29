@@ -43,6 +43,10 @@ ROUTE_FILES = {
     'cx.py': '学习通',
     'jw.py': '教务',
     'card.py': '校园卡',
+    'live.py': '直播',
+    'autosign.py': '自动签到',
+    'ai.py': 'AI',
+    'system.py': '系统',
 }
 ROUTE_FUNCS = {
     'handle_get': 'GET',
@@ -94,7 +98,7 @@ def scan() -> list[dict]:
 
 
 def render(rows: list[dict]) -> str:
-    groups = ('顶层', '雨课堂', '学习通', '教务', '校园卡')
+    groups = ('顶层', '雨课堂', '学习通', '教务', '校园卡', '直播', '自动签到', 'AI', '系统')
     get = [r for r in rows if r['method'] == 'GET']
     post = [r for r in rows if r['method'] == 'POST']
     lines = [

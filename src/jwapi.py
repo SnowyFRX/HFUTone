@@ -1089,7 +1089,7 @@ class JwClient(_JwAhuMixin):
             last_code = 0
             last_loc = ''
             opener, jar = self._make_opener(follow_redirects=False)
-            for hop in range(8):
+            for _hop in range(8):
                 hdrs = {'Cookie': self._cookie_header()}
                 code, resp_hdrs, body, final_url = self._http(opener, 'GET', cur_url, headers=hdrs)
                 last_code = code

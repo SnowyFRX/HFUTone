@@ -3,10 +3,7 @@
 核心断言：两个账号的 uid / uuid / cookie 绝不互相污染。
 这是 2026-12-14 多账号改造的第一验收项——串号会把签到写到别人名下。
 """
-import io
-import json
 import os
-import shutil
 import sys
 import tempfile
 import unittest

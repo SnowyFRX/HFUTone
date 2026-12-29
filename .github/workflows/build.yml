@@ -1,0 +1,232 @@
+name: build
+
+# 双端产物构建工作流（Windows 桌面 zip + Android APK）：
+#   - 手动触发（workflow_dispatch）或推送版本 tag（v*）时运行
+#   - Windows：安装依赖 → 自检闸门 → PyInstaller 打包 → make_release_zip → release_check 隐私复检 → 上传 artifact
+#   - Android：配置 JDK 17 / Android SDK / Python 3.12 / Gradle → 有签名 secrets 打已签名 release，否则优雅打 debug APK → 上传 artifact
+
+on:
+  workflow_dispatch:
+    inputs:
+      android_abi:
+        description: 'Android ABI 变体（all = arm64-v8a+x86_64，arm64 = 纯真机瘦身包）'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - arm64
+      gradle_version:
+        description: 'Android 构建使用的 Gradle 版本（默认 current，可按需锁定具体版本）'
+        required: false
+        default: 'current'
+        type: string
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows Desktop (win64.zip)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 安装桌面端运行与打包依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt "pyinstaller>=6.0" "ruff>=0.8,<0.18"
+
+      - name: 校验并准备独立静态 ffmpeg（拒绝 Chocolatey shim 或动态库版）
+        shell: pwsh
+        run: |
+          $cand = $null
+          $chocoReal = Get-ChildItem -Path "C:\ProgramData\chocolatey\lib\ffmpeg*\tools" -Filter "ffmpeg.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($chocoReal) {
+            $cand = $chocoReal.FullName
+          } else {
+            $ff = Get-Command ffmpeg -ErrorAction SilentlyContinue
+            if ($ff -and (Test-Path $ff.Source)) {
+              $cand = $ff.Source
+            }
+          }
+          $bundled = $false
+          if ($cand -and (Test-Path $cand)) {
+            $item = Get-Item $cand
+            $dir = $item.DirectoryName
+            $hasAvDll = @(Get-ChildItem -Path $dir -Filter "avcodec*.dll" -ErrorAction SilentlyContinue).Count -gt 0
+            if ($item.Length -ge 20MB -and -not $hasAvDll) {
+              & $cand -version | Out-Null
+              if ($LASTEXITCODE -eq 0) {
+                New-Item -ItemType Directory -Force -Path "vendor/ffmpeg" | Out-Null
+                Copy-Item $cand "vendor/ffmpeg/ffmpeg.exe" -Force
+                $bundled = $true
+                Write-Host "[ffmpeg] 已复用独立静态版 ffmpeg: $cand ($([math]::Round($item.Length / 1MB, 1)) MB)"
+              }
+            } else {
+              Write-Warning "[ffmpeg] 检测到 $cand 为 shim 或动态链接版（大小=$([math]::Round($item.Length / 1MB, 1)) MB，同目录含 avcodec*.dll=$hasAvDll），拒绝打入以防生成损坏包"
+            }
+          }
+          if (-not $bundled) {
+            "HFUT_ALLOW_NO_FFMPEG=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Warning "[ffmpeg] 未找到独立静态版 ffmpeg.exe，本次 CI 产物将跳过内嵌（HFUT_ALLOW_NO_FFMPEG=1）"
+          }
+
+      - name: 打包前自检闸门
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          python tools/check_all.py
+          python tools/dump_routes.py --check
+          python tools/namecheck.py
+          python tools/check_web.py
+          python tools/gen_flex_gap_fallback.py --check
+          ruff check .
+          node --test tests/test_web.mjs
+
+      - name: PyInstaller 打包（build.py）
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python build.py
+
+      - name: 生成发布 zip（白名单排除 .config 并复检）
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tools/make_release_zip.py
+
+      - name: 独立隐私复检（release_check.py --zip）
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          $zips = Get-ChildItem -Path . -Filter "HFUTone-*-win64.zip"
+          if (-not $zips) { throw "未找到 HFUTone-*-win64.zip 产物" }
+          foreach ($z in $zips) {
+            python tools/release_check.py --zip $z.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: 上传 Windows 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: hfutone-windows-win64
+          path: HFUTone-*-win64.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: 配置 Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ inputs.gradle_version || 'current' }}
+
+      - name: 确认版本与前端静态一致
+        run: |
+          python3 tools/check_web.py
+          python3 tools/release_check.py --git
+
+      - name: 写入签名配置（若已配置 Secrets）
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            mkdir -p android/keystore
+            printf '%s' "$KEYSTORE_B64" | tr -d ' \t\r\n' | base64 -d > android/keystore/release.jks
+            python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          def esc(val: str) -> str:
+              out = val.replace('\\', '\\\\').replace('\n', '\\n').replace('\r', '\\r').replace('=', '\\=').replace(':', '\\:')
+              if out.startswith(' '):
+                  out = '\\ ' + out[1:]
+              return out
+
+          lines = [
+              'storeFile=keystore/release.jks',
+              f'storePassword={esc(os.environ["KEYSTORE_PASSWORD"])}',
+              f'keyAlias={esc(os.environ["KEY_ALIAS"])}',
+              f'keyPassword={esc(os.environ["KEY_PASSWORD"])}',
+          ]
+          Path('android/keystore.properties').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+          PY
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "[签名] 已加载 Release 签名配置"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "[签名] 未配置签名 Secrets，将构建可安装的 Debug APK"
+          fi
+
+      - name: 构建 Android APK
+        working-directory: android
+        env:
+          CHAQUOPY_BUILD_PYTHON: python3
+        run: |
+          ABI_ARG=""
+          if [ "${{ inputs.android_abi }}" = "arm64" ]; then
+            ABI_ARG="-Pabi=arm64"
+          fi
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            gradle assembleRelease $ABI_ARG --no-daemon --stacktrace
+          else
+            gradle assembleDebug $ABI_ARG --no-daemon --stacktrace
+          fi
+
+      - name: 清理临时签名文件
+        if: always()
+        run: rm -rf android/keystore android/keystore.properties
+
+      - name: 整理并重命名 APK 产物
+        run: |
+          VER=$(python3 -c "import re, pathlib; m=re.search(r\"versionName\s+'([^']+)'\", pathlib.Path('android/app/build.gradle').read_text('utf-8')); print(m.group(1) if m else 'dev')")
+          mkdir -p ci-apk
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk "ci-apk/HFUTone-${VER}.apk"
+          else
+            cp android/app/build/outputs/apk/debug/app-debug.apk "ci-apk/HFUTone-${VER}-debug.apk"
+          fi
+          ls -lh ci-apk/
+
+      - name: 上传 Android APK 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: hfutone-android-apk
+          path: ci-apk/*.apk
+          if-no-files-found: error
+          retention-days: 14
