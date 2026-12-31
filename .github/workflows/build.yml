@@ -146,6 +146,11 @@ jobs:
           python-version: '3.12'
 
       - uses: android-actions/setup-android@v3
+        with:
+          # 默认 packages 是 `tools platform-tools`；旧 `tools` 包已被 Google 下线，
+          # sdkmanager 会报 `Failed to find package 'tools'` 并直接失败。
+          # 只装 platform-tools，SDK 平台/build-tools 由 runner 预装（android-36/36.0.0）或 AGP 自动补齐。
+          packages: platform-tools
 
       - name: 配置 Gradle
         uses: gradle/actions/setup-gradle@v4
