@@ -1,6 +1,6 @@
 {
-  "version": "3.3.8",
-  "code": 72,
-  "notes": "修复教室直播老师流有声播放被误静音、晚到 AAC 音轨丢失与切流画面闪跳；修复模块拆分后直跑入口 KeyError 与常量双真源；补齐回归测试。",
-  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v3.3.8"
+  "version": "3.3.9",
+  "code": 73,
+  "notes": "AI 解析支持流式保活与后台预生成进度展示，切课自动清理预解析状态；移动端课件灯箱支持滑动翻页、双指缩放、拖动与双击放大；统一全站提示条与 Esc 层级守卫，新增 AI 配置未保存提醒，修复多项交互细节。",
+  "release": "https://github.com/SnowyFRX/HFUTone/releases/tag/v3.3.9"
 }
