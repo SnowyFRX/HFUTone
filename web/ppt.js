@@ -1150,6 +1150,7 @@
 
   function markAiSavedSnapshot() {
     aiSavedSnapshot = readAiFormSnapshot();
+    syncAiDirtyHint();
   }
 
   function isAiDirty() {
@@ -1193,6 +1194,7 @@
       ).then(function (ok) {
         if (ok) {
           aiSavedSnapshot = null;
+          syncAiDirtyHint();
           backdrop.classList.remove('open');
           return;
         }
@@ -1207,6 +1209,10 @@
         }
       });
       return;
+    }
+    if (force) {
+      aiSavedSnapshot = null;
+      syncAiDirtyHint();
     }
     backdrop.classList.remove('open');
   }

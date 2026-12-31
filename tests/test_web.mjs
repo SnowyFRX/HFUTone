@@ -103,7 +103,7 @@ function loadYktSandbox() {
   vm.runInNewContext(timerSrc, sandbox, { filename: 'timer-hub.js' });
   sandbox.TimerHub = sandbox.window.TimerHub;
   const rawSrc = fs.readFileSync(path.join(WEB, 'ykt.js'), 'utf-8');
-  const exportHook = '\n  window.__YKT_TEST = { esc: esc, qSig: qSig, diffQuestions: diffQuestions, markSeen: markSeen, Q_SEEN: Q_SEEN, Q_CACHE: Q_CACHE, AI_CACHE: AI_CACHE, AI_BUSY: AI_BUSY, AI_STREAM_TEXT: AI_STREAM_TEXT, AI_PREP_STATUS: AI_PREP_STATUS, aiBoxHtml: aiBoxHtml, renderQuestions: renderQuestions, setLesson: function (id) { qLesson = id; } };\n  window.HFUTYkt =';
+  const exportHook = '\n  window.__YKT_TEST = { esc: esc, qSig: qSig, diffQuestions: diffQuestions, markSeen: markSeen, Q_SEEN: Q_SEEN, Q_CACHE: Q_CACHE, AI_CACHE: AI_CACHE, AI_BUSY: AI_BUSY, AI_STREAM_TEXT: AI_STREAM_TEXT, AI_PREP_STATUS: AI_PREP_STATUS, aiBoxHtml: aiBoxHtml, renderQuestions: renderQuestions, abortAiStreams: abortAiStreams, setLesson: function (id) { qLesson = id; } };\n  window.HFUTYkt =';
   assert.ok(rawSrc.includes('window.HFUTYkt ='), 'ykt.js 应暴露 window.HFUTYkt');
   const src = rawSrc.replace('window.HFUTYkt =', exportHook);
   vm.runInNewContext(src, sandbox, { filename: 'ykt.js' });
@@ -897,6 +897,11 @@ test('AI 流式解析在 renderQuestions 重绘后保留已输出文本与禁用
   const resolved = api.aiBoxHtml('P_PREP', false, '', '单选');
   assert.match(resolved, /AI 建议：B/);
   assert.doesNotMatch(resolved, /后台预解析中/);
+
+  // 切课/关弹层时 abortAiStreams 必须清空预解析状态，避免旧课残留驱动无限轮询
+  api.AI_PREP_STATUS['P_STALE'] = 'queued';
+  api.abortAiStreams();
+  assert.equal(Object.keys(api.AI_PREP_STATUS).length, 0);
 });
 
 test('全局快捷键守卫、统一 HFUTToast、移动端灯箱手势、设置未保存提示与文案图标修正', () => {
@@ -929,6 +934,8 @@ test('全局快捷键守卫、统一 HFUTToast、移动端灯箱手势、设置�
   assert.doesNotMatch(htmlSrc, /智谱 GLM（glm-4-flash）/);
   assert.match(pptSrc, /function isAiDirty\(\)/);
   assert.match(pptSrc, /AI 配置尚未保存/);
+  assert.match(pptSrc, /function markAiSavedSnapshot\(\) \{\s*aiSavedSnapshot = readAiFormSnapshot\(\);\s*syncAiDirtyHint\(\);/);
+  assert.match(pptSrc, /if \(force\) \{\s*aiSavedSnapshot = null;\s*syncAiDirtyHint\(\);/);
   assert.match(htmlSrc, /id="btnJw"[\s\S]*?<path d="M22 10L12 5 2 10l10 5 10-5z"/);
   assert.match(htmlSrc, /<div class="set-about-android">\s*<button[^>]*id="androidOpenAboutBtn"/);
   assert.match(pptSrc, /androidReplayOnboardingBtn/);

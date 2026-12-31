@@ -532,6 +532,8 @@
       delete AI_CTRL[pid];
       delete AI_STREAM_TEXT[pid];
     });
+    Object.keys(AI_PREP_STATUS).forEach(function (pid) { delete AI_PREP_STATUS[pid]; });
+    stopAiPrepPoll();
   }
   var AI_REQ = {};   // pid -> 最近一次请求参数，重试用
   var AI_BUSY = {};  // pid -> 请求进行中，防连点重复烧 token
@@ -731,8 +733,10 @@
         });
         var prog = (d.progress && typeof d.progress === 'object') ? d.progress : {};
         var prepChanged = false;
+        var itemPids = {};
         items.forEach(function (it) {
           var pid = it.problemId;
+          itemPids[pid] = 1;
           var nextState = (!AI_CACHE[pid] && (prog[pid] === 'preparing' || prog[pid] === 'queued')) ? prog[pid] : '';
           var prevState = AI_PREP_STATUS[pid] || '';
           if (nextState !== prevState) {
@@ -741,11 +745,15 @@
             prepChanged = true;
           }
         });
+        // 清掉不属于当前题目列表的陈旧状态，避免旧课残留驱动无限轮询
+        Object.keys(AI_PREP_STATUS).forEach(function (k) {
+          if (!itemPids[k]) { delete AI_PREP_STATUS[k]; }
+        });
         if (hit) { aiSaveCache(); }
         if (hit || prepChanged) { renderQuestions(); }
         stopAiPrepPoll();
         var hasPending = Object.keys(AI_PREP_STATUS).some(function (k) {
-          return !!AI_PREP_STATUS[k];
+          return !!itemPids[k] && !!AI_PREP_STATUS[k];
         });
         if (hasPending && $('yktQBackdrop') && $('yktQBackdrop').classList.contains('open')) {
           AI_PREP_POLL = setTimeout(function () {
@@ -1343,6 +1351,7 @@
     $('yktQTitle').textContent = (row.courseName || row.name || '课堂') + ' · 随堂题';
     $('yktQTitle').title = (row.name || row.courseName || '课堂') + ' · 随堂题';
     stopQuestionPoll();
+    if (qLesson && qLesson !== row.lessonId) { abortAiStreams(); }
     qFetching = false;
     TimerHub.stop('ykt.qtick'); qTimer = null;
     qTimer = TimerHub.every('ykt.qtick', 1000, function () {
@@ -1355,7 +1364,6 @@
     function render() {
       PRES.slides = (PRES_CACHE[row.lessonId] || {}).slides || [];  // 点题图放大时用这一份
       if (Q_LOADED[row.lessonId]) {
-        if (qLesson && qLesson !== row.lessonId) { abortAiStreams(); }
         qLesson = row.lessonId;
         renderQuestions();
       } else {

@@ -525,6 +525,46 @@ class TestAiProgressContracts(unittest.TestCase):
         self.assertIn('P_DONE', sent.get('answers', {}))
         self.assertEqual(sent.get('progress'), {'P_CUR': 'preparing', 'P_Q1': 'queued'})
 
+    def test_prepare_loop_dequeues_under_lock_and_reports_preparing(self):
+        """_prepare_loop 出队与登记 preparing 在同一把锁内，ai_prepare_status 能看到正在处理的题。"""
+        import threading
+        from collections import deque
+        from autosign_ai import _AutoSignAiMixin
+
+        class DummyEngine(_AutoSignAiMixin):
+            def __init__(self):
+                self.lock = threading.Lock()
+                self._stop = threading.Event()
+                self.entered = threading.Event()
+                self.release = threading.Event()
+                self._q_prepare_q = deque([('P1', {'body': 'q'})])
+                self._q_prepare_set = {'P1'}
+                self._q_preparing_pid = ''
+                self._prepare_fail = {}
+
+            def _clock(self):
+                return 0.0
+
+            def _prepare_one(self, pid, prob):
+                self.entered.set()
+                self.release.wait(5.0)
+                return True
+
+        eng = DummyEngine()
+        t = threading.Thread(target=eng._prepare_loop, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(eng.entered.wait(3.0))
+            self.assertEqual(eng.ai_prepare_status(['P1']), {'P1': 'preparing'})
+            self.assertEqual(eng.ai_prepare_status(), {'P1': 'preparing'})
+            self.assertEqual(list(eng._q_prepare_q), [])
+        finally:
+            eng.release.set()
+            eng._stop.set()
+            t.join(3.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(eng.ai_prepare_status(), {})
+
 
 if __name__ == '__main__':
     unittest.main()

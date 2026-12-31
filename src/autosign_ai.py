@@ -805,13 +805,17 @@ class _AutoSignAiMixin:
 
     def _prepare_loop(self) -> None:
         while not self._stop.is_set():
-            try:
-                pid, prob = self._q_prepare_q.popleft()
-            except IndexError:
+            # 出队与登记 preparing 必须在同一把锁内：ai_prepare_status() 会持锁遍历队列，
+            # 若 popleft 在锁外，CPython deque 迭代期间被修改会抛 RuntimeError。
+            item = None
+            with self.lock:
+                if self._q_prepare_q:
+                    item = self._q_prepare_q.popleft()
+                    self._q_preparing_pid = item[0]
+            if item is None:
                 self._stop.wait(2.0)
                 continue
-            with self.lock:
-                self._q_preparing_pid = pid
+            pid, prob = item
             ok = True
             try:
                 ok = self._prepare_one(pid, prob)
