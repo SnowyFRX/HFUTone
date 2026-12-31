@@ -31,15 +31,20 @@
 
   function $(id) { return document.getElementById(id); }
 
-  function showToast(msg, kind) {
+  function showToast(msg, kind, id) {
+    if (typeof window.HFUTToast === 'function') {
+      return window.HFUTToast(msg, kind, id);
+    }
     var wrap = $('toasts');
-    if (!wrap) { return; }
+    if (!wrap) { return null; }
+    var norm = kind ? String(kind).replace(/^is-/, '') : '';
     var el = document.createElement('div');
-    el.className = 'toast' + (kind ? ' is-' + kind : '');
+    el.className = 'toast' + (norm ? ' ' + norm : '');
     el.textContent = msg;
     wrap.appendChild(el);
-    setTimeout(function () { el.classList.add('is-out'); }, 2400);
-    setTimeout(function () { el.remove(); }, 2900);
+    setTimeout(function () { el.classList.add('out'); }, 2600);
+    setTimeout(function () { el.remove(); }, 2960);
+    return el;
   }
 
   /* ---------- 跨平台未签到红点聚合（雨课堂 + 学习通） ---------- */
@@ -938,7 +943,8 @@
       });
     }
     var replayOb = $('androidReplayOnboardingBtn');
-    if (replayOb) {
+    if (replayOb && !replayOb.dataset.wired) {
+      replayOb.dataset.wired = '1';
       replayOb.addEventListener('click', function () {
         closeInlineSubpages('');
         if (window.HFUTOnboarding && typeof window.HFUTOnboarding.open === 'function') {

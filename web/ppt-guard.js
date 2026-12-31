@@ -15,15 +15,19 @@
       .catch(function () { return { ok: false }; });
   }
 
-  function toast(msg, kind) {
+  function toast(msg, kind, id) {
+    if (typeof window.HFUTToast === 'function') {
+      return window.HFUTToast(msg, kind, id);
+    }
     var wrap = $('toasts');
-    if (!wrap) { return; }
+    if (!wrap) { return null; }
     var el = document.createElement('div');
     el.className = 'toast' + (kind ? ' ' + kind : '');
     el.textContent = msg;
     wrap.appendChild(el);
     setTimeout(function () { el.classList.add('out'); }, 2600);
-    setTimeout(function () { el.remove(); }, 3000);
+    setTimeout(function () { el.remove(); }, 2960);
+    return el;
   }
 
 

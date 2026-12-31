@@ -483,5 +483,48 @@ class TestChaoxingContracts(unittest.TestCase):
             self.assertEqual(out['code'], expected_code, f'{msg} -> {out["code"]}')
 
 
+class TestAiProgressContracts(unittest.TestCase):
+    def test_ai_prepare_status_and_cache_progress(self):
+        import types
+        from collections import deque
+        import threading
+        import aicache
+        from autosign_ai import _AutoSignAiMixin
+        from routes import ai as ai_routes
+
+        class DummyEngine(_AutoSignAiMixin):
+            def __init__(self):
+                self.lock = threading.Lock()
+                self._q_preparing_pid = 'P_CUR'
+                self._q_prepare_q = deque([('P_Q1', {}), ('P_CUR', {}), ('P_DONE', {})])
+
+        eng = DummyEngine()
+        st = eng.ai_prepare_status(['P_CUR', 'P_Q1', 'P_NONE'])
+        self.assertEqual(st, {'P_CUR': 'preparing', 'P_Q1': 'queued'})
+        self.assertEqual(eng.ai_prepare_status(), {'P_CUR': 'preparing', 'P_Q1': 'queued', 'P_DONE': 'queued'})
+
+        # /api/ai/cache 返回 progress，且已命中缓存的题目不重复出现在 progress 中
+        body_hash = aicache.body_hash('题干', ['A'])
+        aicache.put('P_DONE', suggested='A', explanation='ok', model='m', h=body_hash)
+        sent = {}
+
+        class FakeHandler:
+            def _body(self):
+                return {'items': [
+                    {'problemId': 'P_CUR', 'body': 't1', 'options': []},
+                    {'problemId': 'P_Q1', 'body': 't2', 'options': []},
+                    {'problemId': 'P_DONE', 'body': '题干', 'options': ['A']},
+                ]}
+
+            def _json(self, obj):
+                sent.update(obj)
+
+        sv = types.SimpleNamespace(AUTOSIGN=eng)
+        ai_routes.handle_post(FakeHandler(), '/api/ai/cache', sv=sv)
+        self.assertTrue(sent.get('ok'))
+        self.assertIn('P_DONE', sent.get('answers', {}))
+        self.assertEqual(sent.get('progress'), {'P_CUR': 'preparing', 'P_Q1': 'queued'})
+
+
 if __name__ == '__main__':
     unittest.main()

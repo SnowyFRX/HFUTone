@@ -30,8 +30,11 @@
   }
 
   function toast(msg, kind, id) {
+    if (typeof window.HFUTToast === 'function') {
+      return window.HFUTToast(msg, kind, id);
+    }
     var wrap = $('toasts');
-    if (!wrap) { console.log('[ykt]', msg); return; }
+    if (!wrap) { console.log('[ykt]', msg); return null; }
     var el = id ? wrap.querySelector('[data-toast-id="' + id + '"]') : null;
     if (el) {
       el.className = 'toast' + (kind ? ' ' + kind : '');
@@ -51,8 +54,9 @@
       el._rmTimer = setTimeout(function () {
         el._rmTimer = 0;
         el.remove();
-      }, 400);
+      }, 360);
     }, 2600);
+    return el;
   }
 
   /* -------------------------------------------------------- 侧栏开合
@@ -526,10 +530,14 @@
     Object.keys(AI_CTRL).forEach(function (pid) {
       try { AI_CTRL[pid].abort(); } catch (e) { /* 忽略 */ }
       delete AI_CTRL[pid];
+      delete AI_STREAM_TEXT[pid];
     });
   }
   var AI_REQ = {};   // pid -> 最近一次请求参数，重试用
   var AI_BUSY = {};  // pid -> 请求进行中，防连点重复烧 token
+  var AI_STREAM_TEXT = {}; // pid -> 流式输出中已收到的原文，防止轮询重绘洗白
+  var AI_PREP_STATUS = {}; // pid -> 后台预生成状态 ('preparing' | 'queued')
+  var AI_PREP_POLL = null;
   var AI_CACHE_KEY = 'hfutone-ykt-ai-cache';
   var AI_REQ_KEY = 'hfutone-ykt-ai-req';
 
@@ -593,8 +601,28 @@
   }
 
   function aiBoxHtml(pid, hasImg, slideIdx, typeName) {
+    if (AI_BUSY[pid]) {
+      return '<div class="q-ai-box is-loading" data-ai-box="' + esc(pid) + '">'
+        + '<div class="q-ai-hd"><span class="q-ai-ans">AI 解析中…</span></div>'
+        + '<p class="q-ai-text q-ai-stream">' + esc(AI_STREAM_TEXT[pid] || '') + '</p>'
+        + '</div>';
+    }
     var cached = AI_CACHE[pid];
-    if (!cached) { return '<div class="q-ai-box" data-ai-box="' + esc(pid) + '" hidden></div>'; }
+    if (!cached) {
+      var prep = AI_PREP_STATUS[pid];
+      if (prep === 'preparing' || prep === 'queued') {
+        var prepTitle = prep === 'preparing' ? '后台预解析中…' : '排队预解析中…';
+        var prepBody = prep === 'preparing'
+          ? 'AI 正在后台预生成本题解析，完成后自动展示；也可点上方「✦ AI 解析」立即查看流式输出。'
+          : '本题已在后台预生成队列中，完成后自动展示；也可点上方「✦ AI 解析」优先解析。';
+        return '<div class="q-ai-box is-loading is-pregen" data-ai-box="' + esc(pid) + '">'
+          + '<div class="q-ai-hd"><span class="q-ai-ans">' + prepTitle + '</span>'
+          + '<span class="q-ai-model">自动预生成</span></div>'
+          + '<p class="q-ai-text">' + prepBody + '</p>'
+          + '</div>';
+      }
+      return '<div class="q-ai-box" data-ai-box="' + esc(pid) + '" hidden></div>';
+    }
     var extraAttrs = ' data-pid="' + esc(pid) + '"'
       + (slideIdx !== undefined && slideIdx !== '' && slideIdx !== null ? ' data-slide-idx="' + esc(slideIdx) + '"' : '')
       + ' data-type="' + esc(typeName || '随堂题') + '"';
@@ -637,10 +665,17 @@
 
   var AI_HYDRATE_TIMER = null;
 
+  function stopAiPrepPoll() {
+    if (AI_PREP_POLL) {
+      clearTimeout(AI_PREP_POLL);
+      AI_PREP_POLL = null;
+    }
+  }
+
   // 后端预生成/别处解析过的答案（含未发布预埋题），打开题目时直接取回来显示，避免重复调 AI
   function hydrateAiCache() {
     var bd = $('yktQBackdrop');
-    if (!bd || !bd.classList.contains('open')) { return; }
+    if (!bd || !bd.classList.contains('open')) { stopAiPrepPoll(); return; }
     if (AI_HYDRATE_TIMER) { clearTimeout(AI_HYDRATE_TIMER); }
     AI_HYDRATE_TIMER = setTimeout(function () {
       AI_HYDRATE_TIMER = null;
@@ -676,12 +711,13 @@
         return it.problemId
           && (!AI_CACHE[it.problemId] || AI_CACHE[it.problemId].error);
       });
-      if (!items.length) { return; }
+      if (!items.length) { stopAiPrepPoll(); return; }
       api('/api/ai/cache', { items: items }).then(function (d) {
-        if (!d || !d.ok || !d.answers) { return; }
+        if (!d || !d.ok) { return; }
         var hit = false;
-        Object.keys(d.answers).forEach(function (pid) {
-          var a = d.answers[pid];
+        var answers = d.answers || {};
+        Object.keys(answers).forEach(function (pid) {
+          var a = answers[pid];
           if (a && a.suggested && (!AI_CACHE[pid] || AI_CACHE[pid].error)) {
             AI_CACHE[pid] = {
               suggested: a.suggested,
@@ -689,10 +725,34 @@
               model: a.model || '',
               confidence: a.confidence || ''
             };
+            delete AI_PREP_STATUS[pid];
             hit = true;
           }
         });
-        if (hit) { aiSaveCache(); renderQuestions(); }
+        var prog = (d.progress && typeof d.progress === 'object') ? d.progress : {};
+        var prepChanged = false;
+        items.forEach(function (it) {
+          var pid = it.problemId;
+          var nextState = (!AI_CACHE[pid] && (prog[pid] === 'preparing' || prog[pid] === 'queued')) ? prog[pid] : '';
+          var prevState = AI_PREP_STATUS[pid] || '';
+          if (nextState !== prevState) {
+            if (nextState) { AI_PREP_STATUS[pid] = nextState; }
+            else { delete AI_PREP_STATUS[pid]; }
+            prepChanged = true;
+          }
+        });
+        if (hit) { aiSaveCache(); }
+        if (hit || prepChanged) { renderQuestions(); }
+        stopAiPrepPoll();
+        var hasPending = Object.keys(AI_PREP_STATUS).some(function (k) {
+          return !!AI_PREP_STATUS[k];
+        });
+        if (hasPending && $('yktQBackdrop') && $('yktQBackdrop').classList.contains('open')) {
+          AI_PREP_POLL = setTimeout(function () {
+            AI_PREP_POLL = null;
+            hydrateAiCache();
+          }, 3500);
+        }
       });
     }, 300);
   }
@@ -728,12 +788,14 @@
     box.hidden = false;
     box.className = 'q-ai-box is-loading';
     box.innerHTML = '<div class="q-ai-hd"><span class="q-ai-ans">AI 解析中…</span></div>'
-      + '<p class="q-ai-text q-ai-stream"></p>';
+      + '<p class="q-ai-text q-ai-stream">' + esc(AI_STREAM_TEXT[pid] || '') + '</p>';
     return box;
   }
 
   function aiApplyResult(pid, d) {
     delete AI_BUSY[pid];
+    delete AI_STREAM_TEXT[pid];
+    delete AI_PREP_STATUS[pid];
     if (d && d.ok) {
       AI_CACHE[pid] = {
         suggested: d.suggested || '',
@@ -743,7 +805,7 @@
       };
     } else {
       AI_CACHE[pid] = {
-        error: (d && d.error) || 'AI 解析失败，请先在「设置 → 其他」配置接口',
+        error: (d && d.error) || 'AI 解析失败，请先在「设置 → AI 与提醒」配置接口',
         kind: (d && d.kind) || '',
         hint: (d && d.hint) || '',
         retryable: !d || d.retryable !== false
@@ -760,18 +822,24 @@
   function aiAsk(pid, req, btn) {
     if (AI_BUSY[pid]) { return; }
     AI_BUSY[pid] = true;
+    AI_STREAM_TEXT[pid] = '';
     AI_REQ[pid] = req;
     aiSaveReq();
     if (btn) { btn.disabled = true; btn.textContent = '解析中…'; }
-    var box = aiSetLoading(pid);
-    var streamEl = box && box.querySelector('.q-ai-stream');
+    aiSetLoading(pid);
     var got = '';
     function onDelta(piece) {
       got += piece;
-      if (streamEl) { streamEl.textContent = got; }
+      AI_STREAM_TEXT[pid] = got;
+      // 每次动态查询当前 DOM 节点，防止 15 秒轮询重绘后写入已脱离 DOM 的旧引用
+      var curBox = document.querySelector('[data-ai-box="' + pid + '"]');
+      var curStream = curBox && curBox.querySelector('.q-ai-stream');
+      if (curStream) { curStream.textContent = got; }
     }
     function resetBtn() {
       if (btn) { btn.disabled = false; btn.textContent = '✦ AI 解析'; }
+      var liveBtn = document.querySelector('[data-act="ai"][data-pid="' + pid + '"]');
+      if (liveBtn) { liveBtn.disabled = false; liveBtn.textContent = '✦ AI 解析'; }
     }
     function fallback() {
       api('/api/ai/explain', req).then(function (d) {
@@ -785,8 +853,12 @@
     aiStream(req, onDelta, pid).then(function (res) {
       if (res && res.__aborted) {
         // 切课/关弹层主动取消：不要再退回一次性请求，那会白调一次 AI
-        resetBtn();
         delete AI_BUSY[pid];
+        delete AI_STREAM_TEXT[pid];
+        resetBtn();
+        if ($('yktQBackdrop') && $('yktQBackdrop').classList.contains('open')) {
+          renderQuestions();
+        }
         return;
       }
       if (res && res.__error) { resetBtn(); aiApplyResult(pid, res.__error); return; }
@@ -1002,10 +1074,12 @@
            + ' data-type="' + q.problemType + '">' + (isAnswered ? '重新提交' : '提交') + '</button>'
            + '</div>')
         : '<p class="q-note is-hint">此类题请在雨课堂官方客户端作答（这里只提供 AI 解析参考）</p>';
+      var aiBusy = !!AI_BUSY[q.problemId];
       var headHtml = '<div class="q-head">'
         + '<span class="q-badge">' + esc(q.typeName) + '</span>'
         + badge
-        + '<button type="button" class="q-ai-btn" data-act="ai" data-pid="' + esc(q.problemId) + '" data-type="' + esc(q.typeName) + '">✦ AI 解析</button>'
+        + '<button type="button" class="q-ai-btn" data-act="ai" data-pid="' + esc(q.problemId) + '" data-type="' + esc(q.typeName) + '"'
+        + (aiBusy ? ' disabled' : '') + '>' + (aiBusy ? '解析中…' : '✦ AI 解析') + '</button>'
         + '<span class="q-left" data-left="' + i + '">' + esc(leftText(q)) + '</span>'
         + '</div>';
       var bodyDetailHtml = pageHtml(slide)
@@ -1043,11 +1117,13 @@
     // 未发布的预埋题：置底、标「未发布」、只给 AI 解析不给提交
     var later = pending.map(function (s) {
       var pid = String((s.problem && s.problem.problemId) || ('slide_' + s.index));
+      var pendBusy = !!AI_BUSY[pid];
       return '<div class="q-card is-pending" data-pid="' + esc(pid) + '">'
         + '<div class="q-head">'
         + '<span class="q-badge is-closed">未发布</span>'
         + '<button type="button" class="q-ai-btn" data-act="ai" data-pid="' + esc(pid)
-        + '" data-slide-idx="' + s.index + '" data-type="随堂题">✦ AI 解析</button>'
+        + '" data-slide-idx="' + s.index + '" data-type="随堂题"'
+        + (pendBusy ? ' disabled' : '') + '>' + (pendBusy ? '解析中…' : '✦ AI 解析') + '</button>'
         + '<span class="q-left">课件第 ' + (s.index + 1) + ' 页</span>'
         + '</div>'
         + pageHtml(s)
@@ -1186,6 +1262,7 @@
   function stopQuestionPoll() {
     TimerHub.stop('ykt.qpoll');
     qPollTimer = null;
+    stopAiPrepPoll();
   }
 
   function pollQuestions(lessonId) {
@@ -1397,9 +1474,47 @@
   var PRES = { slides: [], at: 0 };
   var PRES_CACHE = {};        // lessonId -> {slides, title}，课件页是静态的
   var presRow = null;              // 当前课件弹层属于哪个课堂，↻ 要用
+  var PZ_VIEW = { scale: 1, tx: 0, ty: 0 };
+  var pzSuppressClickUntil = 0;
 
   function pzSrc(s) {
     return s && s.url ? '/api/ykt/img?u=' + encodeURIComponent(s.url) : '';
+  }
+
+  function pzClampPan() {
+    var img = $('yktPzImg');
+    if (!img || PZ_VIEW.scale <= 1) {
+      PZ_VIEW.tx = 0;
+      PZ_VIEW.ty = 0;
+      return;
+    }
+    var baseW = img.offsetWidth || (img.clientWidth || 0);
+    var baseH = img.offsetHeight || (img.clientHeight || 0);
+    var maxX = Math.max(0, (baseW * (PZ_VIEW.scale - 1)) / 2 + 24);
+    var maxY = Math.max(0, (baseH * (PZ_VIEW.scale - 1)) / 2 + 24);
+    if (PZ_VIEW.tx > maxX) { PZ_VIEW.tx = maxX; }
+    if (PZ_VIEW.tx < -maxX) { PZ_VIEW.tx = -maxX; }
+    if (PZ_VIEW.ty > maxY) { PZ_VIEW.ty = maxY; }
+    if (PZ_VIEW.ty < -maxY) { PZ_VIEW.ty = -maxY; }
+  }
+
+  function pzApplyTransform(animate) {
+    var img = $('yktPzImg');
+    if (!img || !img.style) { return; }
+    img.style.transition = animate ? 'transform 160ms ease-out' : 'none';
+    if (PZ_VIEW.scale === 1 && PZ_VIEW.tx === 0 && PZ_VIEW.ty === 0) {
+      img.style.transform = '';
+      return;
+    }
+    img.style.transform = 'translate3d(' + PZ_VIEW.tx.toFixed(1) + 'px,'
+      + PZ_VIEW.ty.toFixed(1) + 'px,0) scale(' + PZ_VIEW.scale.toFixed(3) + ')';
+  }
+
+  function pzResetZoom(animate) {
+    PZ_VIEW.scale = 1;
+    PZ_VIEW.tx = 0;
+    PZ_VIEW.ty = 0;
+    pzApplyTransform(!!animate);
   }
 
   function pzShow(i) {
@@ -1410,6 +1525,7 @@
     PRES.at = ((i % n) + n) % n;              // 循环翻页
     var src = pzSrc(PRES.slides[PRES.at]);
     if (!src) { return; }
+    pzResetZoom(false);
     img.src = src;
     img.alt = '第 ' + (PRES.at + 1) + ' 页';
     var c = $('yktPzCounter');
@@ -1418,6 +1534,7 @@
   }
 
   function pzHide() {
+    pzResetZoom(false);
     var box = $('yktPresZoom');
     if (box) { box.hidden = true; }
   }
@@ -2086,8 +2203,166 @@
     $('yktPzNext').addEventListener('click', function () { pzShow(PRES.at + 1); });
     // 点图外空白处退出（点图本身不退出，方便放大细看）
     $('yktPresZoom').addEventListener('click', function (e) {
+      if (Date.now() < pzSuppressClickUntil) { return; }
       if (e.target === this) { pzHide(); }
     });
+
+    // 移动端单页大图手势：左右滑动翻页、双指捏合缩放、放大后单指拖动、双击放大/复原
+    (function bindPresZoomTouch() {
+      var zoomBox = $('yktPresZoom');
+      var zoomImg = $('yktPzImg');
+      if (!zoomBox || !zoomImg) { return; }
+      var mode = '';
+      var x0 = 0, y0 = 0, tx0 = 0, ty0 = 0;
+      var lastX = 0, lastY = 0;
+      var dist0 = 1, scale0 = 1, mx0 = 0, my0 = 0;
+      var lastTapAt = 0, lastTapX = 0, lastTapY = 0;
+
+      function touchDist(t1, t2) {
+        var dx = t2.clientX - t1.clientX;
+        var dy = t2.clientY - t1.clientY;
+        return Math.sqrt(dx * dx + dy * dy) || 1;
+      }
+
+      zoomBox.addEventListener('touchstart', function (e) {
+        if (!e.touches || !e.touches.length) { return; }
+        if (e.target && e.target.closest && e.target.closest('button')) { return; }
+        if (e.touches.length >= 2) {
+          mode = 'pinch';
+          dist0 = touchDist(e.touches[0], e.touches[1]);
+          scale0 = PZ_VIEW.scale;
+          mx0 = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+          my0 = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+          tx0 = PZ_VIEW.tx;
+          ty0 = PZ_VIEW.ty;
+          lastTapAt = 0;
+          return;
+        }
+        var t = e.touches[0];
+        x0 = lastX = t.clientX;
+        y0 = lastY = t.clientY;
+        tx0 = PZ_VIEW.tx;
+        ty0 = PZ_VIEW.ty;
+        mode = PZ_VIEW.scale > 1.02 ? 'pan' : 'swipe';
+      }, { passive: true });
+
+      zoomBox.addEventListener('touchmove', function (e) {
+        if (!mode || !e.touches || !e.touches.length) { return; }
+        if (mode === 'pinch' && e.touches.length >= 2) {
+          e.preventDefault();
+          var d = touchDist(e.touches[0], e.touches[1]);
+          var nextScale = Math.max(1, Math.min(4, scale0 * (d / dist0)));
+          var mx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+          var my = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+          PZ_VIEW.scale = nextScale;
+          PZ_VIEW.tx = tx0 + (mx - mx0);
+          PZ_VIEW.ty = ty0 + (my - my0);
+          pzClampPan();
+          pzApplyTransform(false);
+          return;
+        }
+        if (e.touches.length !== 1) { return; }
+        var t = e.touches[0];
+        lastX = t.clientX;
+        lastY = t.clientY;
+        var dx = lastX - x0;
+        var dy = lastY - y0;
+        if (mode === 'pan') {
+          e.preventDefault();
+          PZ_VIEW.tx = tx0 + dx;
+          PZ_VIEW.ty = ty0 + dy;
+          pzClampPan();
+          pzApplyTransform(false);
+        } else if (mode === 'swipe') {
+          if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
+            e.preventDefault();
+            PZ_VIEW.tx = dx * 0.35;
+            PZ_VIEW.ty = 0;
+            pzApplyTransform(false);
+          }
+        }
+      }, { passive: false });
+
+      function finishTouch(e) {
+        if (!mode) { return; }
+        var curMode = mode;
+        if (e && e.touches && e.touches.length === 1 && curMode === 'pinch') {
+          // 双指松开一根：平滑转单指拖动，避免画面跳变
+          var t1 = e.touches[0];
+          x0 = lastX = t1.clientX;
+          y0 = lastY = t1.clientY;
+          tx0 = PZ_VIEW.tx;
+          ty0 = PZ_VIEW.ty;
+          mode = PZ_VIEW.scale > 1.02 ? 'pan' : '';
+          pzSuppressClickUntil = Date.now() + 300;
+          return;
+        }
+        mode = '';
+        if (curMode === 'pinch') {
+          pzSuppressClickUntil = Date.now() + 300;
+          if (PZ_VIEW.scale < 1.08) {
+            pzResetZoom(true);
+          } else {
+            pzClampPan();
+            pzApplyTransform(true);
+          }
+          return;
+        }
+        var dx = lastX - x0;
+        var dy = lastY - y0;
+        var moved = Math.abs(dx) >= 10 || Math.abs(dy) >= 10;
+        if (curMode === 'swipe') {
+          if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.15 && PRES.slides.length > 1) {
+            pzSuppressClickUntil = Date.now() + 300;
+            pzShow(PRES.at + (dx < 0 ? 1 : -1));
+            return;
+          }
+          if (moved) {
+            pzSuppressClickUntil = Date.now() + 260;
+            pzResetZoom(true);
+            return;
+          }
+        } else if (curMode === 'pan' && moved) {
+          pzSuppressClickUntil = Date.now() + 260;
+          pzClampPan();
+          pzApplyTransform(true);
+          return;
+        }
+        // 双击课件图快速 2.2x 放大 / 复原
+        if (!moved && e && e.target === zoomImg) {
+          var now = Date.now();
+          if (lastTapAt && (now - lastTapAt) < 280
+              && Math.abs(lastX - lastTapX) < 36 && Math.abs(lastY - lastTapY) < 36) {
+            lastTapAt = 0;
+            pzSuppressClickUntil = now + 320;
+            if (PZ_VIEW.scale > 1.05) {
+              pzResetZoom(true);
+            } else {
+              var rect = zoomImg.getBoundingClientRect ? zoomImg.getBoundingClientRect() : null;
+              PZ_VIEW.scale = 2.2;
+              if (rect && rect.width && rect.height) {
+                var cx = rect.left + rect.width / 2;
+                var cy = rect.top + rect.height / 2;
+                PZ_VIEW.tx = (cx - lastX) * (PZ_VIEW.scale - 1);
+                PZ_VIEW.ty = (cy - lastY) * (PZ_VIEW.scale - 1);
+              } else {
+                PZ_VIEW.tx = 0;
+                PZ_VIEW.ty = 0;
+              }
+              pzClampPan();
+              pzApplyTransform(true);
+            }
+          } else {
+            lastTapAt = now;
+            lastTapX = lastX;
+            lastTapY = lastY;
+          }
+        }
+      }
+
+      zoomBox.addEventListener('touchend', finishTouch, { passive: true });
+      zoomBox.addEventListener('touchcancel', finishTouch, { passive: true });
+    })();
 
     $('yktQClose').addEventListener('click', function () {
       closeBackdrop('yktQBackdrop');
@@ -2256,29 +2531,34 @@
         if (e.key === 'ArrowRight') { e.preventDefault(); pzShow(PRES.at + 1); return; }
         if (e.key === 'Escape') { e.preventDefault(); pzHide(); return; }
       }
-      if (e.key !== 'Escape') return;
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
       if ($('yktAppBackdrop') && $('yktAppBackdrop').classList.contains('open')) {
+        e.preventDefault();
         if ($('yktAppCancel')) { $('yktAppCancel').click(); }
         return;
       }
-      if (sideOpen && !$('yktQBackdrop').classList.contains('open')
-          && !$('yktPresBackdrop').classList.contains('open')) {
-        setSide(false);
-        return;
-      }
       if ($('yktLiveQrBackdrop') && $('yktLiveQrBackdrop').classList.contains('open')) {
+        e.preventDefault();
         closeLiveQr();
         return;
       }
-      if ($('yktQBackdrop').classList.contains('open')) {
+      if ($('yktQBackdrop') && $('yktQBackdrop').classList.contains('open')) {
+        e.preventDefault();
         closeBackdrop('yktQBackdrop');
         TimerHub.stop('ykt.qtick'); qTimer = null;
         return;
       }
-      if ($('yktPresBackdrop').classList.contains('open')) {
+      if ($('yktPresBackdrop') && $('yktPresBackdrop').classList.contains('open')) {
+        e.preventDefault();
         pzHide();
         stopPresFollow();
         closeBackdrop('yktPresBackdrop');
+        return;
+      }
+      if (document.querySelector('.backdrop.open')) { return; }
+      if (sideOpen) {
+        e.preventDefault();
+        setSide(false);
         return;
       }
     });

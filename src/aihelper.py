@@ -593,7 +593,7 @@ def extract_answer_and_reason(text: str) -> tuple[str, str, float]:
     reason = s
     # 「预计耗时」：只在不限时题的 AI 推测模式下用。先抠出来，再从解析正文里删掉。
     est_minutes = 0.0
-    m_est = re.search(r'预计耗时\s*[:：]\s*(\d+(?:\.\d+)?)', s)
+    m_est = re.search(r'预计耗时(?:\*\*)?\s*[:：]\s*(?:约\s*)?(\d+(?:\.\d+)?)', s)
     if m_est:
         try:
             est_minutes = max(0.0, float(m_est.group(1)))
@@ -621,11 +621,12 @@ def extract_answer_and_reason(text: str) -> tuple[str, str, float]:
         bare = s.strip().strip('。.!！ ')
         if bare in ('正确', '错误', '对', '错', '√', '×', 'True', 'False', 'true', 'false'):
             suggested = {'对': '正确', '√': '正确', '错': '错误', '×': '错误'}.get(bare, bare)
+    est_line_pat = r'\n?\s*(?:\*\*)?预计耗时(?:\*\*)?\s*[:：]\s*[^\n]*'
     m_exp = re.search(r'(?:解析|理由|分析)\s*[:：]\s*([\s\S]+)', s)
     if m_exp:
         reason = m_exp.group(1).strip()
         # 解析正文里可能粘着「预计耗时：N」和「置信度：高」，剔掉
-        reason = re.sub(r'\n?\s*预计耗时\s*[:：]\s*\d+(?:\.\d+)?\s*分钟?[^\n]*', '', reason)
+        reason = re.sub(est_line_pat, '', reason)
         reason = re.sub(r'\n?\s*置信度\s*[:：]\s*[^\n]*', '', reason).strip()
     elif suggested:
         cleaned = re.sub(
@@ -635,8 +636,8 @@ def extract_answer_and_reason(text: str) -> tuple[str, str, float]:
             reason = re.sub(r'\n?\s*置信度\s*[:：]\s*[^\n]*', '', cleaned).strip()
     # 2026-12-17 用户反馈：模型不按「解析：」标签输出时（走上面的 elif 分支），
     # 「预计耗时： 1」会残留在解析正文里被前端渲染出来——孤零零一个数字没人看得懂。
-    # 统一在 return 前再剥一次，覆盖所有分支。
-    reason = re.sub(r'\n?\s*预计耗时\s*[:：]\s*\d+(?:\.\d+)?\s*分钟?[^\n]*', '', reason).strip()
+    # 统一在 return 前再剥一次，覆盖所有分支（兼容纯整数、带「分/分钟」或 Markdown 加粗）。
+    reason = re.sub(est_line_pat, '', reason).strip()
     return suggested, reason, est_minutes
 
 

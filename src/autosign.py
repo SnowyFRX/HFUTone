@@ -299,6 +299,7 @@ class AutoSignEngine(_AutoSignLiveQrMixin, _AutoSignAiMixin):
         self._q_media: dict[str, dict] = {}
         self._q_prepare_q: deque[tuple[str, dict]] = deque()
         self._q_prepare_set: set[str] = set()
+        self._q_preparing_pid: str = ''
         # pid -> {'count': 连续失败次数, 'next_at': 冷却到什么时候}
         # AI 调用失败 3 次后冷却 10 分钟，避免断网/Key 失效时每 120 秒烧一次请求。
         self._prepare_fail: dict[str, dict] = {}

@@ -637,6 +637,18 @@ class ThinkingEffortTest(unittest.TestCase):
         self.assertEqual(est, 3.0)
         self.assertEqual(conf, 'low')
         self.assertNotIn('置信度', reason)
+        self.assertNotIn('预计耗时', reason)
+        self.assertEqual(reason, '根据基尔霍夫电流定律可得。')
+
+        # 覆盖无「解析：」标签、纯整数无单位、带单位、Markdown 加粗等形态
+        for sample, exp_est in (
+            ('推荐答案：B\n图中标注猪指商家。\n预计耗时：1\n置信度：高', 1.0),
+            ('推荐答案：A\n解析：直接套公式。\n**预计耗时**：2 分钟\n置信度：中', 2.0),
+            ('推荐答案：C\n解析：该步骤预计耗时较长。\n预计耗时：约 4 分钟', 4.0),
+        ):
+            _, r, e = aihelper.extract_answer_and_reason(sample)
+            self.assertEqual(e, exp_est)
+            self.assertNotRegex(r, r'预计耗时\s*[:：]')
         self.assertEqual(aihelper.extract_confidence('置信度：高'), 'high')
         self.assertEqual(aihelper.extract_confidence('置信度: 中'), 'medium')
 

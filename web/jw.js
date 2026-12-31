@@ -2048,9 +2048,18 @@
     }
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape') {
-        // 付款码弹层打开时 Esc 只关弹层（card.js 监听），别连卡片页一起退出
+        if (e.defaultPrevented) { return; }
+        // 付款码弹层或其它顶层弹层 / 放大浮层 / 引导页打开时 Esc 只关最上层，别连底层教务/卡片页一起退出
         var payBd = $('cardPayBackdrop');
         if (payBd && payBd.classList.contains('open')) { return; }
+        if (document.querySelector('.backdrop.open')) { return; }
+        var lz = $('liveZoom');
+        if (lz && !lz.hidden) { return; }
+        var pz = $('yktPresZoom');
+        if (pz && !pz.hidden) { return; }
+        if (window.HFUTOnboarding && typeof window.HFUTOnboarding.isOpen === 'function' && window.HFUTOnboarding.isOpen()) {
+          return;
+        }
         if (document.body.classList.contains('mode-jw')) { closeJw(); }
         if (document.body.classList.contains('mode-card') && window.HFUTCard && typeof window.HFUTCard.close === 'function') {
           window.HFUTCard.close();

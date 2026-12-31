@@ -17,8 +17,11 @@
   }
 
   function toast(msg, kind, id) {
+    if (typeof window.HFUTToast === 'function') {
+      return window.HFUTToast(msg, kind, id);
+    }
     var wrap = $('toasts');
-    if (!wrap) { return; }
+    if (!wrap) { return null; }
     var el = id ? wrap.querySelector('[data-toast-id="' + id + '"]') : null;
     if (el) {
       el.className = 'toast' + (kind ? ' ' + kind : '');
@@ -38,8 +41,9 @@
       el._rmTimer = setTimeout(function () {
         el._rmTimer = 0;
         el.remove();
-      }, 400);
+      }, 360);
     }, 2600);
+    return el;
   }
 
   var S = {
@@ -412,6 +416,14 @@
     if ($('setAiModel')) { $('setAiModel').value = aiCfg.model || ''; }
     if ($('setAiEffort')) { $('setAiEffort').value = aiCfg.reasoningEffort || 'high'; }
     if ($('setAiKey')) { $('setAiKey').value = aiCfg.apiKey || ''; }
+    markAiSavedSnapshot();
+    ['setAiProvider', 'setAiProtocol', 'setAiBaseUrl', 'setAiModel', 'setAiEffort', 'setAiKey'].forEach(function (id) {
+      var el = $(id);
+      if (!el || el.dataset.dirtyWired) { return; }
+      el.dataset.dirtyWired = '1';
+      el.addEventListener('input', syncAiDirtyHint);
+      el.addEventListener('change', syncAiDirtyHint);
+    });
     if ($('setAiFetchModels') && !$('setAiFetchModels').dataset.wired) {
       $('setAiFetchModels').dataset.wired = '1';
       $('setAiFetchModels').addEventListener('click', function () {
@@ -460,6 +472,7 @@
       $('setAiModelPick').addEventListener('change', function () {
         if (this.value && $('setAiModel')) {
           $('setAiModel').value = this.value;
+          syncAiDirtyHint();
         }
       });
     }
@@ -478,6 +491,7 @@
           if ($('setAiBaseUrl')) { $('setAiBaseUrl').value = pr.baseUrl; }
           if ($('setAiModel')) { $('setAiModel').value = pr.model; }
         }
+        syncAiDirtyHint();
       });
     }
     if ($('setAiProtocol') && !$('setAiProtocol').dataset.wired) {
@@ -485,6 +499,7 @@
       $('setAiProtocol').addEventListener('change', function () {
         clearAiModelPick();
         syncAiPlaceholders(this.value);
+        syncAiDirtyHint();
       });
     }
     if ($('setAiSave') && !$('setAiSave').dataset.wired) {
@@ -503,6 +518,7 @@
         };
         saveSettings(patch, 'AI 配置已保存').then(function (d) {
           if (d && d.ok) {
+            markAiSavedSnapshot();
             if (st) { st.className = 'set-hint is-ok'; st.textContent = '✓ AI 配置已保存'; }
             syncCxAutoQuizSubjHint();
             return;
@@ -516,6 +532,7 @@
               patch.forceThinking = true;
               saveSettings(patch, 'AI 配置已保存').then(function (d2) {
                 if (st && d2 && d2.ok) {
+                  markAiSavedSnapshot();
                   st.className = 'set-hint is-ok';
                   st.textContent = '✓ AI 配置已保存（已跳过模型校验）';
                   syncCxAutoQuizSubjHint();
@@ -1118,6 +1135,39 @@
     zb.classList.add('open');
   }
 
+  var aiSavedSnapshot = null;
+
+  function readAiFormSnapshot() {
+    return JSON.stringify({
+      provider: ($('setAiProvider') && $('setAiProvider').value) || 'deepseek',
+      protocol: ($('setAiProtocol') && $('setAiProtocol').value) || 'openai',
+      baseUrl: ($('setAiBaseUrl') && $('setAiBaseUrl').value.trim()) || '',
+      model: ($('setAiModel') && $('setAiModel').value.trim()) || '',
+      apiKey: ($('setAiKey') && $('setAiKey').value.trim()) || '',
+      reasoningEffort: ($('setAiEffort') && $('setAiEffort').value) || 'high'
+    });
+  }
+
+  function markAiSavedSnapshot() {
+    aiSavedSnapshot = readAiFormSnapshot();
+  }
+
+  function isAiDirty() {
+    return aiSavedSnapshot !== null && readAiFormSnapshot() !== aiSavedSnapshot;
+  }
+
+  function syncAiDirtyHint() {
+    var st = $('setAiStatus');
+    if (!st) { return; }
+    if (isAiDirty()) {
+      st.className = 'set-hint is-warn';
+      st.textContent = '有未保存的改动，请点击「保存 AI 配置」生效';
+    } else if (st.classList && st.classList.contains('is-warn')) {
+      st.className = 'set-hint';
+      st.textContent = '';
+    }
+  }
+
   function openSettings() {
     loadSettings();
     refreshFaceSetting();
@@ -1134,15 +1184,49 @@
     }, 30);
   }
 
-  function closeSettings() {
+  function closeSettings(force) {
+    if (!backdrop) { return; }
+    if (!force && backdrop.classList.contains('open') && isAiDirty()) {
+      confirmSheet(
+        'AI 配置尚未保存',
+        '你修改了 AI 接口配置，但还没有点击「保存 AI 配置」。直接关闭将放弃这些修改，确认离开吗？'
+      ).then(function (ok) {
+        if (ok) {
+          aiSavedSnapshot = null;
+          backdrop.classList.remove('open');
+          return;
+        }
+        // 留在设置里并跳到 AI 配置区，方便用户直接点保存
+        if (typeof window.HFUTSetNav === 'function') {
+          window.HFUTSetNav('ai', 'setAiGroup');
+        } else {
+          var tab = document.querySelector('.set-tab[data-pane="ai"]');
+          if (tab && !tab.classList.contains('is-on')) { tab.click(); }
+          var grp = $('setAiGroup');
+          if (grp) { grp.open = true; }
+        }
+      });
+      return;
+    }
     backdrop.classList.remove('open');
   }
 
   if (backdrop) {
     backdrop.addEventListener('click', function (e) {
-      if (e.target === backdrop) { closeSettings(); }
+      if (e.target === backdrop) { closeSettings(false); }
     });
-    $('settingsDone').addEventListener('click', closeSettings);
+    $('settingsDone').addEventListener('click', function () { closeSettings(false); });
+
+    var replayObBtn = $('androidReplayOnboardingBtn');
+    if (replayObBtn && !replayObBtn.dataset.wired) {
+      replayObBtn.dataset.wired = '1';
+      replayObBtn.addEventListener('click', function () {
+        closeSettings(true);
+        if (window.HFUTOnboarding && typeof window.HFUTOnboarding.open === 'function') {
+          window.HFUTOnboarding.open(true);
+        }
+      });
+    }
 
     // 关于与更新：先显示随包发布的版本，再按需检查
     (function wireUpdate() {
@@ -1696,14 +1780,27 @@
 
   document.addEventListener('keydown', function (e) {
     if (e.key !== 'Escape') { return; }
-    var ruleBd = $('ruleCourseBackdrop');
-    if (ruleBd && ruleBd.classList.contains('open')) {
-      ruleBd.classList.remove('open');
+    var confirmBd = $('hfutConfirmBackdrop');
+    if (confirmBd && confirmBd.classList.contains('open')) {
+      var cancelBtn = confirmBd.querySelector('.confirm-cancel');
+      if (cancelBtn) { cancelBtn.click(); } else { confirmBd.classList.remove('open'); }
+      e.preventDefault();
       e.stopPropagation();
       return;
     }
+    var topIds = ['diagBackdrop', 'cxFaceZoomBackdrop', 'ruleCourseBackdrop', 'aboutBackdrop', 'funReportBackdrop'];
+    for (var ti = 0; ti < topIds.length; ti++) {
+      var topBd = $(topIds[ti]);
+      if (topBd && topBd.classList.contains('open')) {
+        topBd.classList.remove('open');
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+    }
     if (backdrop && backdrop.classList.contains('open')) {
-      closeSettings();
+      closeSettings(false);
+      e.preventDefault();
       e.stopPropagation();
     }
   }, true);

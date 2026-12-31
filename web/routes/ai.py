@@ -121,27 +121,46 @@ def handle_post(handler, path: str, *, sv):
         body = {}
 
     if path == '/api/ai/cache':
+        autosign = getattr(sv, 'AUTOSIGN', None)
+        get_progress = getattr(autosign, 'ai_prepare_status', None)
         items = body.get('items')
         if isinstance(items, list) and items:
             out = {}
+            req_pids = []
             for it in items[:200]:
                 if not isinstance(it, dict):
                     continue
                 pid = str(it.get('problemId') or '')
                 if not pid:
                     continue
+                req_pids.append(pid)
                 h = aicache.body_hash(str(it.get('body') or ''),
                                       it.get('options') or [])
                 hit = aicache.get(pid, h)
                 if hit:
                     out[pid] = hit
-            handler._json({'ok': True, 'answers': out})
+            prog = {}
+            if callable(get_progress) and req_pids:
+                try:
+                    raw_prog = get_progress(req_pids) or {}
+                    prog = {k: v for k, v in raw_prog.items() if k not in out}
+                except Exception:                    # noqa: BLE001
+                    prog = {}
+            handler._json({'ok': True, 'answers': out, 'progress': prog})
             return
         pids = body.get('problemIds')
         if not isinstance(pids, list):
             pids = []
-        handler._json({'ok': True, 'answers': aicache.lookup_many(
-            [str(p) for p in pids][:200])})
+        req_pids = [str(p) for p in pids if p][:200]
+        out = aicache.lookup_many(req_pids)
+        prog = {}
+        if callable(get_progress) and req_pids:
+            try:
+                raw_prog = get_progress(req_pids) or {}
+                prog = {k: v for k, v in raw_prog.items() if k not in out}
+            except Exception:                        # noqa: BLE001
+                prog = {}
+        handler._json({'ok': True, 'answers': out, 'progress': prog})
         return
 
     if path == '/api/ai/models':

@@ -787,6 +787,22 @@ class _AutoSignAiMixin:
                     self._q_answers.pop(k, None)
         return True
 
+    def ai_prepare_status(self, problem_ids: list[str] | None = None) -> dict[str, str]:
+        """返回指定题号（或全部队列）的后台 AI 预生成状态：preparing / queued。"""
+        wanted = {str(p) for p in problem_ids if p} if problem_ids is not None else None
+        out: dict[str, str] = {}
+        with self.lock:
+            cur = str(getattr(self, '_q_preparing_pid', '') or '')
+            if cur and (wanted is None or cur in wanted):
+                out[cur] = 'preparing'
+            for q_pid, _ in self._q_prepare_q:
+                spid = str(q_pid or '')
+                if not spid or spid in out:
+                    continue
+                if wanted is None or spid in wanted:
+                    out[spid] = 'queued'
+        return out
+
     def _prepare_loop(self) -> None:
         while not self._stop.is_set():
             try:
@@ -794,6 +810,8 @@ class _AutoSignAiMixin:
             except IndexError:
                 self._stop.wait(2.0)
                 continue
+            with self.lock:
+                self._q_preparing_pid = pid
             ok = True
             try:
                 ok = self._prepare_one(pid, prob)
@@ -802,6 +820,8 @@ class _AutoSignAiMixin:
                 core.log(f'[AI 作答] 预生成异常 {pid}: {exc}')
             finally:
                 with self.lock:
+                    if getattr(self, '_q_preparing_pid', '') == pid:
+                        self._q_preparing_pid = ''
                     self._q_prepare_set.discard(pid)
             with self.lock:
                 if ok:

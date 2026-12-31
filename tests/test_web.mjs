@@ -103,7 +103,7 @@ function loadYktSandbox() {
   vm.runInNewContext(timerSrc, sandbox, { filename: 'timer-hub.js' });
   sandbox.TimerHub = sandbox.window.TimerHub;
   const rawSrc = fs.readFileSync(path.join(WEB, 'ykt.js'), 'utf-8');
-  const exportHook = '\n  window.__YKT_TEST = { esc: esc, qSig: qSig, diffQuestions: diffQuestions, markSeen: markSeen, Q_SEEN: Q_SEEN, Q_CACHE: Q_CACHE, AI_CACHE: AI_CACHE, aiBoxHtml: aiBoxHtml, renderQuestions: renderQuestions, setLesson: function (id) { qLesson = id; } };\n  window.HFUTYkt =';
+  const exportHook = '\n  window.__YKT_TEST = { esc: esc, qSig: qSig, diffQuestions: diffQuestions, markSeen: markSeen, Q_SEEN: Q_SEEN, Q_CACHE: Q_CACHE, AI_CACHE: AI_CACHE, AI_BUSY: AI_BUSY, AI_STREAM_TEXT: AI_STREAM_TEXT, AI_PREP_STATUS: AI_PREP_STATUS, aiBoxHtml: aiBoxHtml, renderQuestions: renderQuestions, setLesson: function (id) { qLesson = id; } };\n  window.HFUTYkt =';
   assert.ok(rawSrc.includes('window.HFUTYkt ='), 'ykt.js 应暴露 window.HFUTYkt');
   const src = rawSrc.replace('window.HFUTYkt =', exportHook);
   vm.runInNewContext(src, sandbox, { filename: 'ykt.js' });
@@ -871,4 +871,73 @@ test('error-reporter.js 全局异常监听：去重防风暴、节流、脱敏�
   assert.equal(throwSent.length, 1);
   assert.equal(throwSent[0].url, '/api/frontend/error');
 });
+
+test('AI 流式解析在 renderQuestions 重绘后保留已输出文本与禁用按钮，并正确展示预解析进度态', () => {
+  const { api, getEl } = loadYktSandbox();
+  api.setLesson('L_UX');
+  api.Q_CACHE['L_UX'] = [
+    { problemId: 'P_STREAM', typeName: '单选', problemType: 1, answered: false, closed: false, dt: 1000, limitSec: 60 },
+    { problemId: 'P_PREP', typeName: '单选', problemType: 1, answered: false, closed: false, dt: 1000, limitSec: 60 },
+    { problemId: 'P_QUEUE', typeName: '判断', problemType: 4, answered: false, closed: false, dt: 1000, limitSec: 60 },
+  ];
+  api.AI_BUSY['P_STREAM'] = true;
+  api.AI_STREAM_TEXT['P_STREAM'] = '根据定义，先推导第一步…';
+  api.AI_PREP_STATUS['P_PREP'] = 'preparing';
+  api.AI_PREP_STATUS['P_QUEUE'] = 'queued';
+
+  api.renderQuestions();
+  const html = getEl('yktQStage').innerHTML;
+  assert.match(html, /data-pid="P_STREAM"[\s\S]*?disabled>解析中…<\/button>/);
+  assert.match(html, /data-ai-box="P_STREAM"[\s\S]*?q-ai-stream">根据定义，先推导第一步…<\/p>/);
+  assert.match(html, /class="q-ai-box is-loading is-pregen" data-ai-box="P_PREP"[\s\S]*?后台预解析中…/);
+  assert.match(html, /class="q-ai-box is-loading is-pregen" data-ai-box="P_QUEUE"[\s\S]*?排队预解析中…/);
+
+  // 缓存命中后应覆盖预解析提示
+  api.AI_CACHE['P_PREP'] = { suggested: 'B', explanation: '解析完成', model: 'deepseek-reasoner' };
+  const resolved = api.aiBoxHtml('P_PREP', false, '', '单选');
+  assert.match(resolved, /AI 建议：B/);
+  assert.doesNotMatch(resolved, /后台预解析中/);
+});
+
+test('全局快捷键守卫、统一 HFUTToast、移动端灯箱手势、设置未保存提示与文案图标修正', () => {
+  const appSrc = fs.readFileSync(path.join(WEB, 'app.js'), 'utf-8');
+  const jwSrc = fs.readFileSync(path.join(WEB, 'jw.js'), 'utf-8');
+  const yktSrc = fs.readFileSync(path.join(WEB, 'ykt.js'), 'utf-8');
+  const pptSrc = fs.readFileSync(path.join(WEB, 'ppt.js'), 'utf-8');
+  const mobSrc = fs.readFileSync(path.join(WEB, 'mobile.js'), 'utf-8');
+  const htmlSrc = fs.readFileSync(path.join(WEB, 'index.html'), 'utf-8');
+
+  // P0-2: 快捷键与 Esc 层级守卫
+  assert.match(appSrc, /function hasActiveOverlayOrSubpage/);
+  assert.match(jwSrc, /if \(e\.defaultPrevented\) \{ return; \}/);
+  assert.match(jwSrc, /document\.querySelector\('\.backdrop\.open'\)/);
+  assert.match(pptSrc, /hfutConfirmBackdrop[\s\S]*?diagBackdrop[\s\S]*?funReportBackdrop/);
+
+  // P0-3: 统一 HFUTToast & 修复 mobile.js 错误类名
+  assert.match(appSrc, /window\.HFUTToast\s*=\s*showGlobalToast/);
+  assert.doesNotMatch(mobSrc, /is-out/);
+  assert.match(mobSrc, /window\.HFUTToast/);
+
+  // P1-5: 课件灯箱移动端触摸手势
+  assert.match(yktSrc, /bindPresZoomTouch/);
+  assert.match(yktSrc, /touchstart[\s\S]*?touchmove[\s\S]*?touchend/);
+
+  // P2-7 & P2-8: AI 设置脏检查、过时文案修正、顶栏图标区分与桌面重跑引导入口
+  assert.doesNotMatch(yktSrc, /设置 → 其他/);
+  assert.match(yktSrc, /设置 → AI 与提醒/);
+  assert.match(htmlSrc, /智谱 GLM（glm-z1-flash）/);
+  assert.doesNotMatch(htmlSrc, /智谱 GLM（glm-4-flash）/);
+  assert.match(pptSrc, /function isAiDirty\(\)/);
+  assert.match(pptSrc, /AI 配置尚未保存/);
+  assert.match(htmlSrc, /id="btnJw"[\s\S]*?<path d="M22 10L12 5 2 10l10 5 10-5z"/);
+  assert.match(htmlSrc, /<div class="set-about-android">\s*<button[^>]*id="androidOpenAboutBtn"/);
+  assert.match(pptSrc, /androidReplayOnboardingBtn/);
+
+  // Chromium 83 兼容性防回退
+  for (const src of [yktSrc, pptSrc, mobSrc, jwSrc]) {
+    assert.doesNotMatch(src, /\?\?/);
+    assert.doesNotMatch(src, /\?\./);
+  }
+});
+
 

@@ -63,6 +63,9 @@
   /* toast(msg, kind, id)：带 id 时复用同一个元素原地更新。
      截帧识码这类多步流程用同一个 id，屏幕不再一层叠一层。 */
   function toast(msg, kind, id) {
+    if (typeof window.HFUTToast === 'function') {
+      return window.HFUTToast(msg, kind, id);
+    }
     var wrap = $('toasts');
     if (!wrap) { console.log('[cx]', msg); return null; }
     var el = id ? wrap.querySelector('[data-toast-id="' + id + '"]') : null;
@@ -84,7 +87,7 @@
       el._rmTimer = setTimeout(function () {
         el._rmTimer = 0;
         el.remove();
-      }, 400);
+      }, 360);
     }, 2600);
     return el;
   }

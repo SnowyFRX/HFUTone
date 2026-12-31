@@ -167,10 +167,10 @@
 | 方法 | 路径 | 匹配 | 位置 |
 |---|---|---|---|
 | POST | `/api/ai/cache` | 精确 | routes/ai.py:123 |
-| POST | `/api/ai/models` | 精确 | routes/ai.py:147 |
-| POST | `/api/ai/test` | 精确 | routes/ai.py:155 |
-| POST | `/api/ai/explain` | 精确 | routes/ai.py:163 |
-| POST | `/api/ai/explain_stream` | 精确 | routes/ai.py:172 |
+| POST | `/api/ai/models` | 精确 | routes/ai.py:166 |
+| POST | `/api/ai/test` | 精确 | routes/ai.py:174 |
+| POST | `/api/ai/explain` | 精确 | routes/ai.py:182 |
+| POST | `/api/ai/explain_stream` | 精确 | routes/ai.py:191 |
 
 ## 系统（15 条）
 

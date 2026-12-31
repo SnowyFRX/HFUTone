@@ -320,17 +320,52 @@
     hideBtn.disabled = state.busy || state.selected < 0;
   }
 
-  function toast(msg) {
+  function showGlobalToast(msg, kind, id) {
     const wrap = $('toasts');
-    if (!wrap) return;
-    const el = document.createElement('div');
-    el.className = 'toast';
-    el.textContent = msg;
-    wrap.appendChild(el);
-    setTimeout(() => {
+    if (!wrap) return null;
+    const text = String(msg == null ? '' : msg);
+    if (!text) return null;
+    const normKind = kind ? String(kind).replace(/^is-/, '').trim() : '';
+    const cls = 'toast' + (normKind ? ' ' + normKind : '');
+    let el = null;
+    if (id !== undefined && id !== null && id !== '') {
+      const sid = String(id);
+      for (let i = 0; i < wrap.children.length; i += 1) {
+        if (wrap.children[i].getAttribute && wrap.children[i].getAttribute('data-toast-id') === sid) {
+          el = wrap.children[i];
+          break;
+        }
+      }
+    }
+    if (el) {
+      el.className = cls;
+      el.textContent = text;
+      if (el._hideTimer) { clearTimeout(el._hideTimer); el._hideTimer = 0; }
+      if (el._rmTimer) { clearTimeout(el._rmTimer); el._rmTimer = 0; }
+    } else {
+      el = document.createElement('div');
+      el.className = cls;
+      el.textContent = text;
+      if (id !== undefined && id !== null && id !== '') {
+        el.setAttribute('data-toast-id', String(id));
+      }
+      wrap.appendChild(el);
+    }
+    el._hideTimer = setTimeout(() => {
+      el._hideTimer = 0;
       el.classList.add('out');
-      setTimeout(() => el.remove(), 220);
-    }, 2400);
+      el._rmTimer = setTimeout(() => {
+        el._rmTimer = 0;
+        el.remove();
+      }, 360);
+    }, 2600);
+    return el;
+  }
+
+  window.HFUTToast = showGlobalToast;
+
+  function toast(msg, kind, id) {
+    return showGlobalToast(msg, kind, id);
   }
 
   function setDot(kind) {
@@ -983,11 +1018,23 @@
     }
   });
 
+  function hasActiveOverlayOrSubpage() {
+    if (backdrop && backdrop.classList.contains('open')) return true;
+    if (document.querySelector('.backdrop.open')) return true;
+    const lz = $('liveZoom');
+    if (lz && !lz.hidden) return true;
+    const pz = $('yktPresZoom');
+    if (pz && !pz.hidden) return true;
+    if (window.HFUTOnboarding && typeof window.HFUTOnboarding.isOpen === 'function' && window.HFUTOnboarding.isOpen()) return true;
+    if (document.body && (document.body.classList.contains('mode-jw') || document.body.classList.contains('mode-card'))) return true;
+    return false;
+  }
+
   // 卡片与表格共用一套课程选择；键盘操作跟随当前视图。
   document.addEventListener('keydown', (e) => {
     const tag = (e.target && e.target.tagName) || '';
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-    if (backdrop.classList.contains('open')) return;
+    if (hasActiveOverlayOrSubpage()) return;
     if ((tag === 'BUTTON' || tag === 'SUMMARY') && (e.key === 'Enter' || e.key === ' ')) return;
 
     if (allCoursesEl.open) {
@@ -1002,7 +1049,7 @@
     } else if (e.key === 'Home') { e.preventDefault(); selectCard(0); }
     else if (e.key === 'End') { e.preventDefault(); selectCard(state.upcoming.length - 1); }
 
-    if (e.key === 'Enter' || (e.key === ' ' && e.target.closest?.('.course-card'))) {
+    if (e.key === 'Enter' || (e.key === ' ' && e.target && e.target.closest && e.target.closest('.course-card'))) {
       e.preventDefault(); play();
     }
   });
@@ -1010,7 +1057,7 @@
   document.addEventListener('keydown', (e) => {
     if (e.key === 'F5' || (e.ctrlKey && e.key.toLowerCase() === 'r')) {
       e.preventDefault(); load(true);
-    } else if (e.ctrlKey && e.key.toLowerCase() === 'c' && state.selected >= 0 && !window.getSelection().toString()) {
+    } else if (e.ctrlKey && e.key.toLowerCase() === 'c' && !hasActiveOverlayOrSubpage() && state.selected >= 0 && !window.getSelection().toString()) {
       e.preventDefault(); copyStream('hls');
     }
   });
